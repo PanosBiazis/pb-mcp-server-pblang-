@@ -15,7 +15,7 @@ let sec   = import("src/security.sapp");
 // server's working directory. Use them from the pblang stdlib directly instead.
 let WATCH_TOOLS = [
     "watch_capture", "watch_inspect", "watch_folder", "watch_binary",
-    "watch_media", "watch_hardware", "watch_probe", "watch_mc_status",
+    "watch_media", "watch_hardware", "watch_probe", "watch_sample", "watch_mc_status",
 ];
 
 fn tool_list() { return WATCH_TOOLS; }
@@ -31,6 +31,28 @@ fn call_watch(tool, args) {
     if tool == "watch_media"    { return watch.media(_rel(args)); }
     if tool == "watch_hardware" { return watch.hardware(); }
     if tool == "watch_probe"    { return watch.probe(try args.name catch "compute"); }
+    // watch_sample: poll a named probe over time and return the time-series plus a
+    // statistical analysis (min/max/mean/stddev/rate/trend) and z-score anomalies.
+    // Bounded (n<=50, interval<=2000ms) so it stays a quick, safe observation.
+    if tool == "watch_sample" {
+        let name = try args.name catch "compute";
+        let n = try args.n catch 5;
+        if n > 50 { n = 50; }
+        if n < 1 { n = 1; }
+        let interval = try args.interval_ms catch 100;
+        if interval > 2000 { interval = 2000; }
+        if interval < 1 { interval = 1; }
+        let key = try args.key catch nil;
+        let samples = watch.live(name, n, interval);
+        return map{
+            probe: name,
+            n: len(samples),
+            key: key,
+            analysis: watch.analyze(samples, key),
+            anomalies: watch.anomalies(samples, key, try args.z catch 3.0),
+            samples: samples
+        };
+    }
     if tool == "watch_mc_status" { return mc.status(); }
     return nil;
 }
