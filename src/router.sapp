@@ -40,6 +40,28 @@ let retools = import("src/re_tools.sapp");
 let sandboxtools = import("src/sandbox_tools.sapp");
 let completion = import("src/completion_tools.sapp");
 
+// Per-category handlers, in priority order (first that claims a tool wins — same
+// order as the original chain). Each `call_X(tool, args)` returns nil if it does
+// not own `tool`. Stored as first-class function values so dispatch is a loop
+// over this array instead of a 38-branch if-chain.
+let _handlers = [
+    core.call_core, thinking.call_thinking, text.call_text, runtime.call_runtime,
+    algorithm.call_algorithm, codebase.call_codebase, workspace.call_workspace,
+    git.call_git, convert.call_convert, logtools.call_log, chart.call_chart,
+    agent.call_agent, mcp.call_mcp, history.call_history, consensus.call_consensus,
+    system.call_system, app.call_app, review.call_review, wait.call_wait,
+    filetools.call_file, shelltools.call_shell, mltools.call_ml, protect.call_protect,
+    terminal.call_terminal, codeindex.call_code_index, context.call_context,
+    debug.call_debug, ide.call_ide, aitools.call_ai, quantum.call_quantum,
+    projecttools.call_project, webtools.call_web, mediatools.call_media,
+    netiot.call_net_iot, retools.call_re, sandboxtools.call_sandbox,
+    completion.call_completion, watchertools.call_watch
+];
+
+// tool name -> index into _handlers that served it (filled on first hit), so
+// repeated calls skip the linear scan: O(1) amortized dispatch.
+let _dispatch_cache = map{};
+
 fn ok(tool, value) {
     return map{ ok: true, tool: tool, value: value };
 }
@@ -67,119 +89,22 @@ fn call(tool, args = nil) {
         return ok(tool, _selftest());
     }
 
-    let v = core.call_core(tool, args);
-    if v != nil { return ok(tool, v); }
-
-    let tv = thinking.call_thinking(tool, args);
-    if tv != nil { return ok(tool, tv); }
-
-    let xv = text.call_text(tool, args);
-    if xv != nil { return ok(tool, xv); }
-
-    let rv = runtime.call_runtime(tool, args);
-    if rv != nil { return ok(tool, rv); }
-
-    let av = algorithm.call_algorithm(tool, args);
-    if av != nil { return ok(tool, av); }
-
-    let cv = codebase.call_codebase(tool, args);
-    if cv != nil { return ok(tool, cv); }
-
-    let wv = workspace.call_workspace(tool, args);
-    if wv != nil { return ok(tool, wv); }
-
-    let gv = git.call_git(tool, args);
-    if gv != nil { return ok(tool, gv); }
-
-    let conv = convert.call_convert(tool, args);
-    if conv != nil { return ok(tool, conv); }
-
-    let lv = logtools.call_log(tool, args);
-    if lv != nil { return ok(tool, lv); }
-
-    let chv = chart.call_chart(tool, args);
-    if chv != nil { return ok(tool, chv); }
-
-    let agv = agent.call_agent(tool, args);
-    if agv != nil { return ok(tool, agv); }
-
-    let mcpv = mcp.call_mcp(tool, args);
-    if mcpv != nil { return ok(tool, mcpv); }
-
-    let hv = history.call_history(tool, args);
-    if hv != nil { return ok(tool, hv); }
-
-    let cov = consensus.call_consensus(tool, args);
-    if cov != nil { return ok(tool, cov); }
-
-    let syv = system.call_system(tool, args);
-    if syv != nil { return ok(tool, syv); }
-
-    let apv = app.call_app(tool, args);
-    if apv != nil { return ok(tool, apv); }
-
-    let rev = review.call_review(tool, args);
-    if rev != nil { return ok(tool, rev); }
-
-    let wav = wait.call_wait(tool, args);
-    if wav != nil { return ok(tool, wav); }
-
-    let fiv = filetools.call_file(tool, args);
-    if fiv != nil { return ok(tool, fiv); }
-
-    let shv = shelltools.call_shell(tool, args);
-    if shv != nil { return ok(tool, shv); }
-
-    let mlv = mltools.call_ml(tool, args);
-    if mlv != nil { return ok(tool, mlv); }
-
-    let prv = protect.call_protect(tool, args);
-    if prv != nil { return ok(tool, prv); }
-
-    let tev = terminal.call_terminal(tool, args);
-    if tev != nil { return ok(tool, tev); }
-
-    let cix = codeindex.call_code_index(tool, args);
-    if cix != nil { return ok(tool, cix); }
-
-    let ctxv = context.call_context(tool, args);
-    if ctxv != nil { return ok(tool, ctxv); }
-
-    let dbv = debug.call_debug(tool, args);
-    if dbv != nil { return ok(tool, dbv); }
-
-    let idv = ide.call_ide(tool, args);
-    if idv != nil { return ok(tool, idv); }
-
-    let aiv = aitools.call_ai(tool, args);
-    if aiv != nil { return ok(tool, aiv); }
-
-    let qv = quantum.call_quantum(tool, args);
-    if qv != nil { return ok(tool, qv); }
-
-    let pjv = projecttools.call_project(tool, args);
-    if pjv != nil { return ok(tool, pjv); }
-
-    let wbv = webtools.call_web(tool, args);
-    if wbv != nil { return ok(tool, wbv); }
-
-    let mdv = mediatools.call_media(tool, args);
-    if mdv != nil { return ok(tool, mdv); }
-
-    let niv = netiot.call_net_iot(tool, args);
-    if niv != nil { return ok(tool, niv); }
-
-    let rev2 = retools.call_re(tool, args);
-    if rev2 != nil { return ok(tool, rev2); }
-
-    let sbv = sandboxtools.call_sandbox(tool, args);
-    if sbv != nil { return ok(tool, sbv); }
-
-    let cmv = completion.call_completion(tool, args);
-    if cmv != nil { return ok(tool, cmv); }
-
-    let wtv2 = watchertools.call_watch(tool, args);
-    if wtv2 != nil { return ok(tool, wtv2); }
+    // Fast path: a tool we've dispatched before goes straight to its handler.
+    let cached = try _dispatch_cache[tool] catch nil;
+    if cached != nil {
+        let cv = _handlers[cached](tool, args);
+        if cv != nil { return ok(tool, cv); }
+    }
+    // Linear scan over the handler array; cache the winning index for next time.
+    let i = 0;
+    while i < len(_handlers) {
+        let hv = _handlers[i](tool, args);
+        if hv != nil {
+            _dispatch_cache[tool] = i;
+            return ok(tool, hv);
+        }
+        i = i + 1;
+    }
 
     let meta = catalog.find_tool(tool);
     if meta != nil {
