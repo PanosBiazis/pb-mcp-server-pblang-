@@ -15,7 +15,8 @@ let sec   = import("src/security.sapp");
 // server's working directory. Use them from the pblang stdlib directly instead.
 let WATCH_TOOLS = [
     "watch_capture", "watch_inspect", "watch_folder", "watch_binary",
-    "watch_media", "watch_hardware", "watch_probe", "watch_sample", "watch_mc_status",
+    "watch_media", "watch_hardware", "watch_probe", "watch_sample", "watch_analyze",
+    "watch_mc_status",
 ];
 
 fn tool_list() { return WATCH_TOOLS; }
@@ -51,6 +52,26 @@ fn call_watch(tool, args) {
             analysis: watch.analyze(samples, key),
             anomalies: watch.anomalies(samples, key, try args.z catch 3.0),
             samples: samples
+        };
+    }
+    // watch_analyze: run the time-series analytics on caller-supplied data — either
+    // `samples` ([{at,value}], e.g. from watch_sample) or a plain `values` numeric
+    // array. Returns stats (min/max/mean/stddev/rate/trend) + z-score anomalies.
+    // Lets an agent analyze metrics it gathered elsewhere, with no sampling delay.
+    if tool == "watch_analyze" {
+        let samples = try args.samples catch nil;
+        if samples == nil {
+            let vals = try args.values catch [];
+            samples = [];
+            let i = 0;
+            while i < len(vals) { push(samples, map{ at: i, value: vals[i] }); i = i + 1; }
+        }
+        let key = try args.key catch nil;
+        return map{
+            n: len(samples),
+            key: key,
+            analysis: watch.analyze(samples, key),
+            anomalies: watch.anomalies(samples, key, try args.z catch 3.0)
         };
     }
     if tool == "watch_mc_status" { return mc.status(); }
