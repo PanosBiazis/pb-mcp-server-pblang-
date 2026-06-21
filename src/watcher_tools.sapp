@@ -16,7 +16,7 @@ let sec   = import("src/security.sapp");
 let WATCH_TOOLS = [
     "watch_capture", "watch_inspect", "watch_folder", "watch_binary",
     "watch_media", "watch_hardware", "watch_probe", "watch_probes", "watch_sample",
-    "watch_analyze", "watch_mc_status",
+    "watch_analyze", "watch_delta", "watch_mc_status",
 ];
 
 fn tool_list() { return WATCH_TOOLS; }
@@ -75,6 +75,18 @@ fn call_watch(tool, args) {
             analysis: watch.analyze(samples, key),
             anomalies: watch.anomalies(samples, key, try args.z catch 3.0)
         };
+    }
+    // watch_delta: capture, wait a bounded window, capture again, and return the
+    // allocation churn (objects created per category) + elapsed ms. A quick "is
+    // something allocating?" probe over a short interval.
+    if tool == "watch_delta" {
+        let ms = try args.ms catch 50;
+        if ms > 2000 { ms = 2000; }
+        if ms < 0 { ms = 0; }
+        let a = watch.capture_all();
+        sleep_ms(ms);
+        let b = watch.capture_all();
+        return watch.diff(a, b);
     }
     if tool == "watch_mc_status" { return mc.status(); }
     return nil;
