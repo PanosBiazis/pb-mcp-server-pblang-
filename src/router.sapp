@@ -63,6 +63,9 @@ fn call(tool, args = nil) {
     if tool == "implemented_catalog" {
         return ok(tool, catalog.implemented_catalog());
     }
+    if tool == "server_selftest" {
+        return ok(tool, _selftest());
+    }
 
     let v = core.call_core(tool, args);
     if v != nil { return ok(tool, v); }
@@ -183,6 +186,40 @@ fn call(tool, args = nil) {
         return err(tool, "tool is known from the Rust pb-mcp-server catalog but is not yet natively implemented in pblang; port module '" + meta.source + "' next");
     }
     return err(tool, "unknown tool: " + str(tool));
+}
+
+// server_selftest — run a curated battery of pure, deterministic native tool
+// calls across several categories and report pass/fail. Lets an operator/agent
+// confirm the server's local handlers are wired and working without any network,
+// filesystem, or privileged action. Tool name: "server_selftest".
+fn _selftest() {
+    let cases = [
+        map{ tool: "tool_status", args: map{} },
+        map{ tool: "tool_catalog", args: map{} },
+        map{ tool: "text_stats", args: map{ text: "hello world hello" } },
+        map{ tool: "algo_sort", args: map{ values: [3, 1, 2] } },
+        map{ tool: "algo_gcd_lcm", args: map{ a: 12, b: 18 } },
+        map{ tool: "summarize_bullets", args: map{ text: "a. b. c." } },
+    ];
+    let results = [];
+    let passed = 0;
+    let i = 0;
+    while i < len(cases) {
+        let c = cases[i];
+        let r = call(c.tool, c.args);
+        let okf = try r.ok catch false;
+        if okf { passed = passed + 1; }
+        push(results, map{ tool: c.tool, ok: okf, error: try r.error catch nil });
+        i = i + 1;
+    }
+    return map{
+        format: "pb_mcp.selftest.v1",
+        total: len(cases),
+        passed: passed,
+        failed: len(cases) - passed,
+        healthy: passed == len(cases),
+        cases: results
+    };
 }
 
 export call, ok, err;
