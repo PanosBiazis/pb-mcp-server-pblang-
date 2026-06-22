@@ -16,7 +16,8 @@ let sec   = import("src/security.sapp");
 let WATCH_TOOLS = [
     "watch_capture", "watch_inspect", "watch_folder", "watch_binary",
     "watch_media", "watch_hardware", "watch_probe", "watch_probes", "watch_sample",
-    "watch_analyze", "watch_delta", "watch_top_allocations", "watch_mc_status",
+    "watch_analyze", "watch_delta", "watch_top_allocations", "watch_summary",
+    "watch_mc_status",
 ];
 
 fn tool_list() { return WATCH_TOOLS; }
@@ -106,6 +107,29 @@ fn call_watch(tool, args) {
             a = a + 1;
         }
         return map{ allocations: rows };
+    }
+    // watch_summary: one-call READ-ONLY health overview — heap category count +
+    // the single dominant allocation category + a hardware snapshot + Master
+    // Control status. A quick "how's the system?" dashboard in one tool call.
+    if tool == "watch_summary" {
+        let h = watch.heap();
+        let keys = map_keys(h);
+        let top_cat = nil;
+        let top_count = 0 - 1;
+        let i = 0;
+        while i < len(keys) {
+            let cnt = try h[keys[i]] catch 0;
+            if cnt > top_count { top_count = cnt; top_cat = keys[i]; }
+            i = i + 1;
+        }
+        if top_count < 0 { top_count = 0; }
+        return map{
+            heap_categories: len(keys),
+            top_category: top_cat,
+            top_count: top_count,
+            hardware: watch.hardware(),
+            mc: mc.status()
+        };
     }
     if tool == "watch_mc_status" { return mc.status(); }
     return nil;
