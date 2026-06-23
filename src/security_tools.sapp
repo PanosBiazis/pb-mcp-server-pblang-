@@ -10,7 +10,7 @@ let sec = import("stdlib:secscan.sapp");
 
 let SEC_TOOLS = [
     "sec_scan_input", "sec_detect_secrets", "sec_redact",
-    "sec_password_strength", "sec_scan",
+    "sec_password_strength", "sec_scan", "sec_entropy",
 ];
 
 fn tool_list() { return SEC_TOOLS; }
@@ -42,6 +42,14 @@ fn call_security(tool, args) {
     }
     if tool == "sec_password_strength" {
         return sec.password_strength(str(try args.password catch ""));
+    }
+    // sec_entropy: Shannon entropy (bits/char) + a "looks random/encoded" verdict
+    // for triaging unknown blobs (high entropy over a meaningful length suggests
+    // a key, token, or ciphertext rather than plain text).
+    if tool == "sec_entropy" {
+        let t = str(try args.text catch "");
+        let e = sec.shannon_entropy(t);
+        return map{ length: len(t), entropy: e, looks_random: (len(t) >= 16 and e >= 4.0) };
     }
     // sec_scan: combined secret + threat scan of inline text or a file path.
     if tool == "sec_scan" {
