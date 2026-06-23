@@ -9,7 +9,7 @@
 let dr = import("stdlib:decimal_round.sapp");
 
 let FIN_TOOLS = ["fin_add", "fin_sub", "fin_mul", "fin_round", "fin_allocate",
-                 "fin_sum", "fin_cmp", "fin_format"];
+                 "fin_sum", "fin_cmp", "fin_format", "fin_pct", "fin_pct_change"];
 
 fn tool_list() { return FIN_TOOLS; }
 fn implemented_tools() { return FIN_TOOLS; }
@@ -95,6 +95,21 @@ fn call_finance(tool, args) {
         if neg { res = "-" + res; }
         if currency != "" { res = res + " " + currency; }
         return map{ result: res };
+    }
+    // fin_pct: `rate` percent of `amount` (exact), banker's-rounded to places.
+    if tool == "fin_pct" {
+        let amount = _dec(try args.amount catch "0");
+        let rate = _dec(try args.rate catch "0");
+        let places = try args.places catch 2;
+        return map{ result: str(dr.round_mode(amount * rate / decimal("100"), places, "half_even")) };
+    }
+    // fin_pct_change: percentage change from `old` to `new` = (new-old)/old*100.
+    if tool == "fin_pct_change" {
+        let o = _dec(try args.old catch "0");
+        let nw = _dec(try args.new catch "0");
+        let places = try args.places catch 2;
+        if o == decimal("0") { return map{ ok: false, error: "fin_pct_change: old value is zero" }; }
+        return map{ result: str(dr.round_mode((nw - o) / o * decimal("100"), places, "half_even")) };
     }
     return nil;
 }
