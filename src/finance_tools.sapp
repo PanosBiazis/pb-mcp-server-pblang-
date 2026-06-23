@@ -8,12 +8,26 @@
 
 let dr = import("stdlib:decimal_round.sapp");
 
-let FIN_TOOLS = ["fin_add", "fin_sub", "fin_mul", "fin_round", "fin_allocate", "fin_sum", "fin_cmp"];
+let FIN_TOOLS = ["fin_add", "fin_sub", "fin_mul", "fin_round", "fin_allocate",
+                 "fin_sum", "fin_cmp", "fin_format"];
 
 fn tool_list() { return FIN_TOOLS; }
 fn implemented_tools() { return FIN_TOOLS; }
 
 fn _dec(x) { return decimal(str(x)); }
+
+// group an integer-digit string into thousands: "1234567" -> "1,234,567"
+fn _group(s) {
+    let out = "";
+    let n = len(s);
+    let i = 0;
+    while i < n {
+        if i > 0 and ((n - i) % 3) == 0 { out = out + ","; }
+        out = out + s[i];
+        i = i + 1;
+    }
+    return out;
+}
 
 fn call_finance(tool, args) {
     if args == nil { args = map{}; }
@@ -62,6 +76,25 @@ fn call_finance(tool, args) {
         let c = 0;
         if a > b { c = 1; } else { if a < b { c = 0 - 1; } }
         return map{ cmp: c };
+    }
+    // fin_format: banker's-rounded currency string with thousands grouping.
+    if tool == "fin_format" {
+        let decimals = try args.decimals catch 2;
+        let currency = try args.currency catch "";
+        let q = dr.round_mode(_dec(try args.value catch "0"), decimals, "half_even");
+        let s = str(q);
+        let neg = false;
+        if len(s) > 0 and s[0] == "-" { neg = true; s = slice(s, 1, len(s)); }
+        let parts = str_split(s, ".");
+        let ip = parts[0];
+        let fp = "";
+        if len(parts) > 1 { fp = parts[1]; }
+        while len(fp) < decimals { fp = fp + "0"; }
+        let res = _group(ip);
+        if decimals > 0 { res = res + "." + fp; }
+        if neg { res = "-" + res; }
+        if currency != "" { res = res + " " + currency; }
+        return map{ result: res };
     }
     return nil;
 }
