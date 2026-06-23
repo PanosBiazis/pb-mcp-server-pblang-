@@ -230,6 +230,15 @@ fn main() {
     let hot_clamp = router.call("watch_alloc_hotspots", map{ ms: 999999 });
     assert_true(hot_clamp.value.ms <= 2000, "alloc-hotspots clamps the window");
 
+    // watch_leak_check: sample heap totals over n windows, flag a rising trend.
+    let leak = router.call("watch_leak_check", map{ n: 4, interval_ms: 5 });
+    assert_true(leak.ok == true, "watch_leak_check runs");
+    assert_true(len(leak.value.samples) == 4, "leak check collects n samples");
+    assert_true(leak.value.interval_ms <= 200, "leak check clamps interval");
+    assert_true(leak.value.leaking == true or leak.value.leaking == false, "leak check returns a boolean verdict");
+    let leak2 = router.call("watch_leak_check", map{ n: 9999, interval_ms: 99999 });
+    assert_true(len(leak2.value.samples) <= 10 and leak2.value.interval_ms <= 200, "leak check clamps n and interval");
+
     // ── security tools (defensive, read-only) ──
     let si = router.call("sec_scan_input", map{ text: "admin' OR '1'='1" });
     assert_true(si.ok == true and si.value.safe == false, "sec_scan_input flags SQL injection");

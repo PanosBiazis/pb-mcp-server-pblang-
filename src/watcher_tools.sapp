@@ -17,7 +17,8 @@ let WATCH_TOOLS = [
     "watch_capture", "watch_inspect", "watch_folder", "watch_binary",
     "watch_media", "watch_hardware", "watch_probe", "watch_probes", "watch_sample",
     "watch_analyze", "watch_delta", "watch_top_allocations", "watch_summary",
-    "watch_probe_all", "watch_probe_delta", "watch_alloc_hotspots", "watch_mc_status",
+    "watch_probe_all", "watch_probe_delta", "watch_alloc_hotspots",
+    "watch_leak_check", "watch_mc_status",
 ];
 
 fn tool_list() { return WATCH_TOOLS; }
@@ -219,6 +220,47 @@ fn call_watch(tool, args) {
         let top_cat = nil;
         if len(rows) > 0 and rows[0].delta > 0 { top_cat = rows[0].category; }
         return map{ ms: ms, elapsed_ms: d.ms, total_churn: total, top_category: top_cat, hotspots: rows };
+    }
+    // watch_leak_check: READ-ONLY memory-leak probe — sample the TOTAL heap
+    // allocation count over n bounded windows and flag a rising trend. Sums all
+    // heap categories (watch.heap) into one scalar per sample; "leaking" requires
+    // net growth AND a monotonic increase across every step (conservative).
+    if tool == "watch_leak_check" {
+        let n = try args.n catch 4;
+        if n > 10 { n = 10; }
+        if n < 2 { n = 2; }
+        let interval = try args.interval_ms catch 50;
+        if interval > 200 { interval = 200; }
+        if interval < 0 { interval = 0; }
+        let samples = [];
+        let s = 0;
+        while s < n {
+            let h = watch.heap();
+            let keys = map_keys(h);
+            let total = 0;
+            let k = 0;
+            while k < len(keys) { total = total + (try h[keys[k]] catch 0); k = k + 1; }
+            push(samples, total);
+            if s < n - 1 { sleep_ms(interval); }
+            s = s + 1;
+        }
+        let start = samples[0];
+        let end = samples[len(samples) - 1];
+        let rising = 0;
+        let i = 1;
+        while i < len(samples) {
+            if samples[i] > samples[i - 1] { rising = rising + 1; }
+            i = i + 1;
+        }
+        let leaking = (end > start) and (rising == len(samples) - 1);
+        let verdict = "stable";
+        if leaking { verdict = "leaking"; }
+        else { if end > start { verdict = "growing"; } }
+        return map{
+            n: n, interval_ms: interval, samples: samples,
+            total_start: start, total_end: end, growth: end - start,
+            rising_steps: rising, leaking: leaking, verdict: verdict
+        };
     }
     if tool == "watch_mc_status" { return mc.status(); }
     return nil;
