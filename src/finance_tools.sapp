@@ -1,0 +1,53 @@
+// Native pblang exact-decimal finance tools for pb-mcp-server.
+//
+// Exposes stdlib:decimal_round.sapp + the VM's exact `decimal` type as MCP tools
+// for banking/trading precision: 0.1 + 0.2 is EXACTLY 0.3, 1.005 * 100 is exactly
+// 100.5, banker's rounding, and penny-perfect allocation. All values cross the
+// wire as STRINGS (decimals don't JSON-serialize), so precision is never lost to
+// an intermediate float.
+
+let dr = import("stdlib:decimal_round.sapp");
+
+let FIN_TOOLS = ["fin_add", "fin_sub", "fin_mul", "fin_round", "fin_allocate"];
+
+fn tool_list() { return FIN_TOOLS; }
+fn implemented_tools() { return FIN_TOOLS; }
+
+fn _dec(x) { return decimal(str(x)); }
+
+fn call_finance(tool, args) {
+    if args == nil { args = map{}; }
+
+    if tool == "fin_add" {
+        return map{ result: str(_dec(try args.a catch "0") + _dec(try args.b catch "0")) };
+    }
+    if tool == "fin_sub" {
+        return map{ result: str(_dec(try args.a catch "0") - _dec(try args.b catch "0")) };
+    }
+    if tool == "fin_mul" {
+        return map{ result: str(_dec(try args.a catch "0") * _dec(try args.b catch "0")) };
+    }
+    // fin_round: round a decimal string to `places` under a mode
+    // (half_even [default] / half_up / half_down / floor / ceil / truncate).
+    if tool == "fin_round" {
+        let v = _dec(try args.value catch "0");
+        let places = try args.places catch 2;
+        let mode = try args.mode catch "half_even";
+        return map{ result: str(dr.round_mode(v, places, mode)), mode: mode, places: places };
+    }
+    // fin_allocate: split `total` across `weights` so the parts sum EXACTLY to it.
+    if tool == "fin_allocate" {
+        let total = _dec(try args.total catch "0");
+        let weights = try args.weights catch [];
+        let places = try args.places catch 2;
+        let parts = dr.allocate(total, weights, places);
+        let out = [];
+        let sum = decimal("0");
+        let i = 0;
+        while i < len(parts) { push(out, str(parts[i])); sum = sum + parts[i]; i = i + 1; }
+        return map{ parts: out, sum: str(sum), count: len(out) };
+    }
+    return nil;
+}
+
+export call_finance, tool_list, implemented_tools, FIN_TOOLS;
