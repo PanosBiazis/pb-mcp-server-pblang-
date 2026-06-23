@@ -17,7 +17,7 @@ let WATCH_TOOLS = [
     "watch_capture", "watch_inspect", "watch_folder", "watch_binary",
     "watch_media", "watch_hardware", "watch_probe", "watch_probes", "watch_sample",
     "watch_analyze", "watch_delta", "watch_top_allocations", "watch_summary",
-    "watch_probe_all", "watch_probe_delta", "watch_mc_status",
+    "watch_probe_all", "watch_probe_delta", "watch_alloc_hotspots", "watch_mc_status",
 ];
 
 fn tool_list() { return WATCH_TOOLS; }
@@ -182,6 +182,43 @@ fn call_watch(tool, args) {
             deltas: deltas,
             rates: rates
         };
+    }
+    // watch_alloc_hotspots: one-call READ-ONLY "where's the allocation pressure?"
+    // — capture the heap, wait a bounded window, capture again, and rank the heap
+    // categories by CHURN (objects created during the window) via watch.diff.
+    // Distinct from watch_top_allocations (absolute counts) and watch_delta (raw,
+    // unranked diff): this surfaces the dominant allocator over the interval.
+    if tool == "watch_alloc_hotspots" {
+        let ms = try args.ms catch 50;
+        if ms > 2000 { ms = 2000; }
+        if ms < 0 { ms = 0; }
+        let a = watch.capture_all();
+        sleep_ms(ms);
+        let b = watch.capture_all();
+        let d = watch.diff(a, b);
+        let alloc = try d.allocations catch map{};
+        let keys = map_keys(alloc);
+        let rows = [];
+        let total = 0;
+        let i = 0;
+        while i < len(keys) {
+            let v = try alloc[keys[i]] catch 0;
+            push(rows, map{ category: keys[i], delta: v });
+            total = total + v;
+            i = i + 1;
+        }
+        // insertion sort, descending by delta (churn)
+        let x = 1;
+        while x < len(rows) {
+            let cur = rows[x];
+            let y = x - 1;
+            while y >= 0 and rows[y].delta < cur.delta { rows[y + 1] = rows[y]; y = y - 1; }
+            rows[y + 1] = cur;
+            x = x + 1;
+        }
+        let top_cat = nil;
+        if len(rows) > 0 and rows[0].delta > 0 { top_cat = rows[0].category; }
+        return map{ ms: ms, elapsed_ms: d.ms, total_churn: total, top_category: top_cat, hotspots: rows };
     }
     if tool == "watch_mc_status" { return mc.status(); }
     return nil;

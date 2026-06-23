@@ -220,6 +220,16 @@ fn main() {
     let wpd_clamp = router.call("watch_probe_delta", map{ ms: 999999 });
     assert_true(wpd_clamp.ok == true and wpd_clamp.value.ms <= 2000, "probe-delta clamps the wait window");
 
+    // watch_alloc_hotspots: read-only "where's the allocation pressure?" — rank
+    // heap categories by CHURN over a bounded window (watch.capture/diff).
+    let hot = router.call("watch_alloc_hotspots", map{ ms: 5 });
+    assert_true(hot.ok == true, "watch_alloc_hotspots runs");
+    assert_true(hot.value.ms >= 0 and hot.value.ms <= 2000, "alloc-hotspots window is bounded");
+    assert_true(hot.value.hotspots != nil, "alloc-hotspots returns ranked rows");
+    assert_true(hot.value.top_category != nil or hot.value.total_churn == 0, "alloc-hotspots names the top churner");
+    let hot_clamp = router.call("watch_alloc_hotspots", map{ ms: 999999 });
+    assert_true(hot_clamp.value.ms <= 2000, "alloc-hotspots clamps the window");
+
     let wait_path = router.call("wait_for_path", map{ path: "README.md", timeout_ms: 5 });
     assert_true(wait_path.ok == true and wait_path.value.exists == true, "wait_for_path should find README");
 
