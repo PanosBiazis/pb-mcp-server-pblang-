@@ -17,7 +17,7 @@ let WATCH_TOOLS = [
     "watch_capture", "watch_inspect", "watch_folder", "watch_binary",
     "watch_media", "watch_hardware", "watch_probe", "watch_probes", "watch_sample",
     "watch_analyze", "watch_delta", "watch_top_allocations", "watch_summary",
-    "watch_probe_all", "watch_mc_status",
+    "watch_probe_all", "watch_probe_delta", "watch_mc_status",
 ];
 
 fn tool_list() { return WATCH_TOOLS; }
@@ -142,6 +142,46 @@ fn call_watch(tool, args) {
             i = i + 1;
         }
         return map{ probes: names, values: values, count: len(names) };
+    }
+    // watch_probe_delta: one-call READ-ONLY "what's moving?" — snapshot every
+    // probe, wait a bounded window, snapshot again, and report the per-probe
+    // change (numeric probes only) plus a per-second rate. Complements
+    // watch_probe_all (static gauge board) and watch_delta (allocations only).
+    if tool == "watch_probe_delta" {
+        let ms = try args.ms catch 50;
+        if ms > 2000 { ms = 2000; }
+        if ms < 0 { ms = 0; }
+        let names = watch.probes();
+        let before = map{};
+        let i = 0;
+        while i < len(names) { before[names[i]] = try watch.probe(names[i]) catch nil; i = i + 1; }
+        sleep_ms(ms);
+        let after = map{};
+        i = 0;
+        while i < len(names) { after[names[i]] = try watch.probe(names[i]) catch nil; i = i + 1; }
+        let deltas = map{};
+        let rates = map{};
+        let secs = ms / 1000.0;
+        i = 0;
+        while i < len(names) {
+            let a = before[names[i]];
+            let b = after[names[i]];
+            if is_number(a) and is_number(b) {
+                let d = b - a;
+                deltas[names[i]] = d;
+                if secs > 0.0 { rates[names[i]] = d / secs; }
+            }
+            i = i + 1;
+        }
+        return map{
+            probes: names,
+            count: len(names),
+            ms: ms,
+            before: before,
+            after: after,
+            deltas: deltas,
+            rates: rates
+        };
     }
     if tool == "watch_mc_status" { return mc.status(); }
     return nil;

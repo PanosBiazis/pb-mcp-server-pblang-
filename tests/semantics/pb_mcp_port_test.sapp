@@ -209,6 +209,17 @@ fn main() {
     assert_true(wpa.ok == true and wpa.value.count >= 1, "watch_probe_all snapshots at least one probe");
     assert_true(len(wpa.value.probes) == wpa.value.count, "probe list length matches count");
 
+    // watch_probe_delta: read-only "what's moving?" — snapshot every probe, wait a
+    // bounded window, snapshot again, report per-probe numeric deltas + rates.
+    let wpd = router.call("watch_probe_delta", map{ ms: 5 });
+    assert_true(wpd.ok == true and wpd.value.count >= 1, "watch_probe_delta covers at least one probe");
+    assert_true(len(wpd.value.probes) == wpd.value.count, "probe-delta list length matches count");
+    assert_true(wpd.value.before != nil and wpd.value.after != nil, "probe-delta keeps both snapshots");
+    assert_true(wpd.value.ms >= 0 and wpd.value.ms <= 2000, "probe-delta window is bounded");
+    // an over-large window is clamped, not honored
+    let wpd_clamp = router.call("watch_probe_delta", map{ ms: 999999 });
+    assert_true(wpd_clamp.ok == true and wpd_clamp.value.ms <= 2000, "probe-delta clamps the wait window");
+
     let wait_path = router.call("wait_for_path", map{ path: "README.md", timeout_ms: 5 });
     assert_true(wait_path.ok == true and wait_path.value.exists == true, "wait_for_path should find README");
 
