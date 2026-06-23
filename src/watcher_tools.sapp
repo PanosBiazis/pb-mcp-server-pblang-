@@ -18,7 +18,7 @@ let WATCH_TOOLS = [
     "watch_media", "watch_hardware", "watch_probe", "watch_probes", "watch_sample",
     "watch_analyze", "watch_delta", "watch_top_allocations", "watch_summary",
     "watch_probe_all", "watch_probe_delta", "watch_alloc_hotspots",
-    "watch_leak_check", "watch_mc_status",
+    "watch_leak_check", "watch_report", "watch_mc_status",
 ];
 
 fn tool_list() { return WATCH_TOOLS; }
@@ -260,6 +260,27 @@ fn call_watch(tool, args) {
             n: n, interval_ms: interval, samples: samples,
             total_start: start, total_end: end, growth: end - start,
             rising_steps: rising, leaking: leaking, verdict: verdict
+        };
+    }
+    // watch_report: one-call READ-ONLY consolidated diagnostic — composes
+    // watch_summary (heap + hardware + MC), watch_alloc_hotspots (churn over a
+    // tiny window), and watch_leak_check (short heap-trend) into a single health
+    // board with an overall verdict. The agent-facing "how is everything?" call.
+    if tool == "watch_report" {
+        let summary = call_watch("watch_summary", map{});
+        let hot = call_watch("watch_alloc_hotspots", map{ ms: 5 });
+        let leak = call_watch("watch_leak_check", map{ n: 3, interval_ms: 5 });
+        let verdict = "ok";
+        if try leak.leaking catch false { verdict = "leak_suspected"; }
+        return map{
+            heap_categories: summary.heap_categories,
+            top_category: summary.top_category,
+            hardware: summary.hardware,
+            mc: summary.mc,
+            hotspots: hot.hotspots,
+            top_churn_category: hot.top_category,
+            leak: leak,
+            verdict: verdict
         };
     }
     if tool == "watch_mc_status" { return mc.status(); }
