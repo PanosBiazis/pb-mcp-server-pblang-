@@ -230,6 +230,25 @@ fn main() {
     let hot_clamp = router.call("watch_alloc_hotspots", map{ ms: 999999 });
     assert_true(hot_clamp.value.ms <= 2000, "alloc-hotspots clamps the window");
 
+    // ── security tools (defensive, read-only) ──
+    let si = router.call("sec_scan_input", map{ text: "admin' OR '1'='1" });
+    assert_true(si.ok == true and si.value.safe == false, "sec_scan_input flags SQL injection");
+    let sic = router.call("sec_scan_input", map{ text: "hello world this is fine" });
+    assert_true(sic.ok == true and sic.value.safe == true, "sec_scan_input passes benign input");
+
+    let ss = router.call("sec_detect_secrets", map{ text: "k=AKIAIOSFODNN7EXAMPLE in env" });
+    assert_true(ss.ok == true and ss.value.count >= 1, "sec_detect_secrets finds the key");
+    assert_true(ss.value.secrets[0].type == "aws_access_key", "sec_detect_secrets classifies the key");
+    let rawv = try ss.value.secrets[0].value catch nil;
+    assert_true(rawv == nil, "sec_detect_secrets does NOT echo the raw secret over the wire");
+
+    let ps = router.call("sec_password_strength", map{ password: "Tr0ub4dour&3xpl0it!" });
+    assert_true(ps.ok == true and ps.value.score >= 3, "sec_password_strength scores a strong password");
+
+    let sr = router.call("sec_redact", map{ text: "use AKIAIOSFODNN7EXAMPLE here" });
+    assert_true(sr.ok == true and str_contains(sr.value.redacted, "AKIA***"), "sec_redact masks the secret");
+    assert_true(str_contains(sr.value.redacted, "AKIAIOSFODNN7EXAMPLE") == false, "sec_redact strips the raw secret");
+
     let wait_path = router.call("wait_for_path", map{ path: "README.md", timeout_ms: 5 });
     assert_true(wait_path.ok == true and wait_path.value.exists == true, "wait_for_path should find README");
 
