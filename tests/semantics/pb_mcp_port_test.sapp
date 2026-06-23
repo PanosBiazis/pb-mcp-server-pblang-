@@ -239,6 +239,24 @@ fn main() {
     let leak2 = router.call("watch_leak_check", map{ n: 9999, interval_ms: 99999 });
     assert_true(len(leak2.value.samples) <= 10 and leak2.value.interval_ms <= 200, "leak check clamps n and interval");
 
+    // native_tool_groups: discoverability for the extra native tool groups
+    // (watcher + security) that aren't in the generated Rust catalog.
+    let ntg = router.call("native_tool_groups", map{});
+    assert_true(ntg.ok == true, "native_tool_groups runs");
+    fn group_has(groups, gname, tname) {
+        let i = 0;
+        while i < len(groups) {
+            if groups[i].name == gname {
+                let j = 0;
+                while j < len(groups[i].tools) { if groups[i].tools[j] == tname { return true; } j = j + 1; }
+            }
+            i = i + 1;
+        }
+        return false;
+    }
+    assert_true(group_has(ntg.value.groups, "watcher", "watch_report"), "watcher group lists watch_report");
+    assert_true(group_has(ntg.value.groups, "security", "sec_entropy"), "security group lists sec_entropy");
+
     // watch_report: one-call consolidated diagnostic (summary + hotspots + leak).
     let wrep = router.call("watch_report", map{});
     assert_true(wrep.ok == true, "watch_report runs");
