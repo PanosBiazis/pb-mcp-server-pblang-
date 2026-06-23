@@ -10,7 +10,7 @@ let sec = import("stdlib:secscan.sapp");
 
 let SEC_TOOLS = [
     "sec_scan_input", "sec_detect_secrets", "sec_redact",
-    "sec_password_strength", "sec_scan", "sec_entropy",
+    "sec_password_strength", "sec_scan", "sec_entropy", "sec_mask",
 ];
 
 fn tool_list() { return SEC_TOOLS; }
@@ -50,6 +50,18 @@ fn call_security(tool, args) {
         let t = str(try args.text catch "");
         let e = sec.shannon_entropy(t);
         return map{ length: len(t), entropy: e, looks_random: (len(t) >= 16 and e >= 4.0) };
+    }
+    // sec_mask: PII/PAN masking for safe logging — replace all but the last
+    // `keep_last` characters with '*' (e.g. a card number -> ************1234).
+    if tool == "sec_mask" {
+        let t = str(try args.text catch "");
+        let keep = try args.keep_last catch 4;
+        let n = len(t);
+        if n <= keep { return map{ result: t }; }
+        let masked = "";
+        let i = 0;
+        while i < n - keep { masked = masked + "*"; i = i + 1; }
+        return map{ result: masked + str_slice(t, n - keep, n) };
     }
     // sec_scan: combined secret + threat scan of inline text or a file path.
     if tool == "sec_scan" {
