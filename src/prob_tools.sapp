@@ -9,7 +9,8 @@ let prob = import("stdlib:prob.sapp");
 
 let PROB_TOOLS = ["prob_normal", "prob_binomial", "prob_poisson",
                   "prob_uniform", "prob_exponential",
-                  "prob_combinations", "prob_permutations", "prob_entropy"];
+                  "prob_combinations", "prob_permutations", "prob_entropy",
+                  "prob_normal_quantile", "prob_value_at_risk"];
 
 fn tool_list() { return PROB_TOOLS; }
 fn implemented_tools() { return PROB_TOOLS; }
@@ -72,6 +73,27 @@ fn call_probability(tool, args) {
     if tool == "prob_entropy" {
         let probs = try args.probs catch [];
         return map{ bits: prob.entropy(probs), count: len(probs) };
+    }
+    // prob_normal_quantile: inverse normal CDF (percent-point function).
+    if tool == "prob_normal_quantile" {
+        let p = try args.p catch 0.5;
+        if p <= 0 or p >= 1 { return map{ ok: false, error: "prob_normal_quantile: p must be in (0,1)" }; }
+        let mu = try args.mu catch 0;
+        let sigma = try args.sigma catch 1;
+        if sigma <= 0 { return map{ ok: false, error: "prob_normal_quantile: sigma must be > 0" }; }
+        return map{ result: prob.normal_ppf(p, mu, sigma), p: p, mu: mu, sigma: sigma };
+    }
+    // prob_value_at_risk: parametric VaR + Expected Shortfall (CVaR) for normal
+    // returns R ~ N(mu, sigma) at the given confidence level.
+    if tool == "prob_value_at_risk" {
+        let mu = try args.mu catch 0;
+        let sigma = try args.sigma catch 1;
+        let confidence = try args.confidence catch 0.95;
+        if sigma <= 0 { return map{ ok: false, error: "prob_value_at_risk: sigma must be > 0" }; }
+        if confidence <= 0 or confidence >= 1 { return map{ ok: false, error: "prob_value_at_risk: confidence must be in (0,1)" }; }
+        return map{ var: prob.value_at_risk(mu, sigma, confidence),
+                    cvar: prob.conditional_value_at_risk(mu, sigma, confidence),
+                    confidence: confidence };
     }
     return nil;
 }

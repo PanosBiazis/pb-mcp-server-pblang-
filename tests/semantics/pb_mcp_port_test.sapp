@@ -360,6 +360,16 @@ fn main() {
     let pe2 = router.call("prob_entropy", map{ probs: [0.25, 0.25, 0.25, 0.25] });
     assert_true(pe2.value.bits == 2, "prob_entropy fair 4-way = 2 bits");
 
+    // quantiles + risk (the trading/banking side)
+    assert_true(group_has(ntg.value.groups, "probability", "prob_value_at_risk"), "probability group lists prob_value_at_risk");
+    let pq = router.call("prob_normal_quantile", map{ p: 0.975, mu: 0, sigma: 1 });
+    assert_true(pq.ok == true and pq.value.result > 1.959 and pq.value.result < 1.961, "prob_normal_quantile(.975) ~ 1.96");
+    let pqe = router.call("prob_normal_quantile", map{ p: 1.5 });
+    assert_true(pqe.value.ok == false, "prob_normal_quantile rejects p outside (0,1)");
+    let pv = router.call("prob_value_at_risk", map{ mu: 0, sigma: 1, confidence: 0.95 });
+    assert_true(pv.ok == true and pv.value.var > 1.644 and pv.value.var < 1.645, "prob_value_at_risk 95% ~ 1.6449");
+    assert_true(pv.value.cvar > pv.value.var, "CVaR (expected shortfall) exceeds VaR");
+
     let wait_path = router.call("wait_for_path", map{ path: "README.md", timeout_ms: 5 });
     assert_true(wait_path.ok == true and wait_path.value.exists == true, "wait_for_path should find README");
 
