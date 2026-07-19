@@ -73,7 +73,23 @@ fn tool_catalog() {
     for i len(raw) {
         out[len(out)] = _entry_with_status(raw[i], impls);
     }
+    // Pure-pblang tools need not wait for the legacy generated catalog. Runtime tools
+    // publish explicit metadata so discovery remains accurate without editing generated
+    // files or claiming unsafe defaults for arbitrary handlers.
+    let native_runtime = runtime.catalog_entries();
+    for i len(native_runtime) {
+        if find_tool_in(out, native_runtime[i].name) == nil {
+            out[len(out)] = _entry_with_status(native_runtime[i], impls);
+        }
+    }
     return out;
+}
+
+fn find_tool_in(entries, name) {
+    for i len(entries) {
+        if entries[i].name == name { return entries[i]; }
+    }
+    return nil;
 }
 
 fn implemented_catalog() {
@@ -117,11 +133,20 @@ fn category_counts() {
 }
 
 fn native_catalog_tool_count() {
-    return len(implemented_catalog());
+    // Preserve the generated-catalog completion metric while allowing additional
+    // pblang-native entries to be discovered alongside it.
+    let raw = gen.generated_tool_catalog();
+    let impls = implemented_tool_names();
+    let n = 0;
+    for i len(raw) {
+        if _contains(impls, raw[i].name) { n = n + 1; }
+    }
+    return n;
 }
 
 fn status() {
     let total = gen.generated_tool_count();
+    let catalog_total = len(tool_catalog());
     let impls = implemented_tool_names();
     let native_catalog = native_catalog_tool_count();
     return map{
@@ -129,7 +154,9 @@ fn status() {
         runtime: "pblang",
         source_project: "tools/rust/pb-mcp-server",
         generated_tool_count: total,
+        catalog_tool_count: catalog_total,
         native_catalog_tool_count: native_catalog,
+        native_tool_catalog_count: len(implemented_catalog()),
         catalog_completion_percent: if total == 0 { 0 } else { native_catalog * 100 / total },
         native_pblang_handler_count: len(impls),
         native_pblang_handlers: impls,

@@ -46,6 +46,12 @@ fn main() {
     assert_true(rt.ok == true, "runtime status should be native");
     assert_true(rt.value.runtime == "pblang", "runtime status should identify pblang");
 
+    let health = router.call("pblang_product_health", map{});
+    assert_true(health.ok == true, "product health should be a native read-only tool");
+    assert_true(health.value.format == "pblang.product_health.report.v1", "product health contract should be versioned");
+    assert_true(health.value.product == "pb-mcp-server", "product health should identify pb-mcp-server");
+    assert_true(health.value.required_failed == 0, "required MCP runtime checks should pass");
+
     let sorted = router.call("algo_sort", map{ items: [5, 1, 4, 2, 3] });
     assert_true(sorted.ok == true, "algo_sort should be native");
     assert_true(sorted.value.items[0] == 1 and sorted.value.items[4] == 5, "algo_sort should sort numbers");
@@ -146,6 +152,14 @@ fn main() {
 
     let cap = router.call("app_capability_search", map{ query: "codex" });
     assert_true(cap.ok == true and cap.value.count >= 1, "app_capability_search should find codex-like entries");
+
+    let starter = router.call("app_fullstack_spec_generate", map{ name: "MCP Workspace", start: "web", port: 8787 });
+    assert_true(starter.ok == true and starter.value.ok == true, "app_fullstack_spec_generate should generate a starter");
+    assert_true(starter.value.language == "pblang" and len(starter.value.files) == 1, "fullstack starter should contain one pblang entrypoint");
+    assert_true(str_contains(starter.value.files[0].content, "kind: \"fullstack\"") and str_contains(starter.value.files[0].content, "port: 8787"), "fullstack starter should contain its contract and bounded port");
+    assert_true(starter.value.safety.bind == "127.0.0.1" and starter.value.safety.single_live_event_loop == true, "fullstack starter should use safe runtime defaults");
+    let bad_starter = router.call("app_fullstack_spec_generate", map{ start: "all" });
+    assert_true(bad_starter.ok == true and bad_starter.value.ok == false, "fullstack starter should reject competing live surfaces");
 
     let wf = router.call("workflow_template_generate", map{ kind: "coding-ci" });
     assert_true(wf.ok == true and len(wf.value.nodes) == 3, "workflow_template_generate coding-ci");
@@ -256,6 +270,7 @@ fn main() {
     }
     assert_true(group_has(ntg.value.groups, "watcher", "watch_report"), "watcher group lists watch_report");
     assert_true(group_has(ntg.value.groups, "security", "sec_entropy"), "security group lists sec_entropy");
+    assert_true(group_has(ntg.value.groups, "app", "app_fullstack_spec_generate"), "app group lists fullstack generator");
 
     // watch_report: one-call consolidated diagnostic (summary + hotspots + leak).
     let wrep = router.call("watch_report", map{});
@@ -464,6 +479,37 @@ fn main() {
 
     let py_plan = router.call("project_pytest", map{ test_path: "tests", keyword: "smoke", maxfail: 1 });
     assert_true(py_plan.ok == true and py_plan.value.program == "pytest" and py_plan.value.argv[0] == "tests", "project_pytest should return argv plan");
+
+    let idea_plan = router.call("project_safe_idea_survey", map{ project: "pbide", paths: ["../pblang/editors/ide", "../pbremote", "/usr/share/vulkan", "/home/panosboy/.ssh/id_rsa"] });
+    assert_true(idea_plan.ok == true and idea_plan.value.read_only == true, "project_safe_idea_survey should be read-only");
+    assert_true(idea_plan.value.report.skipped_sensitive == 1, "project_safe_idea_survey should skip sensitive paths");
+    assert_true(str_contains(str_join(idea_plan.value.ideas[0].ideas, "\n"), "GPU-present"), "project_safe_idea_survey should return project ideas");
+    assert_true(idea_plan.value.portfolio.format == "pblang.project_survey.portfolio_readiness.v1", "project_safe_idea_survey should include portfolio readiness");
+    assert_true(len(idea_plan.value.portfolio.projects) == 6, "project_safe_idea_survey portfolio covers AAP products including pbremote");
+
+    let gap_audit = router.call("project_gap_audit", map{ project: "pbide", text: "// TODO placeholder\nlet token = \"ghp_1234567890abcdefghijklmnopqrstuvwx\";\npanic!(\"bad\");" });
+    assert_true(gap_audit.ok == true and gap_audit.value.read_only == true, "project_gap_audit should be read-only");
+    assert_true(gap_audit.value.result.report.finding_count >= 3, "project_gap_audit should find incomplete/security/reliability markers");
+    assert_true(gap_audit.value.quality_gate.status == "blocked", "project_gap_audit should expose a blocking quality gate");
+    assert_true(str_contains(str_join(gap_audit.value.result.recommendations, "\n"), "renderer/input"), "project_gap_audit should return project-specific recommendations");
+
+    let fixture_gap = router.call("project_gap_audit", map{ project: "pbide", suppress_test_fixtures: true, records: [map{ path: "tests/pbide_fixture_test.sapp", text: "// TODO placeholder project-audit:ignore\nlet token = \"ghp_1234567890abcdefghijklmnopqrstuvwx\";" }] });
+    assert_true(fixture_gap.ok == true and fixture_gap.value.quality_gate.status == "passed", "project_gap_audit should support explicit fixture suppressions");
+    assert_true(len(fixture_gap.value.suppressions) >= 1, "project_gap_audit should expose suppression evidence");
+
+    let gap_compare = router.call("project_gap_compare", map{
+        project: "pbide",
+        before_text: "// TODO placeholder renderer\npanic!(\"bad\");",
+        after_text: "fn ok() { return 1; }"
+    });
+    assert_true(gap_compare.ok == true and gap_compare.value.progress_gate.status == "improved", "project_gap_compare should report cleanup");
+
+    let gap_regress = router.call("project_gap_compare", map{
+        project: "pbide",
+        before_text: "fn ok() { return 1; }",
+        after_text: "fn ok() { return 1; }\nlet token = \"ghp_1234567890abcdefghijklmnopqrstuvwx\";"
+    });
+    assert_true(gap_regress.ok == true and gap_regress.value.progress_gate.status == "regressed", "project_gap_compare should block regression");
 
     let api_private = router.call("web_api_call", map{ url: "http://127.0.0.1:8080/status" });
     assert_true(api_private.ok == true and api_private.value.ok == false and api_private.value.ssrf_private_host == true, "web_api_call should flag private host");

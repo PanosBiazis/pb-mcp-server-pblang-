@@ -1,0 +1,69 @@
+// Test: src/security.sapp path-safety guards. safe_rel_path is the boundary that keeps MCP file tools
+// confined to the project — it must reject traversal, absolute paths, ALL Windows drive forms (incl. the
+// `C:/` forward-slash variant that previously bypassed the check), NUL bytes, and accept clean relative paths.
+// Run: pblang run tests/semantics/pb_mcp_security_test.sapp --allow-all
+
+let S = import("src/security.sapp");
+
+fn fail(m) { throw "FAIL " + m; }
+fn expect(c, m) { if not c { fail(m); } }
+
+// A path that must be REJECTED (safe_rel_path throws).
+fn rejects(p, m) {
+    let ok = false;
+    let r = try S.safe_rel_path(p) catch "REJECTED";
+    if r == "REJECTED" { ok = true; }
+    expect(ok, "must reject " + m + " (" + p + ") — got '" + str(r) + "'");
+}
+// A path that must be ACCEPTED and return the normalized value.
+fn accepts(p, want, m) {
+    let r = S.safe_rel_path(p);
+    expect(r == want, "accept " + m + ": got '" + str(r) + "' want '" + want + "'");
+}
+
+// ── traversal ──
+rejects("..", "bare parent");
+rejects("../etc/passwd", "leading parent");
+rejects("src/../../etc", "embedded parent");
+
+// ── absolute (POSIX + UNC) ──
+rejects("/etc/passwd", "posix absolute");
+rejects("\\\\server\\share", "UNC path");
+
+// ── Windows drive, ALL slash styles (the regression this test locks in) ──
+rejects("C:\\Windows", "drive backslash");
+rejects("C:/Windows/system32", "drive FORWARD slash");   // <- the bypass that is now closed
+rejects("c:/users", "lowercase drive");
+rejects("D:data", "drive-relative (no slash)");
+
+// ── valid project-relative paths still work (backslashes normalize to '/') ──
+accepts("src/security.sapp", "src/security.sapp", "simple relative");
+accepts("a\\b\\c", "a/b/c", "backslash normalized");
+accepts(".", ".", "dot");
+accepts("", ".", "empty -> fallback");
+accepts("weird..name", "weird..name", "dotdot inside a filename is not traversal");
+
+// ── secret redaction: value-shape detection (env dumps must not leak credentials) ──
+fn redacts(v, m) { expect(S.redact_env("HARMLESS_NAME", v) == "[redacted]", "must redact " + m + " (" + v + ")"); }
+fn passes(v, m)  { expect(S.redact_env("HARMLESS_NAME", v) == v, "must pass through " + m + " (" + v + ")"); }
+
+// name-based redaction still works
+expect(S.redact_env("API_TOKEN", "whatever") == "[redacted]", "sensitive NAME redacts regardless of value");
+
+// value-shape: these formerly leaked and must now be caught
+redacts("AKIAIOSFODNN7EXAMPLE", "AWS access key id");
+redacts("ASIAIOSFODNN7EXAMPLE", "AWS temp key id");
+redacts("xoxb-123456789012-abcdefghij", "Slack bot token");
+redacts("github_pat_11ABCDEF0_xyz", "GitHub fine-grained PAT");
+redacts("gho_abcdef1234567890", "GitHub oauth token");
+redacts("AIzaSyD-EXAMPLE_key_value_here", "Google API key");
+redacts("eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.sig", "JWT");
+redacts("sk-proj-abcdef123456", "OpenAI-style key");
+redacts("-----BEGIN OPENSSH PRIVATE KEY-----", "OpenSSH private key");
+
+// harmless values still pass through
+passes("hello world", "plain text");
+passes("/usr/local/bin", "a path");
+passes("3.14159", "a number");
+
+print "pb_mcp_security: all path-safety + secret-redaction cases passed";

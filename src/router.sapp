@@ -45,6 +45,8 @@ let probability = import("src/prob_tools.sapp");
 let inferential = import("src/inferential_tools.sapp");
 let timeseries = import("src/timeseries_tools.sapp");
 let indicators = import("src/indicator_tools.sapp");
+let PRODUCT_RUNTIME = import("stdlib:product_runtime.sapp");
+let CACHE = import("stdlib:cache.sapp");
 
 // Per-category handlers, in priority order (first that claims a tool wins — same
 // order as the original chain). Each `call_X(tool, args)` returns nil if it does
@@ -69,7 +71,8 @@ let _handlers = [
 
 // tool name -> index into _handlers that served it (filled on first hit), so
 // repeated calls skip the linear scan: O(1) amortized dispatch.
-let _dispatch_cache = map{};
+let _dispatch_cache = CACHE.bounded(0, len(_handlers), len(_handlers));
+let _dispatch_runtime = PRODUCT_RUNTIME.runtime("pb-mcp-server", "dispatch");
 
 fn ok(tool, value) {
     return map{ ok: true, tool: tool, value: value };
@@ -79,7 +82,7 @@ fn err(tool, message) {
     return map{ ok: false, tool: tool, error: message };
 }
 
-fn call(tool, args = nil) {
+fn _call(tool, args = nil) {
     if args == nil { args = map{}; }
 
     if tool == "tools_runtime_status" or tool == "tool_status" {
@@ -100,22 +103,33 @@ fn call(tool, args = nil) {
     if tool == "server_meta_tools" {
         return ok(tool, _meta_tools());
     }
+    if tool == "server_runtime_status" {
+        let snapshot = PRODUCT_RUNTIME.snapshot(_dispatch_runtime);
+        snapshot.dispatch_cache = CACHE.stats(_dispatch_cache);
+        return ok(tool, snapshot);
+    }
     if tool == "native_tool_groups" {
         return ok(tool, _native_tool_groups());
     }
 
+    // A handler THROW (e.g. a tool given a jagged matrix or otherwise malformed args) must become a structured
+    // error, never crash the dispatch/server. Handlers return nil for "not my tool", a result map when they own
+    // it, or throw on a genuine failure — so a caught throw means "owned it, but errored". Sentinel-caught since
+    // handlers only ever return maps or nil (never this string).
     // Fast path: a tool we've dispatched before goes straight to its handler.
-    let cached = try _dispatch_cache[tool] catch nil;
-    if cached != nil {
-        let cv = _handlers[cached](tool, args);
+    let cached = CACHE.get_entry(_dispatch_cache, tool);
+    if cached.found {
+        let cv = try _handlers[cached.value](tool, args) catch "@@handler_threw@@";
+        if cv == "@@handler_threw@@" { return err(tool, "tool '" + str(tool) + "' raised an error while handling the request (check the arguments)"); }
         if cv != nil { return ok(tool, cv); }
     }
     // Linear scan over the handler array; cache the winning index for next time.
     let i = 0;
     while i < len(_handlers) {
-        let hv = _handlers[i](tool, args);
+        let hv = try _handlers[i](tool, args) catch "@@handler_threw@@";
+        if hv == "@@handler_threw@@" { return err(tool, "tool '" + str(tool) + "' raised an error while handling the request (check the arguments)"); }
         if hv != nil {
-            _dispatch_cache[tool] = i;
+            CACHE.set(_dispatch_cache, tool, i);
             return ok(tool, hv);
         }
         i = i + 1;
@@ -126,6 +140,23 @@ fn call(tool, args = nil) {
         return err(tool, "tool is known from the Rust pb-mcp-server catalog but is not yet natively implemented in pblang; port module '" + meta.source + "' next");
     }
     return err(tool, "unknown tool: " + str(tool));
+}
+
+// Every public dispatch reserves one worker plus a bounded approximation of
+// request tokens. The reservation and memory lifetime are released even when
+// a native tool throws. Existing router return shapes remain unchanged.
+fn call(tool, args = nil) {
+    if args == nil { args = map{}; }
+    tool = str(tool);
+    if len(tool) < 1 { return err(tool, "tool name must not be empty"); }
+    if len(tool) > 256 { return err(tool, "tool name exceeds the 256-byte safety limit"); }
+    let encoded = try json_stringify(args) catch "";
+    let token_estimate = num_floor((len(encoded) + 3) / 4);
+    let guarded = PRODUCT_RUNTIME.run(_dispatch_runtime, map{
+        items: 1, workers: 1, tokens: token_estimate
+    }, fn() { return _call(tool, args); });
+    if guarded.ok { return guarded.value; }
+    return err(tool, "dispatch denied or failed: " + str(try guarded.error catch "runtime guard"));
 }
 
 // server_meta_tools — list the server-native meta-tools (handled directly by the
@@ -139,6 +170,7 @@ fn _meta_tools() {
             map{ name: "tool_search", desc: "search the catalog (args.query)" },
             map{ name: "implemented_catalog", desc: "tools with native pblang handlers" },
             map{ name: "server_selftest", desc: "run a pure-tool health battery" },
+            map{ name: "server_runtime_status", desc: "bounded dispatch usage and lifecycle counters" },
             map{ name: "server_meta_tools", desc: "this list" },
             map{ name: "native_tool_groups", desc: "extra native tool groups (watcher, security) not in the Rust catalog" }
         ]
@@ -147,11 +179,12 @@ fn _meta_tools() {
 
 // native_tool_groups — the extra native tool groups that dispatch through the
 // router but aren't in the generated Rust catalog (so implemented_catalog won't
-// list them). Lets clients discover the watcher + security tools.
+// list them). Lets clients discover the native extension tools.
 fn _native_tool_groups() {
     return map{
         format: "pb_mcp.native_tool_groups.v1",
         groups: [
+            map{ name: "app", tools: app.tool_list() },
             map{ name: "watcher", tools: watchertools.tool_list() },
             map{ name: "security", tools: security.tool_list() },
             map{ name: "finance", tools: finance.tool_list() },

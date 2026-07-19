@@ -1,0 +1,21 @@
+let catalog = import("src/catalog.sapp");
+let router = import("src/router.sapp");
+
+let linux = router.call("pblang_execution_plan", map{ os: "linux", version: "6.0", arch: "amd64" });
+assert(linux.ok and linux.value.ok, "execution plan routes through bounded dispatcher");
+assert(linux.value.plan.target == "x86_64-linux" and linux.value.plan.direct_native, "Linux x86-64 direct backend");
+assert(linux.value.read_only and linux.value.native_execution == "disabled", "MCP plan cannot execute artifacts");
+assert(linux.value.bounded_interpreter and linux.value.limits.max_frames == 256 and linux.value.limits.max_output == 65536,
+    "MCP publishes bounded interpreter frame/output limits");
+
+let mac = router.call("pblang_execution_plan", map{ os: "macos", version: "14", arch: "arm64" });
+assert(mac.ok and mac.value.ok, "macOS plan succeeds");
+assert(mac.value.plan.target == "c99" and not mac.value.plan.direct_native, "Mach-O is not falsely claimed by ELF backend");
+
+let invalid = router.call("pblang_execution_plan", map{ os: "windows", version: "5.1", arch: "arm64" });
+assert(invalid.ok and not invalid.value.ok, "impossible platform combination fails closed");
+
+let entry = catalog.find_tool("pblang_execution_plan");
+assert(entry != nil and entry.native_pblang and entry.read_only and not entry.destructive and not entry.open_world,
+    "execution plan is safely discoverable");
+print "pb_mcp_execution_plan_pass";

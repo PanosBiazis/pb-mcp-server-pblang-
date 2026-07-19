@@ -1,0 +1,45 @@
+let ROUTER = import("src/router.sapp");
+let SERVER = import("src/server.sapp");
+
+let before = ROUTER.call("server_runtime_status", map{});
+assert(before.ok and before.value.ready and before.value.product == "pb-mcp-server",
+       "MCP publishes the shared dispatch runtime");
+
+let normal = ROUTER.call("text_stats", map{ text: "bounded local request" });
+assert(normal.ok, "normal guarded dispatch succeeds");
+let repeated = ROUTER.call("text_stats", map{ text: "bounded repeated request" });
+assert(repeated.ok, "cached dispatch succeeds");
+
+let after = ROUTER.call("server_runtime_status", map{});
+assert(after.ok and after.value.admitted >= before.value.admitted + 3,
+       "runtime counts guarded public dispatches");
+assert((try after.value.usage.workers catch 0) == 1,
+       "status observes only its own in-flight outer reservation");
+assert(after.value.dispatch_cache.max_entries > 0 and
+       after.value.dispatch_cache.size <= after.value.dispatch_cache.max_entries,
+       "dispatch cache publishes and enforces its hard capacity");
+assert(after.value.dispatch_cache.hits >= 1,
+       "repeated tool dispatch uses the bounded fast path");
+
+let long_tool = "x";
+let long_i = 0;
+while long_i < 9 { long_tool = long_tool + long_tool; long_i = long_i + 1; }
+let rejected_tool = ROUTER.call(long_tool, map{});
+assert(not rejected_tool.ok, "oversized tool names are rejected before cache/handler work");
+
+let malformed = SERVER.handler(map{ method: "POST", path: "/call", body: "{" });
+assert(malformed.status == 400 and not malformed.json.ok, "server rejects malformed JSON before routing");
+
+let missing = SERVER.handler(map{ method: "POST", path: "/call", body: "{}" });
+assert(missing.status == 400 and not missing.json.ok, "server requires a non-empty tool name");
+
+let huge = "x";
+let i = 0;
+while i < 20 { huge = huge + huge; i = i + 1; }
+let oversized = SERVER.handler(map{ method: "POST", path: "/call", body: huge + "x" });
+assert(oversized.status == 413 and not oversized.json.ok, "server rejects bodies larger than 1 MiB before parsing");
+
+let root = SERVER.handler(map{ method: "GET", path: "/", body: "" });
+assert(root.headers["Access-Control-Allow-Origin"] != "*", "server defaults to a narrow local CORS origin");
+
+print "pb_mcp_runtime_guard_pass";

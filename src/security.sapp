@@ -44,8 +44,13 @@ fn safe_rel_path(path, fallback = ".") {
     if str_starts_with(path, "/") or str_starts_with(path, "\\") {
         throw "absolute paths are refused by default: " + path;
     }
-    if len(path) >= 3 and str_slice(path, 1, 3) == ":\\" {
-        throw "Windows absolute paths are refused by default: " + path;
+    // Windows drive prefix: reject `C:\x`, `C:/x` (forward slash bypassed the old `:\` check), AND drive-
+    // relative `C:x`. Any path whose 2nd char is ':' after a letter is a drive reference, never project-relative.
+    if len(path) >= 2 {
+        let c0 = strcharcodeat(path, 0);
+        if strcharcodeat(path, 1) == 58 and ((c0 >= 65 and c0 <= 90) or (c0 >= 97 and c0 <= 122)) {
+            throw "Windows drive paths are refused by default: " + path;
+        }
     }
     let norm = str_replace_all(path, "\\", "/");
     let parts = str_split(norm, "/");
@@ -79,13 +84,29 @@ fn is_sensitive_env_name(name) {
     return false;
 }
 
+// Value-shape secret detection: even when the env NAME looks innocuous, a value in a known credential format
+// must not leak through a tool that dumps env. Covers the common provider token shapes; prefix-anchored where
+// the format is fixed (AWS/Google/JWT) to keep false positives low, substring where the marker is distinctive.
+fn looks_like_secret(value) {
+    let s = str(value);
+    if str_contains(s, "BEGIN PRIVATE KEY") or str_contains(s, "BEGIN RSA PRIVATE KEY")
+       or str_contains(s, "BEGIN OPENSSH PRIVATE KEY") or str_contains(s, "BEGIN EC PRIVATE KEY") { return true; }
+    if str_contains(s, "sk-") { return true; }                                  // OpenAI/Anthropic-style
+    if str_starts_with(s, "AKIA") or str_starts_with(s, "ASIA") { return true; } // AWS access key id (perm/temp)
+    if str_starts_with(s, "AIza") { return true; }                              // Google API key
+    if str_starts_with(s, "eyJ") and str_contains(s, ".") { return true; }      // JWT: base64 header.payload.sig
+    if str_contains(s, "github_pat_") { return true; }                          // GitHub fine-grained PAT
+    if str_contains(s, "ghp_") or str_contains(s, "gho_") or str_contains(s, "ghu_")
+       or str_contains(s, "ghs_") or str_contains(s, "ghr_") { return true; }   // GitHub token family
+    if str_contains(s, "xoxb-") or str_contains(s, "xoxp-") or str_contains(s, "xoxa-")
+       or str_contains(s, "xoxr-") or str_contains(s, "xoxs-") { return true; } // Slack tokens
+    return false;
+}
+
 fn redact_env(name, value) {
     if is_sensitive_env_name(name) { return "[redacted]"; }
-    let s = str(value);
-    if str_contains(s, "sk-") or str_contains(s, "ghp_") or str_contains(s, "BEGIN PRIVATE KEY") {
-        return "[redacted]";
-    }
-    return s;
+    if looks_like_secret(value) { return "[redacted]"; }
+    return str(value);
 }
 
 fn require_trusted(action) {
@@ -97,4 +118,4 @@ fn require_trusted(action) {
 
 export MAX_READ_CHARS, MAX_LIST_ENTRIES, MAX_GREP_MATCHES, MAX_DEPTH,
        bool_env, network_profile, is_public_profile, clamp, safe_rel_path,
-       join_path, is_sensitive_env_name, redact_env, require_trusted;
+       join_path, is_sensitive_env_name, redact_env, looks_like_secret, require_trusted;

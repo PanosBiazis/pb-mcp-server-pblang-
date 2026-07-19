@@ -1,0 +1,17 @@
+let catalog = import("src/catalog.sapp");
+let router = import("src/router.sapp");
+
+let normal = router.call("pblang_resource_budget", map{ profile: "untrusted", usage: map{ elapsed_ms: 100, memory_bytes: 1024, workers: 1 } });
+assert(normal.ok and normal.value.ok and normal.value.evaluation.allowed, "bounded untrusted request is admitted");
+assert(normal.value.boundary != "" and normal.value.profile == "untrusted", "resource tool states read-only boundary");
+
+let denied = router.call("pblang_resource_budget", map{ profile: "untrusted", usage: map{ network_bytes: 1, output_bytes: 2000000 } });
+assert(denied.ok and denied.value.ok and not denied.value.evaluation.allowed, "resource policy reports denied usage without router failure");
+assert(denied.value.evaluation.pressure == "blocked" and len(denied.value.adaptive.actions) > 0, "denied usage receives backpressure actions");
+
+let invalid = router.call("pblang_resource_budget", map{ profile: "unbounded", usage: map{} });
+assert(invalid.ok and not invalid.value.ok, "unknown profile fails closed");
+
+let entry = catalog.find_tool("pblang_resource_budget");
+assert(entry != nil and entry.native_pblang and entry.read_only and not entry.destructive and not entry.open_world, "resource budget tool is safely discoverable");
+print "pb_mcp_resource_budget_pass";

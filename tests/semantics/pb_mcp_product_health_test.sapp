@@ -1,0 +1,23 @@
+let catalog = import("src/catalog.sapp");
+let router = import("src/router.sapp");
+
+let result = router.call("pblang_product_health", map{});
+assert(result.ok == true, "product health routes through MCP dispatcher");
+assert(result.value.format == "pblang.product_health.report.v1", "shared versioned health contract");
+assert(result.value.product == "pb-mcp-server", "MCP product identity");
+assert(result.value.required_failed == 0, "required MCP health checks pass");
+assert(str_contains(str_join(result.value.capabilities, ","), "resilience-policy"), "MCP health publishes dispatch resilience");
+assert(str_contains(str_join(result.value.capabilities, ","), "performance-budget"), "MCP health publishes performance budgets");
+assert(str_contains(str_join(result.value.capabilities, ","), "bounded-execution-pipeline"), "MCP health publishes bounded code generation");
+
+let regressed = router.call("pblang_product_health", map{ performance: map{
+    baseline: map{ latency_ms: 10 }, candidate: map{ latency_ms: 12 },
+    budgets: [map{ metric: "latency_ms", max_regression_percent: 5 }]
+} });
+assert(regressed.ok == true and regressed.value.status == "blocked", "measured MCP performance regressions fail the health gate");
+
+let entry = catalog.find_tool("pblang_product_health");
+assert(entry != nil, "pblang-native product health is discoverable");
+assert(entry.read_only == true and entry.destructive == false and entry.open_world == false, "health tool metadata is fail-closed");
+assert(entry.native_pblang == true, "health tool is implemented in pblang");
+print "pb_mcp_product_health_pass";

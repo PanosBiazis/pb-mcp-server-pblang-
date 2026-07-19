@@ -4,6 +4,19 @@ let http = import("stdlib:http_server.sapp");
 let JSON = import("stdlib:json.sapp");
 let catalog = import("src/catalog.sapp");
 let router = import("src/router.sapp");
+// A Unicode scalar occupies at most four UTF-8 bytes, so this character cap
+// also bounds valid UTF-8 request text to approximately one MiB.
+let MAX_REQUEST_BODY_CHARS = 262144;
+
+fn _allowed_origin() {
+    let value = try env_get("PB_MCP_ALLOWED_ORIGIN") catch nil;
+    if value == nil or str_trim(str(value)) == "" { return "http://127.0.0.1"; }
+    let origin = str_trim(str(value));
+    if origin == "*" or len(origin) > 256 or str_contains(origin, "\r") or str_contains(origin, "\n") {
+        return "http://127.0.0.1";
+    }
+    return origin;
+}
 
 fn _json(status, value) {
     return map{
@@ -11,7 +24,7 @@ fn _json(status, value) {
         json: value,
         headers: map{
             "Cache-Control": "no-store",
-            "Access-Control-Allow-Origin": "*",
+            "Access-Control-Allow-Origin": _allowed_origin(),
             "Access-Control-Allow-Headers": "Content-Type",
             "Access-Control-Allow-Methods": "GET,POST,OPTIONS"
         }
@@ -20,8 +33,14 @@ fn _json(status, value) {
 
 fn _request_json(req) {
     let body = try req.body catch "";
-    if str_trim(body) == "" { return map{}; }
-    return try JSON.parse(body) catch map{};
+    if len(body) > MAX_REQUEST_BODY_CHARS {
+        return map{ ok: false, status: 413, error: "request body exceeds the safe 262144-character limit" };
+    }
+    if str_trim(body) == "" { return map{ ok: true, value: map{} }; }
+    let parsed = try map{ ok: true, value: JSON.parse(body) } catch map{
+        ok: false, status: 400, error: "malformed JSON request body"
+    };
+    return parsed;
 }
 
 fn _path_only(p) {
@@ -55,8 +74,11 @@ fn handler(req) {
     }
     if path == "/call" {
         if method != "POST" { return _json(405, map{ ok: false, error: "POST required" }); }
-        let body = _request_json(req);
-        let tool = try body.tool catch "";
+        let parsed = _request_json(req);
+        if parsed.ok != true { return _json(parsed.status, map{ ok: false, error: parsed.error }); }
+        let body = parsed.value;
+        let tool = str_trim(str(try body.tool catch ""));
+        if tool == "" { return _json(400, map{ ok: false, error: "non-empty tool is required" }); }
         let args = try body.args catch map{};
         return _json(200, router.call(tool, args));
     }

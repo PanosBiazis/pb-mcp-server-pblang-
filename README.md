@@ -11,6 +11,23 @@ the parts that can run safely and correctly in pblang today:
 
 - generated catalog of the Rust `#[tool]` handler surface
 - native pblang catalog/status/search APIs
+- native pblang versioned product-health reporting, available as the read-only
+  `pblang_product_health` tool and discoverable from the normal catalog
+- native pblang resource-budget evaluation through `pblang_resource_budget`;
+  it accepts only known profiles/metrics, performs no work, and returns remaining
+  capacity, violations, pressure, and adaptive backpressure actions
+- native pblang lifecycle-policy evaluation through `pblang_resilience_policy`;
+  it returns bounded attempts/backoff/deadline/cancellation/circuit contracts,
+  fails closed on unknown profiles or misspelled options, and never executes or sleeps
+- read-only `pblang_execution_plan` publication of the shared bounded
+  interpreter limits and platform backend plan; MCP calls cannot compile or
+  execute supplied source through this tool
+- shared pblang product-runtime admission around every public tool dispatch;
+  worker/token reservations and memory lifetimes are released on every result,
+  and `server_runtime_status` exposes a defensive diagnostic snapshot
+- bounded O(1) handler dispatch cache, capped to the number of handler groups;
+  cache metrics are included in `server_runtime_status`, and tool names longer
+  than 256 bytes are rejected before cache lookup or handler scanning
 - native pblang safe core file/search/text tools
 - native pblang deterministic algorithm tools
 - native pblang read-only codebase/find/extract tools
@@ -21,6 +38,12 @@ the parts that can run safely and correctly in pblang today:
   inspection tools
 - native pblang app/workflow/toolchain planning, deterministic review helpers,
   and bounded wait/sleep tools
+- native pblang safe project idea surveys using metadata-only path
+  classification, with secret/cache/build paths skipped before any learning or
+  tool planning
+- native pblang AAP portfolio readiness rows for pblang, pbAI, pbOS, PBIDE,
+  pb-mcp-server, and PBRemote, including focus coverage, device routes, priorities, and gates
+  while staying read-only and metadata-only
 - native pblang file metadata/stats, shell command intelligence, and
   deterministic ML/neural helper tools
 - native pblang deterministic protection/security helpers and tightly gated
@@ -43,6 +66,8 @@ pblang run main.sapp --allow-all -- status
 pblang run main.sapp --allow-all -- tools
 pblang run main.sapp --allow-all -- implemented
 pblang run main.sapp --allow-all -- search git
+pblang run main.sapp --allow-all -- call pblang_product_health
+pblang run main.sapp --allow-all -- call pblang_resilience_policy
 ```
 
 Call a native pblang tool:
@@ -71,6 +96,13 @@ POST `/call` with:
 ```json
 {"tool":"read_file","args":{"path":"README.md"}}
 ```
+
+The HTTP server rejects malformed JSON, missing tool names, and request bodies
+larger than 262,144 Unicode characters before dispatch (at most about 1 MiB for
+valid UTF-8 scalar text). CORS defaults to
+`http://127.0.0.1`; set `PB_MCP_ALLOWED_ORIGIN` to one explicit trusted origin
+when a separate local UI needs access. The product runtime is admission policy,
+not a substitute for OS process/RSS/network isolation around untrusted tools.
 
 ## Current Native Handlers
 
@@ -159,7 +191,8 @@ The pblang-native handlers currently implemented are:
   `gitkraken_hosted_tool_redirect`, `app_agent_mode_plan`,
   `app_capability_catalog`, `app_capability_search`, `app_command_palette`,
   `app_command_registry_generate`, `app_context_budget_plan`,
-  `app_eval_prompt_pack`, `app_hooks_policy_validate`,
+  `app_eval_prompt_pack`, `app_fullstack_spec_generate`,
+  `app_hooks_policy_validate`,
   `app_model_profile_select`, `app_node_suggest`,
   `app_permission_policy_evaluate`, `app_plugin_capability_matrix`,
   `app_plugin_manifest_validate`, `app_plugin_route_plan`,
@@ -168,10 +201,26 @@ The pblang-native handlers currently implemented are:
   `app_task_queue_plan`, `app_tool_recipe`, `app_worktree_session_plan`,
   `workflow_template_generate`, `workflow_validate`, and
   `workflow_execution_plan`.
+  `app_fullstack_spec_generate` returns a complete one-file pblang CLI + GUI +
+  web starter. It is side-effect free, defaults to preview and loopback, and a
+  live starter selects exactly one blocking surface so concurrent event loops
+  cannot freeze the desktop.
 - deterministic review helpers: `review_diff_risk`, `review_focused_review`,
   `review_missing_tests`, `review_pr_packet`, and `review_rulebook_check`.
 - bounded wait helpers: `server_sleep`, `wait_until_timestamp`, and
   `wait_for_path`.
+- project command/intake helpers: `project_cargo_check`, `project_cargo_test`,
+  `project_pytest`, `project_safe_idea_survey`, `project_gap_audit`, and
+  `project_gap_compare`. The
+  survey tool is read-only and returns metadata-derived ideas for pblang, pbAI,
+  pbOS, PBIDE, pb-mcp-server, and PBRemote without reading file contents. The gap-audit
+  tool scans caller-provided text/records for TODO, placeholder, security,
+  reliability, and performance markers without walking the filesystem, and now
+  returns the shared project-audit `quality_gate` so agents can distinguish
+  clean, needs-review, and blocked work. Optional fixture/path suppressions are
+  explicit and returned as suppression evidence, not silently dropped. The
+  compare tool accepts caller-provided before/after records and returns a
+  `progress_gate` that fails by default on newly introduced audit findings.
 - file/repository/sandbox helpers: `file_info`, `file_stats`,
   `batch_file_info`, `repository_get_file_content`, `sandbox_checksum`, and
   `sandbox_diff`. Revision-backed repository reads and non-SHA256 checksums
