@@ -1,0 +1,31 @@
+// Test: algo_stats_describe — exercises the numeric sort (now O(n log n) merge sort) through the public tool.
+// Locks in that sorting an UNSORTED input yields correct order-statistics (min/max/median/percentiles).
+// Run: pblang run tests/semantics/pb_mcp_stats_test.sapp --allow-all
+
+let R = import("src/router.sapp");
+
+fn fail(m) { throw "FAIL " + m; }
+fn eqf(a, b, m) { let d = a - b; if d < 0 { d = 0 - d; } if d > 0.0000001 { fail(m + " got=" + str(a) + " want=" + str(b)); } }
+
+// unsorted 0..9 shuffled -> sorts to 0..9
+let r = R.call("algo_stats_describe", map{ values: [9, 1, 5, 3, 7, 2, 8, 4, 6, 0] });
+if not r.ok { fail("tool error: " + str(r.error)); }
+let s = r.value;
+eqf(s.min, 0, "min");
+eqf(s.max, 9, "max");
+eqf(s.median, 4.5, "median of 0..9");
+eqf(s.p25, 2.25, "p25 linear-interpolated");
+eqf(s.p75, 6.75, "p75 linear-interpolated");
+
+// duplicates + negatives, already reverse-sorted, must still order correctly
+let r2 = R.call("algo_stats_describe", map{ values: [5, 5, 3, -2, -2, 10] });
+let s2 = r2.value;
+eqf(s2.min, -2, "min with negatives");
+eqf(s2.max, 10, "max");
+eqf(s2.median, 4, "median of [-2,-2,3,5,5,10] = (3+5)/2");
+
+// single element
+let r3 = R.call("algo_stats_describe", map{ values: [42] });
+eqf(r3.value.median, 42, "single-element median");
+
+print "pb_mcp_stats: merge-sort order statistics correct";

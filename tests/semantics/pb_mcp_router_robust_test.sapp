@@ -1,0 +1,28 @@
+// Test: router.call must never CRASH on a tool that throws for malformed input — it returns a structured
+// {ok:false, error} instead. A tool throwing (e.g. a jagged matrix causing an index-out-of-bounds) must not
+// take down the dispatch/server. Run: pblang run tests/semantics/pb_mcp_router_robust_test.sapp --allow-all
+
+let R = import("src/router.sapp");
+
+fn fail(m) { throw "FAIL " + m; }
+fn expect(c, m) { if not c { fail(m); } }
+
+// a tool that throws internally (jagged matrix -> OOB) is caught and reported
+let bad = R.call("algo_matrix_ops", map{ operation: "transpose", a: [[1, 2, 3], [4, 5]] });
+expect(not bad.ok, "throwing tool must return ok=false, not crash");
+expect(len(str(bad.error)) > 0, "the error must carry a message");
+
+// a well-formed matrix still transposes correctly (no regression from the try/catch wrapper)
+let good = R.call("algo_matrix_ops", map{ operation: "transpose", a: [[1, 2], [3, 4]] });
+expect(good.ok, "well-formed transpose still succeeds");
+expect(good.value.result[0][0] == 1 and good.value.result[0][1] == 3, "transpose result correct");
+expect(good.value.result[1][0] == 2 and good.value.result[1][1] == 4, "transpose result correct (row 2)");
+
+// unknown tools remain a graceful structured error
+expect(not R.call("definitely_not_a_tool", map{}).ok, "unknown tool stays graceful");
+
+// a normal computational tool is unaffected
+let s = R.call("algo_stats_describe", map{ values: [3, 1, 2] });
+expect(s.ok and s.value.median == 2, "normal tool unaffected by the wrapper");
+
+print "pb_mcp_router_robust: throwing tools are contained as structured errors";

@@ -4,6 +4,8 @@
 // cargo/pytest. The terminal execution gate remains a separate porting step.
 
 let sec = import("src/security.sapp");
+let survey = import("stdlib:project_survey.sapp");
+let audit = import("stdlib:project_audit.sapp");
 
 fn _bool(args, name, fallback = false) {
     return try args[name] catch fallback;
@@ -82,16 +84,139 @@ fn project_pytest(args) {
     };
 }
 
+fn _array_arg(args, name) {
+    let v = try args[name] catch [];
+    if v == nil { return []; }
+    return v;
+}
+
+fn project_safe_idea_survey(args) {
+    if args == nil { args = map{}; }
+    let paths = _array_arg(args, "paths");
+    if len(paths) == 0 {
+        paths = [
+            ".",
+            "../pblang",
+            "../pbai",
+            "../pbos",
+            "../pbremote",
+            "../pblang/editors/ide",
+            "/usr/share/vulkan",
+            "/usr/share/mesa-demos"
+        ];
+    }
+    let limit = sec.clamp(try args.limit catch 1000, 1, 5000);
+    let project = str(try args.project catch "all");
+    let report = survey.survey_paths(paths, limit);
+    let ideas = nil;
+    if project == "all" or project == "" {
+        ideas = survey.cross_project_plan(paths).projects;
+    } else {
+        ideas = [survey.ideas_for_project(project, report.records)];
+    }
+    let portfolio = survey.portfolio_readiness(paths);
+    return map{
+        ok: true,
+        executed: false,
+        read_only: true,
+        format: "pb-mcp.project_safe_idea_survey.v1",
+        report: report,
+        ideas: ideas,
+        portfolio: portfolio,
+        boundary: "metadata-only path survey; no file contents are read; sensitive/cache/build paths are skipped"
+    };
+}
+
+fn project_gap_audit(args) {
+    if args == nil { args = map{}; }
+    let records = _array_arg(args, "records");
+    let text = try args.text catch "";
+    if len(records) == 0 and text != "" {
+        records = [map{ path: str(try args.path catch "[input]"), text: str(text) }];
+    }
+    let max_findings = sec.clamp(try args.max_findings catch 200, 1, 1000);
+    let project = str(try args.project catch "project");
+    let audit_options = map{
+        allow_inline_suppressions: try args.allow_inline_suppressions catch true,
+        suppress_test_fixtures: try args.suppress_test_fixtures catch false,
+        suppress_paths: _array_arg(args, "suppress_paths")
+    };
+    let result = audit.audit_project(project, records, max_findings, audit_options);
+    let gate = audit.quality_gate(result.report, map{
+        max_high: sec.clamp(try args.max_high catch 0, 0, 100),
+        max_medium: sec.clamp(try args.max_medium catch 5, 0, 1000),
+        max_total: sec.clamp(try args.max_total catch 50, 1, 1000),
+        allow_roadmap: try args.allow_roadmap catch true
+    });
+    return map{
+        ok: true,
+        executed: false,
+        read_only: true,
+        format: "pb-mcp.project_gap_audit.v1",
+        project: project,
+        result: result,
+        quality_gate: gate,
+        suppressions: audit.explain_suppressions(result.report),
+        boundary: "caller-provided text/records only; no filesystem walking or command execution"
+    };
+}
+
+fn _records_from_args(args, records_name, text_name, path_name) {
+    let records = _array_arg(args, records_name);
+    let text = try args[text_name] catch "";
+    if len(records) == 0 and text != "" {
+        records = [map{ path: str(try args[path_name] catch "[input]"), text: str(text) }];
+    }
+    return records;
+}
+
+fn project_gap_compare(args) {
+    if args == nil { args = map{}; }
+    let before_records = _records_from_args(args, "before_records", "before_text", "before_path");
+    let after_records = _records_from_args(args, "after_records", "after_text", "after_path");
+    let max_findings = sec.clamp(try args.max_findings catch 200, 1, 1000);
+    let project = str(try args.project catch "project");
+    let audit_options = map{
+        allow_inline_suppressions: try args.allow_inline_suppressions catch true,
+        suppress_test_fixtures: try args.suppress_test_fixtures catch false,
+        suppress_paths: _array_arg(args, "suppress_paths")
+    };
+    let before = audit.audit_project(project, before_records, max_findings, audit_options);
+    let after = audit.audit_project(project, after_records, max_findings, audit_options);
+    let gate = audit.progress_gate(before.report, after.report, map{
+        max_new_total: sec.clamp(try args.max_new_total catch 0, 0, 1000),
+        max_new_high: sec.clamp(try args.max_new_high catch 0, 0, 100),
+        max_new_medium: sec.clamp(try args.max_new_medium catch 0, 0, 1000),
+        block_new_security: try args.block_new_security catch true,
+        block_new_reliability: try args.block_new_reliability catch true,
+        block_new_performance: try args.block_new_performance catch true
+    });
+    return map{
+        ok: true,
+        executed: false,
+        read_only: true,
+        format: "pb-mcp.project_gap_compare.v1",
+        project: project,
+        before: before,
+        after: after,
+        progress_gate: gate,
+        boundary: "caller-provided before/after text/records only; no filesystem walking or command execution"
+    };
+}
+
 fn call_project(tool, args) {
     if tool == "project_cargo_check" { return project_cargo_check(args); }
     if tool == "project_cargo_test" { return project_cargo_test(args); }
     if tool == "project_pytest" { return project_pytest(args); }
+    if tool == "project_safe_idea_survey" { return project_safe_idea_survey(args); }
+    if tool == "project_gap_audit" { return project_gap_audit(args); }
+    if tool == "project_gap_compare" { return project_gap_compare(args); }
     return nil;
 }
 
 fn implemented_tools() {
-    return ["project_cargo_check", "project_cargo_test", "project_pytest"];
+    return ["project_cargo_check", "project_cargo_test", "project_pytest", "project_safe_idea_survey", "project_gap_audit", "project_gap_compare"];
 }
 
 export implemented_tools, call_project,
-       project_cargo_check, project_cargo_test, project_pytest;
+       project_cargo_check, project_cargo_test, project_pytest, project_safe_idea_survey, project_gap_audit, project_gap_compare;

@@ -1,0 +1,22 @@
+let catalog = import("src/catalog.sapp");
+let router = import("src/router.sapp");
+
+let normal = router.call("pblang_resilience_policy", map{ profile: "untrusted", started_ms: 100 });
+assert(normal.ok and normal.value.ok and normal.value.decision.allowed, "bounded untrusted resilience policy is admitted");
+assert(normal.value.policy.max_attempts == 2 and normal.value.policy.timeout_ms == 10000, "untrusted profile has conservative bounds");
+assert(str_contains(normal.value.boundary, "does not execute"), "resilience tool states read-only execution boundary");
+
+let hostile = router.call("pblang_resilience_policy", map{ profile: "server", options: map{ max_attempts: 999999, multiplier: 999, timeout_ms: 999999999 } });
+assert(hostile.ok and hostile.value.ok, "hostile numeric values are safely normalized");
+assert(hostile.value.policy.max_attempts == 100 and hostile.value.policy.multiplier == 16 and hostile.value.policy.timeout_ms == 3600000, "global resilience caps cannot be exceeded");
+
+let typo = router.call("pblang_resilience_policy", map{ profile: "server", options: map{ max_atempts: 9 } });
+assert(typo.ok and not typo.value.ok and not typo.value.decision.allowed, "misspelled policy option fails closed");
+assert(typo.value.decision.reason == "invalid-policy", "invalid policy exposes structured reason");
+
+let invalid = router.call("pblang_resilience_policy", map{ profile: "unbounded" });
+assert(invalid.ok and not invalid.value.ok, "unknown resilience profile fails closed");
+
+let entry = catalog.find_tool("pblang_resilience_policy");
+assert(entry != nil and entry.native_pblang and entry.read_only and not entry.destructive and not entry.open_world, "resilience tool is safely discoverable");
+print "pb_mcp_resilience_pass";

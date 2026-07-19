@@ -42,6 +42,66 @@ fn _tokens(s) {
     return est.rough_tokens;
 }
 
+fn _has_control(s) {
+    let i = 0;
+    while i < len(s) {
+        let c = strcharcodeat(s, i);
+        if c < 32 or c == 127 { return true; }
+        i = i + 1;
+    }
+    return false;
+}
+
+// Generate a complete pblang-only starter without executing it or touching the
+// filesystem. Preview is the safe default; live mode starts exactly one event
+// loop selected by `start`, while the other surfaces are built as previews.
+fn app_fullstack_spec_generate(args) {
+    let name = str(try args.name catch "pblang full-stack app");
+    if len(name) == 0 or len(name) > 128 or _has_control(name) {
+        return map{ ok: false, error: "name must be 1..128 characters without control characters" };
+    }
+
+    let start = _lower(try args.start catch "web");
+    if start != "cli" and start != "gui" and start != "web" {
+        return map{ ok: false, error: "start must be cli, gui, or web" };
+    }
+
+    let preview = try args.preview catch true;
+    if preview != true and preview != false {
+        return map{ ok: false, error: "preview must be a boolean" };
+    }
+    let raw_port = try args.port catch 8080;
+    if type(raw_port) != "number" or raw_port < 1 or raw_port > 65535 {
+        return map{ ok: false, error: "port must be a number in 1..65535" };
+    }
+    let port = num_floor(raw_port);
+    let name_literal = JSON.stringify(name);
+    let source = "let app = import(\"stdlib/app.sapp\"); print app.run(map{ kind: \"fullstack\", name: " + name_literal
+        + ", preview: " + if preview { "true" } else { "false" }
+        + ", start: \"" + start + "\", cli: map{ args: [\"status\"], commands: map{ status: fn(ctx) { return \"ready\"; } } }, gui: map{ model: map{ status: \"ready\" }, widgets: [map{ kind: \"label\", text: " + name_literal
+        + " }, map{ kind: \"textbox\", name: \"status\", bind: \"status\" }] }, web: map{ host: \"127.0.0.1\", port: " + str(port)
+        + ", routes: [map{ path: \"/\", handler: fn(ctx) { return ctx.html(\"<h1>pblang full-stack app</h1>\"); } }, map{ path: \"/api/status\", handler: fn(ctx) { return ctx.json(map{ status: \"ready\" }); } }] } }).kind;";
+
+    return map{
+        ok: true,
+        format: "pb-mcp.app.fullstack_spec.v1",
+        external_control: false,
+        language: "pblang",
+        entrypoint: "main.sapp",
+        start: start,
+        preview: preview,
+        files: [map{ path: "main.sapp", content: source }],
+        safety: map{
+            filesystem_writes: false,
+            generator_network: false,
+            bind: "127.0.0.1",
+            single_live_event_loop: true,
+        },
+    };
+}
+
+fn tool_list() { return ["app_fullstack_spec_generate"]; }
+
 fn _capabilities() {
     return [
         map{ id: "codex", kind: "coding-agent", commands: ["/ask", "/edit", "/review", "/test"], tools: ["read_file", "grep_code", "git_diff", "review_pr_packet", "workspace_temp_write"], details: "local coding loop with git/read/search/review helpers" },
@@ -501,6 +561,7 @@ fn call_app(tool, args) {
     if tool == "app_command_registry_generate" { return app_command_registry_generate(args); }
     if tool == "app_context_budget_plan" { return app_context_budget_plan(args); }
     if tool == "app_eval_prompt_pack" { return app_eval_prompt_pack(args); }
+    if tool == "app_fullstack_spec_generate" { return app_fullstack_spec_generate(args); }
     if tool == "app_hooks_policy_validate" { return app_hooks_policy_validate(args); }
     if tool == "app_model_profile_select" { return app_model_profile_select(args); }
     if tool == "app_node_suggest" { return app_node_suggest(args); }
@@ -534,6 +595,7 @@ fn implemented_tools() {
         "app_command_registry_generate",
         "app_context_budget_plan",
         "app_eval_prompt_pack",
+        "app_fullstack_spec_generate",
         "app_hooks_policy_validate",
         "app_model_profile_select",
         "app_node_suggest",
@@ -560,6 +622,7 @@ export implemented_tools, call_app,
        app_agent_mode_plan, app_capability_catalog, app_capability_search,
        app_command_palette, app_command_registry_generate,
        app_context_budget_plan, app_eval_prompt_pack,
+       app_fullstack_spec_generate, tool_list,
        app_hooks_policy_validate, app_model_profile_select, app_node_suggest,
        app_permission_policy_evaluate, app_plugin_capability_matrix,
        app_plugin_manifest_validate, app_plugin_route_plan,

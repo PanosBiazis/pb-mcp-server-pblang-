@@ -1,6 +1,12 @@
 // Runtime/performance status tools for the pblang pb-mcp-server port.
 
 let jit = import("stdlib:jit.sapp");
+let PRODUCT_HEALTH = import("stdlib:product_health.sapp");
+let PRODUCT_PERFORMANCE = import("stdlib:product_performance.sapp");
+let RESOURCE_BUDGET = import("stdlib:resource_budget.sapp");
+let PRODUCT_RUNTIME = import("stdlib:product_runtime.sapp");
+let RESILIENCE = import("stdlib:resilience.sapp");
+let EXECUTION_PIPELINE = import("stdlib:execution_pipeline.sapp");
 
 fn pblang_runtime_status() {
     return map{
@@ -26,14 +32,149 @@ fn pblang_machine_code_plan() {
     };
 }
 
+fn pblang_product_health(args = nil) {
+    if args == nil { args = map{}; }
+    let mode = jit.runtime_mode();
+    let jit_status = "degraded";
+    if jit.is_available() { jit_status = "ready"; }
+    let lifecycle = RESILIENCE.policy("pb-mcp-dispatch", map{ max_attempts: 2, timeout_ms: 10000 });
+    let lifecycle_ready = RESILIENCE.decision(lifecycle, RESILIENCE.initial(lifecycle, 0), 0).allowed;
+    let performance = try args.performance catch nil;
+    let performance_result = PRODUCT_PERFORMANCE.resolve("pb-mcp-server", performance);
+    let guarded_runtime = PRODUCT_RUNTIME.runtime("pb-mcp-server", "dispatch");
+    return PRODUCT_HEALTH.report("pb-mcp-server", "pblang-port", [
+        PRODUCT_HEALTH.check("pblang_runtime", "ready",
+            "server handlers execute in the pblang runtime",
+            map{ required: true, category: "runtime" }),
+        PRODUCT_HEALTH.check("machine_code_route", jit_status,
+            "runtime mode=" + str(mode) + "; interpreter fallback remains available",
+            map{ required: false, category: "performance" }),
+        PRODUCT_HEALTH.check("read_only_health", "ready",
+            "health collection performs no write, network, process, or privileged operation",
+            map{ required: true, category: "security", security_sensitive: true }),
+        PRODUCT_HEALTH.check("bounded_dispatch", "ready",
+            "tool dispatch catches handler failures and caches only successful ownership",
+            map{ required: true, category: "reliability" }),
+        PRODUCT_HEALTH.check("bounded_product_runtime", if guarded_runtime.ready { "ready" } else { "blocked" },
+            "every public dispatch reserves bounded workers/tokens and releases its scoped memory on success or failure",
+            map{ required: true, category: "security", security_sensitive: true }),
+        PRODUCT_HEALTH.check("bounded_execution_pipeline", "ready",
+            "code-generation planning is read-only, bounded, syscall-denying, and never executes native artifacts",
+            map{ required: true, category: "security", security_sensitive: true }),
+        PRODUCT_HEALTH.check("portable_fallback", "ready",
+            "runtime status and health remain available when JIT is disabled",
+            map{ required: true, category: "portability" }),
+        PRODUCT_HEALTH.check("dispatch_resilience", if lifecycle_ready { "ready" } else { "blocked" },
+            "tool dispatch can share bounded retry, deadline, cancellation, and circuit recovery policy",
+            map{ required: true, category: "reliability" }),
+        PRODUCT_PERFORMANCE.health_check("performance_budget", performance_result, performance != nil)
+    ], map{
+        minimum_score: 80,
+        capabilities: ["mcp-tools", "safe-dispatch", "bounded-product-runtime", "bounded-execution-pipeline", "runtime-status", "read-only-health", "resilience-policy", "performance-budget"],
+        dependencies: []
+    });
+}
+
+fn pblang_execution_plan(args = nil) {
+    if args == nil { args = map{}; }
+    let os = try args.os catch "linux";
+    let version = try args.version catch "2.6";
+    let arch = try args.arch catch "x86_64";
+    let options = try args.options catch map{};
+    let plan = EXECUTION_PIPELINE.plan_platform(os, version, arch, options);
+    return map{
+        format: "pb-mcp.execution_plan.v1", ok: plan.ok, plan: plan,
+        limits: EXECUTION_PIPELINE.limits(options), targets: EXECUTION_PIPELINE.targets(),
+        bounded_interpreter: true,
+        read_only: true, native_execution: "disabled",
+        boundary: "planning only; this MCP tool never compiles, writes, spawns, or executes an artifact"
+    };
+}
+
+fn pblang_resource_budget(args) {
+    if args == nil { args = map{}; }
+    let profile = str_lower(str(try args.profile catch "untrusted"));
+    if profile != "interactive" and profile != "batch" and profile != "server" and profile != "untrusted" and profile != "micro" {
+        return map{
+            format: "pb-mcp.resource_budget.v1",
+            ok: false,
+            error: "profile must be interactive/batch/server/untrusted/micro"
+        };
+    }
+    let budget = RESOURCE_BUDGET.profile(profile);
+    let resource_usage = RESOURCE_BUDGET.usage(try args.usage catch map{});
+    let evaluation = RESOURCE_BUDGET.evaluate(budget, resource_usage);
+    return map{
+        format: "pb-mcp.resource_budget.v1",
+        ok: true,
+        profile: profile,
+        budget: budget,
+        usage: resource_usage,
+        evaluation: evaluation,
+        adaptive: RESOURCE_BUDGET.adaptive_plan(evaluation),
+        summary: RESOURCE_BUDGET.summary(evaluation),
+        boundary: "read-only policy evaluation; this tool never allocates requested resources or starts work"
+    };
+}
+
+fn _resilience_defaults(profile) {
+    if profile == "micro" { return map{ max_attempts: 2, base_delay_ms: 50, max_delay_ms: 500, timeout_ms: 5000, failure_threshold: 2, recovery_ms: 1000 }; }
+    if profile == "untrusted" { return map{ max_attempts: 2, base_delay_ms: 100, max_delay_ms: 1000, timeout_ms: 10000, failure_threshold: 2, recovery_ms: 5000 }; }
+    if profile == "batch" { return map{ max_attempts: 5, base_delay_ms: 500, max_delay_ms: 30000, timeout_ms: 3600000, failure_threshold: 3, recovery_ms: 60000 }; }
+    if profile == "server" { return map{ max_attempts: 8, base_delay_ms: 100, max_delay_ms: 30000, timeout_ms: 300000, failure_threshold: 3, recovery_ms: 30000 }; }
+    return map{ max_attempts: 3, base_delay_ms: 100, max_delay_ms: 5000, timeout_ms: 120000, failure_threshold: 2, recovery_ms: 10000 };
+}
+
+fn pblang_resilience_policy(args) {
+    if args == nil { args = map{}; }
+    let profile = str_lower(str(try args.profile catch "untrusted"));
+    if profile != "interactive" and profile != "batch" and profile != "server" and profile != "untrusted" and profile != "micro" {
+        return map{ format: "pb-mcp.resilience_policy.v1", ok: false, error: "profile must be interactive/batch/server/untrusted/micro" };
+    }
+    let options = _resilience_defaults(profile);
+    let supplied = try args.options catch map{};
+    let keys = try map_keys(supplied) catch [];
+    let i = 0;
+    while i < len(keys) { options[keys[i]] = supplied[keys[i]]; i = i + 1; }
+    let policy = RESILIENCE.policy("pb-mcp-" + profile, options);
+    let started = try args.started_ms catch 0;
+    let state = RESILIENCE.initial(policy, started);
+    let decision = RESILIENCE.decision(policy, state, started);
+    return map{
+        format: "pb-mcp.resilience_policy.v1",
+        ok: policy.valid,
+        profile: profile,
+        policy: policy,
+        state: state,
+        decision: decision,
+        summary: RESILIENCE.summary(policy, state, started),
+        boundary: "read-only deterministic policy; this tool does not execute, retry, sleep, or open a circuit"
+    };
+}
+
+fn catalog_entries() {
+    return [
+        map{ name: "pblang_runtime_status", category: "runtime", profile: "core-code", read_only: true, destructive: false, open_world: false, source: "src/runtime_tools.sapp", description: "Read-only pblang runtime and JIT availability status." },
+        map{ name: "pblang_machine_code_plan", category: "runtime", profile: "core-code", read_only: true, destructive: false, open_world: false, source: "src/runtime_tools.sapp", description: "Read-only machine-code optimization plan with explicit safety boundary." },
+        map{ name: "pblang_product_health", category: "runtime", profile: "core-code", read_only: true, destructive: false, open_world: false, source: "src/runtime_tools.sapp", description: "Versioned, bounded product-health report for the pblang pb-mcp-server." },
+        map{ name: "pblang_execution_plan", category: "runtime", profile: "core-code", read_only: true, destructive: false, open_world: false, source: "src/runtime_tools.sapp", description: "Plan a bounded pblang backend and portable fallback without compiling or executing code." },
+        map{ name: "pblang_resource_budget", category: "runtime", profile: "core-code", read_only: true, destructive: false, open_world: false, source: "src/runtime_tools.sapp", description: "Evaluate bounded pblang resource usage and adaptive backpressure without starting work." },
+        map{ name: "pblang_resilience_policy", category: "runtime", profile: "core-code", read_only: true, destructive: false, open_world: false, source: "src/runtime_tools.sapp", description: "Build a bounded retry, deadline, cancellation, and circuit-recovery policy without executing work." }
+    ];
+}
+
 fn call_runtime(tool, args) {
     if tool == "pblang_runtime_status" { return pblang_runtime_status(); }
     if tool == "pblang_machine_code_plan" { return pblang_machine_code_plan(); }
+    if tool == "pblang_product_health" { return pblang_product_health(args); }
+    if tool == "pblang_execution_plan" { return pblang_execution_plan(args); }
+    if tool == "pblang_resource_budget" { return pblang_resource_budget(args); }
+    if tool == "pblang_resilience_policy" { return pblang_resilience_policy(args); }
     return nil;
 }
 
 fn implemented_tools() {
-    return ["pblang_runtime_status", "pblang_machine_code_plan"];
+    return ["pblang_runtime_status", "pblang_machine_code_plan", "pblang_product_health", "pblang_execution_plan", "pblang_resource_budget", "pblang_resilience_policy"];
 }
 
-export implemented_tools, call_runtime, pblang_runtime_status, pblang_machine_code_plan;
+export implemented_tools, catalog_entries, call_runtime, pblang_runtime_status, pblang_machine_code_plan, pblang_product_health, pblang_execution_plan, pblang_resource_budget, pblang_resilience_policy;
