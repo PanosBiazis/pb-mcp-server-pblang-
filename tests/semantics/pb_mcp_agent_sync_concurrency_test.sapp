@@ -1,0 +1,40 @@
+let coordination = import("src/agent_coordination_tools.sapp");
+let agent_bus = import("src/agent_tools.sapp");
+
+fn expect(condition, message) { if not condition { throw message; } }
+
+fn main() {
+    if platform() != "linux" { print("pb_mcp_agent_sync_concurrency_skipped_non_linux"); return; }
+    let suffix = str_slice(sha256(str(now_ms()) + str(random_bytes(8))), 0, 10);
+    let a = "parallel-a-" + suffix; let b = "parallel-b-" + suffix;
+    let sync = coordination.agent_sync_all_tool(map{
+        from_agent: "parallel-init-" + suffix, participants: [a, b],
+        state_snapshot: "{\"parallel\":true}", timeout_ms: 30000
+    });
+    let result_a = ".mint-mcp/agent-sync/result-a-" + suffix + ".json";
+    let result_b = ".mint-mcp/agent-sync/result-b-" + suffix + ".json";
+    let executable = "../pblang/target/release/pblang";
+    let fixture = "tests/fixtures/agent_sync_confirm_worker.sapp";
+    let command = "'" + executable + "' '" + fixture + "' --allow-all -- '" + sync.sync_id +
+        "' '" + a + "' '" + result_a + "' & p1=$!; '" + executable + "' '" + fixture +
+        "' --allow-all -- '" + sync.sync_id + "' '" + b + "' '" + result_b +
+        "' & p2=$!; wait $p1; r1=$?; wait $p2; r2=$?; test $r1 -eq 0 -a $r2 -eq 0";
+    let raced = proc_spawn_wait("/bin/sh", ["-c", command]);
+    expect(raced.exit_code == 0, "both bounded confirmation workers must finish successfully");
+    expect(fs_exists(result_a) and fs_exists(result_b), "both confirmation workers must publish evidence");
+    let worker_a = json_parse(fs_read(result_a));
+    let worker_b = json_parse(fs_read(result_b));
+    expect(worker_a.audit_published and worker_b.audit_published,
+        "both concurrent confirmations must publish durable audit records");
+    let state_path = ".mint-mcp/agent-sync/" + sync.sync_id + ".json";
+    let state = json_parse(fs_read(state_path));
+    expect(state.status == "confirmed" and state.confirmations == array_sort([a, b]),
+        "concurrent confirmations must preserve both updates and commit exactly once");
+    let thread = agent_bus.agent_thread(map{ topic: "sync:" + sync.sync_id, since_ts_ms: sync.created_ms });
+    let confirmations = 0;
+    for i len(thread) { if thread[i].kind == "sync_confirm" { confirmations = confirmations + 1; } }
+    expect(confirmations == 2,
+        "locked atomic bus publication must retain both simultaneous confirmation records");
+    fs_remove(result_a); fs_remove(result_b); fs_remove(state_path);
+    print("pb_mcp_agent_sync_concurrency_pass");
+}

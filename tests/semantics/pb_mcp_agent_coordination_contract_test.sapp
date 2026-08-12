@@ -1,0 +1,113 @@
+let coordination = import("src/agent_coordination_tools.sapp");
+let registry = import("src/functional_registry.sapp");
+
+fn expect(condition, message) { if not condition { throw message; } }
+
+fn main() {
+    let fixture = "tests/fixtures/agent_bus_query.jsonl";
+
+    let inbox = coordination.agent_inbox_wait(map{
+        _bus_path: fixture, for_agent: "beta", since_ts_ms: 100,
+        topic: "build", timeout_ms: 0, poll_interval_ms: 50
+    });
+    expect(inbox.matched and not inbox.timed_out and inbox.poll_count == 1 and
+           len(inbox.messages) == 2 and inbox.messages[0].id == "msg-2" and
+           inbox.messages[1].id == "msg-6",
+        "inbox wait must probe immediately and return the matching bounded tail");
+
+    let inbox_timeout = coordination.agent_inbox_wait(map{
+        _bus_path: fixture, for_agent: "nobody", since_ts_ms: 1000,
+        timeout_ms: 0, poll_interval_ms: 50
+    });
+    expect(inbox_timeout.timed_out and not inbox_timeout.matched and
+           inbox_timeout.poll_count == 1 and len(inbox_timeout.messages) == 0,
+        "zero-timeout inbox wait must still perform exactly one nonblocking probe");
+
+    let topic = coordination.agent_topic_wait(map{
+        _bus_path: fixture, topic: "build", exclude_from_agent: "beta",
+        since_ts_ms: 200, timeout_ms: 0, poll_interval_ms: 50
+    });
+    expect(topic.matched and len(topic.messages) == 1 and
+           topic.messages[0].from_agent == "delta",
+        "topic wait must exclude all posts from the calling identity");
+
+    let public_wait = registry.validate_arguments("agent_inbox_wait", map{
+        for_agent: "coordination-schema-agent", since_ts_ms: 9007199254740000,
+        timeout_ms: 0, poll_interval_ms: 50
+    });
+    expect(public_wait.ok and registry.classify("agent_inbox_wait", true).public_mcp,
+        "verified wait must publish a strict public MCP contract");
+    let hidden_fixture = registry.validate_arguments("agent_inbox_wait", map{
+        for_agent: "beta", timeout_ms: 0, _bus_path: fixture
+    });
+    expect(not hidden_fixture.ok,
+        "internal fixture overrides must remain absent from the public wait schema");
+
+    let suffix = str_slice(sha256(str(now_ms()) + str(random_bytes(8))), 0, 10);
+    let initiator = "sync-init-" + suffix;
+    let a = "sync-a-" + suffix; let b = "sync-b-" + suffix;
+    let sync = coordination.agent_sync_all_tool(map{
+        from_agent: initiator, participants: [b, a],
+        state_snapshot: "{\"revision\":1}", timeout_ms: 30000
+    });
+    expect(sync.ok and sync.status == "pending" and sync.participants == [a, b] and
+           sync.confirmed_count == 0 and sync.participant_count == 2 and
+           sync.snapshot_sha256 == sha256("{\"revision\":1}") and
+           sync.persisted and sync.atomic and sync.lock_serialized,
+        "sync all must persist deterministic bounded two-phase state");
+
+    let outsider = try coordination.agent_sync_confirm_tool(map{
+        sync_id: sync.sync_id, agent: "outsider-" + suffix
+    }) catch "not-participant";
+    expect(type(outsider) == "string",
+        "sync confirmation must reject identities outside the participant set");
+
+    let first = coordination.agent_sync_confirm_tool(map{ sync_id: sync.sync_id, agent: a });
+    expect(first.newly_recorded and first.status == "pending" and
+           first.confirmations == [a] and first.confirmed_count == 1,
+        "first participant confirmation must be persisted without premature commit");
+    let duplicate = coordination.agent_sync_confirm_tool(map{ sync_id: sync.sync_id, agent: a });
+    expect(not duplicate.newly_recorded and duplicate.status == "pending" and
+           duplicate.confirmations == [a],
+        "duplicate confirmation must be idempotent");
+    let final = coordination.agent_sync_confirm_tool(map{ sync_id: sync.sync_id, agent: b });
+    expect(final.newly_recorded and final.status == "confirmed" and
+           final.confirmations == [a, b] and final.confirmed_count == 2,
+        "last participant must atomically transition the sync to confirmed");
+
+    let persisted_path = ".mint-mcp/agent-sync/" + sync.sync_id + ".json";
+    expect(fs_exists(persisted_path), "sync state must exist at its advertised durable path");
+    let persisted = json_parse(fs_read(persisted_path));
+    expect(persisted.status == "confirmed" and persisted.confirmations == [a, b],
+        "persisted state must match the returned committed state");
+    fs_remove(persisted_path);
+
+    let public_sync = registry.classify("agent_sync_all_tool", true);
+    let valid_sync = registry.validate_arguments("agent_sync_all_tool", map{
+        from_agent: initiator, participants: [a], state_snapshot: "{}", timeout_ms: 1000
+    });
+    expect(valid_sync.ok and not public_sync.public_mcp,
+        "trusted sync mutation must remain valid internally but unavailable through public MCP");
+
+    let secret = try coordination.agent_sync_all_tool(map{
+        from_agent: initiator, participants: [a], state_snapshot: "sk-test-secret"
+    }) catch "secret-rejected";
+    expect(type(secret) == "string",
+        "obvious secret-bearing snapshots must be rejected before durable publication");
+
+    let expiring = coordination.agent_sync_all_tool(map{
+        from_agent: initiator, participants: [a], state_snapshot: "{}", timeout_ms: 1000
+    });
+    sleep_ms(1050);
+    let expired = try coordination.agent_sync_confirm_tool(map{
+        sync_id: expiring.sync_id, agent: a
+    }) catch "expired";
+    expect(type(expired) == "string", "late confirmations must fail closed");
+    let expired_path = ".mint-mcp/agent-sync/" + expiring.sync_id + ".json";
+    let expired_state = json_parse(fs_read(expired_path));
+    expect(expired_state.status == "expired",
+        "deadline failure must be persisted for deterministic recovery and audit");
+    fs_remove(expired_path);
+
+    print("pb_mcp_agent_coordination_contract_pass");
+}

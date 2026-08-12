@@ -176,3 +176,48 @@ Five warm runs measured a `102.2542 ms` median and `102.3878 ms` p95 with
 descriptor snapshots and two SHA-256 digests. Trigger execution is covered by
 the semantic contract and intentionally excluded from this no-change latency
 measurement.
+
+The HTTPS policy benchmark measures URL parsing, method/header/body validation,
+SSRF policy, deterministic header-map normalization, and request-budget
+construction without DNS or network I/O:
+
+```sh
+../pblang/target/release/pblang run bench/sandbox_network_validation_bench.sapp --allow-all
+```
+
+Thirty batches of 100 validations measured a `10.8912 ms` batch median, or
+`108.9 us` per validation, with `4.01%` CV and excellent stability. The live
+TLS/DNS/curl path is verified separately because Internet latency and provider
+availability are not reproducible language-performance measurements.
+
+The sandbox-exec benchmark separately measures pure request validation and the
+fixed `true` process path under the complete namespace/resource policy:
+
+```sh
+../pblang/target/release/pblang run bench/sandbox_exec_validation_bench.sapp --allow-all
+```
+
+Validation uses 30 batches of 100 requests after warm-up. The process series
+uses nine isolated executions and requires every sample to report user/PID/
+network/IPC/UTS isolation and a descriptor-bound read-only workspace. It is a
+Linux host-adapter startup benchmark, not a general command-throughput claim.
+The current run measured `1.8026 ms` per 100 validations (`18.03 us` each)
+with stable validation distribution. Full isolated `true` startup measured a
+`5.3828 ms` median and `7.8667 ms` p95, but the nine-sample process series was
+unstable (`25.22%` CV); repeat it under controlled host load before using it as
+a release-regression threshold.
+
+The agent-coordination benchmark separates immediate read-only polling from a
+complete durable two-phase round:
+
+```sh
+../pblang/target/release/pblang run bench/agent_coordination_contract_bench.sapp --allow-all
+```
+
+Twenty batches of 100 immediate fixture-backed inbox probes measured a
+`19.5968 ms` batch median, or `195.97 us` per probe, with `3.98%` CV and
+excellent stability. Nine one-participant prepare/confirm rounds measured a
+`52.1355 ms` median and `54.2254 ms` p95 with `2.00%` CV. Every sync sample
+includes participant validation, secure random ID generation, descriptor locks,
+atomic state publication, and durable prepare/confirm audit messages. It does
+not measure remote agents, network transport, or contention across hosts.

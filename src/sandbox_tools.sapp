@@ -6,6 +6,8 @@
 let sec = import("src/security.sapp");
 let DIRFS = import("stdlib:linux_dirfs.sapp");
 let SHA256 = import("stdlib:sha256_pb.sapp");
+let SANDBOX_NETWORK = import("src/sandbox_network.sapp");
+let SANDBOX_EXEC = import("src/sandbox_exec.sapp");
 
 let WATCH_MAX_BYTES = 16777216;
 let WATCH_MAX_OUTPUT_CHARS = 32768;
@@ -85,12 +87,7 @@ fn sandbox_eval_code(args) {
 }
 
 fn sandbox_exec(args) {
-    if args == nil { args = map{}; }
-    let program = _safe_word(try args.program catch try args.command catch "");
-    let argv = try args.argv catch [];
-    let safe = [program];
-    for i sec.clamp(len(argv), 0, 100) { safe[len(safe)] = str(argv[i]); }
-    return _plan("sandbox_exec", program, safe, map{ cwd: sec.safe_rel_path(try args.cwd catch ".", ".") });
+    return SANDBOX_EXEC.run(args);
 }
 
 fn sandbox_file_watch(args) {
@@ -179,22 +176,7 @@ fn sandbox_file_watch(args) {
 }
 
 fn sandbox_network_request(args) {
-    if args == nil { args = map{}; }
-    let url = str(try args.url catch "");
-    let method = str_upper(str(try args.method catch "GET"));
-    let secure_transport = str_starts_with(str_lower(url), "https://");
-    let private_host = _url_private(url);
-    let error = "";
-    if not secure_transport { error = "sandbox network requests require HTTPS"; }
-    else if private_host { error = "sandbox network requests refuse private or loopback hosts"; }
-    return map{
-        ok: secure_transport and not private_host,
-        tool: "sandbox_network_request", executed: false,
-        method: method, url: url, secure_transport: secure_transport,
-        ssrf_private_host: private_host, error: error,
-        program: "curl", argv: ["curl", "--proto", "=https", "-X", method, url],
-        gate: _gate("curl")
-    };
+    return SANDBOX_NETWORK.request(args);
 }
 
 fn sandbox_script(args) {
