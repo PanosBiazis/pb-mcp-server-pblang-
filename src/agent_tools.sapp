@@ -2,6 +2,7 @@
 
 let FS = import("stdlib:fs.sapp");
 let JSON = import("stdlib:json.sapp");
+let DIRFS = import("stdlib:linux_dirfs.sapp");
 let sec = import("src/security.sapp");
 
 let BUS_PATH = ".mint-mcp/agent-bus.jsonl";
@@ -105,12 +106,53 @@ fn _clip(s, max_chars) {
 }
 
 fn _id(prefix) {
-    return prefix + "-" + str(_now_ms()) + "-" + str(len(_messages()) + 1);
+    return prefix + "-" + str_slice(sha256(str(_now_ms()) + ":" +
+        base64_encode_bytes(random_bytes(24))), 0, 32);
 }
 
 fn _append_message(msg) {
-    _ensure_bus_dir();
-    FS.append(BUS_PATH, JSON.stringify(msg) + "\n");
+    sec.require_trusted("agent bus write");
+    let encoded = try JSON.stringify(msg) catch nil;
+    if encoded == nil { throw "agent message is not JSON serializable"; }
+    let line = str_to_bytes(encoded + "\n");
+    if len(line) > 262144 { throw "encoded agent message exceeds the 256 KiB record bound"; }
+    if platform() != "linux" {
+        throw "durable agent bus writes require the race-resistant Linux DIRFS backend";
+    }
+    let root = DIRFS.open(".mint-mcp", true, false);
+    if not root.ok { throw "durable agent bus root cannot be held safely"; }
+    let lock = DIRFS.acquire_lock(root, "agent-bus.lock", 2000, 10);
+    if not lock.ok {
+        DIRFS.close(root);
+        throw "durable agent bus remained busy";
+    }
+    let existing = DIRFS.read_bytes(root, "agent-bus.jsonl", sec.MAX_PROJECT_READ_CHARS);
+    let bytes = [];
+    if existing.ok {
+        for i len(existing.bytes) { bytes[len(bytes)] = existing.bytes[i]; }
+    } else {
+        let listed = DIRFS.list(root, "root", 4096);
+        let bus_exists = false;
+        if not listed.ok {
+            DIRFS.release_lock(root, lock); DIRFS.close(root);
+            throw "agent bus root cannot be inspected safely";
+        }
+        for i len(listed.entries) { if listed.entries[i] == "agent-bus.jsonl" { bus_exists = true; } }
+        if bus_exists {
+            DIRFS.release_lock(root, lock); DIRFS.close(root);
+            throw "existing agent bus cannot be read within its bounded secure contract";
+        }
+    }
+    if len(bytes) + len(line) > sec.MAX_PROJECT_READ_CHARS {
+        DIRFS.release_lock(root, lock); DIRFS.close(root);
+        throw "agent bus reached its 1 MiB bound; compact or archive it before writing";
+    }
+    for i len(line) { bytes[len(bytes)] = line[i]; }
+    let published = DIRFS.write_atomic(root, "agent-bus.jsonl", bytes, false);
+    let unlocked = DIRFS.release_lock(root, lock);
+    DIRFS.close(root);
+    if not published.ok { throw "agent bus atomic publication failed"; }
+    if not unlocked { throw "agent bus lock release failed"; }
     return msg;
 }
 
@@ -126,7 +168,14 @@ fn _msg(from_agent, to_agent, kind, topic, body, extra) {
         body: str(body),
     };
     let keys = map_keys(extra);
-    for i len(keys) { msg[keys[i]] = extra[keys[i]]; }
+    for i len(keys) {
+        let key = keys[i];
+        if key != "id" and key != "ts_ms" and key != "from_agent" and key != "to_agent"
+           and key != "kind" and key != "topic" and key != "body" {
+            msg[key] = extra[key];
+        }
+    }
+    if not _valid_message(msg) { throw "agent message violates the bounded durable-bus contract"; }
     return msg;
 }
 
@@ -623,13 +672,23 @@ fn agent_coordination_playbook(args) {
 }
 
 fn agent_send(args) {
+    if args == nil { args = map{}; }
+    let from_agent = _require_text(try args.from_agent catch "pblang-agent", "from_agent", 1, 128);
+    let to_agent = try args.to_agent catch nil;
+    if to_agent == "" { to_agent = nil; }
+    to_agent = _require_optional_text(to_agent, "to_agent", 128);
+    let kind = _require_text(try args.kind catch "message", "kind", 1, 64);
+    let topic = try args.topic catch nil;
+    if topic == "" { topic = nil; }
+    topic = _require_optional_text(topic, "topic", 256);
+    let body = try args.body catch try args.message catch "";
+    if type(body) != "string" or len(body) > 200000 {
+        throw "body must be a string with at most 200000 characters";
+    }
+    let extra = try args.extra catch map{};
+    if type(extra) != "map" or len(map_keys(extra)) > 32 { throw "extra must be a map with at most 32 fields"; }
     let msg = _msg(
-        try args.from_agent catch "pblang-agent",
-        try args.to_agent catch nil,
-        try args.kind catch "message",
-        try args.topic catch "",
-        try args.body catch try args.message catch "",
-        try args.extra catch map{}
+        from_agent, to_agent, kind, topic, body, extra
     );
     return _append_message(msg);
 }

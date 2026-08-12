@@ -10,9 +10,8 @@ let texttools = import("src/text_tools.sapp");
 let core = import("src/core_tools.sapp");
 
 let COMPLETION_TOOLS = [
-    "agent_inbox_wait", "agent_topic_wait", "agent_sync_all_tool",
-    "agent_sync_confirm_tool", "thinking_session_append",
-    "thinking_session_read", "ai_ollama_embed", "ai_ollama_generate",
+    "thinking_session_append", "thinking_session_read",
+    "ai_ollama_embed", "ai_ollama_generate",
     "algo_roman_numeral", "code_ast_dump",
     "code_complexity_score", "code_dead_code_hints", "code_detect_language",
     "code_extract_imports", "compress_context",
@@ -110,36 +109,6 @@ fn _words(s) {
 fn _hash_int(s) {
     let h = texttools.text_djb2_hash(str(s));
     return parse_number(h);
-}
-
-fn agent_inbox_wait(args) {
-    if args == nil { args = map{}; }
-    return _plan("agent_inbox_wait", "pblang-bus-poll", ["agent_inbox", _s(args, "for_agent", "")], map{ timeout_ms: sec.clamp(try args.timeout_ms catch 1000, 0, 300000), simulated_wait: false });
-}
-
-fn agent_topic_wait(args) {
-    if args == nil { args = map{}; }
-    return _plan("agent_topic_wait", "pblang-bus-poll", ["agent_thread", _s(args, "topic", "")], map{ timeout_ms: sec.clamp(try args.timeout_ms catch 1000, 0, 300000), simulated_wait: false });
-}
-
-fn agent_sync_all_tool(args) {
-    if args == nil { args = map{}; }
-    _ensure_dir(".mint-mcp");
-    let sync_id = "sync-" + str(_now_ms());
-    let path = ".mint-mcp/agent-sync-" + sync_id + ".json";
-    let row = map{ sync_id: sync_id, created_ms: _now_ms(), mode: _s(args, "mode", "plan"), confirmed: false };
-    FS.write(path, json_stringify(row));
-    return map{ ok: true, tool: "agent_sync_all_tool", sync_id: sync_id, path: path, executed: false, mode: "sync-plan-recorded" };
-}
-
-fn agent_sync_confirm_tool(args) {
-    if args == nil { args = map{}; }
-    let sync_id = _safe_word(try args.sync_id catch "", "");
-    if sync_id == "" { return map{ ok: false, error: "sync_id is required" }; }
-    _ensure_dir(".mint-mcp");
-    let path = ".mint-mcp/agent-sync-" + sync_id + ".confirmed.json";
-    FS.write(path, json_stringify(map{ sync_id: sync_id, confirmed_ms: _now_ms(), confirmed: true }));
-    return map{ ok: true, tool: "agent_sync_confirm_tool", sync_id: sync_id, path: path, confirmed: true };
 }
 
 fn thinking_session_append(args) {
@@ -1471,10 +1440,6 @@ fn sys_plan(tool, args) {
 }
 
 fn call_completion(tool, args) {
-    if tool == "agent_inbox_wait" { return agent_inbox_wait(args); }
-    if tool == "agent_topic_wait" { return agent_topic_wait(args); }
-    if tool == "agent_sync_all_tool" { return agent_sync_all_tool(args); }
-    if tool == "agent_sync_confirm_tool" { return agent_sync_confirm_tool(args); }
     if tool == "thinking_session_append" { return thinking_session_append(args); }
     if tool == "thinking_session_read" { return thinking_session_read(args); }
     if tool == "ai_ollama_generate" { return ai_ollama_generate(args); }

@@ -1,0 +1,47 @@
+let EXEC = import("src/sandbox_exec.sapp");
+let BENCH = import("stdlib:benchmark.sapp");
+
+fn validate_batch() {
+    let result = nil;
+    for i 100 {
+        result = EXEC.validate_request(map{
+            command: "echo", exec_args: ["bounded", "Unicode κόσμε", ";touch", "inert"],
+            cwd: ".", timeout_secs: 3, max_output_bytes: 4096, memory_mb: 64
+        });
+    }
+    return result;
+}
+
+fn execute_once() {
+    return EXEC.run(map{
+        command: "true", timeout_secs: 3, max_output_bytes: 4096, memory_mb: 64
+    });
+}
+
+fn main() {
+    BENCH.warmup(validate_batch, 3);
+    let validation = BENCH.run("pb-mcp-sandbox-exec-validation-100", validate_batch, 30);
+    let check = validate_batch();
+    if not check.ok or check.program != "echo" or not check.output_intrinsically_bounded {
+        throw "sandbox exec validation benchmark correctness gate failed";
+    }
+    let execution = nil;
+    if platform() == "linux" and fs_exists("/usr/bin/bwrap")
+       and fs_exists("/usr/bin/prlimit") and fs_exists("/usr/bin/timeout") {
+        BENCH.warmup(execute_once, 1);
+        execution = BENCH.run("pb-mcp-sandbox-exec-true", execute_once, 9);
+        let ran = execute_once();
+        if not ran.ok or not ran.command_ok or not ran.namespace_isolated
+           or not ran.network_isolated or not ran.workspace_read_only {
+            throw "sandbox exec process benchmark correctness gate failed";
+        }
+    }
+    print json_stringify(map{
+        format: "pb_mcp.sandbox_exec_benchmark.v1",
+        validation: validation, validation_operations_per_sample: 100,
+        median_us_per_validation: validation.median_ms * 10,
+        isolated_process: execution
+    });
+}
+
+main();

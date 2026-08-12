@@ -1,0 +1,33 @@
+let NETWORK = import("src/sandbox_network.sapp");
+let BENCH = import("stdlib:benchmark.sapp");
+
+fn validate_once() {
+    let result = nil;
+    for i 100 {
+        result = NETWORK.validate_request(map{
+            url: "https://example.com:443/api/v1/items?q=bounded", method: "PATCH",
+            header_map: map{ Accept: "application/json", "Content-Type": "application/json", "X-Trace": "benchmark" },
+            body: "{\"enabled\":true}", timeout_secs: 10, max_response_bytes: 65536
+        });
+    }
+    return result;
+}
+
+fn main() {
+    BENCH.warmup(validate_once, 3);
+    let report = BENCH.run("pb-mcp-sandbox-network-validation-100", validate_once, 30);
+    let check = validate_once();
+    if not check.ok or check.method != "PATCH" or len(check.headers) != 3
+       or check.redirects_allowed or check.credentials_in_argv {
+        throw "network validation benchmark correctness gate failed";
+    }
+    print json_stringify(map{
+        format: "pb_mcp.sandbox_network_validation_benchmark.v1",
+        report: report, operations_per_sample: 100,
+        median_us_per_validation: report.median_ms * 10,
+        header_count: len(check.headers), body_bytes: check.body_bytes,
+        secure_transport: check.secure_transport, redirects_allowed: check.redirects_allowed
+    });
+}
+
+main();

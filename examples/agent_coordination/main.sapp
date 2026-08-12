@@ -1,0 +1,25 @@
+let coordination = import("src/agent_coordination_tools.sapp");
+
+fn main() {
+    let suffix = str_slice(sha256(str(now_ms()) + str(random_bytes(8))), 0, 10);
+    let worker = "example-worker-" + suffix;
+    let sync = coordination.agent_sync_all_tool(map{
+        from_agent: "example-coordinator-" + suffix,
+        participants: [worker],
+        state_snapshot: "{\"task\":\"index\",\"revision\":1}",
+        timeout_ms: 30000
+    });
+    let confirmed = coordination.agent_sync_confirm_tool(map{
+        sync_id: sync.sync_id, agent: worker
+    });
+    let path = ".mint-mcp/agent-sync/" + sync.sync_id + ".json";
+    print json_stringify(map{
+        sync_id: confirmed.sync_id, status: confirmed.status,
+        participants: confirmed.participants,
+        confirmations: confirmed.confirmations,
+        persisted: confirmed.persisted, lock_serialized: confirmed.lock_serialized
+    });
+    try fs_remove(path) catch nil;
+}
+
+main();

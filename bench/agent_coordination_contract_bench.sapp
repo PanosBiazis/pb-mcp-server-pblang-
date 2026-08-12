@@ -1,0 +1,53 @@
+let coordination = import("src/agent_coordination_tools.sapp");
+let BENCH = import("stdlib:benchmark.sapp");
+
+let FIXTURE = "tests/fixtures/agent_bus_query.jsonl";
+
+fn wait_batch() {
+    let result = nil;
+    for i 100 {
+        result = coordination.agent_inbox_wait(map{
+            _bus_path: FIXTURE, for_agent: "beta", since_ts_ms: 100,
+            topic: "build", timeout_ms: 0, poll_interval_ms: 50
+        });
+    }
+    return result;
+}
+
+fn sync_round() {
+    let suffix = str_slice(sha256(str(now_ms()) + str(random_bytes(8))), 0, 12);
+    let worker = "bench-worker-" + suffix;
+    let created = coordination.agent_sync_all_tool(map{
+        from_agent: "bench-coordinator-" + suffix, participants: [worker],
+        state_snapshot: "{\"benchmark\":true}", timeout_ms: 30000
+    });
+    let confirmed = coordination.agent_sync_confirm_tool(map{
+        sync_id: created.sync_id, agent: worker
+    });
+    try fs_remove(".mint-mcp/agent-sync/" + created.sync_id + ".json") catch nil;
+    return confirmed;
+}
+
+fn main() {
+    BENCH.warmup(wait_batch, 2);
+    let waits = BENCH.run("pb-mcp-agent-immediate-wait-100", wait_batch, 20);
+    let wait_check = wait_batch();
+    if not wait_check.matched or len(wait_check.messages) != 2 {
+        throw "agent wait benchmark correctness gate failed";
+    }
+    BENCH.warmup(sync_round, 1);
+    let syncs = BENCH.run("pb-mcp-agent-two-phase-sync", sync_round, 9);
+    let sync_check = sync_round();
+    if sync_check.status != "confirmed" or sync_check.confirmed_count != 1 or
+       not sync_check.lock_serialized {
+        throw "agent sync benchmark correctness gate failed";
+    }
+    print json_stringify(map{
+        format: "pb_mcp.agent_coordination_benchmark.v1",
+        immediate_wait: waits, wait_operations_per_sample: 100,
+        median_us_per_immediate_wait: waits.median_ms * 10,
+        two_phase_sync: syncs
+    });
+}
+
+main();

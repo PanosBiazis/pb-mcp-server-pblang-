@@ -1,6 +1,7 @@
 let catalog = import("src/catalog.sapp");
 let core = import("src/core_tools.sapp");
 let router = import("src/router.sapp");
+let sandbox_network = import("src/sandbox_network.sapp");
 
 fn assert_true(cond, msg) {
     if not cond { throw msg; }
@@ -598,21 +599,26 @@ fn main() {
     let rhex = router.call("re_hexdump", map{ path: "README.md", offset: 0, length: 16 });
     assert_true(rhex.ok == true and rhex.value.program == "xxd" and rhex.value.extra.length == 16, "re_hexdump should return xxd plan");
 
-    let sx = router.call("sandbox_exec", map{ program: "python3", argv: ["--version"] });
-    assert_true(sx.ok == true and sx.value.executed == false and sx.value.program == "python3", "sandbox_exec should return execution plan");
+    if platform() == "linux" and fs_exists("/usr/bin/bwrap")
+       and fs_exists("/usr/bin/prlimit") and fs_exists("/usr/bin/timeout") {
+        let sx = router.call("sandbox_exec", map{
+            program: "true", timeout_secs: 3, memory_mb: 64, max_output_bytes: 4096
+        });
+        assert_true(sx.ok == true and sx.value.executed and sx.value.command_ok
+            and sx.value.namespace_isolated and sx.value.network_isolated
+            and sx.value.workspace_read_only and sx.value.capabilities_dropped,
+            "sandbox_exec should execute only inside the verified bounded sandbox");
+    }
 
-    let snet = router.call("sandbox_network_request", map{ url: "http://127.0.0.1:8000/" });
-    assert_true(snet.ok == true and snet.value.ok == false and snet.value.ssrf_private_host == true
-        and not snet.value.secure_transport,
-        "sandbox_network_request should block private plaintext hosts");
-    let snet_plain = router.call("sandbox_network_request", map{ url: "http://example.com/status" });
-    assert_true(snet_plain.ok == true and snet_plain.value.ok == false
-        and not snet_plain.value.secure_transport and not snet_plain.value.ssrf_private_host,
-        "sandbox_network_request should reject public plaintext HTTP");
-    let snet_secure = router.call("sandbox_network_request", map{ url: "https://example.com/status" });
-    assert_true(snet_secure.ok == true and snet_secure.value.ok == true
-        and snet_secure.value.secure_transport and not snet_secure.value.ssrf_private_host,
-        "sandbox_network_request should plan public HTTPS with a protocol lock");
+    assert_true((try sandbox_network.validate_request(map{
+        url: "http://127.0.0.1:8000/"
+    }) catch "blocked") == "blocked", "sandbox_network_request should block private plaintext hosts");
+    assert_true((try sandbox_network.validate_request(map{
+        url: "http://example.com/status"
+    }) catch "blocked") == "blocked", "sandbox_network_request should reject public plaintext HTTP");
+    let snet_secure = sandbox_network.validate_request(map{ url: "https://example.com/status" });
+    assert_true(snet_secure.ok and snet_secure.secure_transport and not snet_secure.redirects_allowed,
+        "sandbox_network_request should validate public HTTPS without executing in the offline suite");
 
     let trun = router.call("terminal_run", map{ program: "git", argv: ["status"] });
     assert_true(trun.ok == true and trun.value.executed == false and trun.value.blocked == true, "terminal_run should be planned/gated");
@@ -726,11 +732,28 @@ fn main() {
     let shor = router.call("quantum_shor_factor", map{ n: 21 });
     assert_true(shor.ok == true and shor.value.factors[0] == 3, "quantum_shor_factor fallback should factor 21");
 
-    let wait_plan = router.call("agent_inbox_wait", map{ for_agent: "receiver-agent", timeout_ms: 5 });
-    assert_true(wait_plan.ok == true and wait_plan.value.executed == false, "agent_inbox_wait should be native planned wait");
+    let waited = router.call("agent_inbox_wait", map{
+        for_agent: "receiver-agent", topic: topic, since_ts_ms: 0,
+        timeout_ms: 0, poll_interval_ms: 50
+    });
+    assert_true(waited.ok == true and waited.value.matched and
+        len(waited.value.messages) >= 1,
+        "agent_inbox_wait should perform a real immediate bounded probe");
 
-    let sync_plan = router.call("agent_sync_all_tool", map{ mode: "test" });
-    assert_true(sync_plan.ok == true and sync_plan.value.sync_id != "", "agent_sync_all_tool should record sync plan");
+    let sync_agent = "sync-port-" + str_slice(sha256(topic), 0, 12);
+    let sync_plan = router.call("agent_sync_all_tool", map{
+        from_agent: "test-agent", participants: [sync_agent],
+        state_snapshot: "{\"mode\":\"test\"}", timeout_ms: 30000
+    });
+    assert_true(sync_plan.ok == true and sync_plan.value.status == "pending" and
+        sync_plan.value.persisted, "agent_sync_all_tool should persist a real pending sync");
+    let sync_done = router.call("agent_sync_confirm_tool", map{
+        sync_id: sync_plan.value.sync_id, agent: sync_agent
+    });
+    assert_true(sync_done.ok == true and sync_done.value.status == "confirmed" and
+        sync_done.value.newly_recorded,
+        "agent_sync_confirm_tool should atomically commit the final participant");
+    try fs_remove(".mint-mcp/agent-sync/" + sync_plan.value.sync_id + ".json") catch nil;
 
     let think_append = router.call("thinking_session_append", map{ text: "semantic test thought" });
     assert_true(think_append.ok == true and think_append.value.appended == true, "thinking_session_append should append log");

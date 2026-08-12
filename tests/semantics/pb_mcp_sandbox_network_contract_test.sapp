@@ -1,0 +1,73 @@
+let NETWORK = import("src/sandbox_network.sapp");
+let REGISTRY = import("src/functional_registry.sapp");
+let PROTOCOL = import("src/mcp_protocol.sapp");
+let CATALOG = import("src/catalog.sapp");
+
+fn expect(value, message) { if not value { throw "FAIL " + message; } }
+fn blocked(args) { return (try { NETWORK.validate_request(args); false } catch true); }
+
+fn main() {
+    let valid = NETWORK.validate_request(map{
+        url: "https://example.com:443/api?q=1", method: "POST",
+        header_map: map{ Accept: "application/json", "Content-Type": "application/json" },
+        body: "{\"ok\":true}", timeout_secs: 5, max_response_bytes: 4096
+    });
+    expect(valid.ok and valid.host == "example.com" and valid.port == 443
+        and valid.method == "POST" and valid.body_bytes == 11
+        and len(valid.headers) == 2 and not valid.redirects_allowed
+        and not valid.credentials_in_argv, "bounded ergonomic HTTPS request validation");
+
+    expect(blocked(map{ url: "http://example.com" }), "plaintext HTTP fails closed");
+    expect(blocked(map{ url: "https://user:secret@example.com" }), "URL credentials fail closed");
+    expect(blocked(map{ url: "https://example.com:abc/" }), "invalid port fails closed");
+    expect(blocked(map{ url: "https://example.com/path#fragment" }), "fragment ambiguity fails closed");
+    expect(blocked(map{ url: "https://localhost/" }), "localhost fails closed");
+    expect(blocked(map{ url: "https://127.0.0.1/" }), "private IPv4 literal fails closed");
+    expect(blocked(map{ url: "https://169.254.169.254/latest/meta-data" }), "cloud metadata IPv4 fails closed");
+    expect(blocked(map{ url: "https://[::1]/" }), "loopback IPv6 fails closed");
+    expect(blocked(map{ url: "https://[fc00::1]/" }), "unique-local IPv6 fails closed");
+    expect(blocked(map{ url: "https://[2001:db8::1]/" }), "documentation IPv6 fails closed");
+    expect(NETWORK.public_ip("8.8.8.8") and NETWORK.public_ip("2606:4700:4700::1111"),
+        "public IPv4 and global IPv6 pass the address policy");
+    expect(not NETWORK.public_ip("10.0.0.1") and not NETWORK.public_ip("100.64.0.1")
+        and not NETWORK.public_ip("224.0.0.1") and not NETWORK.public_ip("fe80::1"),
+        "private shared multicast and link-local addresses fail closed");
+
+    expect(blocked(map{ url: "https://example.com", headers: ["Host: attacker.example"] }),
+        "caller cannot override the pinned host");
+    expect(blocked(map{ url: "https://example.com", headers: ["X-Test: ok\r\nHost: attacker"] }),
+        "header injection fails closed");
+    expect(blocked(map{ url: "https://example.com", headers: ["X-Test: one", "x-test: two"] }),
+        "duplicate case-insensitive headers fail closed");
+    expect(blocked(map{ url: "https://example.com", headers: [], header_map: map{} }),
+        "ambiguous header representations fail closed");
+    expect(blocked(map{ url: "https://example.com", method: "GET", body: "forbidden" }),
+        "GET body fails closed");
+    expect(blocked(map{ url: "https://example.com", method: "TRACE" }),
+        "unsupported method fails closed");
+
+    let status = REGISTRY.classify("sandbox_network_request", true);
+    expect(status.status == "complete" and not status.public_mcp,
+        "network request is complete but trusted-only");
+    expect(REGISTRY.validate_arguments("sandbox_network_request", map{
+        url: "https://example.com", method: "get", headers: ["Accept: text/plain"]
+    }).ok, "strict Rust-compatible header array schema accepts a valid request");
+    expect(REGISTRY.validate_arguments("sandbox_network_request", map{
+        url: "https://example.com", header_map: map{ Accept: "text/plain" }
+    }).ok, "strict ergonomic header map schema accepts a valid request");
+    expect(not REGISTRY.validate_arguments("sandbox_network_request", map{
+        url: "https://example.com", headers: [], header_map: map{}
+    }).ok, "schema rejects ambiguous header forms before dispatch");
+    let public = PROTOCOL.handle(map{
+        jsonrpc: "2.0", id: 1, method: "tools/call",
+        params: map{ name: "sandbox_network_request", arguments: map{ url: "https://example.com" } }
+    });
+    expect(public.value.error.code == -32001, "public MCP cannot originate network traffic");
+    let catalog_entry = CATALOG.find_tool("sandbox_network_request");
+    expect(catalog_entry.open_world and str_contains(catalog_entry.description, "HTTPS")
+        and not str_contains(catalog_entry.description, "HTTP/HTTPS"),
+        "catalog metadata describes the verified external-network contract");
+    print "pb_mcp_sandbox_network_contract_pass";
+}
+
+main();

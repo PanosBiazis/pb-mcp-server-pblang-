@@ -211,6 +211,9 @@ The pblang-native handlers currently implemented are:
   `agent_handoff`, `agent_subagent_task`, `agent_subagent_done`,
   `agent_fan_out`, `agent_send_pipeline`, `agent_patch_plan`,
   `agent_prompt_pack`, `agent_task_packet`, and `agent_session_summary`.
+- bounded coordination tools: public read-only `agent_inbox_wait` and
+  `agent_topic_wait`, plus trusted-only persisted `agent_sync_all_tool` and
+  `agent_sync_confirm_tool`.
 - authenticated model coordination primitive: `src/model_network_protocol.sapp`
   creates canonical request, answer, and independent-review envelopes, checks
   HMAC-SHA256 tags in constant time, enforces expiry, unique identities and
@@ -294,6 +297,30 @@ The pblang-native handlers currently implemented are:
   argv, output, and trigger duration are bounded; symlinks, traversal, shell
   programs, ambiguous aliases, and public MCP calls fail closed. Run
   `../pblang/target/release/pblang run examples/sandbox_file_watch/main.sapp --allow-all`.
+  `sandbox_network_request` is a complete trusted-only HTTPS adapter rather
+  than the Rust implementation's broad curl wrapper. It accepts the compatible
+  header-array API plus a simpler `header_map`, validates methods and payload
+  sizes, resolves at most 16 addresses, rejects the request if any answer is
+  not public, and pins curl to one validated address while preserving TLS SNI
+  and certificate verification. Proxies and redirects are disabled; request
+  body and headers use mode-0600 files under a held mode-0700 directory and
+  never enter argv. Responses are capped at 512 KiB and report separate
+  transport and HTTP success. Run
+  `../pblang/target/release/pblang run examples/sandbox_network_request/main.sapp --allow-all`.
+  The Linux backend requires `/proc`, `getent`, `curl`, and `timeout`. It does
+  not return response headers because the current process API cannot stream-cap
+  a separate header file, and it refuses redirects until every hop can be
+  independently resolved, classified, and pinned.
+  `sandbox_exec` is now a complete trusted-only diagnostic executor, not a
+  generic shell. It accepts the Rust-compatible `command`/`exec_args` fields or
+  the simpler `program`/`argv` aliases, plus bounded timeout, output, memory,
+  and confined cwd options. The current `diagnostic-v1` policy exposes only
+  `echo`, `true`, `false`, `pwd`, and bounded short-form `uname`. Every run
+  requires Linux bubblewrap namespaces, an empty network namespace, a
+  descriptor-bound read-only workspace, a cleared environment, dropped
+  capabilities, disabled nested user namespaces, and `prlimit` resource caps.
+  Missing isolation support fails closed; there is no unsandboxed fallback.
+  Run `../pblang/target/release/pblang run examples/sandbox_exec/main.sapp --allow-all`.
   `file_stats` is a verified public MCP tool: on Linux it opens the final
   component with `openat`/`O_NOFOLLOW`, obtains size and a
   bounded prefix from the same held descriptor, and snapshots that prefix in a
@@ -406,12 +433,11 @@ The pblang-native handlers currently implemented are:
   pblang handlers. `re_entropy`, `re_strings`, and `re_pattern_search` perform
   local bounded file analysis; the remaining binary-analysis actions return
   bounded `file`/`readelf`/`objdump`/`binwalk`/`xxd`/`strace` style plans.
-- sandbox execution planners: `sandbox_docker_run`, `sandbox_eval_code`,
-  `sandbox_exec`, `sandbox_network_request`, and `sandbox_script` validate
-  interpreters, paths, programs, and return gated plans. Network plans accept
-  only public HTTPS URLs and lock curl to HTTPS; plaintext and private targets
-  fail closed. They do not execute untrusted code. `sandbox_file_watch` is the
-  separately bounded trusted trigger described above.
+- sandbox execution planners: `sandbox_docker_run`, `sandbox_eval_code`, and
+  `sandbox_script` validate interpreters, paths, programs, and return gated
+  plans. They do not execute untrusted code. `sandbox_exec`,
+  `sandbox_file_watch`, and `sandbox_network_request` are separately bounded
+  trusted effects described above; none is published to public MCP discovery.
 - final catalog-completion handlers: the remaining agent wait/sync tools,
   thinking-session log tools, Ollama plans, advanced `algo_*` helpers,
   `code_*` heuristics, gzip/archive/PDF/QR/document conversion plans,
@@ -444,8 +470,8 @@ measured pblang benchmark shows the VM/JIT is the blocker.
   a backward-compatible alias for routing coverage, not functional completion)
 - `functional_completion_measured: true`
 - `functional_classification_coverage_percent: 100`
-- `functional_counts: { complete: 95, plan-only: 135, blocked: 22, missing: 304 }`
-- `functional_completion_percent: 17.086330935251798`
+- `functional_counts: { complete: 101, plan-only: 133, blocked: 22, missing: 300 }`
+- `functional_completion_percent: 18.165467625899282`
 - `production_ready: false`
 
 These values are derived from the current generated catalog and may only rise
@@ -639,6 +665,26 @@ with exact first/last timestamps; roster output retains compatibility maps and
 adds per-sender kind counts plus recent activity rows; compact responses cap
 included body text at 100,000 characters. Deterministic single-snapshot output
 avoids the inconsistent multi-read views produced by the former implementation.
+Agent-bus writes no longer use race-prone path append. On Linux they acquire a
+descriptor-bound kernel lock, load at most 1 MiB, append one validated record,
+and publish the complete log with an atomic rename. IDs use secure entropy, and
+`extra` fields cannot replace canonical identity, timestamp, routing, kind,
+topic, or body fields. The lock file contains no payload; its mode-verification
+state is observable because some removable/shared filesystems do not persist
+Unix mode bits even after successful `fchmod`.
+
+`agent_inbox_wait` and `agent_topic_wait` perform an immediate first probe,
+then bounded adaptive polling between 50 and 2,000 ms. Public-profile waits are
+capped at 45 seconds and return structured ready/timeout state. Client-side
+polling remains preferable when the caller can avoid holding one MCP request.
+The sync tools implement a persisted two-phase prepare/confirm round under
+`.mint-mcp/agent-sync/`: unique explicit participants, deterministic ordering,
+deadlines, idempotent confirmations, participant authorization, atomic state,
+kernel-lock serialization, and prepare/confirm audit records. Any failed
+prepare publication aborts the round. Snapshots are capped at 65,536 characters
+and obvious secret-bearing payloads are rejected. This is same-host durable
+coordination, not distributed consensus, remote authentication, or a network
+message broker; mutating sync tools remain unavailable through public MCP.
 The public `convert_format` contract is text-only, strictly enumerated,
 read-only, structurally safe for escaped JSON, and capped for input and output
 growth. File output and unverified format/transcoding modes remain private.
@@ -748,6 +794,12 @@ Measured on the current host after immutable catalog caching:
   Correctness sentinels verify three valid records, two malformed records,
   strict timestamp filtering, exact byte/character metadata, and the Linux
   race-resistant snapshot boundary.
+- One hundred immediate, fixture-backed inbox probes have a `19.5968 ms` batch
+  median (`195.97 us` per probe), `20.9191 ms` p95, and excellent stability.
+  A full one-participant persisted prepare plus confirm round has a `52.1355 ms`
+  median and `54.2254 ms` p95 over nine excellent-stability runs. The latter
+  includes kernel locks, atomic state publications, and durable prepare/confirm
+  audit messages; it is not an in-memory dispatch benchmark.
 - Three inboxes derived from one confined agent-bus snapshot have a `0.1807 ms`
   median and `0.2015 ms` p95 over nine runs with stable results. The fixture
   verifies DM/broadcast selection, self-broadcast exclusion, identity
@@ -810,22 +862,30 @@ runtime parity:
    after strict schemas, bounded native behavior, focused tests, and benchmarks.
 3. Add native gzip/archive/PDF/QR/document/SQLite/parquet libraries or audited
    external-binary wrappers.
-4. Add true async polling primitives for blocking wait tools.
+4. Add runtime async/task primitives so the completed bounded wait tools can
+   suspend without occupying one synchronous VM worker between probes.
 5. Add stronger binary byte APIs for reverse-engineering tools so pblang can
    analyze arbitrary binary data without treating it as text.
 6. Keep the semantic suite as the gate: no generated catalog entry should ever
    regress to `catalog-only`.
 
-Current verification uses `pblang test semantics` with resource-aware workers:
-55/55 semantic files pass, including forced-cold concurrent publication of the
+Current verification uses `pblang test semantics` with resource-aware workers.
+Across the complete run and the corrected focused rerun, all 57/57 semantic
+files pass, including forced-cold concurrent publication of the
 PBLang-native crypto worker. The shared PBLang semantic suite also passes
-772/772 after the descriptor-path and portable digest additions. The dominant
+772/772 from the previous full baseline; the new verified child-descriptor
+handoff additionally passes its focused `linux_dirfs` semantic contract. The dominant
 PB-MCP test cost is still the legacy full-port integration file, not these warm
 algorithms.
 The watcher change test launches a fixed PBLang mutator through `/bin/sh` only
 as test orchestration because the current runtime has no nonblocking process
 handle. Production watcher code never invokes a shell; removing this bootstrap
 exception requires a PBLang runtime process-handle API.
+The network semantics contract is deterministic and offline. The opt-in live
+test at `tests/integration/pb_mcp_sandbox_network_live_test.sapp` verifies a
+real pinned TLS POST, JSON body, and custom header round trip; it stays outside
+the default suite so an external provider outage cannot create false release
+failures.
 The broad `completion_tools.sapp` lint still reports three pre-existing
 offset-sensitive warnings; build, focused type checks, runtime tests, and the
 entry-scoped security audit pass, but this residual lint debt remains open.

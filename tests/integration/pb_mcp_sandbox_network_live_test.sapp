@@ -1,0 +1,40 @@
+let NETWORK = import("src/sandbox_network.sapp");
+
+fn expect(value, message) { if not value { throw "FAIL " + message; } }
+
+fn header(headers, name) {
+    let keys = map_keys(headers);
+    for i len(keys) {
+        if str_lower(str(keys[i])) == str_lower(name) { return headers[keys[i]]; }
+    }
+    return "";
+}
+
+fn main() {
+    let result = NETWORK.request(map{
+        url: "https://postman-echo.com/post", method: "POST",
+        header_map: map{
+            Accept: "application/json",
+            "Content-Type": "application/json",
+            "X-PB-MCP-Test": "pblang-network-live"
+        },
+        body: "{\"message\":\"hello from pblang\"}",
+        timeout_secs: 15, max_response_bytes: 131072
+    });
+    expect(result.ok and result.transport_ok and result.http_ok and result.status == 200 and result.dns_pinned
+        and result.tls_verification and not result.redirects_followed,
+        "live HTTPS transport contract: " + str(result));
+    let decoded = try json_parse(result.body_text) catch nil;
+    expect(decoded != nil and str_contains(str(try decoded.url catch ""), "postman-echo.com/post"),
+        "live endpoint receives the request at the selected route");
+    expect(try decoded.json.message catch "" == "hello from pblang",
+        "live endpoint receives the file-backed request body");
+    let echoed_header = header(decoded.headers, "X-PB-MCP-Test");
+    expect(echoed_header == "pblang-network-live",
+        "live endpoint receives the file-backed custom header");
+    expect(not result.credentials_in_argv and result.custom_header_count == 3,
+        "caller request data remains outside process argv");
+    print "pb_mcp_sandbox_network_live_pass";
+}
+
+main();

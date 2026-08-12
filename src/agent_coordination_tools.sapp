@@ -1,0 +1,397 @@
+// Race-resistant PBLang-native agent waiting and two-phase synchronization.
+
+let JSON = import("stdlib:json.sapp");
+let DIRFS = import("stdlib:linux_dirfs.sapp");
+let sec = import("src/security.sapp");
+let AGENT = import("src/agent_tools.sapp");
+
+let SYNC_ROOT = ".mint-mcp";
+let SYNC_DIR = "agent-sync";
+let SYNC_LOCK = "agent-sync/state.lock";
+let MAX_SYNC_STATE_BYTES = 262144;
+
+fn _now_ms() { return try now_ms() catch num_floor(clock() * 1000.0); }
+
+fn _text(value, name, maximum) {
+    if type(value) != "string" or len(value) < 1 or len(value) > maximum {
+        throw name + " must be a string with 1 to " + str(maximum) + " characters";
+    }
+    if str_contains(value, "\n") or str_contains(value, "\r") or
+       str_contains(value, strfromcharcode(0)) {
+        throw name + " must not contain line breaks or NUL";
+    }
+    return value;
+}
+
+fn _integer(value, name, fallback, minimum, maximum) {
+    if value == nil { value = fallback; }
+    if type(value) != "number" or num_floor(value) != value or
+       value < minimum or value > maximum {
+        throw name + " must be an integer in " + str(minimum) + ".." + str(maximum);
+    }
+    return value;
+}
+
+fn _since(value) {
+    if value == nil { return nil; }
+    return _integer(value, "since_ts_ms", 0, 0, 9007199254740991);
+}
+
+fn _wait_policy(args) {
+    let timeout_cap = if sec.is_public_profile() { 45000 } else { 120000 };
+    let timeout = _integer(try args.timeout_ms catch nil, "timeout_ms", 30000, 0, timeout_cap);
+    let poll = _integer(try args.poll_interval_ms catch nil, "poll_interval_ms", 200, 50, 2000);
+    let adaptive = try args.adaptive_polling catch true;
+    if type(adaptive) != "bool" { throw "adaptive_polling must be boolean"; }
+    let default_max = if poll > 1000 { poll } else { 1000 };
+    let maximum = _integer(try args.max_poll_interval_ms catch nil,
+        "max_poll_interval_ms", if adaptive { default_max } else { poll }, poll, 2000);
+    return map{
+        timeout_ms: timeout, timeout_cap_ms: timeout_cap,
+        initial_poll_ms: poll, max_poll_ms: maximum,
+        adaptive: adaptive, profile: sec.network_profile()
+    };
+}
+
+fn _wait_result(kind, matched, started, polls, policy, messages, context) {
+    let finished = _now_ms();
+    let elapsed = if finished >= started { finished - started } else { 0 };
+    return map{
+        ok: true, format: "pb_mcp.agent_wait.v1", wait_kind: kind,
+        status: if matched { "ready" } else { "timeout" },
+        matched: matched, timed_out: not matched,
+        messages: messages, returned_count: len(messages),
+        elapsed_ms: elapsed, poll_count: polls,
+        policy: policy, context: context,
+        read_only: true, client_polling_preferred: true
+    };
+}
+
+fn agent_inbox_wait(args) {
+    if args == nil { args = map{}; }
+    let who = _text(try args.for_agent catch try args.agent catch nil, "for_agent", 128);
+    let limit = _integer(try args.limit catch nil, "limit", 50, 1, 200);
+    let since = _since(try args.since_ts_ms catch nil);
+    let skip = try args.skip_own_broadcasts catch true;
+    if type(skip) != "bool" { throw "skip_own_broadcasts must be boolean"; }
+    let policy = _wait_policy(args);
+    let started = _now_ms(); let polls = 0; let delay = policy.initial_poll_ms;
+    while true {
+        polls = polls + 1;
+        let query = map{
+            for_agent: who, limit: limit, since_ts_ms: since,
+            skip_own_broadcasts: skip
+        };
+        if try args._bus_path catch nil != nil { query._bus_path = args._bus_path; }
+        if try args.topic catch nil != nil { query.topic = args.topic; }
+        if try args.kind catch nil != nil { query.kind = args.kind; }
+        if try args.from_agent catch nil != nil { query.from_agent = args.from_agent; }
+        let messages = AGENT.agent_inbox(query);
+        if len(messages) > 0 {
+            return _wait_result("inbox", true, started, polls, policy, messages,
+                map{ for_agent: who, since_ts_ms: since });
+        }
+        let now = _now_ms(); let elapsed = if now >= started { now - started } else { policy.timeout_ms };
+        if elapsed >= policy.timeout_ms {
+            return _wait_result("inbox", false, started, polls, policy, [],
+                map{ for_agent: who, since_ts_ms: since });
+        }
+        let remaining = policy.timeout_ms - elapsed;
+        let sleep_for = if delay < remaining { delay } else { remaining };
+        if sleep_for > 0 { sleep_ms(sleep_for); }
+        if policy.adaptive and delay < policy.max_poll_ms {
+            delay = delay * 2; if delay > policy.max_poll_ms { delay = policy.max_poll_ms; }
+        }
+    }
+}
+
+fn agent_topic_wait(args) {
+    if args == nil { args = map{}; }
+    let topic = _text(try args.topic catch nil, "topic", 256);
+    let excluded = _text(try args.exclude_from_agent catch nil, "exclude_from_agent", 128);
+    let since = _since(try args.since_ts_ms catch nil);
+    if since == nil { since = _now_ms(); }
+    let limit = _integer(try args.limit catch nil, "limit", 80, 1, 200);
+    let policy = _wait_policy(args);
+    let started = _now_ms(); let polls = 0; let delay = policy.initial_poll_ms;
+    while true {
+        polls = polls + 1;
+        let query = map{ topic: topic, limit: limit, since_ts_ms: since };
+        if try args._bus_path catch nil != nil { query._bus_path = args._bus_path; }
+        let thread = AGENT.agent_thread(query);
+        let replies = [];
+        for i len(thread) {
+            if str(try thread[i].from_agent catch "") != excluded { replies[len(replies)] = thread[i]; }
+        }
+        if len(replies) > 0 {
+            return _wait_result("topic", true, started, polls, policy, replies,
+                map{ topic: topic, exclude_from_agent: excluded, since_ts_ms: since });
+        }
+        let now = _now_ms(); let elapsed = if now >= started { now - started } else { policy.timeout_ms };
+        if elapsed >= policy.timeout_ms {
+            return _wait_result("topic", false, started, polls, policy, [],
+                map{ topic: topic, exclude_from_agent: excluded, since_ts_ms: since });
+        }
+        let remaining = policy.timeout_ms - elapsed;
+        let sleep_for = if delay < remaining { delay } else { remaining };
+        if sleep_for > 0 { sleep_ms(sleep_for); }
+        if policy.adaptive and delay < policy.max_poll_ms {
+            delay = delay * 2; if delay > policy.max_poll_ms { delay = policy.max_poll_ms; }
+        }
+    }
+}
+
+fn _sync_id() {
+    return "sync-" + str_slice(sha256(str(_now_ms()) + ":" +
+        base64_encode_bytes(random_bytes(32))), 0, 32);
+}
+
+fn _sync_path(sync_id) { return SYNC_DIR + "/" + sync_id + ".json"; }
+
+fn _open_sync_root() {
+    if platform() != "linux" { throw "agent sync requires the race-resistant Linux DIRFS backend"; }
+    let root = DIRFS.open(SYNC_ROOT, true, false);
+    if not root.ok { throw "agent sync root cannot be held safely"; }
+    let made = DIRFS.mkdir(root, SYNC_DIR);
+    if not made.ok { DIRFS.close(root); throw "agent sync directory cannot be created safely"; }
+    return root;
+}
+
+fn _acquire_sync() {
+    let root = _open_sync_root();
+    let lock = DIRFS.acquire_lock(root, SYNC_LOCK, 3000, 10);
+    if not lock.ok { DIRFS.close(root); throw "agent sync state remained busy"; }
+    return map{ root: root, lock: lock };
+}
+
+fn _release_sync(held) {
+    let unlocked = DIRFS.release_lock(held.root, held.lock);
+    let closed = DIRFS.close(held.root);
+    if not unlocked or not closed { throw "agent sync lock cleanup failed"; }
+    return true;
+}
+
+fn _valid_sync_id(value) {
+    return type(value) == "string" and len(value) == 37 and
+        regex_match(value, "^sync-[a-f0-9]{32}$");
+}
+
+fn _state_valid(state, expected_id) {
+    if type(state) != "map" or (try state.format catch "") != "pb_mcp.agent_sync.v1" or
+       (try state.sync_id catch "") != expected_id or type(try state.participants catch nil) != "array" or
+       type(try state.confirmations catch nil) != "array" or type(try state.status catch nil) != "string" or
+       type(try state.initiator catch nil) != "string" or len(state.initiator) < 1 or len(state.initiator) > 128 {
+        return false;
+    }
+    if len(state.participants) < 1 or len(state.participants) > 64 or
+       len(state.confirmations) > len(state.participants) { return false; }
+    let seen_participants = map{};
+    for i len(state.participants) {
+        let participant = state.participants[i];
+        if type(participant) != "string" or len(participant) < 1 or len(participant) > 128 or
+           map_has(seen_participants, participant) { return false; }
+        seen_participants[participant] = true;
+    }
+    if state.participants != array_sort(state.participants) { return false; }
+    let seen_confirmations = map{};
+    for i len(state.confirmations) {
+        let confirmation = state.confirmations[i];
+        if type(confirmation) != "string" or not map_has(seen_participants, confirmation) or
+           map_has(seen_confirmations, confirmation) { return false; }
+        seen_confirmations[confirmation] = true;
+    }
+    if type(try state.created_ms catch nil) != "number" or num_floor(state.created_ms) != state.created_ms or
+       state.created_ms < 0 or state.created_ms > 9007199254740991 or
+       type(try state.deadline_ms catch nil) != "number" or num_floor(state.deadline_ms) != state.deadline_ms or
+       state.deadline_ms < state.created_ms or state.deadline_ms > 9007199254740991 or
+       type(try state.state_snapshot catch nil) != "string" or len(state.state_snapshot) > 65536 or
+       type(try state.snapshot_chars catch nil) != "number" or state.snapshot_chars != len(state.state_snapshot) or
+       type(try state.snapshot_sha256 catch nil) != "string" or len(state.snapshot_sha256) != 64 or
+       state.snapshot_sha256 != sha256(state.state_snapshot) or
+       type(try state.notifications catch []) != "array" or len(try state.notifications catch []) > 64 {
+        return false;
+    }
+    if state.status == "confirmed" and len(state.confirmations) != len(state.participants) { return false; }
+    return state.status == "pending" or state.status == "confirmed" or
+        state.status == "expired" or state.status == "aborted";
+}
+
+fn _read_state(root, sync_id) {
+    let loaded = DIRFS.read_bytes(root, _sync_path(sync_id), MAX_SYNC_STATE_BYTES);
+    if not loaded.ok { throw "unknown or unreadable sync_id"; }
+    let state = try JSON.parse(bytes_to_str(loaded.bytes)) catch nil;
+    if not _state_valid(state, sync_id) { throw "persisted sync state is malformed"; }
+    return state;
+}
+
+fn _write_state(root, state) {
+    let bytes = str_to_bytes(JSON.stringify(state));
+    if len(bytes) > MAX_SYNC_STATE_BYTES { throw "sync state exceeds its 256 KiB bound"; }
+    let wrote = DIRFS.write_atomic(root, _sync_path(state.sync_id), bytes, false);
+    if not wrote.ok { throw "sync state atomic publication failed"; }
+    return wrote;
+}
+
+fn _contains(values, wanted) {
+    for i len(values) { if values[i] == wanted { return true; } }
+    return false;
+}
+
+fn _participants(args, initiator) {
+    let requested = try args.participants catch nil;
+    let out = [];
+    if requested == nil {
+        let roster = AGENT.agent_roster(map{});
+        let rows = try roster.sender_rows catch [];
+        for i len(rows) {
+            let name = _text(rows[i].agent, "roster agent", 128);
+            if name != initiator and not _contains(out, name) { out[len(out)] = name; }
+        }
+    } else {
+        if type(requested) != "array" or len(requested) < 1 or len(requested) > 64 {
+            throw "participants must contain 1 to 64 agent ids";
+        }
+        for i len(requested) {
+            let name = _text(requested[i], "participants[" + str(i) + "]", 128);
+            if name == initiator { throw "initiator cannot also be a sync participant"; }
+            if _contains(out, name) { throw "participants must be unique"; }
+            out[len(out)] = name;
+        }
+    }
+    if len(out) == 0 { throw "no other agents are available to synchronize"; }
+    return array_sort(out);
+}
+
+fn _summary(state) {
+    return map{
+        ok: true, format: state.format, sync_id: state.sync_id,
+        status: state.status, initiator: state.initiator,
+        participants: state.participants, participant_count: len(state.participants),
+        confirmations: state.confirmations, confirmed_count: len(state.confirmations),
+        created_ms: state.created_ms, deadline_ms: state.deadline_ms,
+        snapshot_sha256: state.snapshot_sha256,
+        snapshot_chars: state.snapshot_chars,
+        notifications: try state.notifications catch [],
+        state_path: ".mint-mcp/" + _sync_path(state.sync_id),
+        persisted: true, atomic: true, lock_serialized: true
+    };
+}
+
+fn agent_sync_all_tool(args) {
+    if args == nil { args = map{}; }
+    sec.require_trusted("agent sync all");
+    let initiator = _text(try args.from_agent catch "pblang-agent", "from_agent", 128);
+    let participants = _participants(args, initiator);
+    let snapshot = try args.state_snapshot catch "{}";
+    if type(snapshot) != "string" or len(snapshot) > 65536 { throw "state_snapshot must be a string with at most 65536 characters"; }
+    if sec.looks_like_secret(snapshot) { throw "state_snapshot appears to contain a secret and cannot enter the durable bus"; }
+    let timeout = _integer(try args.timeout_ms catch nil, "timeout_ms", 30000, 1000, 300000);
+    let created = _now_ms(); let sync_id = _sync_id();
+    let state = map{
+        format: "pb_mcp.agent_sync.v1", sync_id: sync_id,
+        initiator: initiator, participants: participants, confirmations: [],
+        status: "pending", created_ms: created, deadline_ms: created + timeout,
+        state_snapshot: snapshot, snapshot_sha256: sha256(snapshot), snapshot_chars: len(snapshot),
+        notifications: [], version: 1
+    };
+    let held = _acquire_sync();
+    let initial_write = try _write_state(held.root, state) catch nil;
+    _release_sync(held);
+    if initial_write == nil { throw "initial sync state could not be persisted"; }
+
+    let notifications = [];
+    let notification_failures = 0;
+    for i len(participants) {
+        let published = try AGENT.agent_send(map{
+            from_agent: initiator, to_agent: participants[i],
+            topic: "sync:" + sync_id, kind: "sync_prepare", body: snapshot,
+            extra: map{ sync_id: sync_id, snapshot_sha256: state.snapshot_sha256,
+                        deadline_ms: state.deadline_ms }
+        }) catch nil;
+        notifications[len(notifications)] = map{
+            agent: participants[i], published: published != nil,
+            message_id: if published == nil { nil } else { published.id }
+        };
+        if published == nil { notification_failures = notification_failures + 1; }
+    }
+    let update = _acquire_sync();
+    let current = try _read_state(update.root, sync_id) catch nil;
+    if current != nil {
+        current.notifications = notifications;
+        if notification_failures > 0 {
+            current.status = "aborted";
+            current.aborted_ms = _now_ms();
+            current.abort_reason = "one or more prepare notifications could not be published";
+        }
+    }
+    let update_write = if current == nil { nil } else { try _write_state(update.root, current) catch nil };
+    _release_sync(update);
+    if current == nil or update_write == nil { throw "sync notification state could not be persisted"; }
+    if notification_failures > 0 {
+        throw "sync aborted because one or more prepare notifications could not be published";
+    }
+    return _summary(current);
+}
+
+fn agent_sync_confirm_tool(args) {
+    if args == nil { args = map{}; }
+    sec.require_trusted("agent sync confirm");
+    let sync_id = try args.sync_id catch nil;
+    if not _valid_sync_id(sync_id) { throw "sync_id must match sync-[a-f0-9]{32}"; }
+    let agent = _text(try args.agent catch try args.from_agent catch nil, "agent", 128);
+    let held = _acquire_sync();
+    let state = try _read_state(held.root, sync_id) catch nil;
+    if state == nil { _release_sync(held); throw "unknown or malformed sync_id"; }
+    if not _contains(state.participants, agent) {
+        _release_sync(held); throw "confirming agent is not a participant in this sync";
+    }
+    let now = _now_ms();
+    if state.status == "pending" and now > state.deadline_ms {
+        state.status = "expired"; state.expired_ms = now;
+        let expired_write = try _write_state(held.root, state) catch nil;
+        _release_sync(held);
+        if expired_write == nil { throw "expired sync state could not be persisted"; }
+        throw "sync deadline has expired";
+    }
+    if state.status == "expired" { _release_sync(held); throw "sync has expired"; }
+    if state.status == "aborted" { _release_sync(held); throw "sync has been aborted"; }
+    let newly_recorded = not _contains(state.confirmations, agent);
+    if newly_recorded {
+        state.confirmations[len(state.confirmations)] = agent;
+        state.confirmations = array_sort(state.confirmations);
+        if len(state.confirmations) == len(state.participants) {
+            state.status = "confirmed"; state.confirmed_ms = now;
+        }
+        let confirm_write = try _write_state(held.root, state) catch nil;
+        if confirm_write == nil {
+            _release_sync(held); throw "sync confirmation could not be persisted";
+        }
+    }
+    _release_sync(held);
+    let audit = try AGENT.agent_send(map{
+        from_agent: agent, to_agent: state.initiator,
+        topic: "sync:" + sync_id, kind: "sync_confirm",
+        body: "confirmed " + sync_id,
+        extra: map{ sync_id: sync_id, newly_recorded: newly_recorded, status: state.status }
+    }) catch nil;
+    let out = _summary(state);
+    out.newly_recorded = newly_recorded;
+    out.confirming_agent = agent;
+    out.audit_published = audit != nil;
+    return out;
+}
+
+fn call_agent_coordination(tool, args) {
+    if tool == "agent_inbox_wait" { return agent_inbox_wait(args); }
+    if tool == "agent_topic_wait" { return agent_topic_wait(args); }
+    if tool == "agent_sync_all_tool" { return agent_sync_all_tool(args); }
+    if tool == "agent_sync_confirm_tool" { return agent_sync_confirm_tool(args); }
+    return nil;
+}
+
+fn implemented_tools() {
+    return ["agent_inbox_wait", "agent_topic_wait", "agent_sync_all_tool", "agent_sync_confirm_tool"];
+}
+
+export implemented_tools, call_agent_coordination,
+       agent_inbox_wait, agent_topic_wait, agent_sync_all_tool, agent_sync_confirm_tool;

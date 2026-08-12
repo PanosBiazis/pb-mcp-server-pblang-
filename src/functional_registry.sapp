@@ -75,6 +75,11 @@ fn _exactly_one_required_set(schema, sets) {
     return schema;
 }
 
+fn _at_most_one(schema, names) {
+    schema.atMostOne = names;
+    return schema;
+}
+
 fn _adjacency_graph() {
     let out = _object(map{}, [], _array(
         _string(map{ maxLength: 256 }), map{ maxItems: 256 }
@@ -100,6 +105,13 @@ fn _numeric_matrix() {
             map{ minItems: 1, maxItems: 64 }),
         map{ minItems: 1, maxItems: 64 }
     );
+}
+
+fn _network_header_map() {
+    let out = _object(map{}, [], _string(map{ maxLength: 4096 }));
+    out.maxProperties = 32;
+    out.propertyNames = _string(map{ minLength: 1, maxLength: 128 });
+    return out;
 }
 
 fn _complete(name, schema, evidence) {
@@ -274,6 +286,33 @@ fn _verified() {
             "pb_mcp_sandbox_file_watch_contract:no_change_no_trigger",
             "pb_mcp_sandbox_file_watch_contract:fixed_argv_no_shell_and_nofollow"
         ], "complete trusted-profile one-shot watcher with bounded audited trigger allowlist"),
+        _complete_private("sandbox_exec", _at_most_one(_exactly_one_required(_object(map{
+            program: _string(map{ enum: ["echo", "true", "false", "pwd", "uname"] }),
+            command: _string(map{ enum: ["echo", "true", "false", "pwd", "uname"] }),
+            argv: _array(_string(map{ maxLength: 4096 }), map{ maxItems: 16 }),
+            exec_args: _array(_string(map{ maxLength: 4096 }), map{ maxItems: 16 }),
+            cwd: _string(map{ minLength: 1, maxLength: 4096 }),
+            timeout_secs: _integer(map{ minimum: 1, maximum: 30 }),
+            max_output_bytes: _integer(map{ minimum: 1, maximum: 32768 }),
+            memory_mb: _integer(map{ minimum: 32, maximum: 512 })
+        }, []), ["program", "command"]), ["argv", "exec_args"]), [
+            "pb_mcp_sandbox_exec_contract:namespace_and_resource_isolation",
+            "pb_mcp_sandbox_exec_contract:fixed_allowlist_and_inert_argv",
+            "pb_mcp_sandbox_exec_contract:read_only_descriptor_workspace"
+        ], "complete trusted-profile diagnostic executor with mandatory Linux namespaces and no unsandboxed fallback"),
+        _complete_private("sandbox_network_request", _at_most_one(_object(map{
+            url: _string(map{ minLength: 1, maxLength: 8192 }),
+            method: _string(map{ minLength: 3, maxLength: 7, pattern: "(?i)^(get|post|put|delete|patch|head|options)$" }),
+            headers: _array(_string(map{ maxLength: 4096 }), map{ maxItems: 32 }),
+            header_map: _network_header_map(),
+            body: _string(map{ maxLength: 1048576 }),
+            timeout_secs: _integer(map{ minimum: 1, maximum: 300 }),
+            max_response_bytes: _integer(map{ minimum: 1, maximum: 524288 })
+        }, ["url"]), ["headers", "header_map"]), [
+            "pb_mcp_sandbox_network_contract:https_dns_pin_and_no_redirect",
+            "pb_mcp_sandbox_network_contract:ssrf_header_and_body_policy",
+            "pb_mcp_sandbox_network_contract:private_runtime_and_bounded_response"
+        ], "complete trusted-only HTTPS adapter with DNS pinning and private request files"),
         _complete("file_stats", _object(map{
             path: _string(map{ minLength: 1, maxLength: 4096 }),
             max_bytes: _integer(map{ minimum: 1, maximum: 4194304 }),
@@ -704,6 +743,54 @@ fn _verified() {
             "pb_mcp_agent_bus_query_contract:dm_broadcast_and_self_filtering",
             "pb_mcp_agent_bus_query_contract:strict_incremental_inbox_tail"
         ]),
+        _complete("agent_inbox_wait", _object(map{
+            for_agent: _string(map{ minLength: 1, maxLength: 128 }),
+            limit: _integer(map{ minimum: 1, maximum: 200 }),
+            skip_own_broadcasts: map{ type: "boolean" },
+            since_ts_ms: _integer(map{ minimum: 0, maximum: 9007199254740991 }),
+            topic: _string(map{ minLength: 1, maxLength: 256 }),
+            kind: _string(map{ minLength: 1, maxLength: 64 }),
+            from_agent: _string(map{ minLength: 1, maxLength: 128 }),
+            timeout_ms: _integer(map{ minimum: 0, maximum: 45000 }),
+            poll_interval_ms: _integer(map{ minimum: 50, maximum: 2000 }),
+            max_poll_interval_ms: _integer(map{ minimum: 50, maximum: 2000 }),
+            adaptive_polling: map{ type: "boolean" }
+        }, ["for_agent"]), [
+            "pb_mcp_agent_coordination_contract:immediate_ready_and_timeout_probe",
+            "pb_mcp_agent_coordination_contract:bounded_adaptive_public_wait"
+        ]),
+        _complete("agent_topic_wait", _object(map{
+            topic: _string(map{ minLength: 1, maxLength: 256 }),
+            exclude_from_agent: _string(map{ minLength: 1, maxLength: 128 }),
+            limit: _integer(map{ minimum: 1, maximum: 200 }),
+            since_ts_ms: _integer(map{ minimum: 0, maximum: 9007199254740991 }),
+            timeout_ms: _integer(map{ minimum: 0, maximum: 45000 }),
+            poll_interval_ms: _integer(map{ minimum: 50, maximum: 2000 }),
+            max_poll_interval_ms: _integer(map{ minimum: 50, maximum: 2000 }),
+            adaptive_polling: map{ type: "boolean" }
+        }, ["topic", "exclude_from_agent"]), [
+            "pb_mcp_agent_coordination_contract:other_agent_topic_filter",
+            "pb_mcp_agent_coordination_contract:bounded_adaptive_public_wait"
+        ]),
+        _complete_private("agent_sync_all_tool", _object(map{
+            from_agent: _string(map{ minLength: 1, maxLength: 128 }),
+            participants: _array(_string(map{ minLength: 1, maxLength: 128 }),
+                map{ minItems: 1, maxItems: 64 }),
+            state_snapshot: _string(map{ maxLength: 65536 }),
+            timeout_ms: _integer(map{ minimum: 1000, maximum: 300000 })
+        }), [
+            "pb_mcp_agent_coordination_contract:persisted_two_phase_prepare",
+            "pb_mcp_agent_coordination_contract:atomic_locked_state_and_notification_audit"
+        ], "trusted-only durable synchronization mutation with explicit participants and no secret-bearing snapshots"),
+        _complete_private("agent_sync_confirm_tool", _object(map{
+            sync_id: _string(map{ minLength: 37, maxLength: 37,
+                pattern: "^sync-[a-f0-9]{32}$" }),
+            agent: _string(map{ minLength: 1, maxLength: 128 })
+        }, ["sync_id", "agent"]), [
+            "pb_mcp_agent_coordination_contract:participant_only_idempotent_confirmation",
+            "pb_mcp_agent_coordination_contract:atomic_commit_and_expiry",
+            "pb_mcp_agent_sync_concurrency:lost_update_and_audit_retention"
+        ], "trusted-only participant-authorized mutation of race-resistant persisted synchronization state"),
         _complete("agent_multi_inbox", _object(map{
             for_agents: _array(_string(map{ minLength: 1, maxLength: 128 }), map{ minItems: 1, maxItems: 16 }),
             limit: _integer(map{ minimum: 1, maximum: 200 }),
@@ -1043,6 +1130,12 @@ fn _validate_value(value, schema, path) {
         }
         for i len(required) {
             if not map_has(value, required[i]) { return map{ ok: false, error: path + "." + required[i] + " is required" }; }
+        }
+        let at_most_one = try schema.atMostOne catch nil;
+        if at_most_one != nil {
+            let present = 0;
+            for i len(at_most_one) { if map_has(value, at_most_one[i]) { present = present + 1; } }
+            if present > 1 { return map{ ok: false, error: path + " contains mutually exclusive properties" }; }
         }
         for i len(keys) {
             let key = keys[i];

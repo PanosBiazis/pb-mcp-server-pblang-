@@ -1,0 +1,94 @@
+let EXEC = import("src/sandbox_exec.sapp");
+let SANDBOX = import("src/sandbox_tools.sapp");
+let REGISTRY = import("src/functional_registry.sapp");
+let PROTOCOL = import("src/mcp_protocol.sapp");
+let CATALOG = import("src/catalog.sapp");
+
+fn expect(value, message) { if not value { throw "FAIL " + message; } }
+fn blocked(args) { return (try { EXEC.validate_request(args); false } catch true); }
+
+fn main() {
+    let valid = EXEC.validate_request(map{
+        command: "echo", exec_args: ["hello", "κόσμε", ";touch", "must-not-run"],
+        timeout_secs: 3, max_output_bytes: 4096, memory_mb: 64
+    });
+    expect(valid.ok and valid.program == "echo" and len(valid.argv) == 4
+        and valid.output_intrinsically_bounded and not valid.shell_used,
+        "Rust aliases validate as inert bounded argv");
+    expect(blocked(map{ command: "sh", exec_args: ["-c", "id"] }),
+        "shell execution fails closed");
+    expect(blocked(map{ command: "/usr/bin/echo", exec_args: ["unsafe"] }),
+        "caller-selected executable paths fail closed");
+    expect(blocked(map{ command: "pwd", exec_args: ["extra"] }),
+        "command-specific argument policy fails closed");
+    expect(blocked(map{ command: "uname", exec_args: ["--help"] }),
+        "unbounded long options fail closed");
+    expect(blocked(map{ command: "echo", program: "echo" }),
+        "ambiguous program aliases fail closed");
+    expect(blocked(map{ command: "echo", exec_args: [], argv: [] }),
+        "ambiguous argv aliases fail closed");
+    expect(blocked(map{ command: "echo", exec_args: [], timeout_secs: 31 }),
+        "excessive timeout fails closed");
+
+    let status = REGISTRY.classify("sandbox_exec", true);
+    expect(status.status == "complete" and not status.public_mcp,
+        "executor is complete but trusted-only");
+    expect(REGISTRY.validate_arguments("sandbox_exec", map{
+        command: "echo", exec_args: ["hello"], memory_mb: 64
+    }).ok, "strict Rust-compatible schema accepts a valid request");
+    expect(REGISTRY.validate_arguments("sandbox_exec", map{
+        program: "uname", argv: ["-sr"], cwd: "."
+    }).ok, "ergonomic aliases remain available");
+    expect(not REGISTRY.validate_arguments("sandbox_exec", map{
+        command: "echo", program: "echo"
+    }).ok, "schema rejects ambiguous command aliases before dispatch");
+    let public = PROTOCOL.handle(map{
+        jsonrpc: "2.0", id: 1, method: "tools/call",
+        params: map{ name: "sandbox_exec", arguments: map{ command: "true" } }
+    });
+    expect(public.value.error.code == -32001, "public MCP cannot execute host processes");
+    let catalog = CATALOG.find_tool("sandbox_exec");
+    expect(catalog.read_only and not catalog.open_world
+        and str_contains(catalog.description, "mandatory Linux"),
+        "catalog describes the verified isolation contract");
+
+    if platform() == "linux" and fs_exists("/usr/bin/bwrap")
+       and fs_exists("/usr/bin/prlimit") and fs_exists("/usr/bin/timeout") {
+        let isolation = EXEC.isolation_selftest(".");
+        expect(isolation.ok and isolation.workspace_write_denied
+            and isolation.network_only_loopback and isolation.namespace_bootstrap,
+            "read-only workspace and private network namespace are live verified: " + str(isolation));
+        let ran = SANDBOX.sandbox_exec(map{
+            command: "echo", exec_args: ["hello", "κόσμε", ";touch", "must-not-run"],
+            timeout_secs: 3, max_output_bytes: 4096, memory_mb: 64
+        });
+        expect(ran.ok and ran.executed and ran.command_ok and ran.exit_code == 0,
+            "bounded sandbox command executes successfully: " + str(ran));
+        expect(str_contains(ran.stdout, "hello κόσμε ;touch must-not-run")
+            and not fs_exists("must-not-run"),
+            "metacharacters stay inert and Unicode survives argv transport");
+        expect(ran.namespace_isolated and ran.network_isolated and ran.workspace_read_only
+            and ran.environment_cleared and ran.capabilities_dropped
+            and ran.nested_user_namespaces_disabled and ran.descriptor_bound_workspace
+            and not ran.shell_used,
+            "execution reports every enforced isolation postcondition");
+        let failed = SANDBOX.sandbox_exec(map{ program: "false", timeout_secs: 3, memory_mb: 64 });
+        expect(failed.ok and failed.executed and not failed.command_ok and failed.exit_code != 0,
+            "payload failure is distinguished from sandbox bootstrap failure");
+        let pwd = SANDBOX.sandbox_exec(map{ program: "pwd", timeout_secs: 3, memory_mb: 64 });
+        expect(pwd.ok and str_trim(pwd.stdout) == "/workspace",
+            "held cwd is exposed only as the read-only workspace root");
+        let clipped = SANDBOX.sandbox_exec(map{
+            command: "echo", exec_args: ["αβγδεζη"], timeout_secs: 3,
+            memory_mb: 32, max_output_bytes: 5
+        });
+        expect(clipped.ok and clipped.command_ok and clipped.output_truncated
+            and len(str_to_bytes(clipped.stdout)) + len(str_to_bytes(clipped.stderr)) <= 5,
+            "minimum memory profile and one shared UTF-8 output budget are enforced");
+    }
+    try fs_remove("must-not-run") catch nil;
+    try fs_remove(".pb-mcp-sandbox-exec-write-probe") catch nil;
+    print "pb_mcp_sandbox_exec_contract_pass";
+}
+
+main();
