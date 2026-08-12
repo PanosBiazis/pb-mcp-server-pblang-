@@ -1,0 +1,63 @@
+let algorithm = import("src/algorithm_tools.sapp");
+let protocol = import("src/mcp_protocol.sapp");
+
+fn expect(condition, message) {
+    if not condition { throw message; }
+}
+
+fn mcp_call(id, name, arguments) {
+    return protocol.handle(map{
+        jsonrpc: "2.0", id: id, method: "tools/call",
+        params: map{ name: name, arguments: arguments }
+    });
+}
+
+fn main() {
+    let split = algorithm.algo_stratified_split(map{
+        labels: ["a", "a", "a", "a", "b", "b", "b", "b"],
+        validation_ratio: 0.25, seed: 7
+    });
+    expect(len(split.validation_indices) == 2 and len(split.train_indices) == 6 and
+           split.label_counts[0].label == "a" and split.label_counts[0].validation == 1 and
+           split.label_counts[1].label == "b" and split.label_counts[1].validation == 1,
+        "split preserves the rounded validation count for every class");
+    let repeated = algorithm.algo_stratified_split(map{
+        labels: ["a", "a", "a", "a", "b", "b", "b", "b"],
+        validation_ratio: 0.25, seed: 7
+    });
+    expect(json_stringify(split) == json_stringify(repeated),
+        "same seed produces byte-for-byte deterministic output");
+    let changed_seed = algorithm.algo_stratified_split(map{
+        labels: ["a", "a", "a", "a", "b", "b", "b", "b"],
+        validation_ratio: 0.25, seed: 8
+    });
+    expect(json_stringify(split.validation_indices) != json_stringify(changed_seed.validation_indices),
+        "seed changes deterministic member selection");
+    let all_validation = algorithm.algo_stratified_split(map{
+        labels: ["x", "y"], validation_ratio: 1, seed: 0
+    });
+    expect(len(all_validation.train_indices) == 0 and len(all_validation.validation_indices) == 2,
+        "ratio one places every class member in validation");
+    let no_validation = algorithm.algo_stratified_split(map{
+        labels: ["x", "y"], validation_ratio: 0, seed: 0
+    });
+    expect(len(no_validation.train_indices) == 2 and len(no_validation.validation_indices) == 0,
+        "ratio zero places every class member in training");
+
+    let malformed = mcp_call(1, "algo_stratified_split", map{
+        labels: ["a", 1], validation_ratio: 0.2
+    });
+    expect(malformed.value.error.code == -32602, "public schema rejects non-string labels");
+    let ratio_failure = mcp_call(2, "algo_stratified_split", map{
+        labels: ["a", "b"], validation_ratio: 1.1
+    });
+    expect(ratio_failure.value.error.code == -32602, "ratio outside 0..1 fails instead of clamping");
+    let public_split = mcp_call(3, "algo_stratified_split", map{
+        labels: ["a", "a", "b", "b"], validation_ratio: 0.5, seed: 1
+    });
+    expect(not public_split.value.result.isError and
+           len(public_split.value.result.structuredContent.validation_indices) == 2,
+        "verified stratified split is public through MCP");
+
+    print("pb_mcp_stratified_split_contract_pass");
+}

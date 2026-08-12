@@ -1,0 +1,23 @@
+// Warm benchmark for secure language-aware lexical outlines.
+
+let BENCH = import("stdlib:benchmark.sapp");
+let COMPLETION = import("src/completion_tools.sapp");
+
+let ITERATIONS = 7;
+let args = map{ path: "src/completion_tools.sapp", max_nodes: 5000 };
+
+BENCH.warmup(fn() { return COMPLETION.call_completion("code_ast_dump", args); }, 1);
+let result = BENCH.run("code_outline_completion_module", fn() {
+    return COMPLETION.call_completion("code_ast_dump", args);
+}, ITERATIONS);
+let check = COMPLETION.call_completion("code_ast_dump", args);
+print json_stringify(map{
+    format: "pb_mcp.code_outline_contract.benchmark.v1", iterations: ITERATIONS,
+    result: result,
+    correctness: map{
+        language: check.language, source_chars: check.source_chars,
+        total_lines: check.total_lines, total_nodes: check.total_nodes,
+        returned_nodes: check.returned_nodes, semantic_ast: check.semantic_ast,
+        race_resistant: check.race_resistant
+    }
+});

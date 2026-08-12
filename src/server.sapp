@@ -4,9 +4,11 @@ let http = import("stdlib:http_server.sapp");
 let JSON = import("stdlib:json.sapp");
 let catalog = import("src/catalog.sapp");
 let router = import("src/router.sapp");
+let MCP = import("src/mcp_protocol.sapp");
 // A Unicode scalar occupies at most four UTF-8 bytes, so this character cap
 // also bounds valid UTF-8 request text to approximately one MiB.
 let MAX_REQUEST_BODY_CHARS = 262144;
+let _live_http_token = nil;
 
 fn _allowed_origin() {
     let value = try env_get("PB_MCP_ALLOWED_ORIGIN") catch nil;
@@ -25,8 +27,19 @@ fn _json(status, value) {
         headers: map{
             "Cache-Control": "no-store",
             "Access-Control-Allow-Origin": _allowed_origin(),
-            "Access-Control-Allow-Headers": "Content-Type",
+            "Access-Control-Allow-Headers": "Content-Type, Authorization, Accept, MCP-Protocol-Version",
             "Access-Control-Allow-Methods": "GET,POST,OPTIONS"
+        }
+    };
+}
+
+fn _empty(status) {
+    return map{
+        status: status,
+        body: "",
+        headers: map{
+            "Cache-Control": "no-store",
+            "Access-Control-Allow-Origin": _allowed_origin()
         }
     };
 }
@@ -47,15 +60,98 @@ fn _path_only(p) {
     return str_split(p, "?")[0];
 }
 
-fn handler(req) {
+fn _origin_allowed(req) {
+    let origin = http.req_header(req, "Origin");
+    if origin == nil or str_trim(str(origin)) == "" { return true; }
+    return str_trim(str(origin)) == _allowed_origin();
+}
+
+fn _token_valid(token) {
+    return type(token) == "string" and len(token) >= 32 and len(token) <= 512
+        and not str_contains(token, "\r") and not str_contains(token, "\n");
+}
+
+fn _bearer_allowed(req, token) {
+    if not _token_valid(token) { return false; }
+    let header = try http.req_header(req, "Authorization") catch nil;
+    if header == nil { return false; }
+    let prefix = "Bearer ";
+    let value = str(header);
+    if not str_starts_with(value, prefix) { return false; }
+    let supplied = str_slice(value, len(prefix), len(value));
+    return len(supplied) == len(token) and constant_time_eq(supplied, token);
+}
+
+fn _mcp_version_allowed(req, body) {
+    if (try body.method catch "") == "initialize" { return true; }
+    let version = http.req_header(req, "MCP-Protocol-Version");
+    // The MCP transport specifies 2025-03-26 as the compatibility default when
+    // the header is absent and no negotiated session state is available.
+    if version == nil or str_trim(str(version)) == "" { version = "2025-03-26"; }
+    let supported = MCP.supported_versions();
+    for i len(supported) { if supported[i] == version { return true; } }
+    return false;
+}
+
+fn _mcp(req) {
+    let method = try req.method catch "GET";
+    if method != "POST" {
+        return map{ status: 405, body: "method not allowed", headers: map{ "Allow": "POST" } };
+    }
+    if not _origin_allowed(req) {
+        return _json(403, map{ jsonrpc: "2.0", id: nil, error: map{ code: -32000, message: "Origin refused" } });
+    }
+    let content_type = str_lower(http.content_type(req));
+    if not str_starts_with(content_type, "application/json") {
+        return _json(415, map{ jsonrpc: "2.0", id: nil, error: map{ code: -32600, message: "Content-Type must be application/json" } });
+    }
+    let accept = str_lower(str(try http.req_header(req, "Accept") catch ""));
+    if not str_contains(accept, "application/json") or not str_contains(accept, "text/event-stream") {
+        return _json(406, map{ jsonrpc: "2.0", id: nil, error: map{ code: -32600, message: "Accept must include application/json and text/event-stream" } });
+    }
+    let parsed = _request_json(req);
+    if parsed.ok != true {
+        return _json(parsed.status, map{ jsonrpc: "2.0", id: nil, error: map{ code: -32700, message: parsed.error } });
+    }
+    if not _mcp_version_allowed(req, parsed.value) {
+        return _json(400, map{ jsonrpc: "2.0", id: try parsed.value.id catch nil, error: map{
+            code: -32602,
+            message: "Unsupported MCP-Protocol-Version",
+            data: map{ supported: MCP.supported_versions() }
+        } });
+    }
+    let handled = MCP.handle(parsed.value);
+    if handled.kind == "notification" { return _empty(202); }
+    if handled.kind == "invalid" { return _json(400, handled.value); }
+    return _json(200, handled.value);
+}
+
+fn _loopback_addr(addr) {
+    return str_starts_with(addr, "127.0.0.1:") or str_starts_with(addr, "[::1]:");
+}
+
+fn _handler(req, required_token) {
     let method = try req.method catch "GET";
     let path = _path_only(try req.path catch "/");
 
-    if method == "OPTIONS" { return _json(200, map{ ok: true }); }
+    // Origin validation covers every route, including the legacy convenience
+    // API. Restricting only /mcp would leave /call exposed to DNS rebinding.
+    if not _origin_allowed(req) {
+        return _json(403, map{ ok: false, error: "Origin refused" });
+    }
+    if method == "OPTIONS" {
+        return _json(200, map{ ok: true });
+    }
+    if required_token != nil and not _bearer_allowed(req, required_token) {
+        let denied = _json(401, map{ ok: false, error: "Bearer authentication required" });
+        denied.headers["WWW-Authenticate"] = "Bearer";
+        return denied;
+    }
+    if path == "/mcp" { return _mcp(req); }
     if path == "/" {
         return _json(200, map{
             name: "pb-mcp-server-pblang",
-            endpoints: ["/health", "/tools", "/tools/search?q=...", "/call"],
+            endpoints: ["/mcp", "/health", "/tools", "/tools/search?q=...", "/call"],
             status: catalog.status(),
         });
     }
@@ -85,9 +181,24 @@ fn handler(req) {
     return _json(404, map{ ok: false, error: "not found" });
 }
 
+fn handler(req) { return _handler(req, _live_http_token); }
+
+// Deterministic authenticated boundary for protocol/security tests. Production
+// callers use serve(), which loads the token from the process environment.
+fn handler_authenticated(req, token) {
+    if not _token_valid(token) { throw "HTTP authentication token must contain 32-512 characters"; }
+    return _handler(req, token);
+}
+
 fn serve(addr) {
+    if not _loopback_addr(addr) { throw "pb-mcp-server refuses non-loopback HTTP binds"; }
+    let token = try env_get("PB_MCP_HTTP_TOKEN") catch nil;
+    if not _token_valid(token) {
+        throw "PB_MCP_HTTP_TOKEN with 32-512 characters is required for HTTP mode; use stdio for local plug-and-play MCP";
+    }
+    _live_http_token = token;
     print "pb-mcp-server pblang API: http://" + addr + "/";
     http.serve_forever(addr, handler);
 }
 
-export handler, serve;
+export handler, handler_authenticated, serve;

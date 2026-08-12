@@ -1,0 +1,60 @@
+let completion = import("src/completion_tools.sapp");
+let protocol = import("src/mcp_protocol.sapp");
+
+fn expect(condition, message) {
+    if not condition { throw message; }
+}
+
+fn call(args) { return completion.call_completion("code_detect_language", args); }
+
+fn mcp_call(id, arguments) {
+    return protocol.handle(map{
+        jsonrpc: "2.0", id: id, method: "tools/call",
+        params: map{ name: "code_detect_language", arguments: arguments }
+    });
+}
+
+fn main() {
+    let pblang = call(map{ path: "module.sapp", content: "let FS = import(\"stdlib:fs.sapp\");\nfn main() { let x = map{ok: true}; }" });
+    expect(pblang.language == "pblang" and pblang.confidence == "high" and
+           pblang.content_language == "pblang" and len(pblang.signals) > 0,
+        "PBLang extension and syntax must agree with concrete evidence");
+
+    let python = call(map{
+        path: "source.unknown",
+        content: "def main():\n    import os\n    if __name__ == '__main__':\n        main()\n"
+    });
+    expect(python.language == "python" and python.confidence == "medium" and
+           python.extension_language == "unknown",
+        "unknown extensions must allow deterministic content detection");
+
+    let conflict = call(map{
+        path: "misnamed.c",
+        content: "def main():\n    import os\n    if __name__ == '__main__':\n        main()\n"
+    });
+    expect(conflict.language == "c" and conflict.confidence == "medium" and
+           conflict.content_language == "python",
+        "extension/content conflicts must be explicit and deterministic");
+
+    let secure = call(map{ path: "main.sapp" });
+    expect(secure.language == "pblang" and secure.source == "confined_file",
+        "file-backed detection must classify the real project entry");
+    if platform() == "linux" {
+        expect(secure.race_resistant,
+            "Linux file-backed detection must use the confined snapshot backend");
+    }
+
+    let escaped = try call(map{ path: "../outside", content: "fn main() {}" }) catch "refused";
+    expect(type(escaped) == "string" and str_contains(escaped, "refused"),
+        "content overrides must not bypass path confinement");
+    let extra = mcp_call(1, map{ path: "x.rs", content: "fn main() {}", mode: "fast" });
+    expect(extra.value.error.code == -32602, "unknown public arguments must fail closed");
+    let public_result = mcp_call(2, map{
+        path: "main.go", content: "package main\nfunc main() {}\n"
+    });
+    expect(not public_result.value.result.isError and
+           public_result.value.result.structuredContent.language == "go",
+        "verified language detection is public through MCP");
+
+    print("pb_mcp_code_language_contract_pass");
+}

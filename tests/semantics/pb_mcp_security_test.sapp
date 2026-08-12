@@ -4,6 +4,7 @@
 // Run: pblang run tests/semantics/pb_mcp_security_test.sapp --allow-all
 
 let S = import("src/security.sapp");
+let SecurityTools = import("src/security_tools.sapp");
 
 fn fail(m) { throw "FAIL " + m; }
 fn expect(c, m) { if not c { fail(m); } }
@@ -43,6 +44,19 @@ accepts(".", ".", "dot");
 accepts("", ".", "empty -> fallback");
 accepts("weird..name", "weird..name", "dotdot inside a filename is not traversal");
 
+let sorted_dir = ".pb-mcp-security-sort";
+try fs_remove(sorted_dir + "/a") catch nil;
+try fs_remove(sorted_dir + "/b") catch nil;
+try fs_remove(sorted_dir) catch nil;
+fs_mkdirs(sorted_dir);
+fs_write(sorted_dir + "/b", "b");
+fs_write(sorted_dir + "/a", "a");
+expect(S.list_project_dir(sorted_dir, 10) == ["a", "b"],
+    "confined directory listings are deterministic");
+try fs_remove(sorted_dir + "/a") catch nil;
+try fs_remove(sorted_dir + "/b") catch nil;
+try fs_remove(sorted_dir) catch nil;
+
 // ── secret redaction: value-shape detection (env dumps must not leak credentials) ──
 fn redacts(v, m) { expect(S.redact_env("HARMLESS_NAME", v) == "[redacted]", "must redact " + m + " (" + v + ")"); }
 fn passes(v, m)  { expect(S.redact_env("HARMLESS_NAME", v) == v, "must pass through " + m + " (" + v + ")"); }
@@ -65,5 +79,41 @@ redacts("-----BEGIN OPENSSH PRIVATE KEY-----", "OpenSSH private key");
 passes("hello world", "plain text");
 passes("/usr/local/bin", "a path");
 passes("3.14159", "a number");
+
+// Linux file reads must reject final-component and intermediate symlinks rather
+// than validating one pathname and opening another after a namespace race.
+if platform() == "linux" {
+    let suffix = str_slice(sha256(str(now_ms()) + str(random_bytes(8))), 0, 16);
+    let outside = "/tmp/pb-mcp-security-outside-" + suffix;
+    let link = ".pb-mcp-security-link-" + suffix;
+    try fs_remove(link) catch nil;
+    fs_write(outside, "OPENAI_API_KEY=sk-outside-secret");
+    let linked = try proc_spawn_wait("/bin/ln", ["-s", outside, link]) catch nil;
+    if linked != nil and linked.exit_code == 0 {
+        let direct = try S.read_project_text(link) catch "REJECTED";
+        expect(direct == "REJECTED", "confined reader must reject a final-component symlink");
+        let scan = SecurityTools.call_security("sec_scan", map{ path: link });
+        expect(scan.ok == false, "sec_scan must fail closed on a symlink escape");
+        expect(not str_contains(json_stringify(scan), "sk-outside-secret"), "failed scan must not leak outside content");
+    }
+    try fs_remove(link) catch nil;
+    try fs_remove(outside) catch nil;
+
+    let outside_dir = "/tmp/pb-mcp-security-dir-" + suffix;
+    let dir_link = ".pb-mcp-security-dir-link-" + suffix;
+    fs_mkdirs(outside_dir);
+    fs_write(outside_dir + "/secret.txt", "outside");
+    let linked_dir = try proc_spawn_wait("/bin/ln", ["-s", outside_dir, dir_link]) catch nil;
+    if linked_dir != nil and linked_dir.exit_code == 0 {
+        let listing = try S.list_project_dir(dir_link) catch "REJECTED";
+        expect(listing == "REJECTED", "confined listing must reject an intermediate directory symlink");
+    }
+    try fs_remove(dir_link) catch nil;
+    try proc_spawn_wait("/bin/rm", ["-rf", "--", outside_dir]) catch nil;
+    let status = S.filesystem_boundary_status();
+    expect(status.component_nofollow_reads == true and status.fail_closed_without_linux_fallback == true
+        and status.bounded_snapshot_reads == true,
+        "Linux project reads publish a bounded race-resistant no-follow boundary");
+}
 
 print "pb_mcp_security: all path-safety + secret-redaction cases passed";

@@ -1,0 +1,28 @@
+// Warm bounded benchmark for the radix-2 FFT path.
+
+let BENCH = import("stdlib:benchmark.sapp");
+let ALGORITHM = import("src/algorithm_tools.sapp");
+let MATH = import("stdlib:math.sapp");
+
+let ITERATIONS = 5;
+let values = [];
+for sample_index 16384 {
+    values[sample_index] = MATH.sin(MATH.TAU * 17 * sample_index / 16384) +
+        0.5 * MATH.sin(MATH.TAU * 211 * sample_index / 16384);
+}
+let args = map{ values: values };
+
+BENCH.warmup(fn() { return ALGORITHM.algo_fft(args); }, 2);
+let result = BENCH.run("fft_radix2_16384", fn() {
+    return ALGORITHM.algo_fft(args);
+}, ITERATIONS);
+let check = ALGORITHM.algo_fft(args);
+print json_stringify(map{
+    format: "pb_mcp.fft_contract.benchmark.v1", iterations: ITERATIONS,
+    result: result,
+    correctness: map{
+        n: check.n, bins: check.bin_count, method: check.method,
+        bin17_magnitude: check.bins[17].magnitude,
+        bin211_magnitude: check.bins[211].magnitude
+    }
+});

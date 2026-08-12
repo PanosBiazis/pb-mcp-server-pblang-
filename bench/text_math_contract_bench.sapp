@@ -1,0 +1,63 @@
+// Reproducible warm benchmark for bounded text/math public contracts.
+
+let BENCH = import("stdlib:benchmark.sapp");
+let ALGORITHM = import("src/algorithm_tools.sapp");
+
+let ITERATIONS = 5;
+let ngram_text = "";
+for i 2500 { ngram_text = ngram_text + str(i % 10); }
+let vector_a = [];
+let vector_b = [];
+for i 10000 {
+    vector_a[i] = (i % 31) - 15;
+    vector_b[i] = (i % 29) - 14;
+}
+let edit_a = "";
+let edit_b = "";
+for i 256 {
+    edit_a = edit_a + if i % 7 == 0 { "a" } else { "b" };
+    edit_b = edit_b + if i % 11 == 0 { "a" } else { "b" };
+}
+let hash_text = "";
+for i 10000 { hash_text = hash_text + "0123456789abcdef"; }
+
+let ngram_args = map{ a: ngram_text, b: ngram_text + "x", n: 4 };
+let cosine_args = map{ a: vector_a, b: vector_b };
+let edit_args = map{ a: edit_a, b: edit_b };
+let hash_args = map{ text: hash_text, algorithm: "sha256" };
+
+BENCH.warmup(fn() { return ALGORITHM.algo_ngram_similarity(ngram_args); }, 2);
+BENCH.warmup(fn() { return ALGORITHM.algo_cosine_similarity(cosine_args); }, 2);
+BENCH.warmup(fn() { return ALGORITHM.algo_edit_distance(edit_args); }, 2);
+BENCH.warmup(fn() { return ALGORITHM.algo_hash_text(hash_args); }, 2);
+
+let ngram = BENCH.run("map_backed_ngram_jaccard_2500_chars", fn() {
+    return ALGORITHM.algo_ngram_similarity(ngram_args);
+}, ITERATIONS);
+let cosine = BENCH.run("cosine_10000_dimensions", fn() {
+    return ALGORITHM.algo_cosine_similarity(cosine_args);
+}, ITERATIONS);
+let edit = BENCH.run("exact_levenshtein_256x256", fn() {
+    return ALGORITHM.algo_edit_distance(edit_args);
+}, ITERATIONS);
+let hashing = BENCH.run("sha256_160000_bytes", fn() {
+    return ALGORITHM.algo_hash_text(hash_args);
+}, ITERATIONS);
+
+let ngram_check = ALGORITHM.algo_ngram_similarity(ngram_args);
+let cosine_check = ALGORITHM.algo_cosine_similarity(cosine_args);
+let edit_check = ALGORITHM.algo_edit_distance(edit_args);
+let hash_check = ALGORITHM.algo_hash_text(hash_args);
+
+print json_stringify(map{
+    format: "pb_mcp.text_math_contract.benchmark.v1",
+    iterations: ITERATIONS,
+    ngram: ngram, cosine: cosine, edit_distance: edit, sha256: hashing,
+    correctness: map{
+        ngram_union_positive: ngram_check.union > 0,
+        cosine_dimensions: cosine_check.dimensions,
+        edit_distance: edit_check.distance,
+        sha256_hex_chars: len(hash_check.hex),
+        sha256_input_bytes: hash_check.input_bytes
+    }
+});

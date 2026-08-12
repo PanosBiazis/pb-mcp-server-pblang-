@@ -1,0 +1,60 @@
+let completion = import("src/completion_tools.sapp");
+let protocol = import("src/mcp_protocol.sapp");
+
+fn expect(condition, message) {
+    if not condition { throw message; }
+}
+
+fn mcp_call(id, arguments) {
+    return protocol.handle(map{
+        jsonrpc: "2.0", id: id, method: "tools/call",
+        params: map{ name: "compress_drop_lines_matching_regex", arguments: arguments }
+    });
+}
+
+fn main() {
+    let report = completion.call_completion("compress_drop_lines_matching_regex", map{
+        text: "INFO ready\nDEBUG cache=1\nWARN retry 42\nDEBUG cache=2",
+        pattern: "^DEBUG\\s+cache=\\d+$"
+    });
+    expect(report.text == "INFO ready\nWARN retry 42" and report.dropped == 2 and
+           report.kept_lines == 2 and report.method == "pblang-re2-per-line-v1",
+        "real anchored regex removes only matching lines");
+
+    let insensitive = completion.call_completion("compress_drop_lines_matching_regex", map{
+        text: "Warn first\nINFO\nWARNING second", pattern: "^warn", case_insensitive: true
+    });
+    expect(insensitive.text == "INFO" and insensitive.dropped_lines == 2,
+        "case-insensitive matching is localized and deterministic");
+
+    let crlf = completion.call_completion("compress_drop_lines_matching_regex", map{
+        text: "keep\r\ndrop\r\nlast", pattern: "^drop$"
+    });
+    expect(crlf.text == "keep\nlast", "CRLF is normalized before line matching");
+
+    let trailing = completion.call_completion("compress_drop_lines_matching_regex", map{
+        text: "keep\ndrop\n", pattern: "^drop$"
+    });
+    expect(trailing.text == "keep" and trailing.input_lines == 2,
+        "a terminal newline does not create an artificial empty record");
+
+    let bounded = completion.call_completion("compress_drop_lines_matching_regex", map{
+        text: "abcdef\nghijkl", pattern: "never", max_chars: 5
+    });
+    expect(bounded.text == "abcde" and bounded.truncated and bounded.dropped == 0,
+        "output truncation does not alter filtering counts");
+    let invalid = try completion.call_completion("compress_drop_lines_matching_regex", map{
+        text: "keep", pattern: "["
+    }) catch "refused";
+    expect(invalid == "refused", "invalid regex fails closed instead of returning unfiltered data");
+    let path = mcp_call(1, map{ text: "keep", pattern: "x", path: "secret" });
+    expect(path.value.error.code == -32602, "the public complete contract rejects filesystem input");
+    let public_result = mcp_call(2, map{
+        text: "keep\nremove 123", pattern: "\\d+"
+    });
+    expect(not public_result.value.result.isError and
+           public_result.value.result.structuredContent.text == "keep",
+        "verified regex filtering is public through MCP");
+
+    print("pb_mcp_compress_regex_contract_pass");
+}

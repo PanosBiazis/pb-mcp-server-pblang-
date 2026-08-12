@@ -1,0 +1,122 @@
+let FILES = import("src/file_tools.sapp");
+let REGISTRY = import("src/functional_registry.sapp");
+let PROTOCOL = import("src/mcp_protocol.sapp");
+let SHA = import("stdlib:sha256_pb.sapp");
+
+let ROOT = ".pb-mcp-file-crypto-contract";
+let PATH = ROOT + "/payload.bin";
+let ENC = PATH + ".enc";
+let LEGACY = ROOT + "/legacy.bin.enc";
+let PASSPHRASE = "correct horse battery staple";
+let BINARY = [0, 255, 1, 2, 3, 10, 128, 42];
+
+fn expect(condition, message) { if not condition { throw message; } }
+
+fn cleanup() {
+    try fs_remove(ENC) catch nil;
+    try fs_remove(PATH) catch nil;
+    try fs_remove(ROOT + "/legacy.bin") catch nil;
+    try fs_remove(LEGACY) catch nil;
+    try fs_remove(ROOT) catch nil;
+}
+
+fn mcp_call(name, arguments) {
+    return PROTOCOL.handle(map{
+        jsonrpc: "2.0", id: 1, method: "tools/call",
+        params: map{ name: name, arguments: arguments }
+    });
+}
+
+fn crypto_queue_entries() { return array_sort(try fs_listdir("/tmp/pb-mcp-crypto-runtime") catch []); }
+
+fn hex_nibble(value) {
+    let code = strcharcodeat(value, 0);
+    if code >= 48 and code <= 57 { return code - 48; }
+    if code >= 97 and code <= 102 { return code - 87; }
+    throw "invalid hex";
+}
+
+fn hex_bytes(value) {
+    let out = []; let i = 0;
+    while i < len(value) {
+        out[len(out)] = hex_nibble(str_slice(value, i, i + 1)) * 16
+            + hex_nibble(str_slice(value, i + 1, i + 2)); i = i + 2;
+    }
+    return out;
+}
+
+fn legacy_key(passphrase) {
+    let h1 = hex_bytes(SHA.sha256_hex_bytes(str_to_bytes(passphrase + "pb-mcp-server-salt-v1")));
+    let input = h1;
+    let pass = str_to_bytes(passphrase);
+    for p len(pass) { input[len(input)] = pass[p]; }
+    return hex_bytes(SHA.sha256_hex_bytes(input));
+}
+
+fn main() {
+    if platform() != "linux" {
+        print "pb_mcp_file_crypto_contract_skipped_non_linux"; return;
+    }
+    cleanup(); fs_mkdirs(ROOT); fs_write_bytes(PATH, BINARY);
+    let queue_entries_before = crypto_queue_entries();
+
+    let first = FILES.file_encrypt(map{ path: PATH, passphrase: PASSPHRASE, max_bytes: 1024 });
+    expect(first.ok and first.format == "ENCV2" and first.algorithm == "aes-256-gcm+pbkdf2-sha256"
+        and first.kdf_iterations == 210000 and first.output_path == ENC
+        and first.original_bytes == len(BINARY) and first.atomic and first.race_resistant
+        and first.native_pblang_worker, "ENCV2 encryption contract must be complete and confined");
+    let envelope_one = fs_read(ENC);
+    expect(str_starts_with(envelope_one, "ENCV2:") and len(envelope_one) > 6,
+        "encrypted output must use the Rust-compatible ENCV2 envelope");
+
+    let second = FILES.file_encrypt(map{ path: PATH, passphrase: PASSPHRASE, max_bytes: 1024 });
+    let envelope_two = fs_read(ENC);
+    expect(second.ok and envelope_two != envelope_one,
+        "independent encryption must use fresh salt and nonce");
+    fs_remove(PATH);
+    let opened = FILES.file_decrypt(map{ path: ENC, passphrase: PASSPHRASE });
+    expect(opened.ok and opened.format == "ENCV2" and opened.output_path == PATH
+        and opened.decrypted_bytes == len(BINARY) and fs_read_bytes(PATH) == BINARY,
+        "binary ENCV2 data must round-trip exactly");
+
+    fs_write(ENC, envelope_one);
+    fs_write_bytes(PATH, [77]);
+    let wrong = try FILES.file_decrypt(map{ path: ENC, passphrase: "wrong passphrase" }) catch "blocked";
+    expect(wrong == "blocked" and fs_read_bytes(PATH) == [77],
+        "wrong passphrase must return one generic authentication error and preserve existing output");
+    let tampered = str_slice(envelope_one, 0, len(envelope_one) - 2) + "AA";
+    fs_write(ENC, tampered);
+    let rejected = try FILES.file_decrypt(map{ path: ENC, passphrase: PASSPHRASE }) catch "blocked";
+    expect(rejected == "blocked" and fs_read_bytes(PATH) == [77],
+        "tampered ciphertext must fail closed before atomic output publication");
+
+    let legacy_plain = str_to_bytes("legacy-compatible");
+    let key = legacy_key(PASSPHRASE); let xored = [];
+    for i len(legacy_plain) { xored[len(xored)] = bit_xor(legacy_plain[i], key[i % len(key)]); }
+    fs_write(LEGACY, "ENCV1:" + base64_encode_bytes(xored));
+    let legacy = FILES.file_decrypt(map{ path: LEGACY, passphrase: PASSPHRASE });
+    expect(legacy.ok and legacy.format == "ENCV1-legacy" and legacy.warning != nil
+        and fs_read_bytes(ROOT + "/legacy.bin") == legacy_plain,
+        "legacy Rust ENCV1 files must remain explicitly supported and labelled insecure");
+
+    let short = try FILES.file_encrypt(map{ path: PATH, passphrase: "short" }) catch "blocked";
+    let escaped = try FILES.file_encrypt(map{ path: "../outside", passphrase: PASSPHRASE }) catch "blocked";
+    expect(short == "blocked" and escaped == "blocked",
+        "new encryption must enforce passphrase and path confinement policies");
+    let encrypt_status = REGISTRY.classify("file_encrypt", true);
+    let decrypt_status = REGISTRY.classify("file_decrypt", true);
+    expect(encrypt_status.status == "complete" and decrypt_status.status == "complete"
+        and not encrypt_status.public_mcp and not decrypt_status.public_mcp,
+        "verified crypto tools must remain private trusted-profile tools");
+    expect(mcp_call("file_encrypt", map{ path: PATH, passphrase: PASSPHRASE }).value.error.code == -32001,
+        "public MCP must not expose passphrase-bearing mutation tools");
+    let queue_mode = try proc_spawn_wait("/usr/bin/stat", ["-c", "%a", "/tmp/pb-mcp-crypto-runtime"]) catch nil;
+    expect(queue_mode != nil and queue_mode.exit_code == 0 and str_trim(queue_mode.stdout) == "700",
+        "the reusable secret queue must have a verified mode-0700 boundary");
+    expect(crypto_queue_entries() == queue_entries_before,
+        "all per-request secret, marker, status, and response files must be removed after every path");
+
+    cleanup(); print "pb_mcp_file_crypto_contract_pass";
+}
+
+main();

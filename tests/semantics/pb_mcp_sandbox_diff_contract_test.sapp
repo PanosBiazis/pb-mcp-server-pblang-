@@ -1,0 +1,101 @@
+let FILES = import("src/file_tools.sapp");
+let REGISTRY = import("src/functional_registry.sapp");
+let PROTOCOL = import("src/mcp_protocol.sapp");
+
+let ROOT = ".pb-mcp-sandbox-diff-test";
+let OUTSIDE = ".pb-mcp-sandbox-diff-outside.txt";
+
+fn expect(value, message) { if not value { throw "FAIL " + message; } }
+
+fn cleanup() {
+    try fs_remove(ROOT + "/a.txt") catch nil;
+    try fs_remove(ROOT + "/b.txt") catch nil;
+    try fs_remove(ROOT + "/binary.bin") catch nil;
+    try fs_remove(ROOT + "/escape") catch nil;
+    try fs_remove(ROOT) catch nil;
+    try fs_remove(OUTSIDE) catch nil;
+}
+
+fn public_call(arguments) {
+    return PROTOCOL.handle(map{
+        jsonrpc: "2.0", id: 1, method: "tools/call",
+        params: map{ name: "sandbox_diff", arguments: arguments }
+    });
+}
+
+fn main() {
+    let replaced = FILES.sandbox_diff(map{ text_a: "a\nb", text_b: "a\nc" });
+    expect(replaced.ok and replaced.change_count == 2 and replaced.hunk_count == 1,
+        "replacement is one removal plus one addition");
+    expect(str_contains(replaced.diff, "@@ -1,2 +1,2 @@")
+        and str_contains(replaced.diff, "-b\n") and str_contains(replaced.diff, "+c\n"),
+        "replacement produces a unified hunk");
+    expect(str_contains(replaced.diff, "\\ No newline at end of file"),
+        "missing final newline remains observable");
+
+    let identical = FILES.sandbox_diff(map{ text_a: "same\n", text_b: "same\n" });
+    expect(identical.identical and identical.diff == "" and identical.hunk_count == 0,
+        "identical input has no fake diff");
+    let newline_only = FILES.sandbox_diff(map{ text_a: "same", text_b: "same\n" });
+    expect(not newline_only.identical and newline_only.change_count == 2,
+        "terminal newline differences are not discarded");
+
+    let old = "a\nb\nc\nd\ne\nf\ng\nh\ni\nj\n";
+    let new = "A\nb\nc\nd\ne\nf\ng\nh\ni\nJ\n";
+    let separated = FILES.sandbox_diff(map{ text_a: old, text_b: new, context_lines: 1 });
+    expect(separated.hunk_count == 2 and len(separated.hunks) == 2,
+        "distant changes produce separated context hunks");
+
+    if platform() == "linux" {
+        cleanup(); fs_mkdirs(ROOT);
+        fs_write(ROOT + "/a.txt", "one\ntwo\nthree\n");
+        fs_write(ROOT + "/b.txt", "one\nTWO\nthree\nfour\n");
+        fs_write_bytes(ROOT + "/binary.bin", [0, 1, 2]);
+        fs_write(OUTSIDE, "outside\n");
+        let path_diff = FILES.sandbox_diff(map{
+            from: ROOT + "/a.txt", to: ROOT + "/b.txt", context_lines: 2
+        });
+        expect(path_diff.ok and path_diff.mode == "path" and path_diff.race_resistant,
+            "path mode uses immutable confined snapshots");
+        expect(path_diff.change_count == 3 and str_contains(path_diff.diff, "+four"),
+            "path mode emits replacement and insertion");
+        let linked = proc_spawn_wait("ln", ["-s", "../../" + OUTSIDE, ROOT + "/escape"]);
+        if linked.exit_code == 0 {
+            expect(not FILES.sandbox_diff(map{ path_a: ROOT + "/escape", path_b: ROOT + "/b.txt" }).ok,
+                "symlink input fails closed");
+        }
+        expect(not FILES.sandbox_diff(map{ path_a: ROOT + "/binary.bin", path_b: ROOT + "/b.txt" }).ok,
+            "binary input fails closed");
+        cleanup();
+    }
+
+    expect((try FILES.sandbox_diff(map{ path_a: "../escape", path_b: "README.md" }) catch "blocked") == "blocked",
+        "parent traversal is rejected");
+    expect((try FILES.sandbox_diff(map{ text_a: "a", path_b: "README.md" }) catch "blocked") == "blocked",
+        "mixed modes are rejected");
+    expect((try FILES.sandbox_diff(map{ text_a: "a" }) catch "blocked") == "blocked",
+        "partial text mode is rejected");
+    expect((try FILES.sandbox_diff(map{ text_a: "a\nb", text_b: "a\nc", max_output_chars: 8 }) catch "blocked") == "blocked",
+        "output truncation is fail-closed");
+    let long_a = ""; let long_b = "";
+    for i 1001 { long_a = long_a + "a" + str(i) + "\n"; long_b = long_b + "b" + str(i) + "\n"; }
+    expect((try FILES.sandbox_diff(map{ text_a: long_a, text_b: long_b }) catch "blocked") == "blocked",
+        "quadratic edit regions exceed the comparison budget");
+
+    let status = REGISTRY.classify("sandbox_diff", true);
+    expect(status.status == "complete" and not status.public_mcp,
+        "sandbox_diff is complete but trusted-only");
+    expect(REGISTRY.validate_arguments("sandbox_diff", map{ path_a: "a", path_b: "b" }).ok,
+        "path-pair schema is accepted");
+    expect(REGISTRY.validate_arguments("sandbox_diff", map{ text_a: "a", text_b: "b" }).ok,
+        "text-pair schema is accepted");
+    expect(not REGISTRY.validate_arguments("sandbox_diff", map{ text_a: "a" }).ok,
+        "partial schema fails before dispatch");
+    expect(not REGISTRY.validate_arguments("sandbox_diff", map{ path_a: "a", path_b: "b", text_a: "a", text_b: "b" }).ok,
+        "ambiguous schema fails before dispatch");
+    expect(public_call(map{ text_a: "a", text_b: "b" }).value.error.code == -32001,
+        "public MCP refuses trusted diff");
+    print "pb_mcp_sandbox_diff_contract_pass";
+}
+
+main();

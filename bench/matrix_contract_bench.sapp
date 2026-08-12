@@ -1,0 +1,54 @@
+// Warm bounded benchmark for validated matrix operations.
+
+let BENCH = import("stdlib:benchmark.sapp");
+let ALGORITHM = import("src/algorithm_tools.sapp");
+
+let ITERATIONS = 5;
+let a = [];
+let b = [];
+for row_index 32 {
+    let row_a = [];
+    let row_b = [];
+    for column 32 {
+        row_a[column] = ((row_index * 7 + column * 3) % 17) - 8;
+        row_b[column] = ((row_index * 5 + column * 11) % 19) - 9;
+    }
+    a[row_index] = row_a;
+    b[row_index] = row_b;
+}
+let inverse_source = [];
+for row_index 12 {
+    let row = [];
+    for column 12 { row[column] = if row_index == column { 20 } else { (row_index + column) % 3 }; }
+    inverse_source[row_index] = row;
+}
+let multiply_args = map{ operation: "multiply", a: a, b: b };
+let determinant_args = map{ operation: "determinant", a: inverse_source };
+let inverse_args = map{ operation: "inverse", a: inverse_source };
+
+BENCH.warmup(fn() { return ALGORITHM.algo_matrix_ops(multiply_args); }, 2);
+BENCH.warmup(fn() { return ALGORITHM.algo_matrix_ops(determinant_args); }, 2);
+BENCH.warmup(fn() { return ALGORITHM.algo_matrix_ops(inverse_args); }, 2);
+
+let multiply = BENCH.run("validated_multiply_32x32", fn() {
+    return ALGORITHM.algo_matrix_ops(multiply_args);
+}, ITERATIONS);
+let determinant = BENCH.run("pivoted_determinant_12x12", fn() {
+    return ALGORITHM.algo_matrix_ops(determinant_args);
+}, ITERATIONS);
+let inverse = BENCH.run("pivoted_inverse_12x12", fn() {
+    return ALGORITHM.algo_matrix_ops(inverse_args);
+}, ITERATIONS);
+let multiply_check = ALGORITHM.algo_matrix_ops(multiply_args);
+let determinant_check = ALGORITHM.algo_matrix_ops(determinant_args);
+let inverse_check = ALGORITHM.algo_matrix_ops(inverse_args);
+
+print json_stringify(map{
+    format: "pb_mcp.matrix_contract.benchmark.v1", iterations: ITERATIONS,
+    multiply: multiply, determinant: determinant, inverse: inverse,
+    correctness: map{
+        multiply_rows: len(multiply_check.result), multiply_columns: len(multiply_check.result[0]),
+        determinant_nonzero: determinant_check.result != 0,
+        inverse_rows: len(inverse_check.result), inverse_columns: len(inverse_check.result[0])
+    }
+});

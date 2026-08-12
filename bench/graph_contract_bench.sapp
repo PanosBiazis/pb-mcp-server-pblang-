@@ -1,0 +1,59 @@
+// Reproducible warm benchmark near the public graph contract limits.
+
+let BENCH = import("stdlib:benchmark.sapp");
+let ALGORITHM = import("src/algorithm_tools.sapp");
+
+let NODE_COUNT = 256;
+let FAN_OUT = 16;
+let ITERATIONS = 7;
+let weighted = map{};
+let unweighted = map{};
+let edge_count = 0;
+
+for source_index NODE_COUNT {
+    let source = "n" + str(source_index);
+    let weighted_edges = map{};
+    let edges = [];
+    for offset FAN_OUT {
+        let target_index = source_index + offset + 1;
+        if target_index < NODE_COUNT {
+            let target = "n" + str(target_index);
+            weighted_edges[target] = 1;
+            edges[len(edges)] = target;
+            edge_count = edge_count + 1;
+        }
+    }
+    weighted[source] = weighted_edges;
+    unweighted[source] = edges;
+}
+
+let shortest_args = map{ graph: weighted, start: "n0", end: "n255" };
+let topo_args = map{ graph: unweighted };
+let dfs_args = map{ graph: unweighted, start: "n0" };
+
+BENCH.warmup(fn() { return ALGORITHM.algo_graph_shortest_path(shortest_args); }, 2);
+BENCH.warmup(fn() { return ALGORITHM.algo_graph_topo_sort(topo_args); }, 2);
+BENCH.warmup(fn() { return ALGORITHM.algo_graph_dfs(dfs_args); }, 2);
+
+let shortest = BENCH.run("deterministic_dijkstra_path", fn() {
+    return ALGORITHM.algo_graph_shortest_path(shortest_args);
+}, ITERATIONS);
+let topo = BENCH.run("deterministic_topological_sort", fn() {
+    return ALGORITHM.algo_graph_topo_sort(topo_args);
+}, ITERATIONS);
+let dfs = BENCH.run("deterministic_dfs", fn() {
+    return ALGORITHM.algo_graph_dfs(dfs_args);
+}, ITERATIONS);
+let correctness = ALGORITHM.algo_graph_shortest_path(shortest_args);
+
+print json_stringify(map{
+    format: "pb_mcp.graph_contract.benchmark.v1",
+    nodes: NODE_COUNT, edges: edge_count, fan_out: FAN_OUT, iterations: ITERATIONS,
+    shortest_path: shortest, topological_sort: topo, dfs: dfs,
+    correctness: map{
+        distance: correctness.distance,
+        path_nodes: len(correctness.path),
+        starts_at_source: correctness.path[0] == "n0",
+        ends_at_destination: correctness.path[len(correctness.path) - 1] == "n255"
+    }
+});

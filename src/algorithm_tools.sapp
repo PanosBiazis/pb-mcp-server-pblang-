@@ -4,6 +4,7 @@ let sec = import("src/security.sapp");
 let text_tools = import("src/text_tools.sapp");
 let graphlib = import("stdlib:graph.sapp");
 let bend = import("stdlib:bend.sapp");
+let mathlib = import("stdlib:math.sapp");
 
 fn _abs(x) {
     if x < 0 { return 0 - x; }
@@ -114,6 +115,17 @@ fn _stddev(values) {
     return num_sqrt(_variance(values));
 }
 
+fn _population_stddev(values) {
+    if len(values) == 0 { return 0.0; }
+    let mean = _mean(values);
+    let sum_sq = 0.0;
+    for i len(values) {
+        let delta = values[i] - mean;
+        sum_sq = sum_sq + delta * delta;
+    }
+    return num_sqrt(sum_sq / len(values));
+}
+
 fn _contains(arr, value) {
     for i len(arr) {
         if arr[i] == value { return true; }
@@ -124,6 +136,25 @@ fn _contains(arr, value) {
 fn _unique_push(arr, value) {
     if not _contains(arr, value) { arr[len(arr)] = value; }
     return arr;
+}
+
+// Add two non-negative decimal integers without routing through the VM's
+// floating-point number type. Fibonacci(186) needs 39 exact decimal digits.
+fn _decimal_add(a, b) {
+    let i = len(a) - 1;
+    let j = len(b) - 1;
+    let carry = 0;
+    let out = "";
+    while i >= 0 or j >= 0 or carry > 0 {
+        let da = if i >= 0 { parse_number(str_slice(a, i, i + 1)) } else { 0 };
+        let db = if j >= 0 { parse_number(str_slice(b, j, j + 1)) } else { 0 };
+        let sum = da + db + carry;
+        out = str(sum % 10) + out;
+        carry = num_floor(sum / 10);
+        i = i - 1;
+        j = j - 1;
+    }
+    return out;
 }
 
 fn _words(text) {
@@ -155,6 +186,20 @@ fn _shingles(s, n) {
     }
     for i len(s) - n + 1 {
         out = _unique_push(out, str_slice(s, i, i + n));
+    }
+    return out;
+}
+
+fn _ngram_set(s, n) {
+    s = str(s);
+    let out = map{};
+    if len(s) == 0 { return out; }
+    if len(s) < n {
+        out[s] = true;
+        return out;
+    }
+    for i len(s) - n + 1 {
+        out[str_slice(s, i, i + n)] = true;
     }
     return out;
 }
@@ -196,6 +241,56 @@ fn _graph_from_adjacency(spec, weighted) {
     return g;
 }
 
+fn _finite_number(value) {
+    if type(value) != "number" { return false; }
+    let text = str_lower(str(value));
+    return text != "nan" and text != "+nan" and text != "-nan" and
+           text != "inf" and text != "+inf" and text != "-inf" and
+           text != "infinity" and text != "+infinity" and text != "-infinity";
+}
+
+fn _validate_graph_size(spec, weighted) {
+    if type(spec) != "map" { throw "graph must be an object"; }
+    let nodes = map_keys(spec);
+    if len(nodes) > 256 { throw "graph exceeds 256 nodes"; }
+    let node_set = map{};
+    let node_count = 0;
+    let edges = 0;
+    for node_index len(nodes) {
+        let node = nodes[node_index];
+        if len(node) == 0 or len(node) > 256 { throw "node IDs must contain 1 to 256 characters"; }
+        if not map_has(node_set, node) { node_set[node] = true; node_count = node_count + 1; }
+        let neighbours = spec[node];
+        if weighted {
+            if type(neighbours) != "map" { throw "weighted adjacency entries must be objects"; }
+            let names = map_keys(neighbours);
+            edges = edges + len(names);
+            for edge_index len(names) {
+                let target = names[edge_index];
+                if len(target) == 0 or len(target) > 256 { throw "node IDs must contain 1 to 256 characters"; }
+                if not map_has(node_set, target) { node_set[target] = true; node_count = node_count + 1; }
+                let weight = neighbours[target];
+                if not _finite_number(weight) or weight < 0 {
+                    throw "Dijkstra weights must be finite non-negative numbers";
+                }
+            }
+        } else {
+            if type(neighbours) != "array" { throw "adjacency entries must be arrays"; }
+            edges = edges + len(neighbours);
+            for edge_index len(neighbours) {
+                let target = neighbours[edge_index];
+                if type(target) != "string" or len(target) == 0 or len(target) > 256 {
+                    throw "adjacency node IDs must be non-empty strings of at most 256 characters";
+                }
+                if not map_has(node_set, target) { node_set[target] = true; node_count = node_count + 1; }
+            }
+        }
+        if node_count > 256 { throw "graph exceeds 256 total nodes"; }
+        if edges > 4096 { throw "graph exceeds 4096 directed edges"; }
+    }
+    return map{ nodes: node_count, edges: edges };
+}
+
 fn algo_sort(args) {
     let items = try args.items catch [];
     let reverse = try args.reverse catch false;
@@ -233,42 +328,166 @@ fn algo_search(args) {
 fn algo_binary_search_bounds(args) {
     let items = try args.items catch [];
     let target = try args.target catch nil;
-    let lower = -1;
-    let upper = -1;
-    for i len(items) {
-        if items[i] == target {
-            if lower < 0 { lower = i; }
-            upper = i + 1;
-        }
+    let lo = 0;
+    let hi = len(items);
+    while lo < hi {
+        let mid = num_floor((lo + hi) / 2);
+        if items[mid] < target { lo = mid + 1; }
+        else { hi = mid; }
     }
-    return map{ target: target, lower_bound: lower, upper_bound: upper, count: if lower < 0 { 0 } else { upper - lower } };
+    let lower = lo;
+    lo = lower;
+    hi = len(items);
+    while lo < hi {
+        let mid = num_floor((lo + hi) / 2);
+        if items[mid] <= target { lo = mid + 1; }
+        else { hi = mid; }
+    }
+    let upper = lo;
+    return map{
+        target: target, lower_bound: lower, upper_bound: upper,
+        count_equal: upper - lower, count: upper - lower
+    };
 }
 
 fn algo_graph_bfs(args) {
-    let g = _graph_from_adjacency(try args.graph catch map{}, false);
-    let order = graphlib.bfs(g, try args.start catch "");
-    return map{ order: order, count: len(order) };
+    let spec = try args.graph catch map{};
+    let start = try args.start catch "";
+    _validate_graph_size(spec, false);
+    if not map_has(spec, start) { throw "start node is not present in graph"; }
+    let g = _graph_from_adjacency(spec, false);
+    let order = graphlib.bfs(g, start);
+    return map{ order: order, visited: order, count: len(order) };
 }
 
 fn algo_graph_dfs(args) {
-    let g = _graph_from_adjacency(try args.graph catch map{}, false);
-    let order = graphlib.dfs(g, try args.start catch "");
-    return map{ order: order, count: len(order) };
+    let spec = try args.graph catch map{};
+    let start = str(try args.start catch "");
+    _validate_graph_size(spec, false);
+    if not map_has(spec, start) { throw "start node is not present in graph"; }
+    let visited = [];
+    let seen = map{};
+    let stack = [start];
+    seen[start] = true;
+    while len(stack) > 0 {
+        let node = array_pop(stack);
+        visited[len(visited)] = node;
+        let neighbours = try spec[node] catch [];
+        let neighbour_index = len(neighbours) - 1;
+        while neighbour_index >= 0 {
+            let next = neighbours[neighbour_index];
+            if not map_has(seen, next) {
+                seen[next] = true;
+                stack[len(stack)] = next;
+            }
+            neighbour_index = neighbour_index - 1;
+        }
+    }
+    return map{ visited: visited, order: visited, count: len(visited) };
 }
 
 fn algo_graph_topo_sort(args) {
-    let g = _graph_from_adjacency(try args.graph catch map{}, false);
-    let order = graphlib.topological_sort(g);
-    if order == nil { return map{ ok: false, error: "cycle detected" }; }
-    return map{ ok: true, order: order, count: len(order) };
+    let spec = try args.graph catch map{};
+    _validate_graph_size(spec, false);
+    let in_degree = map{};
+    let nodes = array_sort(map_keys(spec));
+    for i len(nodes) {
+        in_degree[nodes[i]] = try in_degree[nodes[i]] catch 0;
+        let neighbours = spec[nodes[i]];
+        for j len(neighbours) {
+            in_degree[neighbours[j]] = (try in_degree[neighbours[j]] catch 0) + 1;
+        }
+    }
+    let ready = [];
+    let all_nodes = array_sort(map_keys(in_degree));
+    for i len(all_nodes) { if in_degree[all_nodes[i]] == 0 { ready[len(ready)] = all_nodes[i]; } }
+    let head = 0;
+    let sorted = [];
+    while head < len(ready) {
+        let node = ready[head];
+        head = head + 1;
+        sorted[len(sorted)] = node;
+        let next_ready = [];
+        let neighbours = try spec[node] catch [];
+        for neighbour_index len(neighbours) {
+            let next = neighbours[neighbour_index];
+            in_degree[next] = in_degree[next] - 1;
+            if in_degree[next] == 0 { next_ready[len(next_ready)] = next; }
+        }
+        let ordered_ready = array_sort(next_ready);
+        for ready_index len(ordered_ready) { ready[len(ready)] = ordered_ready[ready_index]; }
+    }
+    if len(sorted) != len(all_nodes) {
+        let cycle_nodes = [];
+        for cycle_index len(all_nodes) {
+            if in_degree[all_nodes[cycle_index]] > 0 { cycle_nodes[len(cycle_nodes)] = all_nodes[cycle_index]; }
+        }
+        return map{ error: "cycle detected", cycle_nodes: cycle_nodes };
+    }
+    return map{ sorted: sorted, order: sorted, count: len(sorted) };
 }
 
 fn algo_graph_shortest_path(args) {
     let start = str(try args.start catch "");
     let end = str(try args.end catch "");
-    let g = _graph_from_adjacency(try args.graph catch map{}, true);
-    let dist = graphlib.dijkstra(g, start);
-    return map{ start: start, end: end, distance: try dist[end] catch 999999999.0, distances: dist };
+    let spec = try args.graph catch map{};
+    _validate_graph_size(spec, true);
+    if not map_has(spec, start) { throw "start node is not present in graph"; }
+    let node_set = map{};
+    let top_nodes = map_keys(spec);
+    for i len(top_nodes) {
+        node_set[top_nodes[i]] = true;
+        let neighbours = map_keys(spec[top_nodes[i]]);
+        for j len(neighbours) { node_set[neighbours[j]] = true; }
+    }
+    let nodes = array_sort(map_keys(node_set));
+    let infinity = 1000000000000000000.0;
+    let distance = map{};
+    let previous = map{};
+    let visited = map{};
+    for i len(nodes) { distance[nodes[i]] = infinity; }
+    distance[start] = 0.0;
+    loop {
+        let current = nil;
+        let best = infinity;
+        for node_index len(nodes) {
+            let node = nodes[node_index];
+            if not map_has(visited, node) and distance[node] < best {
+                current = node;
+                best = distance[node];
+            }
+        }
+        if current == nil or best == infinity { break; }
+        visited[current] = true;
+        if current == end { break; }
+        let neighbours = try spec[current] catch map{};
+        let next_nodes = array_sort(map_keys(neighbours));
+        for neighbour_index len(next_nodes) {
+            let next = next_nodes[neighbour_index];
+            let candidate = best + neighbours[next];
+            if candidate < distance[next] {
+                distance[next] = candidate;
+                previous[next] = current;
+            }
+        }
+    }
+    if not map_has(distance, end) or distance[end] == infinity {
+        return map{ error: "no path from '" + start + "' to '" + end + "'", path: nil, distance: nil };
+    }
+    let reversed = [];
+    let cursor = end;
+    loop {
+        reversed[len(reversed)] = cursor;
+        if cursor == start { break; }
+        if not map_has(previous, cursor) {
+            return map{ error: "path reconstruction failed", path: nil, distance: nil };
+        }
+        cursor = previous[cursor];
+    }
+    let path = [];
+    let i = len(reversed) - 1;
+    while i >= 0 { path[len(path)] = reversed[i]; i = i - 1; }
+    return map{ path: path, distance: distance[end] };
 }
 
 fn algo_stats_describe(args) {
@@ -302,68 +521,172 @@ fn algo_stats_describe(args) {
     };
 }
 
-fn algo_stats_correlation(args) {
-    let x = _copy(try args.x catch [], 10000);
-    let y = _copy(try args.y catch [], 10000);
-    let n = _min(len(x), len(y));
-    if n < 2 { return map{ correlation: 0.0, n: n, error: "need at least two paired values" }; }
-    let mx = _mean(x);
-    let my = _mean(y);
-    let num = 0.0;
-    let sx = 0.0;
-    let sy = 0.0;
-    for i n {
-        let dx = x[i] - mx;
-        let dy = y[i] - my;
-        num = num + dx * dy;
-        sx = sx + dx * dx;
-        sy = sy + dy * dy;
+fn _paired_values(args) {
+    if args == nil or not map_has(args, "x") or not map_has(args, "y") {
+        throw "x and y arrays are required";
     }
-    if sx == 0 or sy == 0 { return map{ correlation: 0.0, n: n }; }
-    return map{ correlation: num / num_sqrt(sx * sy), n: n, method: "pearson" };
+    let x = args.x;
+    let y = args.y;
+    if type(x) != "array" or type(y) != "array" { throw "x and y must be numeric arrays"; }
+    if len(x) != len(y) or len(x) < 2 { throw "x and y must have the same length >= 2"; }
+    if len(x) > 10000 { throw "x and y must not exceed 10000 paired values"; }
+    for pair_index len(x) {
+        if not _finite_number(x[pair_index]) or not _finite_number(y[pair_index]) {
+            throw "x and y must contain only finite numbers";
+        }
+        if _abs(x[pair_index]) > 1000000000000 or _abs(y[pair_index]) > 1000000000000 {
+            throw "x and y values exceed the supported magnitude";
+        }
+    }
+    return map{ x: x, y: y, n: len(x) };
+}
+
+fn _paired_moments(x, y) {
+    let mean_x = 0.0;
+    let mean_y = 0.0;
+    let sxx = 0.0;
+    let syy = 0.0;
+    let sxy = 0.0;
+    for pair_index len(x) {
+        let count = pair_index + 1;
+        let dx = x[pair_index] - mean_x;
+        mean_x = mean_x + dx / count;
+        let dy = y[pair_index] - mean_y;
+        mean_y = mean_y + dy / count;
+        sxx = sxx + dx * (x[pair_index] - mean_x);
+        syy = syy + dy * (y[pair_index] - mean_y);
+        sxy = sxy + dx * (y[pair_index] - mean_y);
+    }
+    return map{ mean_x: mean_x, mean_y: mean_y, sxx: sxx, syy: syy, sxy: sxy };
+}
+
+fn _correlation_from_moments(moments) {
+    let denominator = num_sqrt(moments.sxx) * num_sqrt(moments.syy);
+    if denominator < 0.000000000001 { return 0.0; }
+    let result = moments.sxy / denominator;
+    if result > 1 { return 1.0; }
+    if result < -1 { return -1.0; }
+    return result;
+}
+
+fn _merge_rank_records(left, right) {
+    let out = [];
+    let left_index = 0;
+    let right_index = 0;
+    while left_index < len(left) and right_index < len(right) {
+        let take_left = left[left_index].value < right[right_index].value or
+            (left[left_index].value == right[right_index].value and
+             left[left_index].index <= right[right_index].index);
+        if take_left {
+            out[len(out)] = left[left_index];
+            left_index = left_index + 1;
+        } else {
+            out[len(out)] = right[right_index];
+            right_index = right_index + 1;
+        }
+    }
+    while left_index < len(left) { out[len(out)] = left[left_index]; left_index = left_index + 1; }
+    while right_index < len(right) { out[len(out)] = right[right_index]; right_index = right_index + 1; }
+    return out;
+}
+
+fn _sort_rank_records(records) {
+    if len(records) <= 1 { return records; }
+    let middle = num_floor(len(records) / 2);
+    let left = [];
+    let right = [];
+    for record_index len(records) {
+        if record_index < middle { left[len(left)] = records[record_index]; }
+        else { right[len(right)] = records[record_index]; }
+    }
+    return _merge_rank_records(_sort_rank_records(left), _sort_rank_records(right));
+}
+
+fn _average_ranks(values) {
+    let records = [];
+    for value_index len(values) { records[value_index] = map{ value: values[value_index], index: value_index }; }
+    let sorted = _sort_rank_records(records);
+    let ranks = [];
+    for value_index len(values) { ranks[value_index] = 0.0; }
+    let group_start = 0;
+    while group_start < len(sorted) {
+        let group_end = group_start + 1;
+        while group_end < len(sorted) and
+              _abs(sorted[group_end].value - sorted[group_start].value) < 0.000000000001 {
+            group_end = group_end + 1;
+        }
+        let average_rank = (group_start + 1 + group_end) / 2.0;
+        let member = group_start;
+        while member < group_end {
+            ranks[sorted[member].index] = average_rank;
+            member = member + 1;
+        }
+        group_start = group_end;
+    }
+    return ranks;
+}
+
+fn algo_stats_correlation(args) {
+    let paired = _paired_values(args);
+    let method = str_lower(try args.method catch "pearson");
+    if method != "pearson" and method != "spearman" {
+        throw "unknown method; use pearson or spearman";
+    }
+    let x = paired.x;
+    let y = paired.y;
+    if method == "spearman" { x = _average_ranks(x); y = _average_ranks(y); }
+    return map{
+        method: method,
+        correlation: _correlation_from_moments(_paired_moments(x, y)),
+        n: paired.n
+    };
 }
 
 fn algo_stats_regression(args) {
-    let x = _copy(try args.x catch [], 10000);
-    let y = _copy(try args.y catch [], 10000);
-    let n = _min(len(x), len(y));
-    if n < 2 { return map{ slope: 0.0, intercept: 0.0, r_squared: 0.0, n: n, error: "need at least two paired values" }; }
-    let mx = _mean(x);
-    let my = _mean(y);
-    let num = 0.0;
-    let den = 0.0;
-    for i n {
-        num = num + (x[i] - mx) * (y[i] - my);
-        den = den + (x[i] - mx) * (x[i] - mx);
+    let paired = _paired_values(args);
+    let moments = _paired_moments(paired.x, paired.y);
+    if _abs(moments.sxx) < 0.000000000001 {
+        throw "x has zero variance (all values identical)";
     }
-    let slope = if den == 0 { 0.0 } else { num / den };
-    let intercept = my - slope * mx;
-    let corr = algo_stats_correlation(map{ x: x, y: y }).correlation;
-    return map{ slope: slope, intercept: intercept, r_squared: corr * corr, n: n };
+    let slope = moments.sxy / moments.sxx;
+    let intercept = moments.mean_y - slope * moments.mean_x;
+    let correlation = _correlation_from_moments(moments);
+    return map{
+        slope: slope, intercept: intercept,
+        r_squared: correlation * correlation, n: paired.n
+    };
 }
 
 fn algo_matrix_ops(args) {
-    let op = try args.operation catch "transpose";
-    let a = try args.a catch [];
+    if args == nil or not map_has(args, "operation") or not map_has(args, "a") {
+        throw "operation and matrix a are required";
+    }
+    let op = str_lower(args.operation);
+    if op != "transpose" and op != "multiply" and op != "determinant" and op != "inverse" {
+        throw "unknown matrix operation";
+    }
+    let a = args.a;
+    let shape_a = _validate_matrix(a, "matrix a");
     if op == "transpose" {
         let out = [];
-        if len(a) == 0 { return map{ operation: op, result: out }; }
-        for c len(a[0]) {
+        for column shape_a.columns {
             let row = [];
-            for r len(a) { row[len(row)] = a[r][c]; }
+            for row_index shape_a.rows { row[len(row)] = a[row_index][column]; }
             out[len(out)] = row;
         }
         return map{ operation: op, result: out };
     }
     if op == "multiply" {
-        let b = try args.b catch [];
+        if not map_has(args, "b") { throw "matrix b is required for multiply"; }
+        let b = args.b;
+        let shape_b = _validate_matrix(b, "matrix b");
+        if shape_a.columns != shape_b.rows { throw "incompatible matrix dimensions for multiply"; }
         let out = [];
-        if len(a) == 0 or len(b) == 0 { return map{ operation: op, result: out }; }
-        for r len(a) {
+        for row_index shape_a.rows {
             let row = [];
-            for c len(b[0]) {
+            for column shape_b.columns {
                 let s = 0.0;
-                for k len(b) { s = s + a[r][k] * b[k][c]; }
+                for inner shape_a.columns { s = s + a[row_index][inner] * b[inner][column]; }
                 row[len(row)] = s;
             }
             out[len(out)] = row;
@@ -371,9 +694,31 @@ fn algo_matrix_ops(args) {
         return map{ operation: op, result: out };
     }
     if op == "determinant" {
+        if shape_a.rows != shape_a.columns { throw "determinant requires a square matrix"; }
         return map{ operation: op, result: _determinant(a) };
     }
-    return map{ operation: op, error: "unsupported operation in pblang port" };
+    if shape_a.rows != shape_a.columns { throw "inverse requires a square matrix"; }
+    return map{ operation: op, result: _matrix_inverse(a) };
+}
+
+fn _validate_matrix(matrix, label) {
+    if type(matrix) != "array" or len(matrix) == 0 { throw label + " must be a non-empty 2D array"; }
+    if len(matrix) > 64 { throw label + " exceeds 64 rows"; }
+    if type(matrix[0]) != "array" or len(matrix[0]) == 0 { throw label + " rows must be non-empty arrays"; }
+    let columns = len(matrix[0]);
+    if columns > 64 { throw label + " exceeds 64 columns"; }
+    for row_index len(matrix) {
+        if type(matrix[row_index]) != "array" or len(matrix[row_index]) != columns {
+            throw label + " has inconsistent row lengths";
+        }
+        for column columns {
+            let value = matrix[row_index][column];
+            if not _finite_number(value) or _abs(value) > 1000000000 {
+                throw label + " must contain finite numbers within the supported magnitude";
+            }
+        }
+    }
+    return map{ rows: len(matrix), columns: columns, cells: len(matrix) * columns };
 }
 
 fn _determinant(m) {
@@ -413,36 +758,127 @@ fn _determinant(m) {
     return det * sign;
 }
 
-fn algo_ngram_similarity(args) {
-    let a = _shingles(try args.a catch try args.text_a catch "", try args.n catch try args.ngram catch 2);
-    let b = _shingles(try args.b catch try args.text_b catch "", try args.n catch try args.ngram catch 2);
-    let union = [];
-    let inter = 0;
-    for i len(a) { union = _unique_push(union, a[i]); }
-    for i len(b) {
-        if _contains(a, b[i]) { inter = inter + 1; }
-        union = _unique_push(union, b[i]);
+fn _identity_matrix(n) {
+    let result = [];
+    for row_index n {
+        let row = [];
+        for column n { row[column] = if row_index == column { 1.0 } else { 0.0 }; }
+        result[row_index] = row;
     }
-    let sim = if len(union) == 0 { 1.0 } else { inter / len(union); };
-    return map{ similarity: sim, intersection: inter, union: len(union), ngram: try args.n catch try args.ngram catch 2 };
+    return result;
+}
+
+fn _copy_matrix(matrix) {
+    let result = [];
+    for row_index len(matrix) {
+        let row = [];
+        for column len(matrix[row_index]) { row[column] = matrix[row_index][column]; }
+        result[row_index] = row;
+    }
+    return result;
+}
+
+fn _matrix_inverse(matrix) {
+    let n = len(matrix);
+    let a = _copy_matrix(matrix);
+    let inverse = _identity_matrix(n);
+    for column n {
+        let pivot_row = column;
+        let pivot_magnitude = _abs(a[column][column]);
+        let candidate = column + 1;
+        while candidate < n {
+            let magnitude = _abs(a[candidate][column]);
+            if magnitude > pivot_magnitude { pivot_magnitude = magnitude; pivot_row = candidate; }
+            candidate = candidate + 1;
+        }
+        if pivot_magnitude < 0.000000000001 { throw "matrix is singular"; }
+        if pivot_row != column {
+            let row_swap = a[column]; a[column] = a[pivot_row]; a[pivot_row] = row_swap;
+            row_swap = inverse[column]; inverse[column] = inverse[pivot_row]; inverse[pivot_row] = row_swap;
+        }
+        let pivot = a[column][column];
+        for pivot_value_index n {
+            a[column][pivot_value_index] = a[column][pivot_value_index] / pivot;
+            inverse[column][pivot_value_index] = inverse[column][pivot_value_index] / pivot;
+        }
+        for row_index n {
+            if row_index != column {
+                let factor = a[row_index][column];
+                if factor != 0 {
+                    for elimination_index n {
+                        a[row_index][elimination_index] = a[row_index][elimination_index] - factor * a[column][elimination_index];
+                        inverse[row_index][elimination_index] = inverse[row_index][elimination_index] - factor * inverse[column][elimination_index];
+                    }
+                }
+            }
+        }
+    }
+    return inverse;
+}
+
+fn algo_ngram_similarity(args) {
+    if args == nil or not map_has(args, "a") or not map_has(args, "b") {
+        throw "a and b strings are required";
+    }
+    let text_a = args.a;
+    let text_b = args.b;
+    if type(text_a) != "string" or type(text_b) != "string" {
+        throw "a and b must be strings";
+    }
+    if len(text_a) > 20000 or len(text_b) > 20000 {
+        throw "a and b must not exceed 20000 characters";
+    }
+    let n = try args.n catch 2;
+    if type(n) != "number" or num_floor(n) != n or n < 1 or n > 20 {
+        throw "n must be an integer in 1..20";
+    }
+    let a = _ngram_set(text_a, n);
+    let b = _ngram_set(text_b, n);
+    let keys_a = map_keys(a);
+    let keys_b = map_keys(b);
+    let inter = 0;
+    for i len(keys_a) {
+        if map_has(b, keys_a[i]) { inter = inter + 1; }
+    }
+    let union_count = len(keys_a) + len(keys_b) - inter;
+    let similarity = if union_count == 0 { 1.0 } else { inter / union_count; };
+    return map{
+        similarity: similarity, n: n, ngram: n,
+        ngrams_a: len(keys_a), ngrams_b: len(keys_b),
+        intersection: inter, union: union_count
+    };
 }
 
 fn algo_cosine_similarity(args) {
     let a = try args.a catch nil;
     let b = try args.b catch nil;
     if a != nil and b != nil {
-        let n = _min(len(a), len(b));
+        if type(a) != "array" or type(b) != "array" { throw "a and b must be numeric arrays"; }
+        if len(a) == 0 or len(b) == 0 { throw "vectors must not be empty"; }
+        if len(a) != len(b) { throw "vectors must have the same length"; }
+        if len(a) > 10000 { throw "vectors must not exceed 10000 dimensions"; }
+        let dimensions = len(a);
         let dot = 0.0;
         let na = 0.0;
         let nb = 0.0;
-        for i n {
+        for i dimensions {
+            if not _finite_number(a[i]) or not _finite_number(b[i]) {
+                throw "vectors must contain finite numbers";
+            }
+            if _abs(a[i]) > 1000000000000 or _abs(b[i]) > 1000000000000 {
+                throw "vector values exceed the supported magnitude";
+            }
             dot = dot + a[i] * b[i];
             na = na + a[i] * a[i];
             nb = nb + b[i] * b[i];
         }
-        if na == 0 or nb == 0 { return map{ similarity: 0.0, n: n }; }
-        return map{ similarity: dot / num_sqrt(na * nb), n: n };
+        if na == 0 or nb == 0 { throw "cosine similarity is undefined for zero vectors"; }
+        return map{
+            mode: "vector", similarity: dot / (num_sqrt(na) * num_sqrt(nb)),
+            dimensions: dimensions, n: dimensions
+        };
     }
+    if a != nil or b != nil { throw "both a and b vectors are required"; }
     let wa = _words(try args.text_a catch "");
     let wb = _words(try args.text_b catch "");
     let vocab = [];
@@ -462,12 +898,45 @@ fn algo_cosine_similarity(args) {
 }
 
 fn algo_edit_distance(args) {
-    return text_tools.text_levenshtein_distance(try args.a catch "", try args.b catch "", try args.max_len catch 1000);
+    if args == nil or not map_has(args, "a") or not map_has(args, "b") {
+        throw "a and b strings are required";
+    }
+    let a = args.a;
+    let b = args.b;
+    if type(a) != "string" or type(b) != "string" { throw "a and b must be strings"; }
+    let a_len = len(a);
+    let b_len = len(b);
+    if a_len > 2000 or b_len > 2000 or a_len * b_len > 4000000 {
+        throw "edit-distance input exceeds the exact 4000000-cell budget";
+    }
+    let prev = [];
+    for j b_len + 1 { prev[j] = j; }
+    for row a_len {
+        let curr = [];
+        curr[0] = row + 1;
+        for column b_len {
+            let cost = if str_slice(a, row, row + 1) == str_slice(b, column, column + 1) { 0 } else { 1 };
+            let best = prev[column + 1] + 1;
+            if curr[column] + 1 < best { best = curr[column] + 1; }
+            if prev[column] + cost < best { best = prev[column] + cost; }
+            curr[column + 1] = best;
+        }
+        prev = curr;
+    }
+    return map{ distance: prev[b_len], a_len: a_len, b_len: b_len };
 }
 
 fn algo_hash_text(args) {
-    let txt = try args.text catch "";
-    return map{ algorithm: "djb2-hex-pblang", digest: _hash_hex(txt), decimal: text_tools.text_djb2_hash(txt) };
+    if args == nil or not map_has(args, "text") or type(args.text) != "string" {
+        throw "text is required";
+    }
+    let txt = args.text;
+    if len(txt) > 200000 { throw "text must not exceed 200000 characters"; }
+    let algorithm = str_lower(try args.algorithm catch "sha256");
+    if algorithm != "sha256" {
+        throw "unsupported hash algorithm; this PBLang implementation currently supports sha256";
+    }
+    return map{ algorithm: "sha256", hex: sha256(txt), input_bytes: len(str_to_bytes(txt)) };
 }
 
 fn algo_gcd_lcm(args) {
@@ -482,39 +951,42 @@ fn algo_gcd_lcm(args) {
     }
     let gcd = aa;
     let lcm = if gcd == 0 { 0 } else { _abs(a * b) / gcd };
-    return map{ gcd: gcd, lcm: lcm };
+    return map{ a: a, b: b, gcd: gcd, lcm: lcm };
 }
 
 fn algo_fibonacci(args) {
     let n = sec.clamp(try args.n catch 0, 0, 186);
-    let a = 0;
-    let b = 1;
+    let a = "0";
+    let b = "1";
     for i n {
-        let t = a + b;
+        let t = _decimal_add(a, b);
         a = b;
         b = t;
     }
-    return map{ n: n, value: a };
+    return map{ n: n, value: a, note: "n is capped at 186 to stay inside u128" };
 }
 
 fn algo_is_prime(args) {
     let n = try args.n catch 0;
-    if n < 2 { return map{ n: n, prime: false }; }
-    if n == 2 { return map{ n: n, prime: true }; }
-    if n % 2 == 0 { return map{ n: n, prime: false }; }
-    let d = 3;
-    while d * d <= n {
-        if n % d == 0 { return map{ n: n, prime: false }; }
-        d = d + 2;
+    if n < 2 { return map{ n: n, is_prime: false, prime: false }; }
+    if n == 2 or n == 3 { return map{ n: n, is_prime: true, prime: true }; }
+    if n % 2 == 0 or n % 3 == 0 { return map{ n: n, is_prime: false, prime: false }; }
+    let d = 5;
+    while d <= num_floor(n / d) {
+        if n % d == 0 or n % (d + 2) == 0 {
+            return map{ n: n, is_prime: false, prime: false };
+        }
+        d = d + 6;
     }
-    return map{ n: n, prime: true };
+    return map{ n: n, is_prime: true, prime: true };
 }
 
 fn algo_prime_factors(args) {
     let n = try args.n catch 1;
+    let original = n;
     let out = [];
     let d = 2;
-    while n > 1 and d * d <= n {
+    while n > 1 and d <= num_floor(n / d) {
         while n % d == 0 {
             out[len(out)] = d;
             n = n / d;
@@ -522,106 +994,264 @@ fn algo_prime_factors(args) {
         if d == 2 { d = 3; } else { d = d + 2; }
     }
     if n > 1 { out[len(out)] = n; }
-    return map{ factors: out };
+    return map{ n: original, factors: out };
 }
 
 fn algo_set_ops(args) {
     let a = try args.a catch [];
     let b = try args.b catch [];
-    let union = [];
-    let inter = [];
-    let only_a = [];
-    let only_b = [];
-    for i len(a) {
-        union = _unique_push(union, a[i]);
-        if _contains(b, a[i]) { inter = _unique_push(inter, a[i]); }
-        else { only_a = _unique_push(only_a, a[i]); }
+    let aset = map{};
+    let bset = map{};
+    for i len(a) { aset[a[i]] = true; }
+    for i len(b) { bset[b[i]] = true; }
+    let union_set = map{};
+    let inter_set = map{};
+    let only_a_set = map{};
+    let only_b_set = map{};
+    let akeys = map_keys(aset);
+    let bkeys = map_keys(bset);
+    for i len(akeys) {
+        union_set[akeys[i]] = true;
+        if map_has(bset, akeys[i]) { inter_set[akeys[i]] = true; }
+        else { only_a_set[akeys[i]] = true; }
     }
-    for i len(b) {
-        union = _unique_push(union, b[i]);
-        if not _contains(a, b[i]) { only_b = _unique_push(only_b, b[i]); }
+    for i len(bkeys) {
+        union_set[bkeys[i]] = true;
+        if not map_has(aset, bkeys[i]) { only_b_set[bkeys[i]] = true; }
     }
-    return map{ union: union, intersection: inter, only_a: only_a, only_b: only_b };
+    let union = array_sort(map_keys(union_set));
+    let intersection = array_sort(map_keys(inter_set));
+    let only_a = array_sort(map_keys(only_a_set));
+    let only_b = array_sort(map_keys(only_b_set));
+    return map{
+        union: union, intersection: intersection,
+        a_minus_b: only_a, b_minus_a: only_b,
+        only_a: only_a, only_b: only_b
+    };
 }
 
 fn algo_text_chunks(args) {
-    let s = str(try args.text catch "");
-    let size = sec.clamp(try args.chunk_size catch 1000, 1, 200000);
-    let overlap = sec.clamp(try args.overlap catch 0, 0, size - 1);
-    let out = [];
-    let i = 0;
-    while i < len(s) {
-        let end = i + size;
-        if end > len(s) { end = len(s); }
-        out[len(out)] = map{ start: i, end: end, text: str_slice(s, i, end) };
-        if end == len(s) { break; }
-        i = end - overlap;
+    if not map_has(args, "text") or type(args.text) != "string" {
+        throw "text must be a string";
     }
-    return map{ chunks: out, count: len(out), chunk_size: size, overlap: overlap };
+    let s = args.text;
+    if len(s) > 200000 { throw "text is capped at 200000 Unicode characters"; }
+    let size = try args.chunk_size catch 1000;
+    let overlap = try args.overlap catch 0;
+    let max_chunks = try args.max_chunks catch 10000;
+    if type(size) != "number" or num_floor(size) != size or size < 1 or size > 100000 {
+        throw "chunk_size must be an integer in 1..100000";
+    }
+    if type(overlap) != "number" or num_floor(overlap) != overlap or overlap < 0 or overlap >= size {
+        throw "overlap must be an integer smaller than chunk_size";
+    }
+    if type(max_chunks) != "number" or num_floor(max_chunks) != max_chunks or max_chunks < 1 or max_chunks > 10000 {
+        throw "max_chunks must be an integer in 1..10000";
+    }
+
+    let chunks = [];
+    let start = 0;
+    let emitted_chars = 0;
+    let completed = len(s) == 0;
+    let truncated = false;
+    let truncation_reason = "";
+    let step = size - overlap;
+    // Bounding duplicated overlap prevents a small input from producing a huge response.
+    let output_char_budget = 250000;
+    while start < len(s) and len(chunks) < max_chunks {
+        let end = _min(start + size, len(s));
+        let chars = end - start;
+        if emitted_chars + chars > output_char_budget {
+            truncated = true;
+            truncation_reason = "output_char_budget";
+            break;
+        }
+        chunks[len(chunks)] = map{
+            index: len(chunks), start: start, end: end, chars: chars,
+            text: str_slice(s, start, end)
+        };
+        emitted_chars = emitted_chars + chars;
+        if end == len(s) {
+            completed = true;
+            break;
+        }
+        start = start + step;
+    }
+    if not completed and not truncated and start < len(s) {
+        truncated = true;
+        truncation_reason = "max_chunks";
+    }
+    return map{
+        chunk_size: size, overlap: overlap, max_chunks: max_chunks,
+        input_chars: len(s), emitted_chars: emitted_chars,
+        chunk_count: len(chunks), count: len(chunks),
+        truncated: truncated,
+        truncation_reason: if truncation_reason == "" { nil } else { truncation_reason },
+        chunks: chunks
+    };
+}
+
+fn _looks_secret_like(text) {
+    let lower = str_lower(text);
+    return str_contains(lower, "password=") or str_contains(lower, "api_key") or
+           str_contains(lower, "secret") or str_contains(lower, "token=") or
+           str_contains(text, "sk-") or str_contains(text, "-----BEGIN ");
 }
 
 fn algo_dataset_quality(args) {
-    let records = try args.records catch [];
-    let seen = map{};
-    let empty = 0;
-    let duplicates = 0;
-    let secret_like = 0;
+    if not map_has(args, "records") or type(args.records) != "array" {
+        throw "records must be an array of strings";
+    }
+    let records = args.records;
+    if len(records) == 0 { throw "records must not be empty"; }
+    if len(records) > 10000 { throw "records is capped at 10000 values"; }
+
+    let buckets = map{};
+    let empty_count = 0;
+    let secret_like_count = 0;
     let lengths = [];
+    let total_chars = 0;
     for i len(records) {
-        let s = str(records[i]);
+        if type(records[i]) != "string" { throw "records must contain only strings"; }
+        let s = records[i];
+        if len(s) > 20000 { throw "each record is capped at 20000 Unicode characters"; }
+        total_chars = total_chars + len(s);
+        if total_chars > 2000000 { throw "records exceed the 2000000-character input budget"; }
         lengths[len(lengths)] = len(s);
-        if str_trim(s) == "" { empty = empty + 1; }
-        let key = text_tools.text_djb2_hash(s);
-        if map_has(seen, key) { duplicates = duplicates + 1; }
-        else { seen[key] = true; }
-        let low = str_lower(s);
-        if str_contains(low, "password") or str_contains(low, "token") or str_contains(low, "secret") or str_contains(s, "sk-") {
-            secret_like = secret_like + 1;
+        if str_trim(s) == "" { empty_count = empty_count + 1; }
+        if _looks_secret_like(s) { secret_like_count = secret_like_count + 1; }
+
+        let digest = sha256(s);
+        let bucket = try buckets[digest] catch [];
+        let matched = -1;
+        for group_index len(bucket) {
+            if bucket[group_index].text == s { matched = group_index; break; }
+        }
+        if matched < 0 {
+            bucket[len(bucket)] = map{ text: s, indices: [i] };
+        } else {
+            let indices = bucket[matched].indices;
+            indices[len(indices)] = i;
+            bucket[matched].indices = indices;
+        }
+        buckets[digest] = bucket;
+    }
+
+    let duplicate_groups = [];
+    let duplicate_record_count = 0;
+    let unique_count = 0;
+    let digests = array_sort(map_keys(buckets));
+    for digest_index len(digests) {
+        let digest = digests[digest_index];
+        let bucket = buckets[digest];
+        for group_index len(bucket) {
+            let indices = bucket[group_index].indices;
+            unique_count = unique_count + 1;
+            if len(indices) > 1 {
+                let samples = [];
+                for sample_index _min(5, len(indices)) { samples[len(samples)] = indices[sample_index]; }
+                duplicate_groups[len(duplicate_groups)] = map{
+                    hash: digest, hash_algorithm: "sha256", collision_index: group_index,
+                    count: len(indices), sample_indices: samples
+                };
+                duplicate_record_count = duplicate_record_count + len(indices) - 1;
+            }
         }
     }
-    let desc = algo_stats_describe(map{ values: lengths });
-    return map{ records: len(records), empty: empty, duplicate_records: duplicates, unique_records: len(map_keys(seen)), secret_like: secret_like, length_stats: desc };
+
+    let sorted_lengths = _sort_numbers(lengths);
+    let mean_length = _sum(lengths) / len(lengths);
+    let length_stats = map{
+        min: sorted_lengths[0], mean: mean_length,
+        median: _percentile_sorted(sorted_lengths, 50),
+        p95: _percentile_sorted(sorted_lengths, 95),
+        max: sorted_lengths[len(sorted_lengths) - 1]
+    };
+    return map{
+        record_count: len(records), records: len(records), total_chars: total_chars,
+        empty_count: empty_count, empty: empty_count,
+        secret_like_count: secret_like_count, secret_like: secret_like_count,
+        unique_count: unique_count, unique_records: unique_count,
+        duplicate_group_count: len(duplicate_groups),
+        duplicate_record_count: duplicate_record_count, duplicate_records: duplicate_record_count,
+        duplicate_ratio: duplicate_record_count / len(records),
+        lengths: length_stats, length_stats: length_stats,
+        duplicate_groups: duplicate_groups
+    };
 }
 
 fn algo_base_convert(args) {
     let digits = "0123456789abcdefghijklmnopqrstuvwxyz";
-    let value = str_lower(str(try args.value catch "0"));
-    let from_base = sec.clamp(try args.from_base catch 10, 2, 36);
-    let to_base = sec.clamp(try args.to_base catch 10, 2, 36);
-    let n = 0;
-    for i len(value) {
+    let original = str_trim(str(try args.value catch ""));
+    let value = str_lower(original);
+    let from_base = try args.from_base catch 10;
+    let to_base = try args.to_base catch 10;
+    if from_base < 2 or from_base > 36 or to_base < 2 or to_base > 36 {
+        throw "from_base and to_base must be in 2..36";
+    }
+    if value == "" or value == "-" or value == "+" { throw "value must contain digits"; }
+    let negative = str_starts_with(value, "-");
+    let start = if negative or str_starts_with(value, "+") { 1 } else { 0 };
+    let n = bigint(0);
+    for i in start to len(value) - 1 {
         let ch = str_slice(value, i, i + 1);
         let d = str_index_of(digits, ch);
-        if d < 0 or d >= from_base { return map{ error: "invalid digit for base", value: value }; }
-        n = n * from_base + d;
+        if d < 0 or d >= from_base { throw "invalid digit for source base"; }
+        n = n * bigint(from_base) + bigint(d);
     }
-    if n == 0 { return map{ value: "0", from_base: from_base, to_base: to_base }; }
+    if negative { n = bigint(0) - n; }
+    let min_i128 = bigint("-170141183460469231731687303715884105728");
+    let max_i128 = bigint("170141183460469231731687303715884105727");
+    if n < min_i128 or n > max_i128 { throw "value exceeds signed i128 range"; }
+    let magnitude = n;
+    if magnitude < bigint(0) { magnitude = bigint(0) - magnitude; }
+    if magnitude == bigint(0) {
+        return map{ value: original, from_base: from_base, to_base: to_base, decimal: "0", converted: "0" };
+    }
     let out = "";
-    while n > 0 {
-        let d = n % to_base;
+    while magnitude > bigint(0) {
+        let d = parse_number(str(magnitude % bigint(to_base)));
         out = str_slice(digits, d, d + 1) + out;
-        n = num_floor(n / to_base);
+        magnitude = magnitude / bigint(to_base);
     }
-    return map{ value: out, from_base: from_base, to_base: to_base };
+    if n < bigint(0) { out = "-" + out; }
+    return map{
+        value: original, from_base: from_base, to_base: to_base,
+        decimal: str(n), converted: out
+    };
 }
 
 fn algo_combinations_count(args) {
-    let n = sec.clamp(try args.n catch 0, 0, 1000);
-    let k = sec.clamp(try args.k catch 0, 0, n);
+    let n = try args.n catch 0;
+    let k_original = try args.k catch n;
+    if k_original < 0 or k_original > n { throw "k must be in 0..n"; }
+    let k = k_original;
     if k > n - k { k = n - k; }
-    let res = 1.0;
+    let max_u128 = bigint("340282366920938463463374607431768211455");
+    let res = bigint(1);
     for i in 1 to k {
-        res = (res * (n - k + i)) / i;
+        res = res * bigint(n - k + i);
+        if res > max_u128 { res = max_u128; }
+        res = res / bigint(i);
     }
-    return map{ n: n, k: k, count: res };
+    return map{
+        n: n, k: k_original, combinations: str(res), count: str(res), saturating: true
+    };
 }
 
 fn algo_permutations_count(args) {
-    let n = sec.clamp(try args.n catch 0, 0, 170);
-    let k = sec.clamp(try args.k catch 0, 0, n);
-    let res = 1.0;
-    for i in 0 to k - 1 { res = res * (n - i); }
-    return map{ n: n, k: k, count: res };
+    let n = try args.n catch 0;
+    let k = try args.k catch n;
+    if k < 0 or k > n { throw "k must be in 0..n"; }
+    let max_u128 = bigint("340282366920938463463374607431768211455");
+    let res = bigint(1);
+    for i in 0 to k - 1 {
+        res = res * bigint(n - i);
+        if res > max_u128 { res = max_u128; }
+    }
+    return map{
+        n: n, k: k, permutations: str(res), count: str(res), saturating: true
+    };
 }
 
 fn algo_frequency_table(args) {
@@ -638,63 +1268,63 @@ fn algo_frequency_table(args) {
         let ws = _words(try args.text catch "");
         for i len(ws) { counts[ws[i]] = (try counts[ws[i]] catch 0) + 1; }
     }
-    return map{ mode: mode, items: _top_count_map(counts, limit) };
+    let entries = _top_count_map(counts, limit);
+    return map{ mode: mode, entries: entries, items: entries };
 }
 
 fn _top_count_map(counts, limit) {
-    let keys = map_keys(counts);
-    let used = map{};
+    let keys = array_sort(map_keys(counts));
+    let ordered = map{};
     let out = [];
     let n = sec.clamp(limit, 1, 500);
-    for rank n {
-        let best = nil;
-        let best_count = -1;
-        for i len(keys) {
-            let k = keys[i];
-            if (try used[k] catch false) != true and counts[k] > best_count {
-                best = k;
-                best_count = counts[k];
-            }
-        }
-        if best != nil {
-            used[best] = true;
-            out[len(out)] = map{ value: best, count: best_count };
-        }
+    let max_count = 0;
+    for i len(keys) { if counts[keys[i]] > max_count { max_count = counts[keys[i]]; } }
+    for i len(keys) {
+        let inverse = str(max_count - counts[keys[i]]);
+        inverse = str_repeat("0", 12 - len(inverse)) + inverse;
+        ordered[inverse + "|" + keys[i]] = keys[i];
+    }
+    let ranked = array_sort(map_keys(ordered));
+    let take = _min(n, len(ranked));
+    for i take {
+        let item = ordered[ranked[i]];
+        out[len(out)] = map{ item: item, value: item, count: counts[item] };
     }
     return out;
 }
 
 fn algo_entropy(args) {
     let s = str(try args.text catch "");
-    if len(s) == 0 { return map{ entropy_bits_per_char: 0.0, chars: 0 }; }
+    let bytes = str_to_bytes(s);
+    if len(bytes) == 0 {
+        return map{ entropy_bits_per_byte: 0.0, bytes: 0, entropy_bits_per_char: 0.0, chars: 0 };
+    }
     let counts = map{};
-    for i len(s) {
-        let ch = str_slice(s, i, i + 1);
-        counts[ch] = (try counts[ch] catch 0) + 1;
+    for i len(bytes) {
+        let key = str(bytes[i]);
+        counts[key] = (try counts[key] catch 0) + 1;
     }
     let h = 0.0;
     let keys = map_keys(counts);
     for i len(keys) {
-        let p = counts[keys[i]] / len(s);
+        let p = counts[keys[i]] / len(bytes);
         h = h - p * (num_ln(p) / num_ln(2));
     }
-    return map{ entropy_bits_per_char: h, chars: len(s), distinct: len(keys) };
+    return map{
+        entropy_bits_per_byte: h, bytes: len(bytes),
+        entropy_bits_per_char: h, chars: len(s), distinct: len(keys)
+    };
 }
 
 fn algo_moving_average(args) {
     let values = _copy(try args.values catch [], 10000);
     let window = sec.clamp(try args.window catch 3, 1, _max(1, len(values)));
     let out = [];
+    let running = 0.0;
     for i len(values) {
-        let start = i - window + 1;
-        if start < 0 { start = 0; }
-        let s = 0.0;
-        let c = 0;
-        for j in start to i {
-            s = s + values[j];
-            c = c + 1;
-        }
-        out[len(out)] = s / c;
+        running = running + values[i];
+        if i >= window { running = running - values[i - window]; }
+        out[len(out)] = running / _min(i + 1, window);
     }
     return map{ window: window, values: out };
 }
@@ -702,7 +1332,7 @@ fn algo_moving_average(args) {
 fn algo_numeric_histogram(args) {
     let values = _copy(try args.values catch [], 10000);
     let bins = sec.clamp(try args.bins catch 10, 1, 200);
-    if len(values) == 0 { return map{ bins: [], count: 0 }; }
+    if len(values) == 0 { return map{ error: "values must not be empty" }; }
     let sorted = _sort_numbers(values);
     let minv = sorted[0];
     let maxv = sorted[len(sorted) - 1];
@@ -716,19 +1346,22 @@ fn algo_numeric_histogram(args) {
         }
         counts[idx] = counts[idx] + 1;
     }
-    let out = [];
+    let details = [];
     for i bins {
         let start = minv + (maxv - minv) * i / bins;
         let end = minv + (maxv - minv) * (i + 1) / bins;
-        out[len(out)] = map{ start: start, end: end, count: counts[i] };
+        details[len(details)] = map{ start: start, end: end, count: counts[i] };
     }
-    return map{ bins: out, count: len(values), min: minv, max: maxv };
+    return map{
+        min: minv, max: maxv, bins: bins, counts: counts,
+        detailed_bins: details, count: len(values)
+    };
 }
 
 fn algo_percentile(args) {
     let values = _sort_numbers(try args.values catch []);
     let p = try args.percentile catch 50;
-    return map{ percentile: p, value: _percentile_sorted(values, p) };
+    return map{ percentile: p, value: _percentile_sorted(values, p), count: len(values) };
 }
 
 fn algo_outliers_iqr(args) {
@@ -744,7 +1377,11 @@ fn algo_outliers_iqr(args) {
     for i len(values) {
         if values[i] < low or values[i] > high { out[len(out)] = map{ index: i, value: values[i] }; }
     }
-    return map{ lower_fence: low, upper_fence: high, outliers: out };
+    return map{
+        count: len(values), q1: q1, q3: q3, iqr: iqr,
+        lower_fence: low, upper_fence: high,
+        outlier_count: len(out), outliers: out
+    };
 }
 
 fn algo_normalize_scores(args) {
@@ -754,11 +1391,17 @@ fn algo_normalize_scores(args) {
     if len(values) == 0 { return map{ method: method, values: out }; }
     if method == "zscore" {
         let m = _mean(values);
-        let sd = _stddev(values);
+        let sd = _population_stddev(values);
         for i len(values) { out[len(out)] = if sd == 0 { 0.0 } else { (values[i] - m) / sd }; }
         return map{ method: method, values: out };
     }
     let sorted = _sort_numbers(values);
+    if method == "robust" {
+        let median = _percentile_sorted(sorted, 50);
+        let iqr = _percentile_sorted(sorted, 75) - _percentile_sorted(sorted, 25);
+        for i len(values) { out[len(out)] = if iqr == 0 { 0.0 } else { (values[i] - median) / iqr }; }
+        return map{ method: method, values: out };
+    }
     let minv = sorted[0];
     let maxv = sorted[len(sorted) - 1];
     for i len(values) { out[len(out)] = if maxv == minv { 0.0 } else { (values[i] - minv) / (maxv - minv) }; }
@@ -767,33 +1410,1004 @@ fn algo_normalize_scores(args) {
 
 fn algo_rolling_stats(args) {
     let values = _copy(try args.values catch [], 10000);
-    let window = sec.clamp(try args.window catch 3, 1, _max(1, len(values)));
+    if len(values) == 0 { return map{ error: "values must not be empty" }; }
+    let window = sec.clamp(try args.window catch 5, 1, len(values));
     let out = [];
+    let min_queue = [];
+    let max_queue = [];
+    let min_head = 0;
+    let max_head = 0;
+    let active_count = 0;
+    let rolling_mean = 0.0;
+    let rolling_m2 = 0.0;
     for i len(values) {
         let start = i - window + 1;
         if start < 0 { start = 0; }
-        let w = [];
-        for j in start to i { w[len(w)] = values[j]; }
-        let sorted = _sort_numbers(w);
-        out[len(out)] = map{ index: i, mean: _mean(w), min: sorted[0], max: sorted[len(sorted) - 1], std_dev: _stddev(w) };
+        if i >= window {
+            let expired = values[i - window];
+            let old_count = active_count;
+            active_count = active_count - 1;
+            if active_count == 0 {
+                rolling_mean = 0.0;
+                rolling_m2 = 0.0;
+            } else {
+                let next_mean = (rolling_mean * old_count - expired) / active_count;
+                rolling_m2 = rolling_m2 - (expired - rolling_mean) * (expired - next_mean);
+                rolling_mean = next_mean;
+            }
+        }
+        active_count = active_count + 1;
+        let delta = values[i] - rolling_mean;
+        rolling_mean = rolling_mean + delta / active_count;
+        rolling_m2 = rolling_m2 + delta * (values[i] - rolling_mean);
+        while len(min_queue) > min_head and values[min_queue[len(min_queue) - 1]] >= values[i] {
+            array_pop(min_queue);
+        }
+        min_queue[len(min_queue)] = i;
+        while len(max_queue) > max_head and values[max_queue[len(max_queue) - 1]] <= values[i] {
+            array_pop(max_queue);
+        }
+        max_queue[len(max_queue)] = i;
+        while len(min_queue) > min_head and min_queue[min_head] < start { min_head = min_head + 1; }
+        while len(max_queue) > max_head and max_queue[max_head] < start { max_head = max_head + 1; }
+        let variance = rolling_m2 / active_count;
+        if variance < 0 { variance = 0.0; }
+        out[len(out)] = map{
+            index: i, start: start, end: i, mean: rolling_mean,
+            min: values[min_queue[min_head]], max: values[max_queue[max_head]],
+            std_dev: num_sqrt(variance)
+        };
     }
-    return map{ window: window, stats: out };
+    return map{ window: window, rows: out, stats: out };
 }
 
 fn algo_label_distribution(args) {
-    let labels = try args.labels catch [];
+    if not map_has(args, "labels") or type(args.labels) != "array" {
+        throw "labels must be an array of strings";
+    }
+    let labels = args.labels;
+    if len(labels) == 0 { throw "labels must not be empty"; }
+    if len(labels) > 10000 { throw "labels is capped at 10000 values"; }
     let counts = map{};
+    let total_chars = 0;
     for i len(labels) {
-        let k = str(labels[i]);
+        if type(labels[i]) != "string" { throw "labels must contain only strings"; }
+        let k = labels[i];
+        if len(k) > 4096 { throw "each label is capped at 4096 Unicode characters"; }
+        total_chars = total_chars + len(k);
+        if total_chars > 2000000 { throw "labels exceed the 2000000-character input budget"; }
         counts[k] = (try counts[k] catch 0) + 1;
     }
-    let top = _top_count_map(counts, len(map_keys(counts)));
+
+    let labels_by_count = map{};
+    let distinct_counts = map{};
+    let keys = map_keys(counts);
+    for i len(keys) {
+        let count_key = str(counts[keys[i]]);
+        let same_count = try labels_by_count[count_key] catch [];
+        same_count[len(same_count)] = keys[i];
+        labels_by_count[count_key] = same_count;
+        distinct_counts[count_key] = counts[keys[i]];
+    }
+    let count_values = [];
+    let count_keys = map_keys(distinct_counts);
+    for i len(count_keys) { count_values[len(count_values)] = distinct_counts[count_keys[i]]; }
+    count_values = _sort_numbers(count_values);
+
+    let rows = [];
+    let count_index = len(count_values) - 1;
+    while count_index >= 0 {
+        let count = count_values[count_index];
+        let ordered_labels = array_sort(labels_by_count[str(count)]);
+        for label_index len(ordered_labels) {
+            let label = ordered_labels[label_index];
+            rows[len(rows)] = map{
+                label: label, count: count, proportion: count / len(labels)
+            };
+        }
+        count_index = count_index - 1;
+    }
+
     let entropy = 0.0;
-    for i len(top) {
-        let p = top[i].count / _max(1, len(labels));
+    for i len(rows) {
+        let p = rows[i].proportion;
         entropy = entropy - p * (num_ln(p) / num_ln(2));
     }
-    return map{ count: len(labels), distribution: top, entropy: entropy, majority: if len(top) == 0 { nil } else { top[0] } };
+    let majority = rows[0];
+    let minority = rows[len(rows) - 1];
+    return map{
+        total: len(labels), count: len(labels), unique_labels: len(rows),
+        labels: rows, distribution: rows,
+        majority: majority, minority: minority,
+        imbalance_ratio: majority.count / minority.count,
+        entropy_bits: entropy, entropy: entropy
+    };
+}
+
+fn _classification_labels(expected, predicted) {
+    if type(expected) != "array" or type(predicted) != "array" {
+        throw "expected and predicted must be arrays of strings";
+    }
+    if len(expected) == 0 or len(expected) != len(predicted) {
+        throw "expected and predicted must be non-empty arrays with equal length";
+    }
+    if len(expected) > 10000 { throw "classification input is capped at 10000 samples"; }
+    let labels_set = map{};
+    let total_chars = 0;
+    for sample_index len(expected) {
+        if type(expected[sample_index]) != "string" or type(predicted[sample_index]) != "string" {
+            throw "expected and predicted must contain only strings";
+        }
+        if len(expected[sample_index]) > 4096 or len(predicted[sample_index]) > 4096 {
+            throw "classification labels are capped at 4096 Unicode characters";
+        }
+        total_chars = total_chars + len(expected[sample_index]) + len(predicted[sample_index]);
+        if total_chars > 2000000 { throw "classification labels exceed the input character budget"; }
+        labels_set[expected[sample_index]] = true;
+        labels_set[predicted[sample_index]] = true;
+    }
+    let labels = array_sort(map_keys(labels_set));
+    if len(labels) > 256 { throw "confusion matrix is capped at 256 distinct labels"; }
+    return labels;
+}
+
+fn algo_confusion_matrix(args) {
+    if args == nil or not map_has(args, "expected") or not map_has(args, "predicted") {
+        throw "expected and predicted are required";
+    }
+    let expected = args.expected;
+    let predicted = args.predicted;
+    let labels = _classification_labels(expected, predicted);
+    let label_index = map{};
+    let matrix = [];
+    for label_index_value len(labels) {
+        label_index[labels[label_index_value]] = label_index_value;
+        let row = [];
+        for column len(labels) { row[column] = 0; }
+        matrix[label_index_value] = row;
+    }
+
+    let correct = 0;
+    for sample_index len(expected) {
+        let row_index = label_index[expected[sample_index]];
+        let column_index = label_index[predicted[sample_index]];
+        let row = matrix[row_index];
+        row[column_index] = row[column_index] + 1;
+        matrix[row_index] = row;
+        if expected[sample_index] == predicted[sample_index] { correct = correct + 1; }
+    }
+
+    let per_label = [];
+    let macro_precision = 0.0;
+    let macro_recall = 0.0;
+    let macro_f1 = 0.0;
+    let weighted_f1_sum = 0.0;
+    for class_index len(labels) {
+        let tp = matrix[class_index][class_index];
+        let fp = 0;
+        let false_negative = 0;
+        let support = 0;
+        for other_index len(labels) {
+            support = support + matrix[class_index][other_index];
+            if other_index != class_index {
+                fp = fp + matrix[other_index][class_index];
+                false_negative = false_negative + matrix[class_index][other_index];
+            }
+        }
+        let precision = if tp + fp == 0 { 0.0 } else { tp / (tp + fp) };
+        let recall = if tp + false_negative == 0 { 0.0 } else { tp / (tp + false_negative) };
+        let f1 = if precision + recall == 0 { 0.0 }
+                 else { 2 * precision * recall / (precision + recall) };
+        per_label[len(per_label)] = map{
+            label: labels[class_index], precision: precision, recall: recall,
+            f1: f1, support: support
+        };
+        macro_precision = macro_precision + precision;
+        macro_recall = macro_recall + recall;
+        macro_f1 = macro_f1 + f1;
+        weighted_f1_sum = weighted_f1_sum + support * f1;
+    }
+    return map{
+        labels: labels, matrix: matrix, accuracy: correct / len(expected), total: len(expected),
+        macro_avg: map{
+            precision: macro_precision / len(labels),
+            recall: macro_recall / len(labels),
+            f1: macro_f1 / len(labels)
+        },
+        weighted_avg: map{ f1: weighted_f1_sum / len(expected) },
+        per_label: per_label
+    };
+}
+
+fn _binary_classification_input(args) {
+    if args == nil or not map_has(args, "labels") or not map_has(args, "scores") {
+        throw "labels and scores are required";
+    }
+    let labels = args.labels;
+    let scores = args.scores;
+    if type(labels) != "array" or type(scores) != "array" or
+       len(labels) == 0 or len(labels) != len(scores) {
+        throw "labels and scores must be non-empty arrays with equal length";
+    }
+    if len(labels) > 10000 { throw "ROC-AUC input is capped at 10000 samples"; }
+    let positive_count = 0;
+    for sample_index len(labels) {
+        if type(labels[sample_index]) != "number" or num_floor(labels[sample_index]) != labels[sample_index] or
+           (labels[sample_index] != 0 and labels[sample_index] != 1) {
+            throw "ROC-AUC labels must contain only integer 0 or 1";
+        }
+        if not _finite_number(scores[sample_index]) or _abs(scores[sample_index]) > 1000000000000 {
+            throw "ROC-AUC scores must be finite numbers within the supported magnitude";
+        }
+        if labels[sample_index] == 1 { positive_count = positive_count + 1; }
+    }
+    let negative_count = len(labels) - positive_count;
+    if positive_count == 0 or negative_count == 0 {
+        throw "labels must contain at least one positive and one negative sample";
+    }
+    return map{
+        labels: labels, scores: scores,
+        positive_count: positive_count, negative_count: negative_count
+    };
+}
+
+fn _auc_average_ranks(values) {
+    let records = [];
+    for value_index len(values) {
+        records[value_index] = map{ value: values[value_index], index: value_index };
+    }
+    let sorted = _sort_rank_records(records);
+    let ranks = [];
+    for value_index len(values) { ranks[value_index] = 0.0; }
+    let group_start = 0;
+    while group_start < len(sorted) {
+        let group_end = group_start + 1;
+        while group_end < len(sorted) and sorted[group_end].value == sorted[group_start].value {
+            group_end = group_end + 1;
+        }
+        let average_rank = (group_start + 1 + group_end) / 2.0;
+        let member = group_start;
+        while member < group_end {
+            ranks[sorted[member].index] = average_rank;
+            member = member + 1;
+        }
+        group_start = group_end;
+    }
+    return ranks;
+}
+
+fn algo_roc_auc(args) {
+    let input = _binary_classification_input(args);
+    let threshold = try args.threshold catch 0.5;
+    if not _finite_number(threshold) or _abs(threshold) > 1000000000000 {
+        throw "threshold must be a finite number within the supported magnitude";
+    }
+    let ranks = _auc_average_ranks(input.scores);
+    let positive_rank_sum = 0.0;
+    let tp = 0;
+    let fp = 0;
+    let tn = 0;
+    let false_negative = 0;
+    for sample_index len(input.labels) {
+        let positive = input.labels[sample_index] == 1;
+        let predicted_positive = input.scores[sample_index] >= threshold;
+        if positive { positive_rank_sum = positive_rank_sum + ranks[sample_index]; }
+        if predicted_positive and positive { tp = tp + 1; }
+        else if predicted_positive { fp = fp + 1; }
+        else if positive { false_negative = false_negative + 1; }
+        else { tn = tn + 1; }
+    }
+    let positives = input.positive_count;
+    let negatives = input.negative_count;
+    let auc = (positive_rank_sum - positives * (positives + 1) / 2) / (positives * negatives);
+    let precision = if tp + fp == 0 { 0.0 } else { tp / (tp + fp) };
+    let recall = if tp + false_negative == 0 { 0.0 } else { tp / (tp + false_negative) };
+    return map{
+        auc: auc, positive_count: positives, negative_count: negatives,
+        threshold: threshold,
+        threshold_metrics: map{
+            tp: tp, fp: fp, tn: tn, fn: false_negative,
+            precision: precision, recall: recall
+        }
+    };
+}
+
+fn _minhash_shingles(text, ngram) {
+    let shingles = map{};
+    if len(text) < ngram { return shingles; }
+    for shingle_index len(text) - ngram + 1 {
+        shingles[str_slice(text, shingle_index, shingle_index + ngram)] = true;
+    }
+    return shingles;
+}
+
+fn _minhash_base(value) {
+    // Prime and multiplier keep every intermediate integer exactly representable in f64.
+    let prime = 16777213;
+    let hash = 216613;
+    for char_index len(value) {
+        hash = num_mod(hash * 257 + strcharcodeat(value, char_index), prime);
+    }
+    return hash;
+}
+
+fn _minhash_signature_values(text, ngram, hash_count) {
+    let shingles = _minhash_shingles(text, ngram);
+    let keys = map_keys(shingles);
+    if len(keys) == 0 { throw "text does not contain enough characters for the requested ngram"; }
+    if len(keys) * hash_count > 2000000 {
+        throw "MinHash work exceeds the 2000000 shingle-hash budget";
+    }
+    let bases = [];
+    for shingle_index len(keys) { bases[shingle_index] = _minhash_base(keys[shingle_index]); }
+    let signature = [];
+    let prime = 16777213;
+    for seed hash_count {
+        let a = num_mod(seed * 1103515245 + 12345, prime - 1) + 1;
+        let b = num_mod(seed * 2654435761 + 1013904223, prime);
+        let minimum = prime;
+        for base_index len(bases) {
+            let candidate = num_mod(a * bases[base_index] + b, prime);
+            if candidate < minimum { minimum = candidate; }
+        }
+        signature[seed] = str(minimum);
+    }
+    return map{ signature: signature, shingle_count: len(keys) };
+}
+
+fn algo_minhash_signature(args) {
+    if args == nil or not map_has(args, "text") or type(args.text) != "string" {
+        throw "text must be a string";
+    }
+    let text = args.text;
+    let ngram = try args.ngram catch 3;
+    let hash_count = try args.hashes catch 64;
+    if len(text) > 50000 { throw "MinHash text is capped at 50000 Unicode characters"; }
+    if type(ngram) != "number" or num_floor(ngram) != ngram or ngram < 1 or ngram > 16 {
+        throw "ngram must be an integer in 1..16";
+    }
+    if type(hash_count) != "number" or num_floor(hash_count) != hash_count or hash_count < 1 or hash_count > 256 {
+        throw "hashes must be an integer in 1..256";
+    }
+    let built = _minhash_signature_values(text, ngram, hash_count);
+    return map{
+        ngram: ngram, hashes: hash_count, shingle_count: built.shingle_count,
+        hash_family: "pblang-minhash24-v1", signature: built.signature
+    };
+}
+
+fn _validate_signature(values, name) {
+    if type(values) != "array" or len(values) == 0 or len(values) > 256 {
+        throw name + " must be a non-empty array capped at 256 values";
+    }
+    for value_index len(values) {
+        if type(values[value_index]) != "string" and type(values[value_index]) != "number" {
+            throw name + " must contain only string or numeric hash values";
+        }
+        if len(str(values[value_index])) > 64 { throw name + " contains an oversized hash value"; }
+    }
+    return values;
+}
+
+fn algo_minhash_similarity(args) {
+    if args == nil { throw "arguments are required"; }
+    if map_has(args, "signature_a") or map_has(args, "signature_b") {
+        if not map_has(args, "signature_a") or not map_has(args, "signature_b") {
+            throw "signature_a and signature_b must be provided together";
+        }
+        let a = _validate_signature(args.signature_a, "signature_a");
+        let b = _validate_signature(args.signature_b, "signature_b");
+        if len(a) != len(b) { throw "signature_a and signature_b must have equal length"; }
+        let matches = 0;
+        for hash_index len(a) { if a[hash_index] == b[hash_index] { matches = matches + 1; } }
+        return map{
+            mode: "signature", similarity: matches / len(a),
+            matches: matches, hashes: len(a)
+        };
+    }
+    if not map_has(args, "text_a") or not map_has(args, "text_b") or
+       type(args.text_a) != "string" or type(args.text_b) != "string" {
+        throw "provide signature_a/signature_b or string text_a/text_b";
+    }
+    let ngram = try args.ngram catch 3;
+    if type(ngram) != "number" or num_floor(ngram) != ngram or ngram < 1 or ngram > 16 {
+        throw "ngram must be an integer in 1..16";
+    }
+    if len(args.text_a) > 50000 or len(args.text_b) > 50000 {
+        throw "MinHash text is capped at 50000 Unicode characters";
+    }
+    let a = _minhash_shingles(args.text_a, ngram);
+    let b = _minhash_shingles(args.text_b, ngram);
+    let union = map{};
+    let intersection = 0;
+    let a_keys = map_keys(a);
+    let b_keys = map_keys(b);
+    for key_index len(a_keys) { union[a_keys[key_index]] = true; }
+    for key_index len(b_keys) {
+        let key = b_keys[key_index];
+        if map_has(a, key) { intersection = intersection + 1; }
+        union[key] = true;
+    }
+    let union_count = len(map_keys(union));
+    return map{
+        mode: "exact_shingle",
+        similarity: if union_count == 0 { 1.0 } else { intersection / union_count },
+        intersection: intersection, union: union_count, ngram: ngram
+    };
+}
+
+fn algo_task_schedule(args) {
+    if args == nil or not map_has(args, "tasks") or type(args.tasks) != "array" {
+        throw "tasks must be an array";
+    }
+    let tasks = args.tasks;
+    if len(tasks) > 2000 { throw "tasks is capped at 2000 items"; }
+    let durations = map{};
+    let dependencies = map{};
+    let dependents = map{};
+    let total_edges = 0;
+    for task_index len(tasks) {
+        let task = tasks[task_index];
+        if type(task) != "map" or not map_has(task, "id") or type(task.id) != "string" {
+            throw "each task needs a string id";
+        }
+        let id = str_trim(task.id);
+        if id == "" or len(id) > 256 { throw "task ids must contain 1 to 256 characters"; }
+        if map_has(durations, id) { throw "duplicate task id: " + id; }
+        let duration = try task.duration catch 1.0;
+        if not _finite_number(duration) or duration < 0 or duration > 1000000000 {
+            throw "task duration must be a finite number in 0..1000000000";
+        }
+        let deps = try task.depends_on catch [];
+        if type(deps) != "array" or len(deps) > 2000 { throw "depends_on must be an array capped at 2000 ids"; }
+        let seen_deps = map{};
+        let clean_deps = [];
+        for dep_index len(deps) {
+            if type(deps[dep_index]) != "string" { throw "dependency ids must be strings"; }
+            let dep = str_trim(deps[dep_index]);
+            if dep == "" or len(dep) > 256 { throw "dependency ids must contain 1 to 256 characters"; }
+            if map_has(seen_deps, dep) { throw "duplicate dependency " + dep + " for task " + id; }
+            seen_deps[dep] = true;
+            clean_deps[len(clean_deps)] = dep;
+            total_edges = total_edges + 1;
+            if total_edges > 20000 { throw "task graph exceeds 20000 dependency edges"; }
+        }
+        durations[id] = duration;
+        dependencies[id] = clean_deps;
+    }
+
+    let ids = array_sort(map_keys(durations));
+    let indegree = map{};
+    for id_index len(ids) {
+        let id = ids[id_index];
+        indegree[id] = len(dependencies[id]);
+        for dep_index len(dependencies[id]) {
+            let dep = dependencies[id][dep_index];
+            if not map_has(durations, dep) { throw "task " + id + " depends on unknown task " + dep; }
+            let next = try dependents[dep] catch [];
+            next[len(next)] = id;
+            dependents[dep] = next;
+        }
+    }
+    let ready = [];
+    for id_index len(ids) { if indegree[ids[id_index]] == 0 { ready[len(ready)] = ids[id_index]; } }
+    ready = array_sort(ready);
+    let earliest_start = map{};
+    let schedule = [];
+    let head = 0;
+    let makespan = 0.0;
+    while head < len(ready) {
+        let id = ready[head];
+        head = head + 1;
+        let start = try earliest_start[id] catch 0.0;
+        let finish = start + durations[id];
+        if finish > makespan { makespan = finish; }
+        schedule[len(schedule)] = map{
+            id: id, duration: durations[id], earliest_start: start,
+            earliest_finish: finish
+        };
+        let next_ids = array_sort(try dependents[id] catch []);
+        let newly_ready = [];
+        for next_index len(next_ids) {
+            let next = next_ids[next_index];
+            let current_start = try earliest_start[next] catch 0.0;
+            if finish > current_start { earliest_start[next] = finish; }
+            indegree[next] = indegree[next] - 1;
+            if indegree[next] == 0 { newly_ready[len(newly_ready)] = next; }
+        }
+        newly_ready = array_sort(newly_ready);
+        for next_index len(newly_ready) { ready[len(ready)] = newly_ready[next_index]; }
+    }
+    if len(schedule) != len(tasks) {
+        let cycle_nodes = [];
+        for id_index len(ids) { if indegree[ids[id_index]] > 0 { cycle_nodes[len(cycle_nodes)] = ids[id_index]; } }
+        throw "dependency cycle detected: " + json_stringify(cycle_nodes);
+    }
+    return map{
+        task_count: len(schedule), dependency_count: total_edges,
+        makespan: makespan, schedule: schedule
+    };
+}
+
+fn _merge_split_records(left, right) {
+    let out = [];
+    let left_index = 0;
+    let right_index = 0;
+    while left_index < len(left) and right_index < len(right) {
+        let take_left = left[left_index].hash < right[right_index].hash or
+            (left[left_index].hash == right[right_index].hash and
+             left[left_index].index <= right[right_index].index);
+        if take_left { out[len(out)] = left[left_index]; left_index = left_index + 1; }
+        else { out[len(out)] = right[right_index]; right_index = right_index + 1; }
+    }
+    while left_index < len(left) { out[len(out)] = left[left_index]; left_index = left_index + 1; }
+    while right_index < len(right) { out[len(out)] = right[right_index]; right_index = right_index + 1; }
+    return out;
+}
+
+fn _sort_split_records(records) {
+    if len(records) <= 1 { return records; }
+    let middle = num_floor(len(records) / 2);
+    let left = [];
+    let right = [];
+    for record_index len(records) {
+        if record_index < middle { left[len(left)] = records[record_index]; }
+        else { right[len(right)] = records[record_index]; }
+    }
+    return _merge_split_records(_sort_split_records(left), _sort_split_records(right));
+}
+
+fn _split_hash(label, index, seed) {
+    let prime = 16777213;
+    let hash = num_mod(_minhash_base(label) + seed * 65537 + index * 257, prime);
+    hash = num_mod(hash * 4099 + seed + index, prime);
+    return hash;
+}
+
+fn algo_stratified_split(args) {
+    if args == nil or not map_has(args, "labels") or type(args.labels) != "array" {
+        throw "labels must be an array of strings";
+    }
+    let labels = args.labels;
+    if len(labels) == 0 { throw "labels must not be empty"; }
+    if len(labels) > 10000 { throw "labels is capped at 10000 values"; }
+    let ratio = try args.validation_ratio catch 0.2;
+    let seed = try args.seed catch 0;
+    if not _finite_number(ratio) or ratio < 0 or ratio > 1 {
+        throw "validation_ratio must be a finite number in 0..1";
+    }
+    if type(seed) != "number" or num_floor(seed) != seed or seed < 0 or seed > 16777212 {
+        throw "seed must be an integer in 0..16777212";
+    }
+    let by_label = map{};
+    let total_chars = 0;
+    for sample_index len(labels) {
+        if type(labels[sample_index]) != "string" { throw "labels must contain only strings"; }
+        if len(labels[sample_index]) > 4096 { throw "labels are capped at 4096 Unicode characters"; }
+        total_chars = total_chars + len(labels[sample_index]);
+        if total_chars > 2000000 { throw "labels exceed the input character budget"; }
+        let indices = try by_label[labels[sample_index]] catch [];
+        indices[len(indices)] = sample_index;
+        by_label[labels[sample_index]] = indices;
+    }
+    let train = [];
+    let validation = [];
+    let label_counts = [];
+    let unique_labels = array_sort(map_keys(by_label));
+    for label_index len(unique_labels) {
+        let label = unique_labels[label_index];
+        let indices = by_label[label];
+        let records = [];
+        for index_position len(indices) {
+            records[len(records)] = map{
+                index: indices[index_position],
+                hash: _split_hash(label, indices[index_position], seed)
+            };
+        }
+        let ordered = _sort_split_records(records);
+        let validation_count = num_floor(len(indices) * ratio + 0.5);
+        for ordered_index len(ordered) {
+            if ordered_index < validation_count { validation[len(validation)] = ordered[ordered_index].index; }
+            else { train[len(train)] = ordered[ordered_index].index; }
+        }
+        label_counts[len(label_counts)] = map{
+            label: label, total: len(indices),
+            train: len(indices) - validation_count,
+            validation: validation_count
+        };
+    }
+    return map{
+        train_indices: _sort_numbers(train), validation_indices: _sort_numbers(validation),
+        validation_ratio: ratio, seed: seed, label_counts: label_counts
+    };
+}
+
+fn algo_bootstrap_mean_ci(args) {
+    if args == nil or not map_has(args, "values") or type(args.values) != "array" {
+        throw "values must be an array of finite numbers";
+    }
+    let values = args.values;
+    if len(values) == 0 { throw "values must not be empty"; }
+    if len(values) > 10000 { throw "values is capped at 10000 items"; }
+    let samples = try args.samples catch 1000;
+    let confidence = try args.confidence catch 0.95;
+    let seed = try args.seed catch 0;
+    if type(samples) != "number" or num_floor(samples) != samples or samples < 10 or samples > 10000 {
+        throw "samples must be an integer in 10..10000";
+    }
+    if not _finite_number(confidence) or confidence < 0.5 or confidence > 0.999 {
+        throw "confidence must be a finite number in 0.5..0.999";
+    }
+    if type(seed) != "number" or num_floor(seed) != seed or seed < 0 or seed > 16777212 {
+        throw "seed must be an integer in 0..16777212";
+    }
+    if len(values) * samples > 2000000 {
+        throw "bootstrap exceeds the 2000000-draw work budget";
+    }
+    let observed_mean = 0.0;
+    for value_index len(values) {
+        if not _finite_number(values[value_index]) or _abs(values[value_index]) > 1000000000000 {
+            throw "values must contain finite numbers within the supported magnitude";
+        }
+        observed_mean = observed_mean + (values[value_index] - observed_mean) / (value_index + 1);
+    }
+    let means = [];
+    let prime = 16777213;
+    for sample_index samples {
+        let state = num_mod(seed + sample_index * 65537 + 1, prime);
+        let sample_mean = 0.0;
+        for draw_index len(values) {
+            state = num_mod(state * 4099 + 131071, prime);
+            let chosen = num_mod(state, len(values));
+            sample_mean = sample_mean + (values[chosen] - sample_mean) / (draw_index + 1);
+        }
+        means[sample_index] = sample_mean;
+    }
+    let sorted_means = _sort_numbers(means);
+    let tail = (1 - confidence) / 2;
+    return map{
+        mean: observed_mean, confidence: confidence, samples: samples, seed: seed,
+        draws: len(values) * samples,
+        ci: map{
+            lower: _percentile_sorted(sorted_means, tail * 100),
+            upper: _percentile_sorted(sorted_means, (1 - tail) * 100)
+        }
+    };
+}
+
+fn _bloom_hashes(value, size, hash_count) {
+    let first = _minhash_base(value);
+    let second = _minhash_base("bloom-v1:" + value) + 1;
+    let positions = [];
+    for hash_index hash_count {
+        positions[hash_index] = num_mod(first + hash_index * second, size);
+    }
+    return positions;
+}
+
+fn _bloom_input(args) {
+    if args == nil or not map_has(args, "items") or type(args.items) != "array" {
+        throw "items must be an array of strings";
+    }
+    let items = args.items;
+    let size = try args.size catch 1000;
+    let hash_count = try args.hash_count catch 3;
+    if len(items) > 10000 { throw "items is capped at 10000 values"; }
+    if type(size) != "number" or num_floor(size) != size or size < 8 or size > 100000 {
+        throw "size must be an integer in 8..100000";
+    }
+    if type(hash_count) != "number" or num_floor(hash_count) != hash_count or hash_count < 1 or hash_count > 32 {
+        throw "hash_count must be an integer in 1..32";
+    }
+    if len(items) * hash_count > 320000 { throw "Bloom filter exceeds the 320000-hash work budget"; }
+    let total_chars = 0;
+    for item_index len(items) {
+        if type(items[item_index]) != "string" { throw "items must contain only strings"; }
+        if len(items[item_index]) > 4096 { throw "Bloom items are capped at 4096 Unicode characters"; }
+        total_chars = total_chars + len(items[item_index]);
+        if total_chars > 2000000 { throw "Bloom items exceed the input character budget"; }
+    }
+    return map{ items: items, size: size, hash_count: hash_count };
+}
+
+fn algo_bloom_filter(args) {
+    let input = _bloom_input(args);
+    let operation = try args.operation catch if map_has(args, "query") { "query" } else { "build" };
+    if type(operation) != "string" or (operation != "build" and operation != "query") {
+        throw "operation must be build or query";
+    }
+    let bits = [];
+    for bit_index input.size { bits[bit_index] = false; }
+    for item_index len(input.items) {
+        let positions = _bloom_hashes(input.items[item_index], input.size, input.hash_count);
+        for position_index len(positions) { bits[positions[position_index]] = true; }
+    }
+    if operation == "query" {
+        if not map_has(args, "query") or type(args.query) != "string" or len(args.query) > 4096 {
+            throw "query must be a string of at most 4096 Unicode characters";
+        }
+        let positions = _bloom_hashes(args.query, input.size, input.hash_count);
+        let possibly_present = true;
+        for position_index len(positions) {
+            if not bits[positions[position_index]] { possibly_present = false; break; }
+        }
+        return map{
+            operation: "query", query: args.query,
+            possibly_present: possibly_present, probable_member: possibly_present,
+            size: input.size, hash_count: input.hash_count,
+            items_checked: len(input.items), query_positions: positions
+        };
+    }
+    let bit_array = "";
+    let bits_set = 0;
+    for bit_index len(bits) {
+        if bits[bit_index] { bit_array = bit_array + "1"; bits_set = bits_set + 1; }
+        else { bit_array = bit_array + "0"; }
+    }
+    return map{
+        operation: "build", size: input.size, hash_count: input.hash_count,
+        items_added: len(input.items), bits_set: bits_set, bit_array: bit_array
+    };
+}
+
+fn _kmeans_input(args) {
+    if args == nil or not map_has(args, "points") or type(args.points) != "array" {
+        throw "points must be a non-empty array of numeric vectors";
+    }
+    let points = args.points;
+    if len(points) == 0 { throw "points must not be empty"; }
+    if len(points) > 10000 { throw "points is capped at 10000 vectors"; }
+    if type(points[0]) != "array" or len(points[0]) == 0 or len(points[0]) > 64 {
+        throw "points must have 1 to 64 dimensions";
+    }
+    let dimensions = len(points[0]);
+    for point_index len(points) {
+        if type(points[point_index]) != "array" or len(points[point_index]) != dimensions {
+            throw "points must be a rectangular numeric matrix";
+        }
+        for dimension_index dimensions {
+            let value = points[point_index][dimension_index];
+            if not _finite_number(value) or _abs(value) > 1000000000 {
+                throw "point coordinates must be finite numbers in -1000000000..1000000000";
+            }
+        }
+    }
+    let k = try args.k catch 2;
+    let max_iter = try args.max_iter catch 50;
+    if type(k) != "number" or num_floor(k) != k or k < 1 or k > 64 or k > len(points) {
+        throw "k must be an integer in 1..min(point_count, 64)";
+    }
+    if type(max_iter) != "number" or num_floor(max_iter) != max_iter or max_iter < 1 or max_iter > 500 {
+        throw "max_iter must be an integer in 1..500";
+    }
+    let work = len(points) * dimensions * k * max_iter;
+    if work > 50000000 {
+        throw "k-means exceeds the 50000000 distance-component work budget";
+    }
+    return map{
+        points: points, point_count: len(points), dimensions: dimensions,
+        k: k, max_iter: max_iter, work_budget: work
+    };
+}
+
+fn _squared_distance(point, centroid) {
+    let distance = 0.0;
+    for dimension_index len(point) {
+        let delta = point[dimension_index] - centroid[dimension_index];
+        distance = distance + delta * delta;
+    }
+    return distance;
+}
+
+fn _nearest_centroid(point, centroids) {
+    let nearest = 0;
+    let nearest_distance = _squared_distance(point, centroids[0]);
+    let cluster_index = 1;
+    while cluster_index < len(centroids) {
+        let distance = _squared_distance(point, centroids[cluster_index]);
+        if distance < nearest_distance {
+            nearest = cluster_index;
+            nearest_distance = distance;
+        }
+        cluster_index = cluster_index + 1;
+    }
+    return nearest;
+}
+
+fn algo_kmeans(args) {
+    let input = _kmeans_input(args);
+    let centroids = [];
+    for cluster_index input.k {
+        centroids[cluster_index] = _copy(input.points[cluster_index], input.dimensions);
+    }
+    let assignments = [];
+    for point_index input.point_count { assignments[point_index] = -1; }
+
+    let iterations = 0;
+    let converged = false;
+    while iterations < input.max_iter {
+        let changed = false;
+        for point_index input.point_count {
+            let cluster = _nearest_centroid(input.points[point_index], centroids);
+            if assignments[point_index] != cluster {
+                assignments[point_index] = cluster;
+                changed = true;
+            }
+        }
+
+        let sums = [];
+        let counts = [];
+        for cluster_index input.k {
+            counts[cluster_index] = 0;
+            sums[cluster_index] = [];
+            for dimension_index input.dimensions { sums[cluster_index][dimension_index] = 0.0; }
+        }
+        for point_index input.point_count {
+            let cluster = assignments[point_index];
+            counts[cluster] = counts[cluster] + 1;
+            for dimension_index input.dimensions {
+                sums[cluster][dimension_index] = sums[cluster][dimension_index] +
+                    input.points[point_index][dimension_index];
+            }
+        }
+        for cluster_index input.k {
+            if counts[cluster_index] > 0 {
+                for dimension_index input.dimensions {
+                    centroids[cluster_index][dimension_index] =
+                        sums[cluster_index][dimension_index] / counts[cluster_index];
+                }
+            }
+        }
+        iterations = iterations + 1;
+        if not changed { converged = true; break; }
+    }
+
+    let inertia = 0.0;
+    for point_index input.point_count {
+        inertia = inertia + _squared_distance(
+            input.points[point_index], centroids[assignments[point_index]]
+        );
+    }
+    return map{
+        k: input.k, point_count: input.point_count, dimensions: input.dimensions,
+        iterations: iterations, converged: converged,
+        assignments: assignments, centroids: centroids, inertia: inertia,
+        method: "deterministic-lloyd-first-k-v1"
+    };
+}
+
+fn _fft_values(args) {
+    if args == nil or not map_has(args, "values") or type(args.values) != "array" {
+        throw "values must be a non-empty array of finite numbers";
+    }
+    let values = args.values;
+    if len(values) == 0 { throw "values must not be empty"; }
+    if len(values) > 16384 { throw "values is capped at 16384 samples"; }
+    for sample_index len(values) {
+        if not _finite_number(values[sample_index]) or _abs(values[sample_index]) > 1000000000 {
+            throw "values must contain finite numbers in -1000000000..1000000000";
+        }
+    }
+    return values;
+}
+
+fn _is_power_of_two(value) {
+    let current = value;
+    while current > 1 {
+        if current % 2 != 0 { return false; }
+        current = current / 2;
+    }
+    return true;
+}
+
+fn _angle_sin(angle) {
+    let normalized = angle;
+    while normalized > mathlib.PI { normalized = normalized - mathlib.TAU; }
+    while normalized < 0 - mathlib.PI { normalized = normalized + mathlib.TAU; }
+    return mathlib.sin(normalized);
+}
+
+fn _angle_cos(angle) {
+    return _angle_sin(angle + mathlib.PI / 2);
+}
+
+fn _frequency_bins(real, imaginary, n, method) {
+    let bins = [];
+    let half = (n - (n % 2)) / 2;
+    for frequency half {
+        let re = real[frequency];
+        let im = imaginary[frequency];
+        bins[frequency] = map{
+            frequency: frequency,
+            magnitude: num_sqrt(re * re + im * im) / n,
+            phase: num_atan2(im, re)
+        };
+    }
+    return map{ bins: bins, n: n, bin_count: len(bins), method: method };
+}
+
+fn _radix2_fft(values) {
+    let n = len(values);
+    let real = _copy(values, n);
+    let imaginary = [];
+    for sample_index n { imaginary[sample_index] = 0.0; }
+
+    let reversed = 0;
+    let sample_index = 1;
+    while sample_index < n {
+        let bit = n / 2;
+        while reversed >= bit and bit > 0 {
+            reversed = reversed - bit;
+            bit = bit / 2;
+        }
+        reversed = reversed + bit;
+        if sample_index < reversed {
+            let temp_real = real[sample_index];
+            real[sample_index] = real[reversed];
+            real[reversed] = temp_real;
+            let temp_imaginary = imaginary[sample_index];
+            imaginary[sample_index] = imaginary[reversed];
+            imaginary[reversed] = temp_imaginary;
+        }
+        sample_index = sample_index + 1;
+    }
+
+    let span = 2;
+    while span <= n {
+        let angle = (0 - mathlib.TAU) / span;
+        let root_real = _angle_cos(angle);
+        let root_imaginary = _angle_sin(angle);
+        let block = 0;
+        let half_span = span / 2;
+        while block < n {
+            let weight_real = 1.0;
+            let weight_imaginary = 0.0;
+            for offset half_span {
+                let even = block + offset;
+                let odd = even + half_span;
+                let odd_real = real[odd] * weight_real - imaginary[odd] * weight_imaginary;
+                let odd_imaginary = real[odd] * weight_imaginary + imaginary[odd] * weight_real;
+                real[odd] = real[even] - odd_real;
+                imaginary[odd] = imaginary[even] - odd_imaginary;
+                real[even] = real[even] + odd_real;
+                imaginary[even] = imaginary[even] + odd_imaginary;
+                let next_real = weight_real * root_real - weight_imaginary * root_imaginary;
+                weight_imaginary = weight_real * root_imaginary + weight_imaginary * root_real;
+                weight_real = next_real;
+            }
+            block = block + span;
+        }
+        span = span * 2;
+    }
+    return _frequency_bins(real, imaginary, n, "radix2-cooley-tukey-v1");
+}
+
+fn _direct_dft(values) {
+    let n = len(values);
+    let half = (n - (n % 2)) / 2;
+    if n * half > 1000000 {
+        throw "non-power-of-two DFT exceeds the 1000000-term work budget";
+    }
+    let real = [];
+    let imaginary = [];
+    for frequency half {
+        let re = 0.0;
+        let im = 0.0;
+        for sample_index n {
+            let angle = (0 - mathlib.TAU) * frequency * sample_index / n;
+            re = re + values[sample_index] * _angle_cos(angle);
+            im = im + values[sample_index] * _angle_sin(angle);
+        }
+        real[frequency] = re;
+        imaginary[frequency] = im;
+    }
+    return _frequency_bins(real, imaginary, n, "direct-dft-v1");
+}
+
+fn algo_fft(args) {
+    let values = _fft_values(args);
+    if _is_power_of_two(len(values)) { return _radix2_fft(values); }
+    return _direct_dft(values);
 }
 
 fn algo_sieve_primes(args) {
@@ -821,7 +2435,7 @@ fn algo_sieve_primes(args) {
 fn algo_run_length_encode(args) {
     let s = str(try args.text catch "");
     let out = [];
-    if len(s) == 0 { return map{ runs: out }; }
+    if len(s) == 0 { return map{ runs: out, run_count: 0 }; }
     let cur = str_slice(s, 0, 1);
     let count = 1;
     for i in 1 to len(s) - 1 {
@@ -834,7 +2448,7 @@ fn algo_run_length_encode(args) {
         }
     }
     out[len(out)] = map{ value: cur, count: count };
-    return map{ runs: out };
+    return map{ runs: out, run_count: len(out) };
 }
 
 fn algo_top_k(args) {
@@ -849,7 +2463,7 @@ fn algo_top_k(args) {
         } else {
             for i len(values) { if len(out) < k { out[len(out)] = values[i]; } }
         }
-        return map{ mode: mode, values: out };
+        return map{ mode: mode, values: out, k: k };
     }
     let items = try args.items catch [];
     let counts = map{};
@@ -857,7 +2471,8 @@ fn algo_top_k(args) {
         let key = str(items[i]);
         counts[key] = (try counts[key] catch 0) + 1;
     }
-    return map{ mode: "frequency", items: _top_count_map(counts, k) };
+    let entries = _top_count_map(counts, k);
+    return map{ mode: "frequency", count: len(items), key: nil, entries: entries, items: entries };
 }
 
 fn call_algorithm(tool, args) {
@@ -896,6 +2511,16 @@ fn call_algorithm(tool, args) {
     if tool == "algo_normalize_scores" { return algo_normalize_scores(args); }
     if tool == "algo_rolling_stats" { return algo_rolling_stats(args); }
     if tool == "algo_label_distribution" { return algo_label_distribution(args); }
+    if tool == "algo_confusion_matrix" { return algo_confusion_matrix(args); }
+    if tool == "algo_roc_auc" { return algo_roc_auc(args); }
+    if tool == "algo_minhash_signature" { return algo_minhash_signature(args); }
+    if tool == "algo_minhash_similarity" { return algo_minhash_similarity(args); }
+    if tool == "algo_task_schedule" { return algo_task_schedule(args); }
+    if tool == "algo_stratified_split" { return algo_stratified_split(args); }
+    if tool == "algo_bootstrap_mean_ci" { return algo_bootstrap_mean_ci(args); }
+    if tool == "algo_bloom_filter" { return algo_bloom_filter(args); }
+    if tool == "algo_kmeans" { return algo_kmeans(args); }
+    if tool == "algo_fft" { return algo_fft(args); }
     if tool == "algo_sieve_primes" { return algo_sieve_primes(args); }
     if tool == "algo_run_length_encode" { return algo_run_length_encode(args); }
     if tool == "algo_top_k" { return algo_top_k(args); }
@@ -938,6 +2563,16 @@ fn implemented_tools() {
         "algo_normalize_scores",
         "algo_rolling_stats",
         "algo_label_distribution",
+        "algo_confusion_matrix",
+        "algo_roc_auc",
+        "algo_minhash_signature",
+        "algo_minhash_similarity",
+        "algo_task_schedule",
+        "algo_stratified_split",
+        "algo_bootstrap_mean_ci",
+        "algo_bloom_filter",
+        "algo_kmeans",
+        "algo_fft",
         "algo_sieve_primes",
         "algo_run_length_encode",
         "algo_top_k",
@@ -956,4 +2591,12 @@ export implemented_tools, call_algorithm,
        algo_frequency_table, algo_entropy, algo_moving_average,
        algo_numeric_histogram, algo_percentile, algo_outliers_iqr,
        algo_normalize_scores, algo_rolling_stats, algo_label_distribution,
+       algo_confusion_matrix, algo_roc_auc,
+       algo_minhash_signature, algo_minhash_similarity,
+       algo_task_schedule,
+       algo_stratified_split,
+       algo_bootstrap_mean_ci,
+       algo_bloom_filter,
+       algo_kmeans,
+       algo_fft,
        algo_sieve_primes, algo_run_length_encode, algo_top_k;

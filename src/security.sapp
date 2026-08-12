@@ -4,7 +4,11 @@
 // accepts only project-relative paths and rejects traversal, absolute paths,
 // Windows drive roots, NUL bytes, and hidden control paths.
 
+let SECURE_FILE = import("stdlib:secure_file.sapp");
+let LINUX_DIRFS = import("stdlib:linux_dirfs.sapp");
+
 let MAX_READ_CHARS = 200000;
+let MAX_PROJECT_READ_CHARS = 1048576;
 let MAX_LIST_ENTRIES = 2000;
 let MAX_GREP_MATCHES = 400;
 let MAX_DEPTH = 12;
@@ -63,6 +67,97 @@ fn safe_rel_path(path, fallback = ".") {
     return norm;
 }
 
+// Read project text without following any path component on Linux. A rejected
+// symlink or namespace race must never downgrade to ordinary path I/O there.
+// Other platforms retain the lexical project-relative boundary until their
+// native directory-handle backends are available.
+fn read_project_text_info(path, max_chars = nil) {
+    let p = safe_rel_path(path, "");
+    if p == "" { throw "path is required"; }
+    if max_chars == nil { max_chars = MAX_READ_CHARS; }
+    max_chars = clamp(max_chars, 1, MAX_PROJECT_READ_CHARS);
+    if platform() == "linux" {
+        // The secure backend currently performs a bounded whole-file read.
+        // Use the product-wide byte ceiling, then apply the caller's smaller
+        // character view, so preview APIs still work for larger safe files.
+        let loaded = SECURE_FILE.read_text(p, MAX_PROJECT_READ_CHARS * 4, false);
+        if not loaded.ok { throw "confined project read refused: " + str(try loaded.error catch "secure file error"); }
+        let text = loaded.text;
+        if len(text) > max_chars { text = str_slice(text, 0, max_chars); }
+        return map{ text: text, size_bytes: loaded.size, path: p,
+                    truncated: len(loaded.text) > len(text), race_resistant: true };
+    }
+    let raw = fs_read(p);
+    let text = raw;
+    if len(text) > max_chars { text = str_slice(text, 0, max_chars); }
+    return map{ text: text, size_bytes: len(str_to_bytes(raw)), path: p,
+                truncated: len(raw) > len(text), race_resistant: false };
+}
+
+fn read_project_text(path, max_chars = nil) {
+    return read_project_text_info(path, max_chars).text;
+}
+
+fn list_project_dir(path, max_entries = nil) {
+    let p = safe_rel_path(path, ".");
+    if max_entries == nil { max_entries = MAX_LIST_ENTRIES; }
+    max_entries = clamp(max_entries, 1, MAX_LIST_ENTRIES);
+    if platform() == "linux" {
+        let holder = LINUX_DIRFS.open(p, false, false);
+        if not holder.ok { throw "confined project directory refused"; }
+        let listed = LINUX_DIRFS.list(holder, "root", max_entries);
+        LINUX_DIRFS.close(holder);
+        if not listed.ok { throw "confined project directory cannot be listed"; }
+        return array_sort(listed.entries);
+    }
+    let entries = fs_listdir(p);
+    if len(entries) > max_entries {
+        let out = []; let i = 0;
+        while i < max_entries { out[len(out)] = entries[i]; i = i + 1; }
+        return out;
+    }
+    return array_sort(entries);
+}
+
+fn write_project_text_atomic(path, text) {
+    let p = safe_rel_path(path, "");
+    if p == "" { throw "path is required"; }
+    if type(text) != "string" { throw "text must be a string"; }
+    if platform() == "linux" {
+        let wrote = SECURE_FILE.write_text_atomic(p, text, true, false);
+        if not wrote.ok { throw "confined project write refused: " + str(try wrote.error catch "secure file error"); }
+        return wrote;
+    }
+    fs_write(p, text);
+    return map{ ok: true, path: p, atomic: false };
+}
+
+fn remove_project_path(path) {
+    let p = safe_rel_path(path, "");
+    if p == "" { throw "path is required"; }
+    if platform() == "linux" {
+        let removed = SECURE_FILE.remove(p, false);
+        if not removed.ok { throw "confined project removal refused: " + str(try removed.error catch "secure file error"); }
+        return removed;
+    }
+    fs_remove(p);
+    return map{ ok: true, path: p };
+}
+
+fn filesystem_boundary_status() {
+    let linux_secure = platform() == "linux" and SECURE_FILE.available().ok;
+    return map{
+        format: "pb-mcp.filesystem-boundary.v1",
+        platform: platform(),
+        lexical_relative_paths: true,
+        component_nofollow_reads: linux_secure,
+        race_resistant_reads: linux_secure,
+        bounded_snapshot_reads: linux_secure,
+        fail_closed_without_linux_fallback: platform() == "linux",
+        non_linux_handle_backend_pending: platform() != "linux"
+    };
+}
+
 fn join_path(a, b) {
     if a == nil or a == "" or a == "." { return safe_rel_path(b, "."); }
     if b == nil or b == "" { return safe_rel_path(a, "."); }
@@ -116,6 +211,8 @@ fn require_trusted(action) {
     return true;
 }
 
-export MAX_READ_CHARS, MAX_LIST_ENTRIES, MAX_GREP_MATCHES, MAX_DEPTH,
+export MAX_READ_CHARS, MAX_PROJECT_READ_CHARS, MAX_LIST_ENTRIES, MAX_GREP_MATCHES, MAX_DEPTH,
        bool_env, network_profile, is_public_profile, clamp, safe_rel_path,
-       join_path, is_sensitive_env_name, redact_env, looks_like_secret, require_trusted;
+       read_project_text, read_project_text_info, list_project_dir, write_project_text_atomic,
+       remove_project_path, filesystem_boundary_status, join_path,
+       is_sensitive_env_name, redact_env, looks_like_secret, require_trusted;

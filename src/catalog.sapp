@@ -10,6 +10,7 @@ let codebase = import("src/codebase_tools.sapp");
 let workspace = import("src/workspace_tools.sapp");
 let git = import("src/git_tools.sapp");
 let convert = import("src/convert_tools.sapp");
+let data = import("src/data_tools.sapp");
 let logtools = import("src/log_tools.sapp");
 let chart = import("src/chart_tools.sapp");
 let agent = import("src/agent_tools.sapp");
@@ -39,6 +40,19 @@ let retools = import("src/re_tools.sapp");
 let sandboxtools = import("src/sandbox_tools.sapp");
 let completion = import("src/completion_tools.sapp");
 let sec = import("src/security.sapp");
+let functional = import("src/functional_registry.sapp");
+
+let _implemented_names_cache = [];
+let _implemented_names_ready = false;
+let _tool_catalog_cache = [];
+let _tool_catalog_ready = false;
+let _implemented_catalog_cache = [];
+let _implemented_catalog_ready = false;
+let _category_counts_cache = map{};
+let _category_counts_ready = false;
+let _functional_report_cache = map{};
+let _functional_report_ready = false;
+let _native_catalog_count_cache = -1;
 
 fn _contains(arr, value) {
     for i len(arr) {
@@ -59,14 +73,35 @@ fn _entry_with_status(e, impls) {
     let native = _contains(impls, e.name);
     e.native_pblang = native;
     if native {
-        e.port_status = "implemented";
+        let record = functional.classify(e.name, true);
+        e.port_status = "routed";
+        e.functional_status = record.status;
+        e.functional_reason = record.reason;
+        e.evidence_ids = record.evidence_ids;
+        e.input_schema = record.input_schema;
+        e.public_mcp = record.public_mcp;
+        // Some legacy catalog entries combine pure text behavior with optional
+        // filesystem effects. Exact complete schemas can intentionally expose
+        // only the pure subset; annotations must describe that verified MCP
+        // surface rather than the broader internal route.
+        if e.name == "convert_format" and record.status == "complete" {
+            e.read_only = true;
+            e.destructive = false;
+            e.open_world = false;
+        }
     } else {
         e.port_status = "catalog-only";
+        e.functional_status = "missing";
+        e.functional_reason = "no native PBLang route";
+        e.evidence_ids = [];
+        e.input_schema = map{ type: "object", properties: map{}, required: [], additionalProperties: false };
+        e.public_mcp = false;
     }
     return e;
 }
 
 fn tool_catalog() {
+    if _tool_catalog_ready { return _tool_catalog_cache; }
     let raw = gen.generated_tool_catalog();
     let impls = implemented_tool_names();
     let out = [];
@@ -82,7 +117,9 @@ fn tool_catalog() {
             out[len(out)] = _entry_with_status(native_runtime[i], impls);
         }
     }
-    return out;
+    _tool_catalog_cache = out;
+    _tool_catalog_ready = true;
+    return _tool_catalog_cache;
 }
 
 fn find_tool_in(entries, name) {
@@ -93,12 +130,17 @@ fn find_tool_in(entries, name) {
 }
 
 fn implemented_catalog() {
+    if _implemented_catalog_ready { return _implemented_catalog_cache; }
     let all = tool_catalog();
     let out = [];
     for i len(all) {
-        if all[i].native_pblang == true { out[len(out)] = all[i]; }
+        if all[i].native_pblang { out[len(out)] = all[i]; }
     }
-    return _dedupe(out);
+    // tool_catalog() only appends runtime entries after an exact name check, so
+    // an O(n^2) map dedupe here is redundant and dominated status latency.
+    _implemented_catalog_cache = out;
+    _implemented_catalog_ready = true;
+    return _implemented_catalog_cache;
 }
 
 fn find_tool(name) {
@@ -122,6 +164,7 @@ fn search_tools(query) {
 }
 
 fn category_counts() {
+    if _category_counts_ready { return _category_counts_cache; }
     let all = tool_catalog();
     let counts = map{};
     for i len(all) {
@@ -129,10 +172,13 @@ fn category_counts() {
         let n = try counts[c] catch 0;
         counts[c] = n + 1;
     }
-    return counts;
+    _category_counts_cache = counts;
+    _category_counts_ready = true;
+    return _category_counts_cache;
 }
 
 fn native_catalog_tool_count() {
+    if _native_catalog_count_cache >= 0 { return _native_catalog_count_cache; }
     // Preserve the generated-catalog completion metric while allowing additional
     // pblang-native entries to be discovered alongside it.
     let raw = gen.generated_tool_catalog();
@@ -141,7 +187,8 @@ fn native_catalog_tool_count() {
     for i len(raw) {
         if _contains(impls, raw[i].name) { n = n + 1; }
     }
-    return n;
+    _native_catalog_count_cache = n;
+    return _native_catalog_count_cache;
 }
 
 fn status() {
@@ -149,6 +196,7 @@ fn status() {
     let catalog_total = len(tool_catalog());
     let impls = implemented_tool_names();
     let native_catalog = native_catalog_tool_count();
+    let functional_status = functional_registry();
     return map{
         name: "pb-mcp-server-pblang",
         runtime: "pblang",
@@ -157,17 +205,47 @@ fn status() {
         catalog_tool_count: catalog_total,
         native_catalog_tool_count: native_catalog,
         native_tool_catalog_count: len(implemented_catalog()),
+        catalog_routing_coverage_percent: if total == 0 { 0 } else { native_catalog * 100 / total },
+        // Backward-compatible alias. This is catalog routing coverage only.
         catalog_completion_percent: if total == 0 { 0 } else { native_catalog * 100 / total },
+        functional_classification_coverage_percent: functional_status.classification_coverage_percent,
+        functional_completion_percent: functional_status.functional_completion_percent,
+        functional_completion_measured: true,
+        functional_counts: functional_status.counts,
+        production_ready: functional_status.production_ready,
+        mcp_protocol: map{
+            jsonrpc: "2.0",
+            protocol_versions: ["2025-06-18", "2025-03-26", "2024-11-05"],
+            stdio: true,
+            streamable_http_json: true,
+            sse: false,
+            stateful_sessions: false,
+            resources: false,
+            prompts: false
+        },
+        unclassified_functional_tool_count: 0,
         native_pblang_handler_count: len(impls),
         native_pblang_handlers: impls,
         category_counts: category_counts(),
         network_profile: sec.network_profile(),
         public_profile: sec.is_public_profile(),
-        boundary: "This folder is a pblang port with 100% generated Rust catalog coverage. Some handlers are full local pblang implementations; external-binary, network, hardware, privileged, and provider-backed actions return validated gated plans until matching pblang runtime primitives are available.",
+        filesystem_boundary: sec.filesystem_boundary_status(),
+        boundary: "Every generated tool is classified fail-closed as complete, plan-only, blocked, or missing. Only complete entries have schema plus regression evidence; routing alone never increases functional completion.",
     };
 }
 
+fn functional_registry() {
+    if _functional_report_ready { return _functional_report_cache; }
+    let raw = gen.generated_tool_catalog();
+    let names = [];
+    for i len(raw) { names[len(names)] = raw[i].name; }
+    _functional_report_cache = functional.summarize(names, implemented_tool_names());
+    _functional_report_ready = true;
+    return _functional_report_cache;
+}
+
 fn implemented_tool_names() {
+    if _implemented_names_ready { return _implemented_names_cache; }
     let out = [];
     let a = core.implemented_tools();
     for i len(a) { out[len(out)] = a[i]; }
@@ -187,6 +265,8 @@ fn implemented_tool_names() {
     for i len(h) { out[len(out)] = h[i]; }
     let j = convert.implemented_tools();
     for i len(j) { out[len(out)] = j[i]; }
+    let data_names = data.implemented_tools();
+    for i len(data_names) { out[len(out)] = data_names[i]; }
     let k = logtools.implemented_tools();
     for i len(k) { out[len(out)] = k[i]; }
     let l = chart.implemented_tools();
@@ -248,10 +328,13 @@ fn implemented_tool_names() {
     out[len(out)] = "tool_search";
     out[len(out)] = "tools_search";
     out[len(out)] = "implemented_catalog";
+    out[len(out)] = "functional_registry";
     out[len(out)] = "tools_runtime_status";
     out[len(out)] = "tool_status";
-    return _dedupe(out);
+    _implemented_names_cache = _dedupe(out);
+    _implemented_names_ready = true;
+    return _implemented_names_cache;
 }
 
 export tool_catalog, implemented_catalog, find_tool, search_tools, category_counts,
-       status, implemented_tool_names, native_catalog_tool_count;
+       status, functional_registry, implemented_tool_names, native_catalog_tool_count;

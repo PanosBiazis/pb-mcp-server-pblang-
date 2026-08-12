@@ -1,0 +1,26 @@
+let SANDBOX = import("src/sandbox_tools.sapp");
+let BENCH = import("stdlib:benchmark.sapp");
+
+let PATH = ".pb-mcp-sandbox-watch-bench.txt";
+fs_write(PATH, "stable\n");
+
+fn watch_once() {
+    return SANDBOX.sandbox_file_watch(map{
+        path: PATH, program: "true", poll_ms: 100, timeout_secs: 1
+    });
+}
+
+fn main() {
+    BENCH.warmup(watch_once, 1);
+    let report = BENCH.run("pb-mcp-sandbox-watch-100ms", watch_once, 5);
+    let check = watch_once();
+    try fs_remove(PATH) catch nil;
+    if not check.ok or check.changed or check.triggered { throw "watch benchmark correctness gate failed"; }
+    print json_stringify(map{
+        format: "pb_mcp.sandbox_file_watch_benchmark.v1", report: report,
+        poll_ms: 100, changed: check.changed, triggered: check.triggered,
+        race_resistant: check.race_resistant
+    });
+}
+
+main();

@@ -1,0 +1,25 @@
+// Warm benchmark for a single-snapshot multi-agent inbox query.
+
+let BENCH = import("stdlib:benchmark.sapp");
+let AGENT = import("src/agent_tools.sapp");
+
+let ITERATIONS = 9;
+let args = map{
+    _bus_path: "tests/fixtures/agent_bus_query.jsonl",
+    for_agents: ["beta", "alpha", "gamma"],
+    since_ts_ms: 100, limit: 20
+};
+
+BENCH.warmup(fn() { return AGENT.agent_multi_inbox(args); }, 1);
+let result = BENCH.run("agent_bus_multi_inbox_single_snapshot", fn() {
+    return AGENT.agent_multi_inbox(args);
+}, ITERATIONS);
+let check = AGENT.agent_multi_inbox(args);
+print json_stringify(map{
+    format: "pb_mcp.agent_bus_query_contract.benchmark.v1",
+    iterations: ITERATIONS, result: result,
+    correctness: map{
+        identities: len(map_keys(check)), beta_messages: len(check.beta),
+        alpha_messages: len(check.alpha), gamma_messages: len(check.gamma)
+    }
+});

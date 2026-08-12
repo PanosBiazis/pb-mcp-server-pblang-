@@ -1,0 +1,55 @@
+let completion = import("src/completion_tools.sapp");
+let protocol = import("src/mcp_protocol.sapp");
+
+fn expect(condition, message) {
+    if not condition { throw message; }
+}
+
+fn call(args) { return completion.call_completion("code_extract_imports", args); }
+
+fn mcp_call(id, arguments) {
+    return protocol.handle(map{
+        jsonrpc: "2.0", id: id, method: "tools/call",
+        params: map{ name: "code_extract_imports", arguments: arguments }
+    });
+}
+
+fn main() {
+    let python = call(map{ path: "tests/fixtures/imports_sample.py" });
+    expect(python.language == "python" and python.total_count == 4 and
+           python.returned_count == 4 and not python.truncated,
+        "Python imports must be extracted without comments or quoted false positives");
+    expect(python.category_counts.standard == 2 and
+           python.category_counts.external == 1 and python.category_counts.local == 1,
+        "Python imports must have exact dependency categories");
+    expect(python.imports[0].module == "os" and
+           python.imports[3].module == ".local_utils",
+        "Python modules and source order must be preserved");
+
+    let go = call(map{ path: "tests/fixtures/imports_sample.go" });
+    expect(go.language == "go" and go.total_count == 2 and
+           go.category_counts.standard == 1 and go.category_counts.external == 1,
+        "Go multiline imports and aliases must be parsed and classified");
+
+    let bounded = call(map{
+        path: "tests/fixtures/imports_sample.py", max_imports: 1
+    });
+    expect(bounded.total_count == 4 and bounded.returned_count == 1 and bounded.truncated,
+        "detail limits must preserve exact aggregate counts");
+    if platform() == "linux" {
+        expect(python.race_resistant and go.race_resistant,
+            "file-backed extraction must use confined Linux snapshots");
+    }
+
+    let escaped = try call(map{ path: "../outside" }) catch "refused";
+    expect(type(escaped) == "string" and str_contains(escaped, "refused"),
+        "project traversal must fail closed");
+    let extra = mcp_call(1, map{ path: "main.sapp", content: "import fake" });
+    expect(extra.value.error.code == -32602, "unknown public arguments must fail closed");
+    let public_result = mcp_call(2, map{ path: "src/catalog.sapp", max_imports: 50 });
+    expect(not public_result.value.result.isError and
+           public_result.value.result.structuredContent.total_count >= 1,
+        "verified import extraction is public through MCP");
+
+    print("pb_mcp_code_imports_contract_pass");
+}

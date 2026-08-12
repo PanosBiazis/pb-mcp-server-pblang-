@@ -1,0 +1,67 @@
+let algorithm = import("src/algorithm_tools.sapp");
+let protocol = import("src/mcp_protocol.sapp");
+
+fn expect(condition, message) {
+    if not condition { throw message; }
+}
+
+fn mcp_call(id, name, arguments) {
+    return protocol.handle(map{
+        jsonrpc: "2.0", id: id, method: "tools/call",
+        params: map{ name: name, arguments: arguments }
+    });
+}
+
+fn main() {
+    let built = algorithm.algo_bloom_filter(map{
+        operation: "build", items: ["alpha", "beta", "é😀"], size: 128, hash_count: 4
+    });
+    expect(built.operation == "build" and built.size == 128 and built.hash_count == 4 and
+           built.items_added == 3 and len(built.bit_array) == 128 and
+           built.bits_set > 0 and built.bits_set <= 12,
+        "build creates a deterministic compact multi-hash bit array");
+    let repeated = algorithm.algo_bloom_filter(map{
+        operation: "build", items: ["alpha", "beta", "é😀"], size: 128, hash_count: 4
+    });
+    expect(built.bit_array == repeated.bit_array and built.bits_set == repeated.bits_set,
+        "same inputs build an identical Bloom filter");
+    let present = algorithm.algo_bloom_filter(map{
+        operation: "query", items: ["alpha", "beta", "é😀"], query: "alpha",
+        size: 128, hash_count: 4
+    });
+    expect(present.possibly_present and present.probable_member and
+           len(present.query_positions) == 4,
+        "inserted items never produce false negatives");
+    let absent = algorithm.algo_bloom_filter(map{
+        operation: "query", items: ["alpha"], query: "definitely-absent",
+        size: 10000, hash_count: 6
+    });
+    expect(not absent.possibly_present,
+        "large sparse filter rejects the deterministic absent fixture");
+    let legacy = algorithm.algo_bloom_filter(map{
+        items: ["alpha"], query: "alpha", size: 100, hash_count: 3
+    });
+    expect(legacy.probable_member,
+        "legacy direct calls with query infer query mode without affecting MCP strictness");
+
+    let malformed = mcp_call(1, "algo_bloom_filter", map{
+        operation: "build", items: ["ok", 1]
+    });
+    expect(malformed.value.error.code == -32602, "public schema rejects string coercion");
+    let missing_query = mcp_call(2, "algo_bloom_filter", map{
+        operation: "query", items: ["alpha"]
+    });
+    expect(missing_query.value.result.isError, "query operation requires query text");
+    let bad_operation = mcp_call(3, "algo_bloom_filter", map{
+        operation: "clear", items: []
+    });
+    expect(bad_operation.value.error.code == -32602, "unknown operation fails schema validation");
+    let public_build = mcp_call(4, "algo_bloom_filter", map{
+        operation: "build", items: ["alpha"], size: 64, hash_count: 3
+    });
+    expect(not public_build.value.result.isError and
+           len(public_build.value.result.structuredContent.bit_array) == 64,
+        "verified Bloom build is public through MCP");
+
+    print("pb_mcp_bloom_contract_pass");
+}

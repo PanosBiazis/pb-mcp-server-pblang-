@@ -1,0 +1,46 @@
+// Warm bounded benchmark for dataset preparation and quality contracts.
+
+let BENCH = import("stdlib:benchmark.sapp");
+let ALGORITHM = import("src/algorithm_tools.sapp");
+
+let ITERATIONS = 5;
+let text = str_repeat("abcdé😀", 20000);
+let records = [];
+let labels = [];
+for index 10000 {
+    records[index] = if index % 10 == 0 { "duplicate-record" }
+                     else { "record-" + str(index) };
+    labels[index] = "label-" + str(index % 100);
+}
+let chunk_args = map{ text: text, chunk_size: 1000, overlap: 100 };
+let dataset_args = map{ records: records };
+let label_args = map{ labels: labels };
+
+BENCH.warmup(fn() { return ALGORITHM.algo_text_chunks(chunk_args); }, 2);
+BENCH.warmup(fn() { return ALGORITHM.algo_dataset_quality(dataset_args); }, 2);
+BENCH.warmup(fn() { return ALGORITHM.algo_label_distribution(label_args); }, 2);
+
+let chunks = BENCH.run("unicode_chunks_120000_chars", fn() {
+    return ALGORITHM.algo_text_chunks(chunk_args);
+}, ITERATIONS);
+let quality = BENCH.run("dataset_quality_10000_records", fn() {
+    return ALGORITHM.algo_dataset_quality(dataset_args);
+}, ITERATIONS);
+let distribution = BENCH.run("label_distribution_10000_labels", fn() {
+    return ALGORITHM.algo_label_distribution(label_args);
+}, ITERATIONS);
+
+let chunk_check = ALGORITHM.algo_text_chunks(chunk_args);
+let quality_check = ALGORITHM.algo_dataset_quality(dataset_args);
+let distribution_check = ALGORITHM.algo_label_distribution(label_args);
+print json_stringify(map{
+    format: "pb_mcp.data_contract.benchmark.v1", iterations: ITERATIONS,
+    chunks: chunks, dataset_quality: quality, label_distribution: distribution,
+    correctness: map{
+        chunk_count: chunk_check.chunk_count, chunks_truncated: chunk_check.truncated,
+        records: quality_check.record_count,
+        duplicate_records: quality_check.duplicate_record_count,
+        labels: distribution_check.total,
+        unique_labels: distribution_check.unique_labels
+    }
+});

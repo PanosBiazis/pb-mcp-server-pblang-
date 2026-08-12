@@ -1,0 +1,52 @@
+let completion = import("src/completion_tools.sapp");
+let protocol = import("src/mcp_protocol.sapp");
+
+fn expect(condition, message) {
+    if not condition { throw message; }
+}
+
+fn call(args) { return completion.call_completion("code_ast_dump", args); }
+
+fn mcp_call(id, arguments) {
+    return protocol.handle(map{
+        jsonrpc: "2.0", id: id, method: "tools/call",
+        params: map{ name: "code_ast_dump", arguments: arguments }
+    });
+}
+
+fn main() {
+    let python = call(map{ path: "tests/fixtures/outline_sample.py" });
+    expect(python.language == "python" and python.total_nodes == 4 and
+           python.kind_counts.import == 1 and python.kind_counts.class == 1 and
+           python.kind_counts.function == 1 and python.kind_counts.constant == 1,
+        "Python outline must return exact language-specific structural nodes");
+    expect(python.nodes[1].name == "Worker" and python.nodes[1].depth == 0 and
+           python.nodes[2].name == "run" and python.nodes[2].depth == 1,
+        "Python indentation depth and source order must be preserved");
+    expect(not python.semantic_ast and python.parser_kind == "lexical_outline",
+        "the API must not misrepresent a lexical outline as a semantic AST");
+
+    let pblang = call(map{ path: "src/catalog.sapp", max_nodes: 2 });
+    expect(pblang.language == "pblang" and pblang.total_nodes >= 2 and
+           pblang.returned_nodes == 2 and pblang.truncated,
+        "PBLang outlines must preserve exact totals under node limits");
+    if platform() == "linux" {
+        expect(python.race_resistant and pblang.race_resistant,
+            "outline reads must use confined Linux snapshots");
+    }
+
+    let unsupported = try call(map{ path: "README.md" }) catch "unsupported";
+    expect(type(unsupported) == "string" and str_contains(unsupported, "unsupported"),
+        "unsupported source languages must fail explicitly");
+    let escaped = try call(map{ path: "../outside.sapp" }) catch "refused";
+    expect(type(escaped) == "string" and str_contains(escaped, "refused"),
+        "project traversal must fail closed");
+    let extra = mcp_call(1, map{ path: "main.sapp", semantic: true });
+    expect(extra.value.error.code == -32602, "unknown public arguments must fail closed");
+    let public_result = mcp_call(2, map{ path: "main.sapp", max_nodes: 20 });
+    expect(not public_result.value.result.isError and
+           public_result.value.result.structuredContent.total_nodes >= 1,
+        "verified lexical outline is public through MCP");
+
+    print("pb_mcp_code_outline_contract_pass");
+}

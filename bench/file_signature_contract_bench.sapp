@@ -1,0 +1,32 @@
+// Warm benchmark for Rust-compatible PBLang file signing and verification.
+
+let BENCH = import("stdlib:benchmark.sapp");
+let FILES = import("src/file_tools.sapp");
+
+let PATH = "tests/fixtures/file_scan/a.txt";
+let SIG = PATH + ".sig";
+let PASSPHRASE = "benchmark-signature-passphrase";
+
+fn round() {
+    let signed = FILES.file_sign(map{
+        path: PATH, passphrase: PASSPHRASE, max_bytes: 4096
+    });
+    return FILES.file_verify_signature(map{
+        path: PATH, sig_path: signed.sig_path,
+        passphrase: PASSPHRASE, max_bytes: 4096
+    });
+}
+
+try fs_remove(SIG) catch nil;
+BENCH.warmup(round, 1);
+let result = BENCH.run("file_signature_confined_round", round, 9);
+let check = round();
+try fs_remove(SIG) catch nil;
+print json_stringify(map{
+    format: "pb_mcp.file_signature_contract.benchmark.v1",
+    iterations: 9, result: result,
+    correctness: map{
+        verified: check.verified, hmac_match: check.hmac_match,
+        sha256_match: check.sha256_match, race_resistant: check.race_resistant
+    }
+});

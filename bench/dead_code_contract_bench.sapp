@@ -1,0 +1,25 @@
+// Warm bounded project-reference index benchmark.
+
+let BENCH = import("stdlib:benchmark.sapp");
+let COMPLETION = import("src/completion_tools.sapp");
+
+let ITERATIONS = 3;
+let args = map{
+    path: "tests/fixtures/dead_code_target.sapp", max_files: 100,
+    max_project_chars: 1000000, include_public: true, max_hints: 100
+};
+
+BENCH.warmup(fn() { return COMPLETION.call_completion("code_dead_code_hints", args); }, 1);
+let result = BENCH.run("dead_code_project_index", fn() {
+    return COMPLETION.call_completion("code_dead_code_hints", args);
+}, ITERATIONS);
+let check = COMPLETION.call_completion("code_dead_code_hints", args);
+print json_stringify(map{
+    format: "pb_mcp.dead_code_contract.benchmark.v1", iterations: ITERATIONS,
+    result: result,
+    correctness: map{
+        definitions: check.definition_count, candidates: check.candidate_count,
+        scanned_files: check.scanned_files, scanned_chars: check.scanned_chars,
+        scan_complete: check.scan_complete, race_resistant: check.race_resistant
+    }
+});

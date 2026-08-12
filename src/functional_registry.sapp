@@ -1,0 +1,1111 @@
+// Canonical functional-completion and MCP schema registry.
+//
+// Routing is not implementation. Every catalog entry receives exactly one
+// fail-closed state: complete, plan-only, blocked, or missing. A complete entry
+// must carry an exact schema and test evidence. Unknown entries are missing.
+
+let web = import("src/web_tools.sapp");
+let media = import("src/media_tools.sapp");
+let net_iot = import("src/net_iot_tools.sapp");
+let sandbox = import("src/sandbox_tools.sapp");
+let ide = import("src/ide_tools.sapp");
+let project = import("src/project_tools.sapp");
+let terminal = import("src/terminal_tools.sapp");
+let system = import("src/system_tools.sapp");
+
+let STATES = ["complete", "plan-only", "blocked", "missing"];
+
+fn _string(options = nil) {
+    let out = map{ type: "string" };
+    if options != nil {
+        if map_has(options, "minLength") { out.minLength = options.minLength; }
+        if map_has(options, "maxLength") { out.maxLength = options.maxLength; }
+        if map_has(options, "enum") { out.enum = options.enum; }
+        if map_has(options, "pattern") { out.pattern = options.pattern; }
+    }
+    return out;
+}
+
+fn _number(options = nil) {
+    let out = map{ type: "number" };
+    if options != nil {
+        if map_has(options, "minimum") { out.minimum = options.minimum; }
+        if map_has(options, "maximum") { out.maximum = options.maximum; }
+    }
+    return out;
+}
+
+fn _integer(options = nil) {
+    let out = _number(options);
+    out.type = "integer";
+    return out;
+}
+
+fn _array(items, options = nil) {
+    let out = map{ type: "array", items: items };
+    if options != nil {
+        if map_has(options, "minItems") { out.minItems = options.minItems; }
+        if map_has(options, "maxItems") { out.maxItems = options.maxItems; }
+    }
+    return out;
+}
+
+fn _object(properties, required = nil, additional = false) {
+    return map{
+        type: "object",
+        properties: properties,
+        required: if required == nil { [] } else { required },
+        additionalProperties: additional
+    };
+}
+
+fn _exactly_one_required(schema, names) {
+    let choices = [];
+    for i len(names) {
+        choices[len(choices)] = _object(map{}, [names[i]], true);
+    }
+    schema.oneOf = choices;
+    return schema;
+}
+
+fn _exactly_one_required_set(schema, sets) {
+    let choices = [];
+    for i len(sets) { choices[len(choices)] = _object(map{}, sets[i], true); }
+    schema.oneOf = choices;
+    return schema;
+}
+
+fn _adjacency_graph() {
+    let out = _object(map{}, [], _array(
+        _string(map{ maxLength: 256 }), map{ maxItems: 256 }
+    ));
+    out.maxProperties = 256;
+    out.propertyNames = _string(map{ minLength: 1, maxLength: 256 });
+    return out;
+}
+
+fn _weighted_adjacency_graph() {
+    let edges = _object(map{}, [], _number(map{ minimum: 0, maximum: 1000000000000 }));
+    edges.maxProperties = 256;
+    edges.propertyNames = _string(map{ minLength: 1, maxLength: 256 });
+    let out = _object(map{}, [], edges);
+    out.maxProperties = 256;
+    out.propertyNames = _string(map{ minLength: 1, maxLength: 256 });
+    return out;
+}
+
+fn _numeric_matrix() {
+    return _array(
+        _array(_number(map{ minimum: -1000000000, maximum: 1000000000 }),
+            map{ minItems: 1, maxItems: 64 }),
+        map{ minItems: 1, maxItems: 64 }
+    );
+}
+
+fn _complete(name, schema, evidence) {
+    return map{
+        name: name, status: "complete", input_schema: schema,
+        evidence_ids: evidence, public_mcp: true,
+        reason: "bounded native behavior with schema and regression evidence"
+    };
+}
+
+fn _complete_private(name, schema, evidence, reason) {
+    let out = _complete(name, schema, evidence);
+    out.public_mcp = false;
+    out.reason = reason;
+    return out;
+}
+
+fn _verified() {
+    return [
+        _complete("tool_status", _object(map{}), ["pb_mcp_port:status", "pb_mcp_runtime_guard:status"]),
+        _complete("tool_catalog", _object(map{}), ["pb_mcp_selftest:catalog"]),
+        _complete("tool_search", _object(map{
+            query: _string(map{ maxLength: 4096 })
+        }), ["pb_mcp_port:catalog_search"]),
+        _complete("implemented_catalog", _object(map{}), ["pb_mcp_selftest:implemented_catalog"]),
+        _complete("functional_registry", _object(map{}), ["pb_mcp_functional_registry:coverage"]),
+        _complete("server_selftest", _object(map{}), ["pb_mcp_selftest:healthy"]),
+        _complete("server_runtime_status", _object(map{}), ["pb_mcp_runtime_guard:bounded_runtime"]),
+        _complete("server_meta_tools", _object(map{}), ["pb_mcp_selftest:meta_tools"]),
+        _complete("native_tool_groups", _object(map{}), ["pb_mcp_port:native_groups"]),
+        _complete_private("file_deduplicate", _object(map{
+            path: _string(map{ minLength: 1, maxLength: 4096 }),
+            max_depth: _integer(map{ minimum: 0, maximum: 12 }),
+            max_files: _integer(map{ minimum: 1, maximum: 2000 }),
+            max_entries: _integer(map{ minimum: 1, maximum: 4000 }),
+            max_file_bytes: _integer(map{ minimum: 1, maximum: 16777216 }),
+            max_total_bytes: _integer(map{ minimum: 1, maximum: 67108864 }),
+            max_runtime_ms: _integer(map{ minimum: 1, maximum: 30000 })
+        }, ["path"]), [
+            "pb_mcp_file_scan_contract:binary_duplicates",
+            "pb_mcp_file_scan_contract:resource_bounds",
+            "linux_dirfs:component_nofollow_snapshot"
+        ], "complete trusted-profile tool; recursive content hashing is intentionally absent from public MCP discovery"),
+        _complete_private("file_watch", _object(map{
+            path: _string(map{ minLength: 1, maxLength: 4096 }),
+            compute_hash: map{ type: "boolean" },
+            max_depth: _integer(map{ minimum: 0, maximum: 12 }),
+            max_files: _integer(map{ minimum: 1, maximum: 2000 }),
+            max_entries: _integer(map{ minimum: 1, maximum: 4000 }),
+            max_file_bytes: _integer(map{ minimum: 1, maximum: 16777216 }),
+            max_total_bytes: _integer(map{ minimum: 1, maximum: 67108864 }),
+            max_runtime_ms: _integer(map{ minimum: 1, maximum: 30000 })
+        }, ["path"]), [
+            "pb_mcp_file_scan_contract:deterministic_snapshot",
+            "pb_mcp_file_scan_contract:binary_integrity",
+            "linux_dirfs:component_nofollow_snapshot"
+        ], "complete trusted-profile content snapshot; mtime remains nil until a portable handle-stat primitive exists"),
+        _complete_private("file_sign", _object(map{
+            path: _string(map{ minLength: 1, maxLength: 4096 }),
+            passphrase: _string(map{ minLength: 12, maxLength: 1024 }),
+            max_bytes: _integer(map{ minimum: 1, maximum: 67108864 })
+        }, ["path", "passphrase"]), [
+            "pb_mcp_file_signature_contract:rust_compatibility_vector",
+            "pb_mcp_file_signature_contract:atomic_confined_write",
+            "pb_mcp_file_signature_contract:binary_hmac"
+        ], "complete trusted-profile mutation; signature creation is intentionally absent from public MCP discovery"),
+        _complete_private("file_verify_signature", _object(map{
+            path: _string(map{ minLength: 1, maxLength: 4096 }),
+            sig_path: _string(map{ minLength: 1, maxLength: 4096 }),
+            passphrase: _string(map{ minLength: 1, maxLength: 1024 }),
+            max_bytes: _integer(map{ minimum: 1, maximum: 67108864 })
+        }, ["path", "sig_path", "passphrase"]), [
+            "pb_mcp_file_signature_contract:constant_time_verification",
+            "pb_mcp_file_signature_contract:tamper_and_wrong_key",
+            "linux_dirfs:component_nofollow_snapshot"
+        ], "complete trusted-profile read; legacy short passphrases are accepted only for Rust signature verification"),
+        _complete_private("file_encrypt", _object(map{
+            path: _string(map{ minLength: 1, maxLength: 4096 }),
+            passphrase: _string(map{ minLength: 12, maxLength: 1024 }),
+            max_bytes: _integer(map{ minimum: 1, maximum: 50000000 })
+        }, ["path", "passphrase"]), [
+            "pb_mcp_file_crypto_contract:rust_compatible_encv2",
+            "pb_mcp_file_crypto_contract:authenticated_binary_roundtrip",
+            "pb_mcp_file_crypto_contract:private_bounded_worker"
+        ], "complete trusted-profile mutation using a verified PBLang-native AES-256-GCM/PBKDF2 worker; intentionally absent from public MCP discovery"),
+        _complete_private("file_decrypt", _object(map{
+            path: _string(map{ minLength: 1, maxLength: 4096 }),
+            passphrase: _string(map{ minLength: 1, maxLength: 1024 })
+        }, ["path", "passphrase"]), [
+            "pb_mcp_file_crypto_contract:wrong_passphrase_and_tamper_rejection",
+            "pb_mcp_file_crypto_contract:legacy_encv1_compatibility",
+            "pb_mcp_file_crypto_contract:atomic_confined_output"
+        ], "complete trusted-profile mutation with authenticated ENCV2 and explicit legacy ENCV1 compatibility; intentionally absent from public MCP discovery"),
+        _complete("workspace_context", _object(map{}), ["pb_mcp_port:workspace_context"]),
+        _complete("read_file", _object(map{
+            path: _string(map{ minLength: 1, maxLength: 4096 }),
+            start_line: _integer(map{ minimum: 1, maximum: 100000000 }),
+            end_line: _integer(map{ minimum: 1, maximum: 100000000 }),
+            max_chars: _integer(map{ minimum: 1, maximum: 200000 })
+        }, ["path"]), ["pb_mcp_port:read_file", "pb_mcp_security:symlink_escape", "linux_dirfs:bounded_snapshot"]),
+        _complete("read_file_tail", _object(map{
+            path: _string(map{ minLength: 1, maxLength: 4096 }),
+            last_lines: _integer(map{ minimum: 1, maximum: 1000 }),
+            max_chars: _integer(map{ minimum: 1, maximum: 200000 })
+        }, ["path"]), ["pb_mcp_security:symlink_escape", "linux_dirfs:bounded_snapshot"]),
+        _complete("file_info", _object(map{
+            path: _string(map{ minLength: 1, maxLength: 4096 })
+        }, ["path"]), [
+            "pb_mcp_file_stats_contract:descriptor_metadata",
+            "pb_mcp_file_stats_contract:file_directory_and_missing",
+            "linux_dirfs:descriptor_metadata_namespace_stability"
+        ]),
+        _complete("batch_file_info", _object(map{
+            paths: _array(_string(map{ minLength: 1, maxLength: 4096 }),
+                map{ minItems: 1, maxItems: 30 })
+        }, ["paths"]), [
+            "pb_mcp_file_stats_contract:bounded_batch_metadata",
+            "pb_mcp_file_stats_contract:batch_error_isolation",
+            "linux_dirfs:component_nofollow_metadata"
+        ]),
+        _complete("repository_get_file_content", _exactly_one_required(_object(map{
+            path: _string(map{ minLength: 1, maxLength: 4096 }),
+            file_path: _string(map{ minLength: 1, maxLength: 4096 }),
+            directory: _string(map{ maxLength: 4096 }),
+            ref: _string(map{ minLength: 1, maxLength: 256 }),
+            revision: _string(map{ minLength: 1, maxLength: 256 }),
+            git_ref: _string(map{ minLength: 1, maxLength: 256 }),
+            start_line: _integer(map{ minimum: 1, maximum: 100000000 }),
+            end_line: _integer(map{ minimum: 1, maximum: 100000000 }),
+            max_chars: _integer(map{ minimum: 1, maximum: 200000 })
+        }, []), ["path", "file_path"]), [
+            "pb_mcp_repository_content_contract:immutable_ref_blob",
+            "pb_mcp_repository_content_contract:no_silent_worktree_fallback",
+            "pb_mcp_repository_content_contract:argv_and_size_bounds"
+        ]),
+        _complete_private("sandbox_checksum", _object(map{
+            path: _string(map{ minLength: 1, maxLength: 4096 }),
+            algorithm: _string(map{ enum: ["sha256", "sha1", "md5", "blake3"] }),
+            max_bytes: _integer(map{ minimum: 1, maximum: 16777216 })
+        }, ["path"]), [
+            "pb_mcp_checksum_contract:all_algorithms_binary_vectors",
+            "pb_mcp_checksum_contract:component_nofollow_snapshot",
+            "digest:official_blake3_tree_vectors"
+        ], "complete trusted-profile integrity tool; filesystem hashing is intentionally absent from public MCP discovery"),
+        _complete_private("sandbox_diff", _exactly_one_required_set(_object(map{
+            path_a: _string(map{ minLength: 1, maxLength: 4096 }),
+            path_b: _string(map{ minLength: 1, maxLength: 4096 }),
+            from: _string(map{ minLength: 1, maxLength: 4096 }),
+            to: _string(map{ minLength: 1, maxLength: 4096 }),
+            text_a: _string(map{ maxLength: 1048576 }),
+            text_b: _string(map{ maxLength: 1048576 }),
+            context_lines: _integer(map{ minimum: 0, maximum: 100 }),
+            max_output_chars: _integer(map{ minimum: 1, maximum: 200000 })
+        }, []), [
+            ["path_a", "path_b"], ["from", "to"], ["path_a", "to"], ["from", "path_b"],
+            ["text_a", "text_b"]
+        ]), [
+            "pb_mcp_sandbox_diff_contract:unified_hunks_and_newline_semantics",
+            "pb_mcp_sandbox_diff_contract:immutable_component_nofollow_snapshots",
+            "pb_mcp_sandbox_diff_contract:bounded_edit_and_output_budgets"
+        ], "complete trusted-profile unified diff; file mode is intentionally absent from public MCP discovery"),
+        _complete_private("sandbox_file_watch", _exactly_one_required(_object(map{
+            path: _string(map{ minLength: 1, maxLength: 4096 }),
+            program: _string(map{ enum: ["echo", "true", "false"] }),
+            command: _string(map{ enum: ["echo", "true", "false"] }),
+            argv: _array(_string(map{ maxLength: 4096 }), map{ maxItems: 16 }),
+            poll_ms: _integer(map{ minimum: 100, maximum: 60000 }),
+            timeout_secs: _integer(map{ minimum: 1, maximum: 600 }),
+            max_bytes: _integer(map{ minimum: 1, maximum: 16777216 })
+        }, ["path"]), ["program", "command"]), [
+            "pb_mcp_sandbox_file_watch_contract:content_change_trigger",
+            "pb_mcp_sandbox_file_watch_contract:no_change_no_trigger",
+            "pb_mcp_sandbox_file_watch_contract:fixed_argv_no_shell_and_nofollow"
+        ], "complete trusted-profile one-shot watcher with bounded audited trigger allowlist"),
+        _complete("file_stats", _object(map{
+            path: _string(map{ minLength: 1, maxLength: 4096 }),
+            max_bytes: _integer(map{ minimum: 1, maximum: 4194304 }),
+            max_chars: _integer(map{ minimum: 1, maximum: 4194304 }),
+            preview_bytes: _integer(map{ minimum: 0, maximum: 4096 })
+        }, ["path"]), [
+            "pb_mcp_file_stats_contract:text_and_binary",
+            "pb_mcp_file_stats_contract:bounded_prefix",
+            "pb_mcp_file_stats_contract:escape_denial",
+            "linux_dirfs:bounded_prefix_snapshot"
+        ]),
+        _complete("text_stats", _object(map{
+            text: _string(map{ maxLength: 200000 })
+        }, ["text"]), ["pb_mcp_port:text_stats", "pb_mcp_protocol:tools_call"]),
+        _complete("format_prefix_lines", _object(map{
+            text: _string(map{ maxLength: 200000 }),
+            prefix: _string(map{ maxLength: 256 }),
+            max_chars: _integer(map{ minimum: 1, maximum: 200000 })
+        }, ["text"]), ["pb_mcp_text_contract:prefix", "pb_mcp_text_contract:unicode", "pb_mcp_text_contract:bounded_output"]),
+        _complete("text_levenshtein_distance", _object(map{
+            a: _string(map{ maxLength: 200000 }),
+            b: _string(map{ maxLength: 200000 }),
+            max_len: _integer(map{ minimum: 1, maximum: 200000 })
+        }, ["a", "b"]), ["pb_mcp_port:text_levenshtein_distance"]),
+        _complete("algo_sort", _object(map{
+            items: _array(_number(map{ minimum: -1000000000000, maximum: 1000000000000 }), map{ maxItems: 10000 }),
+            reverse: map{ type: "boolean" },
+            algorithm: _string(map{ enum: ["auto", "mergesort", "bend", "insertion"] })
+        }, ["items"]), ["pb_mcp_port:algo_sort"]),
+        _complete("algo_search", _object(map{
+            items: _array(_number(map{ minimum: -1000000000000, maximum: 1000000000000 }), map{ maxItems: 10000 }),
+            target: _number(map{ minimum: -1000000000000, maximum: 1000000000000 }),
+            method: _string(map{ enum: ["linear", "binary"] })
+        }, ["items", "target"]), ["pb_mcp_port:algo_search"]),
+        _complete("algo_graph_bfs", _object(map{
+            graph: _adjacency_graph(), start: _string(map{ minLength: 1, maxLength: 256 })
+        }, ["graph", "start"]), ["pb_mcp_port:algo_graph_bfs"]),
+        _complete("algo_graph_dfs", _object(map{
+            graph: _adjacency_graph(), start: _string(map{ minLength: 1, maxLength: 256 })
+        }, ["graph", "start"]), [
+            "pb_mcp_graph_contract:dfs_natural_order",
+            "pb_mcp_graph_contract:dfs_missing_start"
+        ]),
+        _complete("algo_graph_topo_sort", _object(map{
+            graph: _adjacency_graph()
+        }, ["graph"]), [
+            "pb_mcp_graph_contract:topological_constraints",
+            "pb_mcp_graph_contract:cycle_detection"
+        ]),
+        _complete("algo_graph_shortest_path", _object(map{
+            graph: _weighted_adjacency_graph(),
+            start: _string(map{ minLength: 1, maxLength: 256 }),
+            end: _string(map{ minLength: 1, maxLength: 256 })
+        }, ["graph", "start", "end"]), [
+            "pb_mcp_graph_contract:dijkstra_path",
+            "pb_mcp_graph_contract:dijkstra_no_path",
+            "pb_mcp_graph_contract:dijkstra_weight_policy"
+        ]),
+        _complete("algo_edit_distance", _object(map{
+            a: _string(map{ maxLength: 2000 }),
+            b: _string(map{ maxLength: 2000 })
+        }, ["a", "b"]), [
+            "pb_mcp_text_math_contract:edit_distance_exact",
+            "pb_mcp_text_math_contract:edit_distance_unicode",
+            "pb_mcp_text_math_contract:edit_distance_budget"
+        ]),
+        _complete("algo_ngram_similarity", _object(map{
+            a: _string(map{ maxLength: 20000 }),
+            b: _string(map{ maxLength: 20000 }),
+            n: _integer(map{ minimum: 1, maximum: 20 })
+        }, ["a", "b"]), [
+            "pb_mcp_text_math_contract:ngram_jaccard",
+            "pb_mcp_text_math_contract:ngram_unicode",
+            "pb_mcp_text_math_contract:ngram_linear_sets"
+        ]),
+        _complete("algo_cosine_similarity", _object(map{
+            a: _array(_number(map{ minimum: -1000000000000, maximum: 1000000000000 }),
+                map{ minItems: 1, maxItems: 10000 }),
+            b: _array(_number(map{ minimum: -1000000000000, maximum: 1000000000000 }),
+                map{ minItems: 1, maxItems: 10000 })
+        }, ["a", "b"]), [
+            "pb_mcp_text_math_contract:cosine_vector",
+            "pb_mcp_text_math_contract:cosine_dimension_policy",
+            "pb_mcp_text_math_contract:cosine_zero_policy"
+        ]),
+        _complete("algo_hash_text", _object(map{
+            text: _string(map{ maxLength: 200000 }),
+            algorithm: _string(map{ enum: ["sha256"] })
+        }, ["text"]), [
+            "pb_mcp_text_math_contract:sha256_vectors",
+            "pb_mcp_text_math_contract:hash_algorithm_policy"
+        ]),
+        _complete("algo_roman_numeral", _object(map{
+            number: _integer(map{ minimum: 1, maximum: 3999 })
+        }, ["number"]), [
+            "pb_mcp_text_math_contract:roman_boundaries",
+            "pb_mcp_text_math_contract:roman_canonical"
+        ]),
+        _complete("algo_stats_describe", _object(map{
+            values: _array(_number(map{ minimum: -1000000000000, maximum: 1000000000000 }), map{ minItems: 1, maxItems: 10000 })
+        }, ["values"]), ["pb_mcp_stats:distribution", "pb_mcp_router_robust:stats"]),
+        _complete("algo_stats_correlation", _object(map{
+            x: _array(_number(map{ minimum: -1000000000000, maximum: 1000000000000 }),
+                map{ minItems: 2, maxItems: 10000 }),
+            y: _array(_number(map{ minimum: -1000000000000, maximum: 1000000000000 }),
+                map{ minItems: 2, maxItems: 10000 }),
+            method: _string(map{ enum: ["pearson", "spearman"] })
+        }, ["x", "y"]), [
+            "pb_mcp_statistics_contract:pearson_stable",
+            "pb_mcp_statistics_contract:spearman_ties",
+            "pb_mcp_statistics_contract:paired_length_policy"
+        ]),
+        _complete("algo_stats_regression", _object(map{
+            x: _array(_number(map{ minimum: -1000000000000, maximum: 1000000000000 }),
+                map{ minItems: 2, maxItems: 10000 }),
+            y: _array(_number(map{ minimum: -1000000000000, maximum: 1000000000000 }),
+                map{ minItems: 2, maxItems: 10000 })
+        }, ["x", "y"]), [
+            "pb_mcp_statistics_contract:ols_exact_line",
+            "pb_mcp_statistics_contract:ols_large_offset",
+            "pb_mcp_statistics_contract:ols_zero_variance"
+        ]),
+        _complete("algo_matrix_ops", _object(map{
+            operation: _string(map{ enum: ["transpose", "multiply", "determinant", "inverse"] }),
+            a: _numeric_matrix(),
+            b: _numeric_matrix()
+        }, ["operation", "a"]), [
+            "pb_mcp_matrix_contract:rectangular_transpose",
+            "pb_mcp_matrix_contract:dimension_safe_multiply",
+            "pb_mcp_matrix_contract:pivoted_determinant",
+            "pb_mcp_matrix_contract:pivoted_inverse",
+            "pb_mcp_matrix_contract:shape_and_singularity_policy"
+        ]),
+        _complete("algo_text_chunks", _object(map{
+            text: _string(map{ maxLength: 200000 }),
+            chunk_size: _integer(map{ minimum: 1, maximum: 100000 }),
+            overlap: _integer(map{ minimum: 0, maximum: 99999 }),
+            max_chunks: _integer(map{ minimum: 1, maximum: 10000 })
+        }, ["text"]), [
+            "pb_mcp_data_contract:unicode_chunk_offsets",
+            "pb_mcp_data_contract:chunk_truncation_policy",
+            "pb_mcp_data_contract:chunk_output_budget"
+        ]),
+        _complete("algo_dataset_quality", _object(map{
+            records: _array(_string(map{ maxLength: 20000 }), map{ minItems: 1, maxItems: 10000 })
+        }, ["records"]), [
+            "pb_mcp_data_contract:exact_duplicate_groups",
+            "pb_mcp_data_contract:dataset_privacy",
+            "pb_mcp_data_contract:dataset_resource_bounds"
+        ]),
+        _complete("algo_label_distribution", _object(map{
+            labels: _array(_string(map{ maxLength: 4096 }), map{ minItems: 1, maxItems: 10000 })
+        }, ["labels"]), [
+            "pb_mcp_data_contract:label_ordering",
+            "pb_mcp_data_contract:label_statistics",
+            "pb_mcp_data_contract:label_resource_bounds"
+        ]),
+        _complete("algo_confusion_matrix", _object(map{
+            expected: _array(_string(map{ maxLength: 4096 }), map{ minItems: 1, maxItems: 10000 }),
+            predicted: _array(_string(map{ maxLength: 4096 }), map{ minItems: 1, maxItems: 10000 })
+        }, ["expected", "predicted"]), [
+            "pb_mcp_classification_contract:matrix_and_metrics",
+            "pb_mcp_classification_contract:deterministic_labels",
+            "pb_mcp_classification_contract:shape_and_class_bounds"
+        ]),
+        _complete("algo_roc_auc", _object(map{
+            labels: _array(map{ type: "integer", enum: [0, 1] }, map{ minItems: 1, maxItems: 10000 }),
+            scores: _array(_number(map{ minimum: -1000000000000, maximum: 1000000000000 }), map{ minItems: 1, maxItems: 10000 }),
+            threshold: _number(map{ minimum: -1000000000000, maximum: 1000000000000 })
+        }, ["labels", "scores"]), [
+            "pb_mcp_classification_contract:rank_auc",
+            "pb_mcp_classification_contract:tie_aware_auc",
+            "pb_mcp_classification_contract:binary_label_policy"
+        ]),
+        _complete("algo_minhash_signature", _object(map{
+            text: _string(map{ maxLength: 50000 }),
+            ngram: _integer(map{ minimum: 1, maximum: 16 }),
+            hashes: _integer(map{ minimum: 1, maximum: 256 })
+        }, ["text"]), [
+            "pb_mcp_minhash_contract:deterministic_signature",
+            "pb_mcp_minhash_contract:unicode_shingles",
+            "pb_mcp_minhash_contract:work_budget"
+        ]),
+        _complete("algo_minhash_similarity", _object(map{
+            signature_a: _array(map{}, map{ minItems: 1, maxItems: 256 }),
+            signature_b: _array(map{}, map{ minItems: 1, maxItems: 256 }),
+            text_a: _string(map{ maxLength: 50000 }),
+            text_b: _string(map{ maxLength: 50000 }),
+            ngram: _integer(map{ minimum: 1, maximum: 16 })
+        }), [
+            "pb_mcp_minhash_contract:signature_similarity",
+            "pb_mcp_minhash_contract:exact_shingle_similarity",
+            "pb_mcp_minhash_contract:mode_validation"
+        ]),
+        _complete("algo_task_schedule", _object(map{
+            tasks: _array(_object(map{
+                id: _string(map{ minLength: 1, maxLength: 256 }),
+                duration: _number(map{ minimum: 0, maximum: 1000000000 }),
+                depends_on: _array(_string(map{ minLength: 1, maxLength: 256 }), map{ maxItems: 2000 })
+            }, ["id"]), map{ maxItems: 2000 })
+        }, ["tasks"]), [
+            "pb_mcp_task_schedule_contract:earliest_times",
+            "pb_mcp_task_schedule_contract:deterministic_dag",
+            "pb_mcp_task_schedule_contract:graph_validation"
+        ]),
+        _complete("algo_stratified_split", _object(map{
+            labels: _array(_string(map{ maxLength: 4096 }), map{ minItems: 1, maxItems: 10000 }),
+            validation_ratio: _number(map{ minimum: 0, maximum: 1 }),
+            seed: _integer(map{ minimum: 0, maximum: 16777212 })
+        }, ["labels"]), [
+            "pb_mcp_stratified_split_contract:class_ratios",
+            "pb_mcp_stratified_split_contract:seed_determinism",
+            "pb_mcp_stratified_split_contract:input_bounds"
+        ]),
+        _complete("algo_bootstrap_mean_ci", _object(map{
+            values: _array(_number(map{ minimum: -1000000000000, maximum: 1000000000000 }), map{ minItems: 1, maxItems: 10000 }),
+            samples: _integer(map{ minimum: 10, maximum: 10000 }),
+            confidence: _number(map{ minimum: 0.5, maximum: 0.999 }),
+            seed: _integer(map{ minimum: 0, maximum: 16777212 })
+        }, ["values"]), [
+            "pb_mcp_bootstrap_contract:percentile_interval",
+            "pb_mcp_bootstrap_contract:seed_determinism",
+            "pb_mcp_bootstrap_contract:draw_budget"
+        ]),
+        _complete("algo_bloom_filter", _object(map{
+            operation: _string(map{ enum: ["build", "query"] }),
+            items: _array(_string(map{ maxLength: 4096 }), map{ maxItems: 10000 }),
+            query: _string(map{ maxLength: 4096 }),
+            size: _integer(map{ minimum: 8, maximum: 100000 }),
+            hash_count: _integer(map{ minimum: 1, maximum: 32 })
+        }, ["operation", "items"]), [
+            "pb_mcp_bloom_contract:multi_hash_bitset",
+            "pb_mcp_bloom_contract:membership_semantics",
+            "pb_mcp_bloom_contract:resource_bounds"
+        ]),
+        _complete("algo_kmeans", _object(map{
+            points: _array(
+                _array(_number(map{ minimum: -1000000000, maximum: 1000000000 }),
+                    map{ minItems: 1, maxItems: 64 }),
+                map{ minItems: 1, maxItems: 10000 }),
+            k: _integer(map{ minimum: 1, maximum: 64 }),
+            max_iter: _integer(map{ minimum: 1, maximum: 500 })
+        }, ["points"]), [
+            "pb_mcp_kmeans_contract:deterministic_clusters",
+            "pb_mcp_kmeans_contract:convergence_and_inertia",
+            "pb_mcp_kmeans_contract:matrix_and_work_bounds"
+        ]),
+        _complete("algo_fft", _object(map{
+            values: _array(_number(map{ minimum: -1000000000, maximum: 1000000000 }),
+                map{ minItems: 1, maxItems: 16384 })
+        }, ["values"]), [
+            "pb_mcp_fft_contract:radix2_frequency_bins",
+            "pb_mcp_fft_contract:non_power_of_two_dft",
+            "pb_mcp_fft_contract:numeric_and_work_bounds"
+        ]),
+        _complete("data_csv_analyze", _object(map{
+            text: _string(map{ minLength: 1, maxLength: 2000000 }),
+            delimiter: _string(map{ enum: [",", ";", "\t", "|"] }),
+            max_rows: _integer(map{ minimum: 1, maximum: 100000 })
+        }, ["text"]), [
+            "pb_mcp_csv_contract:rfc4180_quotes",
+            "pb_mcp_csv_contract:column_statistics_and_preview",
+            "pb_mcp_csv_contract:shape_and_resource_bounds"
+        ]),
+        _complete("data_diff_jsonl", _object(map{
+            text_a: _string(map{ minLength: 1, maxLength: 2000000 }),
+            text_b: _string(map{ minLength: 1, maxLength: 2000000 }),
+            key_field: _string(map{ maxLength: 256 }),
+            max_records: _integer(map{ minimum: 1, maximum: 100000 }),
+            max_changes: _integer(map{ minimum: 0, maximum: 10000 })
+        }, ["text_a", "text_b"]), [
+            "pb_mcp_jsonl_diff_contract:key_and_positional_diff",
+            "pb_mcp_jsonl_diff_contract:strict_records_and_keys",
+            "pb_mcp_jsonl_diff_contract:deterministic_resource_bounds"
+        ]),
+        _complete("data_json_flatten", _object(map{
+            text: _string(map{ minLength: 1, maxLength: 2000000 }),
+            separator: _string(map{ minLength: 1, maxLength: 8 }),
+            array_style: _string(map{ enum: ["separator", "brackets"] }),
+            max_entries: _integer(map{ minimum: 1, maximum: 100000 })
+        }, ["text"]), [
+            "pb_mcp_json_flatten_contract:objects_arrays_and_empty_values",
+            "pb_mcp_json_flatten_contract:separator_and_collision_policy",
+            "pb_mcp_json_flatten_contract:depth_entry_and_output_bounds"
+        ]),
+        _complete("data_regex_extract", _object(map{
+            text: _string(map{ minLength: 1, maxLength: 2000000 }),
+            pattern: _string(map{ minLength: 1, maxLength: 4096 }),
+            max_matches: _integer(map{ minimum: 0, maximum: 10000 })
+        }, ["text", "pattern"]), [
+            "pb_mcp_regex_extract_contract:re2_matches_and_captures",
+            "pb_mcp_regex_extract_contract:invalid_and_empty_match_policy",
+            "pb_mcp_regex_extract_contract:deterministic_resource_bounds"
+        ]),
+        _complete("data_timeseries_detect", _object(map{
+            values: _array(_number(map{ minimum: -1000000000000, maximum: 1000000000000 }),
+                map{ minItems: 2, maxItems: 100000 }),
+            window: _integer(map{ minimum: 2, maximum: 100000 }),
+            threshold: _number(map{ minimum: 0.1, maximum: 100 }),
+            max_anomalies: _integer(map{ minimum: 0, maximum: 10000 })
+        }, ["values"]), [
+            "pb_mcp_timeseries_detect_contract:rolling_zscore",
+            "pb_mcp_timeseries_detect_contract:stable_linear_state",
+            "pb_mcp_timeseries_detect_contract:finite_and_response_bounds"
+        ]),
+        _complete("compress_drop_lines_matching_regex", _object(map{
+            text: _string(map{ maxLength: 200000 }),
+            pattern: _string(map{ minLength: 1, maxLength: 4096 }),
+            case_insensitive: map{ type: "boolean" },
+            max_chars: _integer(map{ minimum: 1, maximum: 200000 })
+        }, ["text", "pattern"]), [
+            "pb_mcp_compress_regex_contract:real_regex_and_line_semantics",
+            "pb_mcp_compress_regex_contract:case_and_invalid_pattern_policy",
+            "pb_mcp_compress_regex_contract:input_and_output_bounds"
+        ]),
+        _complete("compress_context", _object(map{
+            text: _string(map{ maxLength: 200000 }),
+            max_chars: _integer(map{ minimum: 1, maximum: 200000 }),
+            mode: _string(map{ enum: ["truncate", "head_tail", "lines_only", "dense"] }),
+            dedupe_lines: map{ type: "boolean" },
+            collapse_whitespace: map{ type: "boolean" }
+        }, ["text"]), [
+            "pb_mcp_compress_context_contract:all_modes_and_exact_budgets",
+            "pb_mcp_compress_context_contract:dedupe_and_whitespace_preprocessing",
+            "pb_mcp_compress_context_contract:input_and_schema_bounds"
+        ]),
+        _complete("compress_file", _object(map{
+            path: _string(map{ minLength: 1, maxLength: 4096 }),
+            start_line: _integer(map{ minimum: 1, maximum: 100000000 }),
+            end_line: _integer(map{ minimum: 1, maximum: 100000000 }),
+            max_chars: _integer(map{ minimum: 1, maximum: 200000 }),
+            mode: _string(map{ enum: ["truncate", "head_tail", "lines_only", "dense"] }),
+            dedupe_lines: map{ type: "boolean" },
+            collapse_whitespace: map{ type: "boolean" }
+        }, ["path"]), [
+            "pb_mcp_compress_file_contract:secure_snapshot_and_line_slice",
+            "pb_mcp_compress_file_contract:context_mode_parity",
+            "pb_mcp_compress_file_contract:path_range_and_schema_bounds"
+        ]),
+        _complete("code_detect_language", _object(map{
+            path: _string(map{ minLength: 1, maxLength: 4096 }),
+            content: _string(map{ maxLength: 200000 })
+        }, ["path"]), [
+            "pb_mcp_code_language_contract:extension_and_content_scoring",
+            "pb_mcp_code_language_contract:conflict_and_unknown_policy",
+            "pb_mcp_code_language_contract:secure_file_and_schema_bounds"
+        ]),
+        _complete("code_extract_imports", _object(map{
+            path: _string(map{ minLength: 1, maxLength: 4096 }),
+            max_imports: _integer(map{ minimum: 0, maximum: 5000 })
+        }, ["path"]), [
+            "pb_mcp_code_imports_contract:language_specific_extraction",
+            "pb_mcp_code_imports_contract:classification_and_exact_totals",
+            "pb_mcp_code_imports_contract:secure_file_response_and_schema_bounds"
+        ]),
+        _complete("code_complexity_score", _object(map{
+            path: _string(map{ minLength: 1, maxLength: 4096 }),
+            content: _string(map{ maxLength: 200000 }),
+            max_functions: _integer(map{ minimum: 0, maximum: 1000 })
+        }, ["path"]), [
+            "pb_mcp_code_complexity_contract:occurrence_and_comment_string_policy",
+            "pb_mcp_code_complexity_contract:function_breakdown_and_risk",
+            "pb_mcp_code_complexity_contract:secure_source_and_response_bounds"
+        ]),
+        _complete("code_ast_dump", _object(map{
+            path: _string(map{ minLength: 1, maxLength: 4096 }),
+            language: _string(map{ minLength: 1, maxLength: 32 }),
+            max_nodes: _integer(map{ minimum: 0, maximum: 5000 })
+        }, ["path"]), [
+            "pb_mcp_code_outline_contract:language_specific_structural_nodes",
+            "pb_mcp_code_outline_contract:nesting_kind_counts_and_bounds",
+            "pb_mcp_code_outline_contract:secure_source_and_honest_parser_metadata"
+        ]),
+        _complete("code_dead_code_hints", _object(map{
+            path: _string(map{ minLength: 1, maxLength: 4096 }),
+            max_files: _integer(map{ minimum: 1, maximum: 1000 }),
+            max_project_chars: _integer(map{ minimum: 1, maximum: 5000000 }),
+            max_hints: _integer(map{ minimum: 0, maximum: 1000 }),
+            include_public: map{ type: "boolean" }
+        }, ["path"]), [
+            "pb_mcp_dead_code_contract:bounded_cross_file_reference_index",
+            "pb_mcp_dead_code_contract:entrypoint_public_and_incomplete_scan_policy",
+            "pb_mcp_dead_code_contract:secure_reads_exact_totals_and_schema_bounds"
+        ]),
+        _complete("agent_ping", _object(map{}), [
+            "pb_mcp_agent_bus_read_contract:health_and_secure_boundary"
+        ]),
+        _complete("agent_bus_status", _object(map{}), [
+            "pb_mcp_agent_bus_read_contract:bytes_records_and_malformed_visibility",
+            "pb_mcp_agent_bus_read_contract:missing_empty_and_bounded_status"
+        ]),
+        _complete("agent_recent", _object(map{
+            limit: _integer(map{ minimum: 1, maximum: 150 }),
+            since_ts_ms: _integer(map{ minimum: 0, maximum: 9007199254740991 })
+        }), [
+            "pb_mcp_agent_bus_read_contract:strict_incremental_recent_tail",
+            "pb_mcp_agent_bus_read_contract:malformed_and_truncation_metadata"
+        ]),
+        _complete("agent_get_message", _object(map{
+            message_id: _string(map{ minLength: 1, maxLength: 120, pattern: "^[A-Za-z0-9_-]+$" })
+        }, ["message_id"]), [
+            "pb_mcp_agent_bus_read_contract:exact_id_lookup",
+            "pb_mcp_agent_bus_read_contract:id_validation_and_not_found_contract"
+        ]),
+        _complete("agent_bus_search", _object(map{
+            needle: _string(map{ minLength: 1, maxLength: 4096 }),
+            case_sensitive: map{ type: "boolean" },
+            limit: _integer(map{ minimum: 1, maximum: 200 }),
+            show_bodies: map{ type: "boolean" },
+            max_body_chars: _integer(map{ minimum: 20, maximum: 5000 }),
+            from_agent: _string(map{ minLength: 1, maxLength: 128 }),
+            to_agent: _string(map{ minLength: 1, maxLength: 128 }),
+            kind: _string(map{ minLength: 1, maxLength: 64 }),
+            topic: _string(map{ minLength: 1, maxLength: 256 })
+        }, ["needle"]), [
+            "pb_mcp_agent_bus_query_contract:body_only_case_and_filter_semantics",
+            "pb_mcp_agent_bus_query_contract:newest_window_and_body_bounds"
+        ]),
+        _complete("agent_inbox", _object(map{
+            for_agent: _string(map{ minLength: 1, maxLength: 128 }),
+            limit: _integer(map{ minimum: 1, maximum: 200 }),
+            skip_own_broadcasts: map{ type: "boolean" },
+            since_ts_ms: _integer(map{ minimum: 0, maximum: 9007199254740991 }),
+            topic: _string(map{ minLength: 1, maxLength: 256 }),
+            kind: _string(map{ minLength: 1, maxLength: 64 }),
+            from_agent: _string(map{ minLength: 1, maxLength: 128 })
+        }, ["for_agent"]), [
+            "pb_mcp_agent_bus_query_contract:dm_broadcast_and_self_filtering",
+            "pb_mcp_agent_bus_query_contract:strict_incremental_inbox_tail"
+        ]),
+        _complete("agent_multi_inbox", _object(map{
+            for_agents: _array(_string(map{ minLength: 1, maxLength: 128 }), map{ minItems: 1, maxItems: 16 }),
+            limit: _integer(map{ minimum: 1, maximum: 200 }),
+            skip_own_broadcasts: map{ type: "boolean" },
+            since_ts_ms: _integer(map{ minimum: 0, maximum: 9007199254740991 })
+        }, ["for_agents"]), [
+            "pb_mcp_agent_bus_query_contract:single_snapshot_multi_inbox",
+            "pb_mcp_agent_bus_query_contract:deduplicated_identity_sections"
+        ]),
+        _complete("agent_thread", _object(map{
+            topic: _string(map{ minLength: 1, maxLength: 256 }),
+            limit: _integer(map{ minimum: 1, maximum: 200 }),
+            since_ts_ms: _integer(map{ minimum: 0, maximum: 9007199254740991 })
+        }, ["topic"]), [
+            "pb_mcp_agent_bus_query_contract:inclusive_thread_slice",
+            "pb_mcp_agent_bus_query_contract:ordered_bounded_topic_tail"
+        ]),
+        _complete("agent_list_topics", _object(map{
+            limit: _integer(map{ minimum: 1, maximum: 200 })
+        }), [
+            "pb_mcp_agent_bus_aggregate_contract:topic_counts_bounds_and_recent_order",
+            "pb_mcp_agent_bus_aggregate_contract:topic_first_last_timestamps"
+        ]),
+        _complete("agent_roster", _object(map{}), [
+            "pb_mcp_agent_bus_aggregate_contract:sender_receiver_and_kind_counts",
+            "pb_mcp_agent_bus_aggregate_contract:roster_recent_activity_order"
+        ]),
+        _complete("agent_bus_compact", _object(map{
+            limit: _integer(map{ minimum: 1, maximum: 500 }),
+            show_bodies: map{ type: "boolean" },
+            max_body_chars: _integer(map{ minimum: 20, maximum: 5000 })
+        }), [
+            "pb_mcp_agent_bus_aggregate_contract:single_snapshot_compact",
+            "pb_mcp_agent_bus_aggregate_contract:bounded_compact_bodies"
+        ]),
+        _complete("agent_coordination_snapshot", _object(map{
+            topics_limit: _integer(map{ minimum: 1, maximum: 100 }),
+            recent_limit: _integer(map{ minimum: 1, maximum: 80 })
+        }), [
+            "pb_mcp_agent_bus_aggregate_contract:single_snapshot_coordination",
+            "pb_mcp_agent_bus_aggregate_contract:top_senders_topics_and_recent"
+        ]),
+        _complete("algo_gcd_lcm", _object(map{
+            a: _integer(map{ minimum: -94906265, maximum: 94906265 }),
+            b: _integer(map{ minimum: -94906265, maximum: 94906265 })
+        }, ["a", "b"]), ["pb_mcp_selftest:algo_gcd_lcm"]),
+        _complete("algo_fibonacci", _object(map{
+            n: _integer(map{ minimum: 0, maximum: 186 })
+        }, ["n"]), ["pb_mcp_algorithm_contract:fibonacci_exact"]),
+        _complete("algo_is_prime", _object(map{
+            n: _integer(map{ minimum: 0, maximum: 2147483647 })
+        }, ["n"]), ["pb_mcp_algorithm_contract:prime_boundaries"]),
+        _complete("algo_prime_factors", _object(map{
+            n: _integer(map{ minimum: 2, maximum: 2147483647 })
+        }, ["n"]), ["pb_mcp_algorithm_contract:factorization"]),
+        _complete("algo_sieve_primes", _object(map{
+            limit: _integer(map{ minimum: 2, maximum: 100000 })
+        }, ["limit"]), ["pb_mcp_algorithm_contract:sieve"]),
+        _complete("algo_set_ops", _object(map{
+            a: _array(_string(map{ maxLength: 4096 }), map{ maxItems: 10000 }),
+            b: _array(_string(map{ maxLength: 4096 }), map{ maxItems: 10000 })
+        }, ["a", "b"]), ["pb_mcp_algorithm_contract:set_determinism"]),
+        _complete("algo_moving_average", _object(map{
+            values: _array(_number(map{ minimum: -1000000000000, maximum: 1000000000000 }), map{ minItems: 1, maxItems: 10000 }),
+            window: _integer(map{ minimum: 1, maximum: 10000 })
+        }, ["values", "window"]), ["pb_mcp_algorithm_contract:moving_average_linear"]),
+        _complete("algo_percentile", _object(map{
+            values: _array(_number(map{ minimum: -1000000000000, maximum: 1000000000000 }), map{ minItems: 1, maxItems: 10000 }),
+            percentile: _number(map{ minimum: 0, maximum: 100 })
+        }, ["values", "percentile"]), ["pb_mcp_algorithm_contract:percentile"]),
+        _complete("algo_run_length_encode", _object(map{
+            text: _string(map{ maxLength: 50000 })
+        }, ["text"]), ["pb_mcp_algorithm_contract:rle_unicode"]),
+        _complete("algo_base_convert", _object(map{
+            value: _string(map{ minLength: 1, maxLength: 130 }),
+            from_base: _integer(map{ minimum: 2, maximum: 36 }),
+            to_base: _integer(map{ minimum: 2, maximum: 36 })
+        }, ["value", "from_base", "to_base"]), [
+            "pb_mcp_algorithm_contract:base_convert_signed_i128",
+            "pb_mcp_algorithm_contract:base_convert_invalid"
+        ]),
+        _complete("algo_combinations_count", _object(map{
+            n: _integer(map{ minimum: 0, maximum: 10000 }),
+            k: _integer(map{ minimum: 0, maximum: 10000 })
+        }, ["n", "k"]), [
+            "pb_mcp_algorithm_contract:combinations_u128",
+            "pb_mcp_algorithm_contract:combinations_symmetry"
+        ]),
+        _complete("algo_permutations_count", _object(map{
+            n: _integer(map{ minimum: 0, maximum: 10000 }),
+            k: _integer(map{ minimum: 0, maximum: 10000 })
+        }, ["n", "k"]), ["pb_mcp_algorithm_contract:permutations_u128"]),
+        _complete("algo_entropy", _object(map{
+            text: _string(map{ maxLength: 200000 })
+        }, ["text"]), [
+            "pb_mcp_algorithm_contract:entropy_utf8_bytes",
+            "pb_mcp_algorithm_contract:entropy_empty"
+        ]),
+        _complete("algo_frequency_table", _object(map{
+            text: _string(map{ maxLength: 50000 }),
+            mode: _string(map{ enum: ["char"] }),
+            limit: _integer(map{ minimum: 1, maximum: 500 })
+        }, ["text", "mode", "limit"]), [
+            "pb_mcp_algorithm_contract:frequency_unicode_chars",
+            "pb_mcp_algorithm_contract:frequency_deterministic_ties"
+        ]),
+        _complete("algo_top_k", _object(map{
+            mode: _string(map{ enum: ["largest", "smallest"] }),
+            values: _array(_number(map{ minimum: -1000000000000, maximum: 1000000000000 }),
+                map{ minItems: 1, maxItems: 10000 }),
+            k: _integer(map{ minimum: 1, maximum: 500 })
+        }, ["mode", "values", "k"]), [
+            "pb_mcp_algorithm_contract:top_k_numeric",
+            "pb_mcp_algorithm_contract:top_k_bounds"
+        ]),
+        _complete("algo_binary_search_bounds", _object(map{
+            items: _array(_number(map{ minimum: -1000000000000, maximum: 1000000000000 }),
+                map{ maxItems: 10000 }),
+            target: _number(map{ minimum: -1000000000000, maximum: 1000000000000 })
+        }, ["items", "target"]), [
+            "pb_mcp_algorithm_contract:binary_bounds_duplicates",
+            "pb_mcp_algorithm_contract:binary_bounds_insertion"
+        ]),
+        _complete("algo_numeric_histogram", _object(map{
+            values: _array(_number(map{ minimum: -1000000000000, maximum: 1000000000000 }),
+                map{ minItems: 1, maxItems: 10000 }),
+            bins: _integer(map{ minimum: 1, maximum: 200 })
+        }, ["values"]), [
+            "pb_mcp_algorithm_contract:histogram_distribution",
+            "pb_mcp_algorithm_contract:histogram_constant"
+        ]),
+        _complete("algo_outliers_iqr", _object(map{
+            values: _array(_number(map{ minimum: -1000000000000, maximum: 1000000000000 }),
+                map{ minItems: 4, maxItems: 10000 }),
+            multiplier: _number(map{ minimum: 0, maximum: 1000000 })
+        }, ["values"]), ["pb_mcp_algorithm_contract:outliers_tukey"]),
+        _complete("algo_normalize_scores", _object(map{
+            values: _array(_number(map{ minimum: -1000000000000, maximum: 1000000000000 }),
+                map{ minItems: 1, maxItems: 10000 }),
+            method: _string(map{ enum: ["minmax", "zscore", "robust"] })
+        }, ["values"]), [
+            "pb_mcp_algorithm_contract:normalize_population",
+            "pb_mcp_algorithm_contract:normalize_robust"
+        ]),
+        _complete("algo_rolling_stats", _object(map{
+            values: _array(_number(map{ minimum: -1000000000000, maximum: 1000000000000 }),
+                map{ minItems: 1, maxItems: 10000 }),
+            window: _integer(map{ minimum: 1, maximum: 10000 })
+        }, ["values"]), [
+            "pb_mcp_algorithm_contract:rolling_population",
+            "pb_mcp_algorithm_contract:rolling_window_bounds"
+        ]),
+        _complete("convert_format", _object(map{
+            operation: _string(map{ enum: [
+                "json_pretty", "json_prettify", "json_minify", "json_top_level_keys",
+                "base64_encode", "base64_decode", "hex_encode", "hex_decode",
+                "sha256_hex", "utf8_bom_strip", "line_endings_lf", "crlf_to_lf", "lf",
+                "line_endings_crlf", "lf_to_crlf", "crlf", "tabs_to_spaces",
+                "spaces_to_tabs", "collapse_blank_lines", "remove_empty_lines",
+                "dedupe_adjacent_lines", "slugify", "sort_lines", "reverse_sort_lines",
+                "reverse_lines", "trim_lines", "trim_each_line", "percent_encode",
+                "url_encode", "percent_decode", "url_decode", "html_escape", "c_string_escape"
+            ] }),
+            text: _string(map{ maxLength: 200000 }),
+            tab_width: _integer(map{ minimum: 1, maximum: 16 })
+        }, ["operation", "text"]), [
+            "pb_mcp_convert_contract:json_structure", "pb_mcp_convert_contract:strict_decoders",
+            "pb_mcp_convert_contract:bounded_output", "pb_mcp_convert_contract:unicode"
+        ]),
+        _complete("mcp_prompt_template_validate", _object(map{
+            template: _string(map{ maxLength: 200000 }),
+            variables: _array(_string(map{ maxLength: 256 }), map{ maxItems: 1000 })
+        }, ["template", "variables"]), ["pb_mcp_port:mcp_prompt_template_validate"]),
+        _complete("shell_command_safety_check", _object(map{
+            command: _string(map{ maxLength: 32768 })
+        }, ["command"]), ["pb_mcp_port:shell_command_safety_check"]),
+        _complete("sec_entropy", _object(map{
+            text: _string(map{ maxLength: 200000 })
+        }, ["text"]), ["pb_mcp_port:sec_entropy"]),
+        _complete("fin_add", _object(map{
+            a: _string(map{ minLength: 1, maxLength: 256 }),
+            b: _string(map{ minLength: 1, maxLength: 256 })
+        }, ["a", "b"]), ["pb_mcp_port:fin_add_exact"]),
+        _complete("prob_entropy", _object(map{
+            probs: _array(_number(map{ minimum: 0, maximum: 1 }), map{ minItems: 1, maxItems: 10000 })
+        }, ["probs"]), ["pb_mcp_port:prob_entropy"]),
+        _complete("ts_sma", _object(map{
+            data: _array(_number(), map{ minItems: 1, maxItems: 100000 }),
+            window: _integer(map{ minimum: 1, maximum: 100000 })
+        }, ["data", "window"]), ["pb_mcp_port:ts_sma"]),
+        _complete("ind_rsi", _object(map{
+            prices: _array(_number(), map{ minItems: 2, maxItems: 100000 }),
+            period: _integer(map{ minimum: 1, maximum: 99999 })
+        }, ["prices", "period"]), ["pb_mcp_port:ind_rsi"])
+    ];
+}
+
+fn _append_names(target, names) {
+    for i len(names) { target[str(names[i])] = true; }
+}
+
+fn _plan_only_names() {
+    let out = map{};
+    _append_names(out, web.implemented_tools());
+    _append_names(out, media.implemented_tools());
+    _append_names(out, net_iot.implemented_tools());
+    _append_names(out, sandbox.implemented_tools());
+    _append_names(out, ide.implemented_tools());
+    _append_names(out, project.implemented_tools());
+    return out;
+}
+
+fn _blocked_names() {
+    let out = map{};
+    // These groups can execute subprocesses, inspect host processes, or expose
+    // environment data. Keep them off the public protocol until each command
+    // has a strict schema, capability policy, and dedicated regression evidence.
+    _append_names(out, terminal.implemented_tools());
+    _append_names(out, system.implemented_tools());
+    out.git_push = true;
+    out.sys_process_kill = true;
+    return out;
+}
+
+let _verified_cache = map{};
+let _plan_cache = map{};
+let _blocked_cache = map{};
+let _verified_ready = false;
+let _plan_ready = false;
+let _blocked_ready = false;
+
+fn _verified_map() {
+    if _verified_ready { return _verified_cache; }
+    let out = map{};
+    let entries = _verified();
+    for i len(entries) { out[entries[i].name] = entries[i]; }
+    _verified_cache = out;
+    _verified_ready = true;
+    return _verified_cache;
+}
+
+fn classify(name, routed = false) {
+    let verified = _verified_map();
+    if map_has(verified, name) {
+        if (name == "read_file" or name == "read_file_tail") and platform() != "linux" {
+            return map{
+                name: name, status: "blocked", input_schema: verified[name].input_schema,
+                evidence_ids: ["policy:non-linux-directory-handle-backend-pending"],
+                public_mcp: false,
+                reason: "race-resistant bounded project reads currently require the Linux directory-handle backend"
+            };
+        }
+        return verified[name];
+    }
+    if not _blocked_ready { _blocked_cache = _blocked_names(); _blocked_ready = true; }
+    if map_has(_blocked_cache, name) {
+        return map{
+            name: name, status: "blocked", input_schema: _object(map{}, [], true),
+            evidence_ids: ["policy:privileged-effect-default-deny"], public_mcp: false,
+            reason: "privileged or destructive effect is disabled on the public MCP surface"
+        };
+    }
+    if not _plan_ready { _plan_cache = _plan_only_names(); _plan_ready = true; }
+    if map_has(_plan_cache, name) {
+        return map{
+            name: name, status: "plan-only", input_schema: _object(map{}, [], true),
+            evidence_ids: ["source:explicit-plan-handler"], public_mcp: true,
+            reason: "validates input or returns a bounded plan; advertised external effect is not executed"
+        };
+    }
+    return map{
+        name: name, status: "missing", input_schema: _object(map{}, [], false),
+        evidence_ids: [], public_mcp: false,
+        reason: if routed { "route exists but functional behavior has not been verified" }
+                else { "no native PBLang route" }
+    };
+}
+
+fn _same_type(value, wanted) {
+    if wanted == "integer" { return type(value) == "number" and num_floor(value) == value; }
+    if wanted == "object" { return type(value) == "map"; }
+    if wanted == "boolean" { return type(value) == "bool"; }
+    return type(value) == wanted;
+}
+
+fn _validate_value(value, schema, path) {
+    let wanted = try schema.type catch nil;
+    if wanted != nil and not _same_type(value, wanted) {
+        return map{ ok: false, error: path + " must be " + wanted };
+    }
+    if wanted == "string" {
+        if map_has(schema, "minLength") and len(value) < schema.minLength { return map{ ok: false, error: path + " is too short" }; }
+        if map_has(schema, "maxLength") and len(value) > schema.maxLength { return map{ ok: false, error: path + " exceeds maxLength" }; }
+        if map_has(schema, "pattern") {
+            let matched = try regex_match(value, schema.pattern) catch nil;
+            if matched == nil { return map{ ok: false, error: path + " has an invalid schema pattern" }; }
+            if not matched { return map{ ok: false, error: path + " does not match required pattern" }; }
+        }
+    }
+    if wanted == "number" or wanted == "integer" {
+        let numeric_text = str_lower(str(value));
+        if numeric_text == "nan" or numeric_text == "+nan" or numeric_text == "-nan" or
+           numeric_text == "inf" or numeric_text == "+inf" or numeric_text == "-inf" or
+           numeric_text == "infinity" or numeric_text == "+infinity" or numeric_text == "-infinity" {
+            return map{ ok: false, error: path + " must be finite" };
+        }
+        if map_has(schema, "minimum") and value < schema.minimum { return map{ ok: false, error: path + " is below minimum" }; }
+        if map_has(schema, "maximum") and value > schema.maximum { return map{ ok: false, error: path + " exceeds maximum" }; }
+    }
+    let choices = try schema.enum catch nil;
+    if choices != nil {
+        let found = false;
+        for i len(choices) { if value == choices[i] { found = true; } }
+        if not found { return map{ ok: false, error: path + " is not an allowed enum value" }; }
+    }
+    if wanted == "array" {
+        if map_has(schema, "minItems") and len(value) < schema.minItems { return map{ ok: false, error: path + " has too few items" }; }
+        if map_has(schema, "maxItems") and len(value) > schema.maxItems { return map{ ok: false, error: path + " has too many items" }; }
+        let item_schema = try schema.items catch map{};
+        for i len(value) {
+            let checked = _validate_value(value[i], item_schema, path + "[" + str(i) + "]");
+            if not checked.ok { return checked; }
+        }
+    }
+    if wanted == "object" {
+        let props = try schema.properties catch map{};
+        let required = try schema.required catch [];
+        let keys = map_keys(value);
+        if map_has(schema, "maxProperties") and len(keys) > schema.maxProperties {
+            return map{ ok: false, error: path + " has too many properties" };
+        }
+        if map_has(schema, "propertyNames") {
+            for ki len(keys) {
+                let key_checked = _validate_value(str(keys[ki]), schema.propertyNames, path + " property name");
+                if not key_checked.ok { return key_checked; }
+            }
+        }
+        for i len(required) {
+            if not map_has(value, required[i]) { return map{ ok: false, error: path + "." + required[i] + " is required" }; }
+        }
+        for i len(keys) {
+            let key = keys[i];
+            if map_has(props, key) {
+                let checked = _validate_value(value[key], props[key], path + "." + key);
+                if not checked.ok { return checked; }
+            } else {
+                let additional = try schema.additionalProperties catch true;
+                if type(additional) == "bool" and not additional {
+                    return map{ ok: false, error: path + "." + key + " is not allowed" };
+                }
+                if type(additional) == "map" {
+                    let checked = _validate_value(value[key], additional, path + "." + key);
+                    if not checked.ok { return checked; }
+                }
+            }
+        }
+    }
+    let alternatives = try schema.oneOf catch nil;
+    if alternatives != nil {
+        let matches = 0;
+        for i len(alternatives) {
+            let candidate = _validate_value(value, alternatives[i], path);
+            if candidate.ok { matches = matches + 1; }
+        }
+        if matches != 1 {
+            return map{ ok: false, error: path + " must match exactly one oneOf alternative" };
+        }
+    }
+    return map{ ok: true };
+}
+
+fn validate_arguments(name, args) {
+    let record = classify(name, true);
+    if record.status == "blocked" or record.status == "missing" {
+        return map{ ok: false, status: record.status, error: record.reason };
+    }
+    let checked = _validate_value(args, record.input_schema, "arguments");
+    checked.status = record.status;
+    return checked;
+}
+
+fn summarize(names, routed_names) {
+    let routed = map{};
+    for i len(routed_names) { routed[routed_names[i]] = true; }
+    let counts = map{ complete: 0, "plan-only": 0, blocked: 0, missing: 0 };
+    let records = [];
+    for i len(names) {
+        let record = classify(names[i], try routed[names[i]] catch false);
+        counts[record.status] = counts[record.status] + 1;
+        records[len(records)] = record;
+    }
+    let total = len(names);
+    return map{
+        format: "pb_mcp.functional_registry.v1",
+        total: total, counts: counts,
+        classification_coverage_percent: if total == 0 { 100 } else { 100 },
+        functional_completion_percent: if total == 0 { 0 } else { counts.complete * 100 / total },
+        production_ready: counts["plan-only"] == 0 and counts.blocked == 0 and counts.missing == 0,
+        records: records
+    };
+}
+
+fn states() { return STATES; }
+
+export classify, validate_arguments, summarize, states;

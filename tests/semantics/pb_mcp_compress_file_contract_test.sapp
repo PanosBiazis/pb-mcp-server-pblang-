@@ -1,0 +1,61 @@
+let completion = import("src/completion_tools.sapp");
+let protocol = import("src/mcp_protocol.sapp");
+
+fn expect(condition, message) {
+    if not condition { throw message; }
+}
+
+fn call(args) { return completion.call_completion("compress_file", args); }
+
+fn mcp_call(id, arguments) {
+    return protocol.handle(map{
+        jsonrpc: "2.0", id: id, method: "tools/call",
+        params: map{ name: "compress_file", arguments: arguments }
+    });
+}
+
+fn main() {
+    let path = "tests/fixtures/compress_file_context.txt";
+    let sliced = call(map{
+        path: path, start_line: 2, end_line: 5, max_chars: 100,
+        mode: "lines_only", dedupe_lines: true
+    });
+    expect(sliced.text == "repeat\nthird long line\nomega" and
+           sliced.selected_lines == 4 and sliced.processed_lines == 3,
+        "file slicing and ordered deduplication must share context semantics");
+    expect(sliced.start_line == 2 and sliced.end_line == 5 and
+           sliced.path == path and not sliced.source_truncated,
+        "file result must expose exact bounded source metadata");
+    if platform() == "linux" {
+        expect(sliced.race_resistant,
+            "Linux file compression must use the race-resistant snapshot backend");
+    }
+
+    let dense = call(map{
+        path: path, start_line: 1, end_line: 1, max_chars: 100, mode: "dense"
+    });
+    expect(dense.text == "alpha beta" and dense.collapse_whitespace,
+        "file compression must support every context mode");
+
+    let escaped = try call(map{ path: "../outside", max_chars: 10 }) catch "refused";
+    expect(type(escaped) == "string" and str_contains(escaped, "refused"),
+        "project traversal must fail closed");
+    let reversed = try call(map{
+        path: path, start_line: 4, end_line: 2, max_chars: 10
+    }) catch "end_line";
+    expect(type(reversed) == "string" and str_contains(reversed, "end_line"),
+        "reversed line ranges must fail closed");
+
+    let bad_mode = mcp_call(1, map{ path: path, mode: "summary" });
+    expect(bad_mode.value.error.code == -32602,
+        "unknown modes fail public schema validation");
+    let public_result = mcp_call(2, map{
+        path: path, start_line: 2, end_line: 4, max_chars: 100,
+        mode: "truncate", dedupe_lines: true
+    });
+    expect(not public_result.value.result.isError and
+           public_result.value.result.structuredContent.text == "repeat\nthird long line",
+        "verified file compression is public through MCP");
+
+    print("pb_mcp_compress_file_contract_pass");
+}

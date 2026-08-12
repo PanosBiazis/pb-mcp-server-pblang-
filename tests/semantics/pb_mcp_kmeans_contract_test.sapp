@@ -1,0 +1,77 @@
+let algorithm = import("src/algorithm_tools.sapp");
+let protocol = import("src/mcp_protocol.sapp");
+
+fn expect(condition, message) {
+    if not condition { throw message; }
+}
+
+fn near(actual, expected, tolerance) {
+    let delta = actual - expected;
+    if delta < 0 { delta = 0 - delta; }
+    return delta <= tolerance;
+}
+
+fn mcp_call(id, arguments) {
+    return protocol.handle(map{
+        jsonrpc: "2.0", id: id, method: "tools/call",
+        params: map{ name: "algo_kmeans", arguments: arguments }
+    });
+}
+
+fn main() {
+    let args = map{
+        points: [[0, 0], [0, 2], [10, 10], [10, 12]], k: 2, max_iter: 20
+    };
+    let clustered = algorithm.algo_kmeans(args);
+    expect(clustered.method == "deterministic-lloyd-first-k-v1" and
+           clustered.converged and clustered.iterations <= 20,
+        "k-means converges with the published deterministic method");
+    expect(clustered.assignments == [0, 0, 1, 1],
+        "separated fixtures receive data-driven rather than round-robin assignments");
+    expect(near(clustered.centroids[0][0], 0, 0.000000001) and
+           near(clustered.centroids[0][1], 1, 0.000000001) and
+           near(clustered.centroids[1][0], 10, 0.000000001) and
+           near(clustered.centroids[1][1], 11, 0.000000001) and
+           near(clustered.inertia, 4, 0.000000001),
+        "centroids and inertia are numerically correct");
+    let repeated = algorithm.algo_kmeans(args);
+    expect(repeated.assignments == clustered.assignments and
+           repeated.centroids == clustered.centroids and repeated.inertia == clustered.inertia,
+        "same input produces identical clustering");
+
+    let tie = algorithm.algo_kmeans(map{ points: [[0], [2], [1]], k: 2, max_iter: 1 });
+    expect(tie.assignments[2] == 0,
+        "equal-distance ties select the smallest cluster index deterministically");
+    let empty_cluster = algorithm.algo_kmeans(map{ points: [[0], [0], [10]], k: 2, max_iter: 10 });
+    expect(empty_cluster.centroids[1][0] == 0,
+        "an empty cluster retains its previous centroid without division by zero");
+
+    let jagged = mcp_call(1, map{ points: [[1, 2], [3]], k: 2 });
+    expect(jagged.value.result.isError, "jagged matrices fail closed at runtime");
+    let bad_coordinate = mcp_call(2, map{ points: [[1, "x"]], k: 1 });
+    expect(bad_coordinate.value.error.code == -32602,
+        "public schema rejects non-numeric coordinates");
+    let impossible_k = mcp_call(3, map{ points: [[1], [2]], k: 3 });
+    expect(impossible_k.value.result.isError, "k cannot exceed point count");
+    let bounded = mcp_call(4, map{
+        points: [[0, 0], [1, 1], [2, 2], [3, 3]], k: 4, max_iter: 500
+    });
+    expect(not bounded.value.result.isError,
+        "small valid public workloads remain available at maximum iterations");
+    let wide_points = [];
+    for point_index 1000 {
+        wide_points[point_index] = [];
+        for dimension_index 64 { wide_points[point_index][dimension_index] = point_index % 17; }
+    }
+    let excessive = mcp_call(5, map{
+        points: wide_points, k: 64, max_iter: 13
+    });
+    expect(excessive.value.result.isError,
+        "valid-shape requests above the distance-component budget fail before iteration");
+    let public_result = mcp_call(6, args);
+    expect(not public_result.value.result.isError and
+           public_result.value.result.structuredContent.assignments == [0, 0, 1, 1],
+        "verified k-means is public through MCP");
+
+    print("pb_mcp_kmeans_contract_pass");
+}

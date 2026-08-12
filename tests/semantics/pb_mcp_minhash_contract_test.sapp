@@ -1,0 +1,78 @@
+let algorithm = import("src/algorithm_tools.sapp");
+let protocol = import("src/mcp_protocol.sapp");
+
+fn expect(condition, message) {
+    if not condition { throw message; }
+}
+
+fn close_enough(a, b, tolerance) {
+    let delta = a - b;
+    if delta < 0 { delta = 0 - delta; }
+    return delta <= tolerance;
+}
+
+fn mcp_call(id, name, arguments) {
+    return protocol.handle(map{
+        jsonrpc: "2.0", id: id, method: "tools/call",
+        params: map{ name: name, arguments: arguments }
+    });
+}
+
+fn main() {
+    let signature = algorithm.algo_minhash_signature(map{
+        text: "abcdef", ngram: 3, hashes: 8
+    });
+    let repeated = algorithm.algo_minhash_signature(map{
+        text: "abcdef", ngram: 3, hashes: 8
+    });
+    expect(signature.hashes == 8 and signature.shingle_count == 4 and
+           signature.hash_family == "pblang-minhash24-v1" and
+           len(signature.signature) == 8 and
+           json_stringify(signature.signature) == json_stringify(repeated.signature),
+        "MinHash creates deterministic multi-hash signatures");
+    let unicode = algorithm.algo_minhash_signature(map{
+        text: "aé😀b", ngram: 2, hashes: 4
+    });
+    expect(unicode.shingle_count == 3 and len(unicode.signature) == 4,
+        "MinHash shingles are Unicode-codepoint based");
+
+    let signature_similarity = algorithm.algo_minhash_similarity(map{
+        signature_a: ["1", "2", "3", "4"],
+        signature_b: ["1", "0", "3", "9"]
+    });
+    expect(signature_similarity.mode == "signature" and
+           signature_similarity.matches == 2 and signature_similarity.hashes == 4 and
+           close_enough(signature_similarity.similarity, 0.5, 0.000000000001),
+        "signature mode estimates similarity from matching hash positions");
+    let exact = algorithm.algo_minhash_similarity(map{
+        text_a: "abcd", text_b: "abce", ngram: 2
+    });
+    expect(exact.mode == "exact_shingle" and exact.intersection == 2 and exact.union == 4 and
+           close_enough(exact.similarity, 0.5, 0.000000000001),
+        "text mode computes exact shingle Jaccard similarity");
+    let empty = algorithm.algo_minhash_similarity(map{ text_a: "", text_b: "", ngram: 3 });
+    expect(empty.similarity == 1 and empty.intersection == 0 and empty.union == 0,
+        "two empty shingle sets are identical");
+
+    let short_text = mcp_call(1, "algo_minhash_signature", map{
+        text: "ab", ngram: 3, hashes: 8
+    });
+    expect(short_text.value.result.isError,
+        "signature generation fails when no requested shingles exist");
+    let mismatched = mcp_call(2, "algo_minhash_similarity", map{
+        signature_a: [1, 2], signature_b: [1]
+    });
+    expect(mismatched.value.result.isError,
+        "signature arrays must have equal non-zero length");
+    let partial_mode = mcp_call(3, "algo_minhash_similarity", map{ signature_a: [1, 2] });
+    expect(partial_mode.value.result.isError,
+        "signature mode requires both arrays");
+    let public_signature = mcp_call(4, "algo_minhash_signature", map{
+        text: "near duplicate text", ngram: 3, hashes: 16
+    });
+    expect(not public_signature.value.result.isError and
+           len(public_signature.value.result.structuredContent.signature) == 16,
+        "verified MinHash signature is public through MCP");
+
+    print("pb_mcp_minhash_contract_pass");
+}

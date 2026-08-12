@@ -23,49 +23,28 @@ fn _maybe_write(args, value) {
     return map{ output_path: path, chars: len(str(value)), text: value };
 }
 
-fn _json_pretty_text(s) {
-    let v = JSON.parse(s);
-    let min = JSON.stringify(v);
-    let out = "";
-    let indent = 0;
-    let in_string = false;
-    for i len(min) {
-        let ch = str_slice(min, i, i + 1);
-        if ch == "\"" {
-            out = out + ch;
-            in_string = not in_string;
-        } else if in_string {
-            out = out + ch;
-        } else if ch == "{" or ch == "[" {
-            out = out + ch + "\n";
-            indent = indent + 1;
-            out = out + _spaces(indent * 2);
-        } else if ch == "}" or ch == "]" {
-            indent = indent - 1;
-            if indent < 0 { indent = 0; }
-            out = out + "\n" + _spaces(indent * 2) + ch;
-        } else if ch == "," {
-            out = out + ch + "\n" + _spaces(indent * 2);
-        } else if ch == ":" {
-            out = out + ": ";
-        } else {
-            out = out + ch;
-        }
+fn _format_result(args, value) {
+    if type(value) == "string" and len(value) > 500000 {
+        throw "convert_format output exceeds the 500000-character limit";
     }
-    return out;
+    return _maybe_write(args, value);
+}
+
+fn _json_pretty_text(s) {
+    return JSON.pretty(JSON.parse(s), 2);
 }
 
 fn _spaces(n) {
-    let out = "";
-    for i n { out = out + " "; }
-    return out;
+    return str_repeat(" ", n);
 }
 
 fn _top_level_keys_from_text(text, kind) {
-    let v = nil;
-    if kind == "toml" { v = ser.toml_parse(text); }
-    else if kind == "yaml" { v = ser.yaml_parse(text); }
-    else { v = JSON.parse(text); }
+    if kind == "toml" { return _top_level_shape(ser.toml_parse(text)); }
+    if kind == "yaml" { return _top_level_shape(ser.yaml_parse(text)); }
+    return _top_level_shape(JSON.parse(text));
+}
+
+fn _top_level_shape(v) {
     if type(v) == "map" { return map_keys(v); }
     if type(v) == "array" { return map{ kind: "array", len: len(v) }; }
     return map{ kind: type(v) };
@@ -97,7 +76,7 @@ fn _slugify(s) {
         if str_contains(allowed, ch) {
             out = out + ch;
             prev_dash = false;
-        } else if prev_dash != true {
+        } else if not prev_dash {
             out = out + "-";
             prev_dash = true;
         }
@@ -113,7 +92,7 @@ fn _collapse_blank_lines(text) {
     let blank = false;
     for i len(lines) {
         if str_trim(lines[i]) == "" {
-            if blank != true { out[len(out)] = ""; }
+            if not blank { out[len(out)] = ""; }
             blank = true;
         } else {
             out[len(out)] = lines[i];
@@ -133,21 +112,15 @@ fn _join(items, sep) {
 }
 
 fn _sort_lines(text, reverse) {
-    let lines = str_split(str(text), "\n");
-    for i len(lines) {
-        let j = i;
-        while j > 0 {
-            let swap = false;
-            if reverse == true { swap = lines[j - 1] < lines[j]; }
-            else { swap = lines[j - 1] > lines[j]; }
-            if swap != true { break; }
-            let t = lines[j - 1];
-            lines[j - 1] = lines[j];
-            lines[j] = t;
-            j = j - 1;
-        }
+    let lines = array_sort(str_split(str(text), "\n"));
+    if not reverse { return _join(lines, "\n"); }
+    let out = [];
+    let i = len(lines) - 1;
+    while i >= 0 {
+        out[len(out)] = lines[i];
+        i = i - 1;
     }
-    return _join(lines, "\n");
+    return _join(out, "\n");
 }
 
 fn _reverse_lines(text) {
@@ -179,54 +152,65 @@ fn _remove_empty_lines(text) {
 fn _dedupe_adjacent_lines(text) {
     let lines = str_split(str(text), "\n");
     let out = [];
-    let last = nil;
+    let last = "";
+    let have_last = false;
     for i len(lines) {
-        if last == nil or lines[i] != last {
+        if not have_last or lines[i] != last {
             out[len(out)] = lines[i];
         }
         last = lines[i];
+        have_last = true;
     }
     return _join(out, "\n");
+}
+
+fn _strip_utf8_bom(input) {
+    let bytes = str_to_bytes(input);
+    if len(bytes) < 3 or bytes[0] != 239 or bytes[1] != 187 or bytes[2] != 191 { return input; }
+    let out = [];
+    let i = 3;
+    while i < len(bytes) { out[len(out)] = bytes[i]; i = i + 1; }
+    return bytes_to_str(out);
 }
 
 fn convert_format(args) {
     let op = str_lower(str(try args.operation catch try args.format catch try args.mode catch "json_pretty"));
     let input = _input(args);
-    let value = nil;
-
-    if op == "json_pretty" or op == "json_prettify" { value = _json_pretty_text(input); }
-    else if op == "json_minify" { value = JSON.stringify(JSON.parse(input)); }
-    else if op == "json_top_level_keys" { value = _top_level_keys_from_text(input, "json"); }
-    else if op == "toml_to_json" { value = JSON.stringify(ser.toml_parse(input)); }
-    else if op == "json_to_toml" { value = ser.toml_stringify(JSON.parse(input)); }
-    else if op == "toml_top_level_keys" { value = _top_level_keys_from_text(input, "toml"); }
-    else if op == "yaml_to_json" { value = JSON.stringify(ser.yaml_parse(input)); }
-    else if op == "yaml_top_level_keys" { value = _top_level_keys_from_text(input, "yaml"); }
-    else if op == "base64_encode" { value = base64_encode(input); }
-    else if op == "base64_decode" { value = base64_decode(input); }
-    else if op == "hex_encode" { value = hex_encode(input); }
-    else if op == "hex_decode" { value = hex_decode(input); }
-    else if op == "sha256_hex" { value = sha256(input); }
-    else if op == "utf8_bom_strip" { value = if str_starts_with(input, "\xef\xbb\xbf") { str_slice(input, 3, len(input)) } else { input }; }
-    else if op == "line_endings_lf" { value = str_replace_all(input, "\r\n", "\n"); }
-    else if op == "line_endings_crlf" { value = str_replace_all(str_replace_all(input, "\r\n", "\n"), "\n", "\r\n"); }
-    else if op == "tabs_to_spaces" { value = str_replace_all(input, "\t", _spaces(sec.clamp(try args.tab_width catch 4, 1, 16))); }
-    else if op == "spaces_to_tabs" { value = str_replace_all(input, _spaces(sec.clamp(try args.tab_width catch 4, 1, 16)), "\t"); }
-    else if op == "collapse_blank_lines" { value = _collapse_blank_lines(input); }
-    else if op == "remove_empty_lines" { value = _remove_empty_lines(input); }
-    else if op == "dedupe_adjacent_lines" { value = _dedupe_adjacent_lines(input); }
-    else if op == "slugify" { value = _slugify(input); }
-    else if op == "sort_lines" { value = _sort_lines(input, false); }
-    else if op == "reverse_sort_lines" { value = _sort_lines(input, true); }
-    else if op == "reverse_lines" { value = _reverse_lines(input); }
-    else if op == "trim_lines" { value = _trim_lines(input); }
-    else if op == "percent_encode" { value = url_encode(input); }
-    else if op == "percent_decode" { value = url_decode(input); }
-    else if op == "html_escape" { value = _html_escape(input); }
-    else if op == "c_string_escape" { value = _c_escape(input); }
-    else { value = map{ error: "unsupported convert_format operation in pblang port", operation: op }; }
-
-    return _maybe_write(args, value);
+    if op == "json_pretty" or op == "json_prettify" { return _format_result(args, _json_pretty_text(input)); }
+    if op == "json_minify" { return _format_result(args, JSON.stringify(JSON.parse(input))); }
+    if op == "json_top_level_keys" { return _format_result(args, _top_level_keys_from_text(input, "json")); }
+    if op == "toml_to_json" { return _format_result(args, JSON.stringify(ser.toml_parse(input))); }
+    if op == "json_to_toml" { return _format_result(args, ser.toml_stringify(JSON.parse(input))); }
+    if op == "toml_top_level_keys" { return _format_result(args, _top_level_keys_from_text(input, "toml")); }
+    if op == "yaml_to_json" { return _format_result(args, JSON.stringify(ser.yaml_parse(input))); }
+    if op == "yaml_top_level_keys" { return _format_result(args, _top_level_keys_from_text(input, "yaml")); }
+    if op == "base64_encode" { return _format_result(args, base64_encode(input)); }
+    if op == "base64_decode" { return _format_result(args, base64_decode(input)); }
+    if op == "hex_encode" { return _format_result(args, hex_encode(input)); }
+    if op == "hex_decode" { return _format_result(args, hex_decode(input)); }
+    if op == "sha256_hex" { return _format_result(args, sha256(input)); }
+    if op == "utf8_bom_strip" { return _format_result(args, _strip_utf8_bom(input)); }
+    if op == "line_endings_lf" or op == "crlf_to_lf" or op == "lf" {
+        return _format_result(args, str_replace_all(input, "\r\n", "\n"));
+    }
+    if op == "line_endings_crlf" or op == "lf_to_crlf" or op == "crlf" {
+        return _format_result(args, str_replace_all(str_replace_all(input, "\r\n", "\n"), "\n", "\r\n"));
+    }
+    if op == "tabs_to_spaces" { return _format_result(args, str_replace_all(input, "\t", _spaces(sec.clamp(try args.tab_width catch 4, 1, 16)))); }
+    if op == "spaces_to_tabs" { return _format_result(args, str_replace_all(input, _spaces(sec.clamp(try args.tab_width catch 4, 1, 16)), "\t")); }
+    if op == "collapse_blank_lines" { return _format_result(args, _collapse_blank_lines(input)); }
+    if op == "remove_empty_lines" { return _format_result(args, _remove_empty_lines(input)); }
+    if op == "dedupe_adjacent_lines" { return _format_result(args, _dedupe_adjacent_lines(input)); }
+    if op == "slugify" { return _format_result(args, _slugify(input)); }
+    if op == "sort_lines" { return _format_result(args, _sort_lines(input, false)); }
+    if op == "reverse_sort_lines" { return _format_result(args, _sort_lines(input, true)); }
+    if op == "reverse_lines" { return _format_result(args, _reverse_lines(input)); }
+    if op == "trim_lines" or op == "trim_each_line" { return _format_result(args, _trim_lines(input)); }
+    if op == "percent_encode" or op == "url_encode" { return _format_result(args, url_encode(input)); }
+    if op == "percent_decode" or op == "url_decode" { return _format_result(args, url_decode(input)); }
+    if op == "html_escape" { return _format_result(args, _html_escape(input)); }
+    if op == "c_string_escape" { return _format_result(args, _c_escape(input)); }
+    return map{ error: "unsupported convert_format operation in pblang port", operation: op };
 }
 
 fn convert_encoding(args) {
@@ -246,28 +230,6 @@ fn convert_binary_hexdump(args) {
         pos = end;
     }
     return out;
-}
-
-fn _flatten(prefix, value, out) {
-    if type(value) == "map" {
-        let keys = map_keys(value);
-        for i len(keys) {
-            let next = if prefix == "" { keys[i] } else { prefix + "." + keys[i] };
-            _flatten(next, value[keys[i]], out);
-        }
-    } else if type(value) == "array" {
-        for i len(value) {
-            _flatten(prefix + "[" + str(i) + "]", value[i], out);
-        }
-    } else {
-        out[prefix] = value;
-    }
-    return out;
-}
-
-fn data_json_flatten(args) {
-    let v = JSON.parse(_input(args));
-    return _flatten("", v, map{});
 }
 
 fn _query_step(cur, part) {
@@ -297,7 +259,6 @@ fn call_convert(tool, args) {
     if tool == "convert_format" { return convert_format(args); }
     if tool == "convert_encoding" { return convert_encoding(args); }
     if tool == "convert_binary_hexdump" { return convert_binary_hexdump(args); }
-    if tool == "data_json_flatten" { return data_json_flatten(args); }
     if tool == "db_json_query" { return db_json_query(args); }
     return nil;
 }
@@ -307,11 +268,10 @@ fn implemented_tools() {
         "convert_format",
         "convert_encoding",
         "convert_binary_hexdump",
-        "data_json_flatten",
         "db_json_query",
     ];
 }
 
 export implemented_tools, call_convert,
        convert_format, convert_encoding, convert_binary_hexdump,
-       data_json_flatten, db_json_query;
+       db_json_query;

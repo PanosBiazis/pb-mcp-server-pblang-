@@ -1,0 +1,95 @@
+// Native PBLang worker for the expensive ENCV2 cryptographic core.
+// Secrets are read from a mode-0700 queue and never accepted through argv,
+// environment variables, or stdout. The caller publishes the request marker last.
+
+let AES = import("stdlib:aes_gcm.sapp");
+
+let ROOT = "/tmp/pb-mcp-crypto-runtime";
+let REQUEST_SUFFIX = ".request";
+let MAX_INPUT_BYTES = 67108896;
+let MAX_QUEUE_ENTRIES = 256;
+
+fn _checked_id(value) {
+    if type(value) != "string" or len(value) != 32 { return nil; }
+    for i 32 {
+        let c = strcharcodeat(value, i);
+        if not ((c >= 48 and c <= 57) or (c >= 97 and c <= 102)) { return nil; }
+    }
+    return value;
+}
+
+fn _path(root, id, suffix) { return root + "/" + id + suffix; }
+fn _read_bytes(path, maximum) {
+    let bytes = try fs_read_bytes(path) catch nil;
+    if type(bytes) != "array" or len(bytes) > maximum { return nil; }
+    return bytes;
+}
+fn _cleanup_inputs(root, id) {
+    try fs_remove(_path(root, id, ".pass")) catch nil;
+    try fs_remove(_path(root, id, ".salt")) catch nil;
+    try fs_remove(_path(root, id, ".nonce")) catch nil;
+    try fs_remove(_path(root, id, ".input")) catch nil;
+}
+fn _status(root, id, value) { fs_write(_path(root, id, ".status"), value); }
+
+fn _selftest() {
+    let derived = AES.pbkdf2_hmac_sha256(str_to_bytes("password"), str_to_bytes("salt"), 2, 32);
+    if AES.bytes_hex(derived) != "ae4d0c95af6b46d32d0adff928f06dd02a303f8ef3c251dfd6e2d85a95474c43" {
+        throw "native crypto worker self-test failed";
+    }
+}
+
+fn _process(root, id, mode) {
+    let passphrase = _read_bytes(_path(root, id, ".pass"), 4096);
+    let salt = _read_bytes(_path(root, id, ".salt"), 16);
+    let nonce = _read_bytes(_path(root, id, ".nonce"), 12);
+    let input = _read_bytes(_path(root, id, ".input"), MAX_INPUT_BYTES);
+    _cleanup_inputs(root, id);
+    if (mode != "encrypt-v2" and mode != "decrypt-v2") or passphrase == nil or
+       salt == nil or nonce == nil or input == nil or len(salt) != 16 or len(nonce) != 12 {
+        _status(root, id, "error"); return;
+    }
+    let key = AES.pbkdf2_hmac_sha256(passphrase, salt, 210000, 32);
+    if mode == "encrypt-v2" {
+        let sealed = AES.aes256_gcm_encrypt_bytes(input, key, nonce);
+        let output = [];
+        for i len(sealed.ciphertext) { array_push(output, sealed.ciphertext[i]); }
+        for i len(sealed.tag) { array_push(output, sealed.tag[i]); }
+        if fs_write_bytes(_path(root, id, ".response"), output) { _status(root, id, "ok"); }
+        else { _status(root, id, "error"); }
+        return;
+    }
+    if len(input) < 16 { _status(root, id, "auth-error"); return; }
+    let ciphertext = []; let tag = [];
+    for i len(input) {
+        if i < len(input) - 16 { array_push(ciphertext, input[i]); }
+        else { array_push(tag, input[i]); }
+    }
+    let opened = AES.aes256_gcm_decrypt_bytes(ciphertext, key, nonce, tag);
+    if not opened.ok { _status(root, id, "auth-error"); return; }
+    if fs_write_bytes(_path(root, id, ".response"), opened.plaintext) { _status(root, id, "ok"); }
+    else { _status(root, id, "error"); }
+}
+
+fn main() {
+    _selftest();
+    let entries = array_sort(try fs_listdir(ROOT) catch []);
+    if len(entries) > MAX_QUEUE_ENTRIES { throw "private crypto queue entry limit exceeded"; }
+    let handled = false;
+    for i len(entries) {
+        let name = entries[i];
+        if not handled and str_ends_with(name, REQUEST_SUFFIX) {
+            let id = _checked_id(str_slice(name, 0, len(name) - len(REQUEST_SUFFIX)));
+            if id != nil {
+                let marker = _path(ROOT, id, ".request");
+                let mode = try str_trim(fs_read(marker)) catch "";
+                // unlink is the atomic claim: only one concurrent worker may
+                // consume the remaining secret/input files for this request.
+                let claimed = try fs_remove(marker) catch false;
+                if claimed { _process(ROOT, id, mode); handled = true; }
+            }
+        }
+    }
+}
+
+main();

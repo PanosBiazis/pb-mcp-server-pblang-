@@ -1,0 +1,82 @@
+let algorithm = import("src/algorithm_tools.sapp");
+let protocol = import("src/mcp_protocol.sapp");
+
+fn expect(condition, message) {
+    if not condition { throw message; }
+}
+
+fn close_enough(a, b, tolerance) {
+    let delta = a - b;
+    if delta < 0 { delta = 0 - delta; }
+    return delta <= tolerance;
+}
+
+fn mcp_call(id, name, arguments) {
+    return protocol.handle(map{
+        jsonrpc: "2.0", id: id, method: "tools/call",
+        params: map{ name: name, arguments: arguments }
+    });
+}
+
+fn main() {
+    let transpose = algorithm.algo_matrix_ops(map{
+        operation: "transpose", a: [[1, 2, 3], [4, 5, 6]]
+    });
+    expect(json_stringify(transpose.result) == "[[1,4],[2,5],[3,6]]",
+        "rectangular transpose preserves all values");
+
+    let multiply = algorithm.algo_matrix_ops(map{
+        operation: "multiply",
+        a: [[1, 2, 3], [4, 5, 6]],
+        b: [[7, 8], [9, 10], [11, 12]]
+    });
+    expect(json_stringify(multiply.result) == "[[58,64],[139,154]]",
+        "rectangular matrix multiplication uses compatible inner dimensions");
+
+    let determinant = algorithm.algo_matrix_ops(map{
+        operation: "determinant",
+        a: [[3, 2, 0, 1], [4, 0, 1, 2], [3, 0, 2, 1], [9, 2, 3, 1]]
+    });
+    expect(close_enough(determinant.result, 24, 0.000000001),
+        "partial-pivot determinant matches the reference matrix");
+
+    let inverse = algorithm.algo_matrix_ops(map{
+        operation: "inverse", a: [[4, 7], [2, 6]]
+    });
+    expect(close_enough(inverse.result[0][0], 0.6, 0.000000001) and
+           close_enough(inverse.result[0][1], -0.7, 0.000000001) and
+           close_enough(inverse.result[1][0], -0.2, 0.000000001) and
+           close_enough(inverse.result[1][1], 0.4, 0.000000001),
+        "Gauss-Jordan inverse with partial pivoting");
+    let pivot_inverse = algorithm.algo_matrix_ops(map{
+        operation: "inverse", a: [[0, 1], [1, 0]]
+    });
+    expect(json_stringify(pivot_inverse.result) == "[[0,1],[1,0]]",
+        "inverse swaps rows when the diagonal pivot is zero");
+
+    let jagged = mcp_call(1, "algo_matrix_ops", map{
+        operation: "transpose", a: [[1, 2], [3]]
+    });
+    expect(jagged.value.result.isError, "jagged matrices fail before indexing");
+    let mismatch = mcp_call(2, "algo_matrix_ops", map{
+        operation: "multiply", a: [[1, 2]], b: [[1, 2]]
+    });
+    expect(mismatch.value.result.isError, "incompatible multiply dimensions fail closed");
+    let missing_b = mcp_call(3, "algo_matrix_ops", map{ operation: "multiply", a: [[1]] });
+    expect(missing_b.value.result.isError, "multiply requires matrix b");
+    let nonsquare = mcp_call(4, "algo_matrix_ops", map{
+        operation: "determinant", a: [[1, 2, 3], [4, 5, 6]]
+    });
+    expect(nonsquare.value.result.isError, "determinant requires a square matrix");
+    let singular = mcp_call(5, "algo_matrix_ops", map{
+        operation: "inverse", a: [[1, 2], [2, 4]]
+    });
+    expect(singular.value.result.isError, "singular inverse fails closed");
+    let public_multiply = mcp_call(6, "algo_matrix_ops", map{
+        operation: "multiply", a: [[2]], b: [[3]]
+    });
+    expect(not public_multiply.value.result.isError and public_multiply.value.result.structuredContent.result[0][0] == 6,
+        "verified matrix operations are public through MCP");
+
+    print("pb_mcp_matrix_contract_pass");
+}

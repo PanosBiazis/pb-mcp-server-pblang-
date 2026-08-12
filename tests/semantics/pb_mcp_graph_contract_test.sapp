@@ -1,0 +1,83 @@
+let algorithm = import("src/algorithm_tools.sapp");
+let functional = import("src/functional_registry.sapp");
+let protocol = import("src/mcp_protocol.sapp");
+
+fn expect(condition, message) {
+    if not condition { throw message; }
+}
+
+fn mcp_call(id, name, arguments) {
+    return protocol.handle(map{
+        jsonrpc: "2.0", id: id, method: "tools/call",
+        params: map{ name: name, arguments: arguments }
+    });
+}
+
+fn main() {
+    let graph = map{ A: ["B", "C"], B: ["D"], C: ["D"], D: [] };
+    let dfs = algorithm.algo_graph_dfs(map{ graph: graph, start: "A" });
+    expect(json_stringify(dfs.visited) == "[\"A\",\"B\",\"D\",\"C\"]",
+        "DFS preserves reference natural-neighbour stack order");
+    expect(dfs.order == dfs.visited and dfs.count == 4, "DFS compatibility fields");
+
+    let topo = algorithm.algo_graph_topo_sort(map{ graph: graph });
+    expect(json_stringify(topo.sorted) == "[\"A\",\"B\",\"C\",\"D\"]",
+        "topological sort uses deterministic lexical ready batches");
+    expect(topo.order == topo.sorted and topo.count == 4, "topological compatibility fields");
+
+    let implicit = algorithm.algo_graph_topo_sort(map{ graph: map{ A: ["B"] } });
+    expect(json_stringify(implicit.sorted) == "[\"A\",\"B\"]",
+        "topological sort includes nodes appearing only as targets");
+
+    let cycle = algorithm.algo_graph_topo_sort(map{
+        graph: map{ A: ["B"], B: ["C"], C: ["A"] }
+    });
+    expect(cycle.error == "cycle detected" and json_stringify(cycle.cycle_nodes) == "[\"A\",\"B\",\"C\"]",
+        "cycle report is deterministic and complete");
+
+    let weighted = map{
+        A: map{ B: 1, C: 4 }, B: map{ C: 2, D: 5 }, C: map{ D: 1 }, D: map{}
+    };
+    let shortest = algorithm.algo_graph_shortest_path(map{ graph: weighted, start: "A", end: "D" });
+    expect(json_stringify(shortest.path) == "[\"A\",\"B\",\"C\",\"D\"]" and shortest.distance == 4,
+        "Dijkstra reconstructs the minimum weighted path");
+    let self_path = algorithm.algo_graph_shortest_path(map{ graph: weighted, start: "A", end: "A" });
+    expect(json_stringify(self_path.path) == "[\"A\"]" and self_path.distance == 0,
+        "Dijkstra start-to-self boundary");
+    let no_path = algorithm.algo_graph_shortest_path(map{
+        graph: map{ A: map{}, B: map{} }, start: "A", end: "B"
+    });
+    expect(no_path.path == nil and no_path.distance == nil and str_contains(no_path.error, "no path"),
+        "unreachable destinations fail closed");
+
+    let missing_start = mcp_call(1, "algo_graph_dfs", map{ graph: map{ A: [] }, start: "Z" });
+    expect(missing_start.value.result.isError, "DFS missing start is a structured MCP execution error");
+    let negative_weight = mcp_call(2, "algo_graph_shortest_path", map{
+        graph: map{ A: map{ B: -1 }, B: map{} }, start: "A", end: "B"
+    });
+    expect(negative_weight.value.error.code == -32602,
+        "MCP schema rejects Dijkstra-negative weights before dispatch");
+
+    let oversized = map{};
+    for i 257 { oversized["n" + str(i)] = []; }
+    let oversized_check = functional.validate_arguments("algo_graph_topo_sort", map{ graph: oversized });
+    expect(not oversized_check.ok, "graph schema rejects more than 256 top-level nodes");
+    let implicit_targets = [];
+    for i 256 { implicit_targets[len(implicit_targets)] = "target" + str(i); }
+    let implicit_overflow = mcp_call(3, "algo_graph_topo_sort", map{
+        graph: map{ root: implicit_targets }
+    });
+    expect(implicit_overflow.value.result.isError,
+        "internal graph budget rejects more than 256 total explicit and implicit nodes");
+
+    let dfs_mcp = mcp_call(4, "algo_graph_dfs", map{ graph: graph, start: "A" });
+    expect(not dfs_mcp.value.result.isError and dfs_mcp.value.result.structuredContent.count == 4,
+        "verified DFS is public through MCP");
+    let shortest_mcp = mcp_call(5, "algo_graph_shortest_path", map{
+        graph: weighted, start: "A", end: "D"
+    });
+    expect(not shortest_mcp.value.result.isError and shortest_mcp.value.result.structuredContent.distance == 4,
+        "verified shortest path is public through MCP");
+
+    print("pb_mcp_graph_contract_pass");
+}

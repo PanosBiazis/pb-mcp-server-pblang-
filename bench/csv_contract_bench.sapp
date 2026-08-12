@@ -1,0 +1,30 @@
+// Warm bounded benchmark for RFC-aware CSV analysis.
+
+let BENCH = import("stdlib:benchmark.sapp");
+let DATA = import("src/data_tools.sapp");
+
+let ITERATIONS = 5;
+let lines = ["id,name,v1,v2,v3,v4,v5,note"];
+for row_index 10000 {
+    lines[len(lines)] = str(row_index) + ",\"user," + str(row_index % 100) + "\"," +
+        str(row_index % 11) + "," + str(row_index % 13) + "," +
+        str(row_index % 17) + "," + str(row_index % 19) + "," +
+        str(row_index % 23) + ",\"row \"\"" + str(row_index) + "\"\"\"";
+}
+let text = str_join(lines, "\n");
+let args = map{ text: text, max_rows: 10000 };
+
+BENCH.warmup(fn() { return DATA.data_csv_analyze(args); }, 2);
+let result = BENCH.run("csv_analyze_10000x8", fn() {
+    return DATA.data_csv_analyze(args);
+}, ITERATIONS);
+let check = DATA.data_csv_analyze(args);
+print json_stringify(map{
+    format: "pb_mcp.csv_contract.benchmark.v1", iterations: ITERATIONS,
+    result: result,
+    correctness: map{
+        input_chars: len(text), rows: check.row_count, columns: check.col_count,
+        id_type: check.column_stats[0].type, name_type: check.column_stats[1].type,
+        preview_rows: len(check.preview), truncated: check.truncated
+    }
+});

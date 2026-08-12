@@ -1,0 +1,111 @@
+let SANDBOX = import("src/sandbox_tools.sapp");
+let REGISTRY = import("src/functional_registry.sapp");
+let PROTOCOL = import("src/mcp_protocol.sapp");
+
+let ROOT = ".pb-mcp-sandbox-watch-test";
+let PATH = ROOT + "/watched.txt";
+let OUTSIDE = ".pb-mcp-sandbox-watch-outside.txt";
+
+fn expect(value, message) { if not value { throw "FAIL " + message; } }
+
+fn cleanup() {
+    try fs_remove(ROOT + "/escape") catch nil;
+    try fs_remove(ROOT + "/ready-change") catch nil;
+    try fs_remove(ROOT + "/ready-failure") catch nil;
+    try fs_remove(PATH) catch nil;
+    try fs_remove(ROOT) catch nil;
+    try fs_remove(OUTSIDE) catch nil;
+}
+
+fn wait_ready(path) {
+    for i 1000 {
+        if fs_exists(path) { return true; }
+        sleep_ms(10);
+    }
+    return false;
+}
+
+fn public_call(arguments) {
+    return PROTOCOL.handle(map{
+        jsonrpc: "2.0", id: 1, method: "tools/call",
+        params: map{ name: "sandbox_file_watch", arguments: arguments }
+    });
+}
+
+fn main() {
+    if platform() != "linux" {
+        print "pb_mcp_sandbox_file_watch_contract_skipped_non_linux"; return;
+    }
+    cleanup(); fs_mkdirs(ROOT); fs_write(PATH, "initial\n");
+    let unchanged = SANDBOX.sandbox_file_watch(map{
+        path: PATH, program: "true", poll_ms: 100, timeout_secs: 1
+    });
+    expect(unchanged.ok and not unchanged.changed and not unchanged.triggered,
+        "unchanged content never triggers a process");
+    expect(unchanged.race_resistant and not unchanged.shell_used,
+        "watch snapshots are confined and no shell is used");
+
+    let compiler = "../pblang/target/release/pblang";
+    let launched = proc_spawn_wait("/bin/sh", ["-c",
+        compiler + " run tests/fixtures/sandbox_watch_mutator.sapp --allow-all -- changed ready-change >/dev/null 2>&1 &"]);
+    expect(launched.exit_code == 0, "detached PBLang mutator starts");
+    expect(wait_ready(ROOT + "/ready-change"), "first PBLang mutator reports ready");
+    let changed = SANDBOX.sandbox_file_watch(map{
+        path: PATH, command: "echo", argv: ["watch-triggered", ";touch", "must-not-run"],
+        poll_ms: 800, timeout_secs: 2
+    });
+    expect(changed.ok and changed.changed and changed.triggered and changed.exit_code == 0,
+        "content change triggers the bounded process once: " + str(changed));
+    expect(str_contains(changed.stdout, "watch-triggered ;touch must-not-run")
+        and not fs_exists("must-not-run"),
+        "metacharacters remain inert argv data without shell interpretation");
+    expect(changed.digest_before != changed.digest_after and not changed.output_truncated,
+        "trigger result binds the before and after content snapshots");
+
+    fs_write(PATH, "before-failure\n");
+    launched = proc_spawn_wait("/bin/sh", ["-c",
+        compiler + " run tests/fixtures/sandbox_watch_mutator.sapp --allow-all -- changed-again ready-failure >/dev/null 2>&1 &"]);
+    expect(launched.exit_code == 0, "second detached PBLang mutator starts");
+    expect(wait_ready(ROOT + "/ready-failure"), "second PBLang mutator reports ready");
+    let failed = SANDBOX.sandbox_file_watch(map{
+        path: PATH, program: "false", poll_ms: 800, timeout_secs: 1
+    });
+    expect(failed.ok and failed.changed and failed.triggered and failed.exit_code != 0,
+        "nonzero trigger status is reported without becoming a false success");
+
+    fs_write(OUTSIDE, "outside\n");
+    let linked = proc_spawn_wait("/bin/ln", ["-s", "../../" + OUTSIDE, ROOT + "/escape"]);
+    if linked.exit_code == 0 {
+        expect(not SANDBOX.sandbox_file_watch(map{
+            path: ROOT + "/escape", program: "true", poll_ms: 100
+        }).ok, "symlink watch target fails closed");
+    }
+    expect((try SANDBOX.sandbox_file_watch(map{
+        path: "../outside", program: "true", poll_ms: 100
+    }) catch "blocked") == "blocked", "parent traversal is rejected");
+    expect((try SANDBOX.sandbox_file_watch(map{
+        path: PATH, program: "sh", poll_ms: 100
+    }) catch "blocked") == "blocked", "unapproved trigger program is rejected");
+    expect((try SANDBOX.sandbox_file_watch(map{
+        path: PATH, program: "echo", command: "echo", poll_ms: 100
+    }) catch "blocked") == "blocked", "ambiguous program aliases are rejected");
+
+    let status = REGISTRY.classify("sandbox_file_watch", true);
+    expect(status.status == "complete" and not status.public_mcp,
+        "watcher is complete but trusted-only");
+    expect(REGISTRY.validate_arguments("sandbox_file_watch", map{
+        path: PATH, program: "echo", argv: ["changed"], poll_ms: 100
+    }).ok, "strict program schema accepts a complete request");
+    expect(REGISTRY.validate_arguments("sandbox_file_watch", map{
+        path: PATH, command: "true", poll_ms: 100
+    }).ok, "Rust command alias remains supported");
+    expect(not REGISTRY.validate_arguments("sandbox_file_watch", map{
+        path: PATH, program: "echo", command: "echo"
+    }).ok, "schema rejects ambiguous aliases");
+    expect(public_call(map{ path: PATH, program: "true" }).value.error.code == -32001,
+        "public MCP refuses the trusted watcher");
+    cleanup(); try fs_remove("must-not-run") catch nil;
+    print "pb_mcp_sandbox_file_watch_contract_pass";
+}
+
+main();

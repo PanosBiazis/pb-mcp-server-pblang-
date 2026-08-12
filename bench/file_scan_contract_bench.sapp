@@ -1,0 +1,27 @@
+// Warm benchmark for race-resistant bounded file deduplication and snapshots.
+
+let BENCH = import("stdlib:benchmark.sapp");
+let FILES = import("src/file_tools.sapp");
+
+let ARGS = map{
+    path: "tests/fixtures/file_scan", max_depth: 2,
+    max_files: 10, max_entries: 20, max_file_bytes: 1024,
+    max_total_bytes: 4096, max_runtime_ms: 5000
+};
+
+fn scan() { return FILES.file_deduplicate(ARGS); }
+
+BENCH.warmup(scan, 1);
+let result = BENCH.run("file_scan_confined_deduplicate", scan, 9);
+let check = scan();
+print json_stringify(map{
+    format: "pb_mcp.file_scan_contract.benchmark.v1",
+    iterations: 9, result: result,
+    correctness: map{
+        files: check.total_files_scanned,
+        duplicate_groups: check.duplicate_groups,
+        duplicate_files: check.duplicate_files,
+        scan_complete: check.scan_complete,
+        race_resistant: check.race_resistant
+    }
+});

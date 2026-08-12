@@ -1,0 +1,61 @@
+let completion = import("src/completion_tools.sapp");
+let protocol = import("src/mcp_protocol.sapp");
+
+fn expect(condition, message) {
+    if not condition { throw message; }
+}
+
+fn call(args) { return completion.call_completion("code_complexity_score", args); }
+
+fn mcp_call(id, arguments) {
+    return protocol.handle(map{
+        jsonrpc: "2.0", id: id, method: "tools/call",
+        params: map{ name: "code_complexity_score", arguments: arguments }
+    });
+}
+
+fn main() {
+    let source = "fn classify(x) {\n" +
+        "  // if fake and while fake\n" +
+        "  let text = \"if fake || for fake\";\n" +
+        "  if x > 0 and x < 10 or x == 5 {\n" +
+        "    for item 3 { if item == x { print item; } }\n" +
+        "  } else if x < 0 {\n" +
+        "    while x < -1 { x = x + 1; }\n" +
+        "  }\n" +
+        "}\n" +
+        "fn simple() { print \"ok\"; }\n";
+    let result = call(map{ path: "sample.sapp", content: source });
+    expect(result.language == "pblang" and result.decision_points == 7 and
+           result.complexity_score == 8,
+        "every real decision occurrence must count and comments/strings must not");
+    expect(result.decision_counts.conditional == 3 and result.decision_counts.loop == 2 and
+           result.decision_counts.boolean == 2,
+        "decision kinds must have exact deterministic counts");
+    expect(result.function_count == 2 and result.functions[0].name == "classify" and
+           result.functions[0].complexity == 8 and result.functions[1].complexity == 1,
+        "per-function lexical ranges and risk scores must be returned");
+    expect(result.comment_lines == 1 and result.blank_lines == 0,
+        "line statistics must distinguish comments and blanks");
+
+    let bounded = call(map{ path: "sample.sapp", content: source, max_functions: 1 });
+    expect(bounded.function_count == 2 and bounded.returned_function_count == 1 and
+           bounded.truncated, "function detail bounds must preserve exact totals");
+
+    let secure = call(map{ path: "src/catalog.sapp", max_functions: 5 });
+    if platform() == "linux" {
+        expect(secure.race_resistant,
+            "file-backed complexity must use the confined Linux snapshot");
+    }
+    let escaped = try call(map{ path: "../outside", content: "fn main() {}" }) catch "refused";
+    expect(type(escaped) == "string" and str_contains(escaped, "refused"),
+        "content overrides must not bypass path confinement");
+    let extra = mcp_call(1, map{ path: "main.sapp", depth: 2 });
+    expect(extra.value.error.code == -32602, "unknown public arguments must fail closed");
+    let public_result = mcp_call(2, map{ path: "sample.py", content: "def f(x):\n    if x:\n        return x\n" });
+    expect(not public_result.value.result.isError and
+           public_result.value.result.structuredContent.complexity_score == 2,
+        "verified complexity analysis is public through MCP");
+
+    print("pb_mcp_code_complexity_contract_pass");
+}

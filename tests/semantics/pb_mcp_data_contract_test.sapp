@@ -1,0 +1,94 @@
+let algorithm = import("src/algorithm_tools.sapp");
+let protocol = import("src/mcp_protocol.sapp");
+
+fn expect(condition, message) {
+    if not condition { throw message; }
+}
+
+fn close_enough(a, b, tolerance) {
+    let delta = a - b;
+    if delta < 0 { delta = 0 - delta; }
+    return delta <= tolerance;
+}
+
+fn mcp_call(id, name, arguments) {
+    return protocol.handle(map{
+        jsonrpc: "2.0", id: id, method: "tools/call",
+        params: map{ name: name, arguments: arguments }
+    });
+}
+
+fn main() {
+    let chunks = algorithm.algo_text_chunks(map{
+        text: "aé😀bc", chunk_size: 3, overlap: 1
+    });
+    expect(chunks.input_chars == 5 and chunks.chunk_count == 2 and
+           chunks.chunks[0].index == 0 and chunks.chunks[0].start == 0 and
+           chunks.chunks[0].end == 3 and chunks.chunks[0].chars == 3 and
+           chunks.chunks[0].text == "aé😀" and chunks.chunks[1].start == 2 and
+           chunks.chunks[1].text == "😀bc" and not chunks.truncated,
+        "chunks use Unicode-codepoint offsets and mark a complete result correctly");
+    let limited = algorithm.algo_text_chunks(map{
+        text: "abcdefghij", chunk_size: 3, overlap: 1, max_chunks: 2
+    });
+    expect(limited.chunk_count == 2 and limited.truncated and
+           limited.truncation_reason == "max_chunks",
+        "max_chunks truncation is explicit");
+    let overlap_failure = mcp_call(1, "algo_text_chunks", map{
+        text: "abcdef", chunk_size: 3, overlap: 3
+    });
+    expect(overlap_failure.value.result.isError,
+        "overlap equal to chunk_size fails instead of being silently clamped");
+    let budgeted = algorithm.algo_text_chunks(map{
+        text: str_repeat("x", 3000), chunk_size: 1000, overlap: 999
+    });
+    expect(budgeted.emitted_chars == 250000 and budgeted.chunk_count == 250 and
+           budgeted.truncated and budgeted.truncation_reason == "output_char_budget",
+        "overlapping chunks cannot exceed the response character budget");
+
+    let quality = algorithm.algo_dataset_quality(map{
+        records: ["alpha", "alpha", "", "é😀", "password=hunter2", "é😀"]
+    });
+    expect(quality.record_count == 6 and quality.empty_count == 1 and
+           quality.secret_like_count == 1 and quality.unique_count == 4 and
+           quality.duplicate_group_count == 2 and quality.duplicate_record_count == 2 and
+           close_enough(quality.duplicate_ratio, 2 / 6, 0.000000000001),
+        "dataset summary counts exact duplicate groups");
+    expect(quality.lengths.min == 0 and quality.lengths.max == 16 and
+           quality.duplicate_groups[0].hash_algorithm == "sha256" and
+           len(quality.duplicate_groups[0].hash) == 64,
+        "dataset summary uses Unicode lengths and SHA-256 group identifiers");
+    let serialized_quality = json_stringify(quality);
+    expect(not str_contains(serialized_quality, "hunter2") and
+           not str_contains(serialized_quality, "password="),
+        "dataset summary never echoes source records or suspected secrets");
+    let bad_records = mcp_call(2, "algo_dataset_quality", map{ records: ["ok", 7] });
+    expect(bad_records.value.error.code == -32602,
+        "dataset public schema rejects non-string records");
+    let empty_records = mcp_call(3, "algo_dataset_quality", map{ records: [] });
+    expect(empty_records.value.error.code == -32602,
+        "dataset public schema rejects empty datasets");
+
+    let labels = algorithm.algo_label_distribution(map{
+        labels: ["z", "a", "z", "b", "a", "c"]
+    });
+    expect(labels.total == 6 and labels.unique_labels == 4 and
+           labels.labels[0].label == "a" and labels.labels[1].label == "z" and
+           labels.labels[2].label == "b" and labels.labels[3].label == "c",
+        "labels sort by descending count then ascending label");
+    expect(labels.majority.label == "a" and labels.minority.label == "c" and
+           labels.imbalance_ratio == 2 and
+           close_enough(labels.entropy_bits, 1.9182958340544896, 0.000000000001),
+        "label statistics include deterministic ties, imbalance, and entropy");
+    let bad_labels = mcp_call(4, "algo_label_distribution", map{ labels: ["ok", false] });
+    expect(bad_labels.value.error.code == -32602,
+        "label public schema rejects non-string values");
+    let public_labels = mcp_call(5, "algo_label_distribution", map{
+        labels: ["bug", "ok", "bug"]
+    });
+    expect(not public_labels.value.result.isError and
+           public_labels.value.result.structuredContent.majority.label == "bug",
+        "verified label distribution is public through MCP");
+
+    print("pb_mcp_data_contract_pass");
+}

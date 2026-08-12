@@ -1,0 +1,25 @@
+// Warm benchmark for single-snapshot agent coordination aggregates.
+
+let BENCH = import("stdlib:benchmark.sapp");
+let AGENT = import("src/agent_tools.sapp");
+
+let ITERATIONS = 9;
+let args = map{
+    _bus_path: "tests/fixtures/agent_bus_query.jsonl",
+    topics_limit: 20, recent_limit: 20
+};
+
+BENCH.warmup(fn() { return AGENT.agent_coordination_snapshot(args); }, 1);
+let result = BENCH.run("agent_coordination_single_snapshot", fn() {
+    return AGENT.agent_coordination_snapshot(args);
+}, ITERATIONS);
+let check = AGENT.agent_coordination_snapshot(args);
+print json_stringify(map{
+    format: "pb_mcp.agent_bus_aggregate_contract.benchmark.v1",
+    iterations: ITERATIONS, result: result,
+    correctness: map{
+        messages: check.status.messages, topics: len(check.topics),
+        top_senders: len(check.top_senders), recent: len(check.recent),
+        single_snapshot: check.single_snapshot
+    }
+});

@@ -1,0 +1,193 @@
+let MCP = import("src/mcp_protocol.sapp");
+let SERVER = import("src/server.sapp");
+let HTTP = import("stdlib:http_server.sapp");
+
+fn expect(value, message) { if not value { throw "FAIL " + message; } }
+
+let init = MCP.handle(map{
+    jsonrpc: "2.0", id: 1, method: "initialize",
+    params: map{ protocolVersion: "2025-06-18", capabilities: map{}, clientInfo: map{ name: "test", version: "1" } }
+});
+expect(init.kind == "response" and init.value.id == 1, "initialize preserves request id");
+expect(init.value.result.protocolVersion == "2025-06-18", "initialize negotiates the requested supported version");
+expect(init.value.result.capabilities.tools.listChanged == false, "server advertises only its real static tools capability");
+
+let fallback = MCP.handle(map{ jsonrpc: "2.0", id: "v", method: "initialize", params: map{ protocolVersion: "2099-01-01" } });
+expect(fallback.value.result.protocolVersion == "2025-06-18", "unsupported versions negotiate to the latest server version");
+
+let notice = MCP.handle(map{ jsonrpc: "2.0", method: "notifications/initialized", params: map{} });
+expect(notice.kind == "notification" and notice.accepted, "initialized notification is accepted without a JSON-RPC response");
+
+let listed = MCP.handle(map{ jsonrpc: "2.0", id: 2, method: "tools/list", params: map{} });
+expect(listed.kind == "response" and len(listed.value.result.tools) == 100, "tools/list is deterministically paginated");
+expect(listed.value.result.nextCursor == "100", "first page publishes the next cursor");
+expect(listed.value.result.tools[0].inputSchema.type == "object", "every advertised tool has an MCP input schema");
+expect(listed.value.result.tools[0]._meta["pblang/functionalStatus"] != "unclassified",
+       "MCP discovery publishes measured fail-closed functional states");
+
+let page2 = MCP.handle(map{ jsonrpc: "2.0", id: 3, method: "tools/list", params: map{ cursor: "100" } });
+expect(len(page2.value.result.tools) > 0, "a valid cursor returns the next tools page");
+let bad_cursor = MCP.handle(map{ jsonrpc: "2.0", id: 4, method: "tools/list", params: map{ cursor: "01" } });
+expect(bad_cursor.value.error.code == -32602, "non-canonical cursors fail closed");
+
+let discover_names = map{};
+let discover_cursor = "0";
+let discover_pages = 0;
+while discover_pages < 10 {
+    let discovered = MCP.handle(map{
+        jsonrpc: "2.0", id: 40 + discover_pages, method: "tools/list",
+        params: map{ cursor: discover_cursor }
+    });
+    for ti len(discovered.value.result.tools) {
+        discover_names[discovered.value.result.tools[ti].name] = true;
+    }
+    let next = try discovered.value.result.nextCursor catch nil;
+    if next == nil { discover_pages = 10; }
+    else { discover_cursor = next; discover_pages = discover_pages + 1; }
+}
+expect((try discover_names.server_selftest catch false) == true,
+       "tools/list includes callable router-native meta tools");
+expect((try discover_names.sec_entropy catch false) == true,
+       "tools/list includes evidence-backed PBLang-native extension tools");
+expect((try discover_names.system_env_get catch false) == false,
+       "tools/list excludes host environment inspection without a dedicated public policy");
+expect((try discover_names.git_push catch false) == false,
+       "tools/list excludes blocked privileged tools");
+expect((try discover_names.pb_network_node_status catch false) == false,
+       "tools/list excludes routed but unverified tools");
+
+let called = MCP.handle(map{
+    jsonrpc: "2.0", id: "call-1", method: "tools/call",
+    params: map{ name: "text_stats", arguments: map{ text: "alpha beta" } }
+});
+expect(called.value.id == "call-1" and called.value.result.isError == false, "tools/call preserves string ids and returns MCP content");
+expect(called.value.result.structuredContent.chars == 10, "tools/call exposes structured content");
+
+let read_call = MCP.handle(map{
+    jsonrpc: "2.0", id: "read-1", method: "tools/call",
+    params: map{ name: "read_file_tail", arguments: map{ path: "README.md", last_lines: 2 } }
+});
+expect(read_call.value.result.isError == false and len(read_call.value.result.content[0].text) > 0,
+       "read_file_tail accepts the canonical MCP last_lines argument");
+let traversal_call = MCP.handle(map{
+    jsonrpc: "2.0", id: "read-escape", method: "tools/call",
+    params: map{ name: "read_file", arguments: map{ path: "../outside" } }
+});
+expect(traversal_call.value.result.isError == true,
+       "confined read traversal becomes a structured MCP tool error");
+
+let missing = MCP.handle(map{
+    jsonrpc: "2.0", id: 5, method: "tools/call",
+    params: map{ name: "not_a_real_tool", arguments: map{} }
+});
+expect(missing.value.error.code == -32602, "missing tools are rejected before router dispatch");
+
+let missing_routed = MCP.handle(map{
+    jsonrpc: "2.0", id: 15, method: "tools/call",
+    params: map{ name: "pb_network_node_status", arguments: map{} }
+});
+expect(missing_routed.value.error.code == -32602,
+       "routed but unverified handlers remain unavailable on public MCP");
+let blocked_call = MCP.handle(map{
+    jsonrpc: "2.0", id: 16, method: "tools/call",
+    params: map{ name: "git_push", arguments: map{} }
+});
+expect(blocked_call.value.error.code == -32001, "blocked privileged tools return a distinct policy error");
+let missing_required = MCP.handle(map{
+    jsonrpc: "2.0", id: 17, method: "tools/call",
+    params: map{ name: "text_stats", arguments: map{} }
+});
+expect(missing_required.value.error.code == -32602 and str_contains(missing_required.value.error.message, "required"),
+       "registered required arguments are enforced before dispatch");
+let unknown_argument = MCP.handle(map{
+    jsonrpc: "2.0", id: 18, method: "tools/call",
+    params: map{ name: "text_stats", arguments: map{ text: "ok", typo: true } }
+});
+expect(unknown_argument.value.error.code == -32602 and str_contains(unknown_argument.value.error.message, "not allowed"),
+       "unknown arguments fail closed for complete tools");
+let plan_call = MCP.handle(map{
+    jsonrpc: "2.0", id: 19, method: "tools/call",
+    params: map{ name: "web_search", arguments: map{ query: "pblang" } }
+});
+expect(plan_call.value.result.isError == false and plan_call.value.result.structuredContent.executed == false,
+       "plan-only tools remain callable but honestly report no external effect");
+
+let invalid = MCP.handle([map{}]);
+expect(invalid.kind == "invalid" and invalid.value.error.code == -32600, "batch/non-object payloads are rejected");
+let bad_version = MCP.handle(map{ jsonrpc: "1.0", id: 6, method: "ping" });
+expect(bad_version.value.error.code == -32600, "non-2.0 JSON-RPC is rejected");
+let unknown = MCP.handle(map{ jsonrpc: "2.0", id: 7, method: "unknown/method" });
+expect(unknown.value.error.code == -32601, "unknown request methods return Method not found");
+let bad_args = MCP.handle(map{ jsonrpc: "2.0", id: 8, method: "tools/call", params: map{ name: "text_stats", arguments: [] } });
+expect(bad_args.value.error.code == -32602, "non-object tool arguments are rejected");
+
+fn mcp_req(body, extra = nil) {
+    let headers = map{
+        "Content-Type": "application/json",
+        "Accept": "application/json, text/event-stream"
+    };
+    if extra != nil { for key in map_keys(extra) { headers[key] = extra[key]; } }
+    return map{ method: "POST", path: "/mcp", headers: headers, body: json_stringify(body) };
+}
+
+let TEST_TOKEN = "0123456789abcdef0123456789abcdef";
+
+let http_init = SERVER.handler(mcp_req(map{ jsonrpc: "2.0", id: 9, method: "initialize", params: map{ protocolVersion: "2025-06-18" } }));
+expect(http_init.status == 200 and http_init.json.result.serverInfo.name == "pb-mcp-server-pblang", "HTTP /mcp serves initialize");
+expect(str_contains(http_init.headers["Access-Control-Allow-Headers"], "Authorization") and
+       str_contains(http_init.headers["Access-Control-Allow-Headers"], "MCP-Protocol-Version"),
+       "CORS preflight permits the headers required by authenticated MCP HTTP clients");
+
+let http_notice = SERVER.handler(mcp_req(map{ jsonrpc: "2.0", method: "notifications/initialized", params: map{} }));
+expect(http_notice.status == 202 and http_notice.body == "", "HTTP notifications return empty 202 Accepted");
+expect(str_starts_with(HTTP.to_http_response(http_notice), "HTTP/1.1 202 Accepted\r\n"),
+       "HTTP wire status text represents 202 Accepted correctly");
+
+let wrong_origin = SERVER.handler(mcp_req(map{ jsonrpc: "2.0", id: 10, method: "ping" }, map{ Origin: "https://attacker.example" }));
+expect(wrong_origin.status == 403, "mismatched Origin is rejected against DNS rebinding");
+let legacy_wrong_origin = SERVER.handler(map{
+    method: "POST", path: "/call", headers: map{ Origin: "https://attacker.example" },
+    body: "{\"tool\":\"text_stats\",\"args\":{\"text\":\"secret\"}}"
+});
+expect(legacy_wrong_origin.status == 403, "legacy tool routes cannot bypass Origin validation");
+
+let wrong_type = SERVER.handler(map{ method: "POST", path: "/mcp", headers: map{ Accept: "application/json, text/event-stream" }, body: "{}" });
+expect(wrong_type.status == 415, "MCP endpoint requires JSON content type");
+let wrong_accept = SERVER.handler(map{ method: "POST", path: "/mcp", headers: map{ "Content-Type": "application/json", Accept: "application/json" }, body: "{}" });
+expect(wrong_accept.status == 406, "MCP endpoint requires both standard response media types");
+
+let unsupported_header = SERVER.handler(mcp_req(map{ jsonrpc: "2.0", id: 11, method: "ping" }, map{ "MCP-Protocol-Version": "2099-01-01" }));
+expect(unsupported_header.status == 400 and unsupported_header.json.error.code == -32602, "unsupported MCP protocol headers fail closed");
+let malformed = SERVER.handler(map{
+    method: "POST", path: "/mcp",
+    headers: map{ "Content-Type": "application/json", Accept: "application/json, text/event-stream" }, body: "{"
+});
+expect(malformed.status == 400 and malformed.json.error.code == -32700, "malformed MCP JSON returns Parse error");
+let get_mcp = SERVER.handler(map{ method: "GET", path: "/mcp", headers: map{}, body: "" });
+expect(get_mcp.status == 405, "GET is explicit 405 because SSE is not implemented");
+
+let unauthenticated = SERVER.handler_authenticated(mcp_req(map{
+    jsonrpc: "2.0", id: 12, method: "ping", params: map{}
+}), TEST_TOKEN);
+expect(unauthenticated.status == 401 and unauthenticated.headers["WWW-Authenticate"] == "Bearer",
+       "live HTTP policy rejects requests without Bearer authentication");
+let authenticated_req = mcp_req(map{ jsonrpc: "2.0", id: 13, method: "ping", params: map{} }, map{
+    Authorization: "Bearer " + TEST_TOKEN
+});
+let authenticated = SERVER.handler_authenticated(authenticated_req, TEST_TOKEN);
+expect(authenticated.status == 200 and authenticated.json.result != nil,
+       "live HTTP policy accepts the exact Bearer token");
+let wrong_token_req = mcp_req(map{ jsonrpc: "2.0", id: 14, method: "ping", params: map{} }, map{
+    Authorization: "Bearer 0123456789abcdef0123456789abcdee"
+});
+expect(SERVER.handler_authenticated(wrong_token_req, TEST_TOKEN).status == 401,
+       "wrong same-length Bearer tokens fail closed");
+
+let generated = (import("src/mcp_tools.sapp")).mcp_server_config_generate(map{});
+expect(generated.transport == "stdio" and generated.args[len(generated.args) - 1] == "stdio",
+       "generated stdio config launches the actual stdio transport");
+let generated_http = (import("src/mcp_tools.sapp")).mcp_server_config_generate(map{ transport: "http" });
+expect(generated_http.transport == "streamable-http" and str_ends_with(generated_http.url, "/mcp"),
+       "generated HTTP config targets the standard MCP endpoint");
+
+print "pb_mcp_protocol_pass";

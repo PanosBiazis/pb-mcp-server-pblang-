@@ -1,0 +1,63 @@
+let algorithm = import("src/algorithm_tools.sapp");
+let protocol = import("src/mcp_protocol.sapp");
+
+fn expect(condition, message) {
+    if not condition { throw message; }
+}
+
+fn mcp_call(id, name, arguments) {
+    return protocol.handle(map{
+        jsonrpc: "2.0", id: id, method: "tools/call",
+        params: map{ name: name, arguments: arguments }
+    });
+}
+
+fn main() {
+    let schedule = algorithm.algo_task_schedule(map{ tasks: [
+        map{ id: "ship", duration: 1, depends_on: ["test", "docs"] },
+        map{ id: "test", duration: 3, depends_on: ["build"] },
+        map{ id: "docs", duration: 2, depends_on: ["build"] },
+        map{ id: "build", duration: 2 }
+    ] });
+    expect(schedule.task_count == 4 and schedule.dependency_count == 4 and schedule.makespan == 6,
+        "scheduler computes the critical-path makespan");
+    expect(schedule.schedule[0].id == "build" and schedule.schedule[0].earliest_start == 0 and
+           schedule.schedule[0].earliest_finish == 2 and
+           schedule.schedule[1].id == "docs" and schedule.schedule[1].earliest_start == 2 and
+           schedule.schedule[2].id == "test" and schedule.schedule[2].earliest_start == 2 and
+           schedule.schedule[3].id == "ship" and schedule.schedule[3].earliest_start == 5,
+        "scheduler is deterministic and propagates the maximum predecessor finish");
+    let independent = algorithm.algo_task_schedule(map{ tasks: [
+        map{ id: "z", duration: 1 }, map{ id: "a", duration: 2 }
+    ] });
+    expect(independent.schedule[0].id == "a" and independent.schedule[1].id == "z" and
+           independent.makespan == 2,
+        "independent tasks are ordered lexically and run at time zero");
+
+    let unknown = mcp_call(1, "algo_task_schedule", map{ tasks: [
+        map{ id: "deploy", depends_on: ["missing"] }
+    ] });
+    expect(unknown.value.result.isError, "unknown dependencies fail closed");
+    let cycle = mcp_call(2, "algo_task_schedule", map{ tasks: [
+        map{ id: "a", depends_on: ["b"] }, map{ id: "b", depends_on: ["a"] }
+    ] });
+    expect(cycle.value.result.isError, "dependency cycles fail closed");
+    let duplicate = mcp_call(3, "algo_task_schedule", map{ tasks: [
+        map{ id: "a" }, map{ id: "a" }
+    ] });
+    expect(duplicate.value.result.isError, "duplicate task IDs fail closed");
+    let duplicate_dep = mcp_call(4, "algo_task_schedule", map{ tasks: [
+        map{ id: "a" }, map{ id: "b", depends_on: ["a", "a"] }
+    ] });
+    expect(duplicate_dep.value.result.isError, "duplicate dependency edges fail closed");
+    let malformed = mcp_call(5, "algo_task_schedule", map{ tasks: [map{ id: "a", duration: "fast" }] });
+    expect(malformed.value.error.code == -32602, "public schema rejects malformed duration");
+    let public_schedule = mcp_call(6, "algo_task_schedule", map{ tasks: [
+        map{ id: "build", duration: 2 }, map{ id: "test", duration: 1, depends_on: ["build"] }
+    ] });
+    expect(not public_schedule.value.result.isError and
+           public_schedule.value.result.structuredContent.makespan == 3,
+        "verified task scheduler is public through MCP");
+
+    print("pb_mcp_task_schedule_contract_pass");
+}

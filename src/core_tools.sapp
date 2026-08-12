@@ -1,22 +1,24 @@
 // Native pblang implementation of the safe pb-mcp core tools.
 
-let FS = import("stdlib:fs.sapp");
 let JSON = import("stdlib:json.sapp");
 let sec = import("src/security.sapp");
 
 fn _truncate(s, max_chars = nil) {
     if max_chars == nil { max_chars = sec.MAX_READ_CHARS; }
+    max_chars = sec.clamp(max_chars, 1, sec.MAX_READ_CHARS);
     if len(s) <= max_chars { return s; }
-    return str_slice(s, 0, max_chars) + "\n... truncated at " + str(max_chars) + " chars";
+    let suffix = "...[truncated]";
+    if max_chars <= len(suffix) { return str_slice(s, 0, max_chars); }
+    return str_slice(s, 0, max_chars - len(suffix)) + suffix;
 }
 
 fn _is_dir(path) {
-    let items = try FS.listdir(path) catch nil;
+    let items = try sec.list_project_dir(path, sec.MAX_LIST_ENTRIES) catch nil;
     return items != nil and type(items) == "array";
 }
 
 fn _is_file(path) {
-    let text = try FS.read(path) catch nil;
+    let text = try sec.read_project_text(path, sec.MAX_READ_CHARS) catch nil;
     return type(text) == "string";
 }
 
@@ -29,7 +31,7 @@ fn _skip_name(name) {
 fn _walk(out, dir, depth, max_depth, max_entries) {
     if len(out) >= max_entries { return out; }
     if depth > max_depth { return out; }
-    let items = try FS.listdir(dir) catch [];
+    let items = try sec.list_project_dir(dir, max_entries - len(out)) catch [];
     for i len(items) {
         if len(out) >= max_entries { return out; }
         let name = items[i];
@@ -48,7 +50,7 @@ fn _walk(out, dir, depth, max_depth, max_entries) {
 
 fn workspace_context() {
     let root = try cwd() catch ".";
-    let top = try FS.listdir(".") catch [];
+    let top = try sec.list_project_dir(".", sec.MAX_LIST_ENTRIES) catch [];
     return map{
         name: "pb-mcp-server-pblang",
         runtime: "pblang",
@@ -67,7 +69,7 @@ fn workspace_context() {
 
 fn read_file(path, start_line = nil, end_line = nil, max_chars = nil) {
     let p = sec.safe_rel_path(path, ".");
-    let raw = FS.read(p);
+    let raw = sec.read_project_text(p, sec.MAX_READ_CHARS);
     if start_line == nil and end_line == nil {
         return _truncate(raw, max_chars);
     }
@@ -87,7 +89,7 @@ fn read_file(path, start_line = nil, end_line = nil, max_chars = nil) {
 
 fn read_file_tail(path, n = 40, max_chars = nil) {
     let p = sec.safe_rel_path(path, ".");
-    let raw = FS.read(p);
+    let raw = sec.read_project_text(p, sec.MAX_READ_CHARS);
     let lines = str_split(raw, "\n");
     let nn = sec.clamp(n, 1, 1000);
     let start = len(lines) - nn + 1;
@@ -126,7 +128,7 @@ fn grep_code(pattern, dir = ".", max_matches = nil) {
         if len(out) >= max_matches { return out; }
         let p = files[i];
         if _is_file(p) {
-            let raw = try FS.read(p) catch "";
+            let raw = try sec.read_project_text(p, sec.MAX_READ_CHARS) catch "";
             let lines = str_split(raw, "\n");
             for j len(lines) {
                 if len(out) >= max_matches { return out; }
@@ -192,6 +194,8 @@ fn summarize_text(text, max_chars = 1200, max_sentences = 6) {
 }
 
 fn format_prefix_lines(text, prefix = "> ", max_chars = nil) {
+    if prefix == "" { prefix = "> "; }
+    if max_chars == nil { max_chars = 6000; }
     let lines = str_split(text, "\n");
     let out = "";
     for i len(lines) {
@@ -214,15 +218,15 @@ fn call_core(tool, args = nil) {
     if args == nil { args = map{}; }
     if tool == "workspace_context" { return workspace_context(); }
     if tool == "read_file" { return read_file(try args.path catch ".", try args.start_line catch nil, try args.end_line catch nil, try args.max_chars catch nil); }
-    if tool == "read_file_tail" { return read_file_tail(try args.path catch ".", try args.n catch 40, try args.max_chars catch nil); }
-    if tool == "list_files" { return list_files(try args.dir catch ".", try args.max_entries catch nil, try args.max_depth catch nil); }
-    if tool == "project_tree" { return project_tree(try args.dir catch ".", try args.max_depth catch 3, try args.max_entries catch 200); }
-    if tool == "grep_code" { return grep_code(try args.pattern catch "", try args.dir catch ".", try args.max_matches catch nil); }
+    if tool == "read_file_tail" { return read_file_tail(try args.path catch ".", try args.last_lines catch try args.n catch 40, try args.max_chars catch nil); }
+    if tool == "list_files" { return list_files(try args.path catch try args.dir catch ".", try args.max_entries catch nil, try args.max_depth catch nil); }
+    if tool == "project_tree" { return project_tree(try args.path catch try args.dir catch ".", try args.max_depth catch 3, try args.max_entries catch 200); }
+    if tool == "grep_code" { return grep_code(try args.pattern catch "", try args.path catch try args.dir catch ".", try args.max_matches catch nil); }
     if tool == "text_stats" { return text_stats(try args.text catch ""); }
     if tool == "compress_ws_collapse" { return compress_ws_collapse(try args.text catch "", try args.max_chars catch nil); }
     if tool == "compress_simplify_whitespace" { return compress_simplify_whitespace(try args.text catch "", try args.max_chars catch nil); }
     if tool == "summarize_text" { return summarize_text(try args.text catch "", try args.max_chars catch 1200, try args.max_sentences catch 6); }
-    if tool == "format_prefix_lines" { return format_prefix_lines(try args.text catch "", try args.prefix catch "> ", try args.max_chars catch nil); }
+    if tool == "format_prefix_lines" { return format_prefix_lines(try args.text catch "", try args.prefix catch "> ", try args.max_chars catch 6000); }
     if tool == "json_validate_file" { return json_validate_file(try args.path catch ""); }
     return nil;
 }

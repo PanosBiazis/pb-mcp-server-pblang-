@@ -1,0 +1,83 @@
+let convert = import("src/convert_tools.sapp");
+let functional = import("src/functional_registry.sapp");
+let protocol = import("src/mcp_protocol.sapp");
+
+fn expect(condition, message) {
+    if not condition { throw message; }
+}
+
+fn mcp_call(id, operation, text) {
+    return protocol.handle(map{
+        jsonrpc: "2.0", id: id, method: "tools/call",
+        params: map{ name: "convert_format", arguments: map{
+            operation: operation, text: text
+        } }
+    });
+}
+
+fn main() {
+    let json_text = "{\"quote\":\"a\\\"b\",\"nested\":[1,{\"ok\":true}]}";
+    let pretty = convert.convert_format(map{ operation: "json_pretty", text: json_text });
+    expect(json_parse(pretty).quote == "a\"b", "pretty JSON preserves escaped quotes");
+    expect(str_contains(pretty, "\n"), "pretty JSON uses structural indentation");
+
+    let minified = convert.convert_format(map{ operation: "json_minify", text: pretty });
+    expect(json_parse(minified).nested[1].ok, "minified JSON round-trip");
+
+    let unicode = "Γειά🙂";
+    let encoded = convert.convert_format(map{ operation: "percent_encode", text: unicode });
+    let decoded = convert.convert_format(map{ operation: "percent_decode", text: encoded });
+    expect(decoded == unicode, "percent encoding round-trips Unicode bytes");
+
+    let hex = convert.convert_format(map{ operation: "hex_encode", text: unicode });
+    expect(convert.convert_format(map{ operation: "hex_decode", text: hex }) == unicode, "hex round-trip Unicode bytes");
+    let b64 = convert.convert_format(map{ operation: "base64_encode", text: unicode });
+    expect(convert.convert_format(map{ operation: "base64_decode", text: b64 }) == unicode, "base64 round-trip Unicode bytes");
+
+    let sorted = convert.convert_format(map{ operation: "sort_lines", text: "z\nα\na\nβ" });
+    expect(sorted == "a\nz\nα\nβ", "line sorting is deterministic");
+    let deduped = convert.convert_format(map{ operation: "dedupe_adjacent_lines", text: "\n\na\na\n" });
+    expect(deduped == "\na\n", "adjacent dedupe handles empty first line");
+
+    let malformed_percent = mcp_call(1, "percent_decode", "%GG");
+    expect(malformed_percent.value.result.isError, "malformed percent encoding is a tool error");
+    let malformed_hex = mcp_call(2, "hex_decode", "0g");
+    expect(malformed_hex.value.result.isError, "malformed hex is a tool error");
+    let malformed_json = mcp_call(3, "json_pretty", "{bad}");
+    expect(malformed_json.value.result.isError, "malformed JSON is a tool error");
+
+    let path_rejected = functional.validate_arguments("convert_format", map{
+        operation: "json_minify", text: "{}", output_path: "out.json"
+    });
+    expect(not path_rejected.ok, "public conversion contract is text-only");
+    let unsupported = functional.validate_arguments("convert_format", map{
+        operation: "yaml_to_json", text: "a: 1"
+    });
+    expect(not unsupported.ok, "unverified conversion is absent from MCP enum");
+    let oversized = functional.validate_arguments("convert_format", map{
+        operation: "html_escape", text: str_repeat("x", 200001)
+    });
+    expect(not oversized.ok, "conversion input is bounded");
+
+    let output_bomb = convert.convert_format(map{
+        operation: "html_escape", text: str_repeat("&", 100001)
+    });
+    expect(type(output_bomb) == "map" and str_contains(output_bomb.error, "output exceeds"),
+        "direct conversion rejects worst-case output expansion");
+
+    let called = mcp_call(4, "html_escape", "<script>&🙂");
+    expect(not called.value.result.isError, "verified text conversion is public through MCP");
+    expect(called.value.result.structuredContent.value == "&lt;script&gt;&amp;🙂", "MCP conversion result");
+
+    let listed = protocol.handle(map{ jsonrpc: "2.0", id: 5, method: "tools/list", params: map{} });
+    let found = false;
+    let tools = listed.value.result.tools;
+    for i len(tools) {
+        if tools[i].name == "convert_format" {
+            found = true;
+            expect(tools[i].annotations.readOnlyHint, "public text-only conversion is annotated read-only");
+        }
+    }
+    expect(found, "convert_format is discoverable after verification");
+    print("pb_mcp_convert_contract_pass");
+}

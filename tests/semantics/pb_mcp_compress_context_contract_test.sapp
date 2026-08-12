@@ -1,0 +1,57 @@
+let completion = import("src/completion_tools.sapp");
+let protocol = import("src/mcp_protocol.sapp");
+
+fn expect(condition, message) {
+    if not condition { throw message; }
+}
+
+fn call(args) { return completion.call_completion("compress_context", args); }
+
+fn mcp_call(id, arguments) {
+    return protocol.handle(map{
+        jsonrpc: "2.0", id: id, method: "tools/call",
+        params: map{ name: "compress_context", arguments: arguments }
+    });
+}
+
+fn main() {
+    let truncated = call(map{ text: "abcdefghij", max_chars: 4, mode: "truncate" });
+    expect(truncated.text == "abcd" and truncated.output_chars == 4 and truncated.truncated,
+        "truncate mode obeys the exact character budget");
+
+    let long = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    let head_tail = call(map{ text: long, max_chars: 30, mode: "head_tail" });
+    expect(len(head_tail.text) == 30 and str_starts_with(head_tail.text, "012") and
+           str_ends_with(head_tail.text, "XYZ"),
+        "head_tail mode preserves both boundaries inside the exact budget");
+
+    let lines = call(map{
+        text: "first\nsecond-long\nthird", max_chars: 8, mode: "lines_only"
+    });
+    expect(lines.text == "first" and lines.output_chars == 5,
+        "lines_only mode never returns a partial line");
+
+    let dense = call(map{
+        text: " alpha  \n beta\t gamma ", max_chars: 100, mode: "dense"
+    });
+    expect(dense.text == "alpha beta gamma" and dense.collapse_whitespace,
+        "dense mode collapses cross-line whitespace deterministically");
+
+    let deduped = call(map{
+        text: "one\ntwo\none\nthree", max_chars: 100, mode: "truncate", dedupe_lines: true
+    });
+    expect(deduped.text == "one\ntwo\nthree" and deduped.processed_lines == 3,
+        "line dedupe preserves first occurrence order");
+    let bad_mode = mcp_call(1, map{ text: "x", mode: "summary" });
+    expect(bad_mode.value.error.code == -32602, "unknown modes fail public schema validation");
+    let extra = mcp_call(2, map{ text: "x", path: "secret" });
+    expect(extra.value.error.code == -32602, "the complete public contract is text-only");
+    let public_result = mcp_call(3, map{
+        text: "a\nb\na", max_chars: 100, mode: "lines_only", dedupe_lines: true
+    });
+    expect(not public_result.value.result.isError and
+           public_result.value.result.structuredContent.text == "a\nb",
+        "verified context compression is public through MCP");
+
+    print("pb_mcp_compress_context_contract_pass");
+}

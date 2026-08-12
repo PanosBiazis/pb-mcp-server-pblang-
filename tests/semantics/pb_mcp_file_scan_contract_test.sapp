@@ -1,0 +1,102 @@
+let FILES = import("src/file_tools.sapp");
+let REGISTRY = import("src/functional_registry.sapp");
+let PROTOCOL = import("src/mcp_protocol.sapp");
+
+let ROOT = ".pb-mcp-file-scan-contract";
+
+fn expect(condition, message) {
+    if not condition { throw message; }
+}
+
+fn cleanup() {
+    try fs_remove(ROOT + "/escape-link") catch nil;
+    try fs_remove(ROOT + "/sub/b.bin") catch nil;
+    try fs_remove(ROOT + "/sub") catch nil;
+    try fs_remove(ROOT + "/a.bin") catch nil;
+    try fs_remove(ROOT + "/unique.bin") catch nil;
+    try fs_remove(ROOT) catch nil;
+}
+
+fn mcp_call(name, arguments) {
+    return PROTOCOL.handle(map{
+        jsonrpc: "2.0", id: 1, method: "tools/call",
+        params: map{ name: name, arguments: arguments }
+    });
+}
+
+fn main() {
+    if platform() != "linux" {
+        print("pb_mcp_file_scan_contract_skipped_non_linux");
+        return;
+    }
+    cleanup();
+    fs_mkdirs(ROOT + "/sub");
+    fs_write_bytes(ROOT + "/a.bin", [0, 255, 1, 2, 3]);
+    fs_write_bytes(ROOT + "/sub/b.bin", [0, 255, 1, 2, 3]);
+    fs_write_bytes(ROOT + "/unique.bin", [9, 8, 7]);
+
+    let dedup = FILES.file_deduplicate(map{
+        path: ROOT, max_depth: 4, max_files: 20, max_entries: 40,
+        max_file_bytes: 1024, max_total_bytes: 4096, max_runtime_ms: 5000
+    });
+    expect(dedup.ok and dedup.scan_complete and dedup.total_files_scanned == 3 and
+           dedup.total_bytes_scanned == 13 and dedup.duplicate_groups == 1 and
+           dedup.duplicate_files == 2 and len(dedup.groups) == 1,
+        "deduplication must hash every bounded binary snapshot and find one exact group");
+    expect(dedup.groups[0].paths == [ROOT + "/a.bin", ROOT + "/sub/b.bin"] and
+           dedup.groups[0].size == 5 and len(dedup.groups[0].hash) == 64 and
+           dedup.race_resistant and not dedup.mutates_files,
+        "duplicate groups must be deterministic, content-accurate, and read-only");
+
+    let first = FILES.file_watch(map{
+        path: ROOT, compute_hash: true, max_depth: 4,
+        max_files: 20, max_entries: 40, max_file_bytes: 1024,
+        max_total_bytes: 4096, max_runtime_ms: 5000
+    });
+    let second = FILES.file_watch(map{
+        path: ROOT, compute_hash: false, max_depth: 4,
+        max_files: 20, max_entries: 40, max_file_bytes: 1024,
+        max_total_bytes: 4096, max_runtime_ms: 5000
+    });
+    expect(first.ok and first.scan_complete and first.type == "directory" and
+           first.file_count == 3 and first.dir_count == 2 and first.total_size == 13,
+        "directory snapshots must count root, nested directories, files, and exact bytes");
+    expect(first.snapshot_digest == second.snapshot_digest and
+           first.internal_content_integrity and second.internal_content_integrity and
+           map_has(first.entries[0], "sha256") and not map_has(second.entries[0], "sha256"),
+        "snapshot identity must remain content-accurate while per-entry hash exposure is optional");
+
+    fs_write_bytes(ROOT + "/unique.bin", [9, 8, 6]);
+    let changed = FILES.file_watch(map{
+        path: ROOT, compute_hash: false, max_depth: 4,
+        max_files: 20, max_entries: 40, max_file_bytes: 1024,
+        max_total_bytes: 4096, max_runtime_ms: 5000
+    });
+    expect(changed.snapshot_digest != second.snapshot_digest,
+        "same-size binary content changes must alter the snapshot digest even when hashes are hidden");
+
+    let bounded = FILES.file_deduplicate(map{
+        path: ROOT, max_depth: 4, max_files: 1, max_entries: 40,
+        max_file_bytes: 1024, max_total_bytes: 4096, max_runtime_ms: 5000
+    });
+    expect(not bounded.scan_complete and bounded.total_files_scanned == 1 and
+           bounded.limits.entry_budget_exhausted,
+        "file-count exhaustion must be explicit and must never return a complete claim");
+
+    let escaped = try FILES.file_watch(map{ path: "../outside" }) catch "blocked";
+    expect(escaped == "blocked", "parent traversal must fail closed");
+    let missing = try FILES.file_watch(map{ path: ROOT + "/missing" }) catch "blocked";
+    expect(missing == "blocked", "missing paths must fail closed");
+
+    let dedup_status = REGISTRY.classify("file_deduplicate", true);
+    let watch_status = REGISTRY.classify("file_watch", true);
+    expect(dedup_status.status == "complete" and watch_status.status == "complete" and
+           not dedup_status.public_mcp and not watch_status.public_mcp,
+        "verified recursive scans must remain private trusted-profile tools");
+    let public_denied = mcp_call("file_watch", map{ path: ROOT });
+    expect(public_denied.value.error.code == -32001,
+        "private file snapshots must be refused by the public MCP protocol surface");
+
+    cleanup();
+    print("pb_mcp_file_scan_contract_pass");
+}

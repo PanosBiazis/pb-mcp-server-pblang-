@@ -1,9 +1,15 @@
-// Native pblang sandbox execution planners.
+// Native pblang sandbox execution planners and bounded trusted effects.
 //
 // Read-only sandbox helpers live in file_tools.sapp. These handlers cover the
 // execution/network/watch sandbox catalog entries as gated plans only.
 
 let sec = import("src/security.sapp");
+let DIRFS = import("stdlib:linux_dirfs.sapp");
+let SHA256 = import("stdlib:sha256_pb.sapp");
+
+let WATCH_MAX_BYTES = 16777216;
+let WATCH_MAX_OUTPUT_CHARS = 32768;
+let WATCH_TRIGGER_PROGRAMS = ["echo", "true", "false"];
 
 let SANDBOX_TOOLS = [
     "sandbox_docker_run", "sandbox_eval_code", "sandbox_exec",
@@ -25,6 +31,20 @@ fn _safe_word(value, fallback = "") {
         if not str_contains(allowed, str_slice(s, i, i + 1)) { throw "unsafe bare word: " + s; }
     }
     return s;
+}
+
+fn _bounded_integer(value, fallback, minimum, maximum, name) {
+    if value == nil { return fallback; }
+    if type(value) != "number" or value != num_floor(value) or value < minimum or value > maximum {
+        throw name + " must be an integer between " + str(minimum) + " and " + str(maximum);
+    }
+    return value;
+}
+
+fn _clip(value, maximum) {
+    value = str(value);
+    if len(value) <= maximum { return map{ text: value, truncated: false }; }
+    return map{ text: str_slice(value, 0, maximum), truncated: true };
 }
 
 fn _interpreter(value) {
@@ -75,17 +95,106 @@ fn sandbox_exec(args) {
 
 fn sandbox_file_watch(args) {
     if args == nil { args = map{}; }
+    sec.require_trusted("sandbox file watch");
     let path = sec.safe_rel_path(try args.path catch "", "");
-    let command = _safe_word(try args.program catch try args.command catch "", "");
-    return _plan("sandbox_file_watch", "watcher", ["watch-once", path, command], map{ path: path, poll_ms: sec.clamp(try args.poll_ms catch 1000, 100, 60000) });
+    if path == "" { throw "path is required"; }
+    let primary = str(try args.program catch "");
+    let alias = str(try args.command catch "");
+    if primary != "" and alias != "" { throw "provide exactly one of program or command"; }
+    let program = _safe_word(if primary != "" { primary } else { alias }, "");
+    if not _contains(WATCH_TRIGGER_PROGRAMS, program) {
+        throw "sandbox_file_watch program must be echo, true, or false";
+    }
+    let argv = try args.argv catch [];
+    if type(argv) != "array" or len(argv) > 16 { throw "argv must contain at most 16 strings"; }
+    let safe_argv = [];
+    let total_chars = 0;
+    for i len(argv) {
+        if type(argv[i]) != "string" or len(argv[i]) > 4096 or str_contains(argv[i], "\x00")
+           or str_contains(argv[i], "\n") or str_contains(argv[i], "\r") {
+            throw "watch trigger argv contains an invalid value";
+        }
+        total_chars = total_chars + len(argv[i]);
+        if total_chars > 16384 { throw "watch trigger argv exceeds the total character limit"; }
+        safe_argv[len(safe_argv)] = argv[i];
+    }
+    if (program == "true" or program == "false") and len(safe_argv) != 0 {
+        throw program + " does not accept watcher arguments";
+    }
+    let poll_ms = _bounded_integer(try args.poll_ms catch nil, 2000, 100, 60000, "poll_ms");
+    let timeout_secs = _bounded_integer(try args.timeout_secs catch nil, 30, 1, 600, "timeout_secs");
+    let max_bytes = _bounded_integer(try args.max_bytes catch nil,
+        1048576, 1, WATCH_MAX_BYTES, "max_bytes");
+    if platform() != "linux" or not DIRFS.available().ok {
+        return map{ ok: false, error: "race-resistant sandbox_file_watch currently requires Linux" };
+    }
+    let root = DIRFS.open(".", false, false);
+    if not root.ok { return map{ ok: false, error: "project root cannot be opened safely" }; }
+    let before = DIRFS.read_bytes(root, path, max_bytes);
+    DIRFS.close(root);
+    if not before.ok { return map{ ok: false, path: path, error: try before.error catch "initial confined watch snapshot failed" }; }
+    let before_digest = SHA256.sha256_hex_bytes(before.bytes);
+    sleep_ms(poll_ms);
+    root = DIRFS.open(".", false, false);
+    if not root.ok { return map{ ok: false, path: path, error: "project root cannot be reopened safely" }; }
+    let after = DIRFS.read_bytes(root, path, max_bytes);
+    DIRFS.close(root);
+    if not after.ok { return map{ ok: false, path: path, error: try after.error catch "final confined watch snapshot failed" }; }
+    let after_digest = SHA256.sha256_hex_bytes(after.bytes);
+    let changed = before_digest != after_digest;
+    if not changed {
+        return map{
+            ok: true, format: "pb_mcp.sandbox_file_watch.v1", path: path,
+            changed: false, triggered: false, program: program, argv: safe_argv,
+            poll_ms: poll_ms, bytes_before: before.size, bytes_after: after.size,
+            digest_before: before_digest, digest_after: after_digest,
+            race_resistant: true, shell_used: false
+        };
+    }
+    let executable = try os_which(program) catch nil;
+    let timeout = try os_which("timeout") catch nil;
+    if executable == nil or timeout == nil {
+        return map{ ok: false, path: path, changed: true, triggered: false,
+            error: "watch trigger requires the selected program and timeout utility" };
+    }
+    let command = [str(timeout_secs) + "s", executable];
+    for i len(safe_argv) { command[len(command)] = safe_argv[i]; }
+    let ran = try proc_spawn_wait(timeout, command) catch nil;
+    if ran == nil { return map{ ok: false, path: path, changed: true, triggered: false,
+        error: "watch trigger process could not start" }; }
+    let stdout = _clip(try ran.stdout catch "", WATCH_MAX_OUTPUT_CHARS);
+    let stderr = _clip(try ran.stderr catch "", WATCH_MAX_OUTPUT_CHARS);
+    return map{
+        ok: true, format: "pb_mcp.sandbox_file_watch.v1", path: path,
+        changed: true, triggered: true, program: program, argv: safe_argv,
+        exit_code: ran.exit_code, timed_out: ran.exit_code == 124,
+        stdout: stdout.text, stderr: stderr.text,
+        output_truncated: stdout.truncated or stderr.truncated,
+        poll_ms: poll_ms, timeout_secs: timeout_secs,
+        bytes_before: before.size, bytes_after: after.size,
+        digest_before: before_digest, digest_after: after_digest,
+        race_resistant: true, shell_used: false,
+        command_policy: "fixed bounded trigger allowlist"
+    };
 }
 
 fn sandbox_network_request(args) {
     if args == nil { args = map{}; }
     let url = str(try args.url catch "");
     let method = str_upper(str(try args.method catch "GET"));
-    let ok_url = str_starts_with(str_lower(url), "http://") or str_starts_with(str_lower(url), "https://");
-    return map{ ok: ok_url and not _url_private(url), tool: "sandbox_network_request", executed: false, method: method, url: url, ssrf_private_host: _url_private(url), program: "curl", argv: ["curl", "-X", method, url], gate: _gate("curl") };
+    let secure_transport = str_starts_with(str_lower(url), "https://");
+    let private_host = _url_private(url);
+    let error = "";
+    if not secure_transport { error = "sandbox network requests require HTTPS"; }
+    else if private_host { error = "sandbox network requests refuse private or loopback hosts"; }
+    return map{
+        ok: secure_transport and not private_host,
+        tool: "sandbox_network_request", executed: false,
+        method: method, url: url, secure_transport: secure_transport,
+        ssrf_private_host: private_host, error: error,
+        program: "curl", argv: ["curl", "--proto", "=https", "-X", method, url],
+        gate: _gate("curl")
+    };
 }
 
 fn sandbox_script(args) {

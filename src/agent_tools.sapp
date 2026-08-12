@@ -18,25 +18,83 @@ fn _ensure_bus_dir() {
 
 fn _line_count(text) {
     if text == "" { return 0; }
-    return len(str_split(text, "\n"));
+    let lines = str_split(text, "\n");
+    let count = len(lines);
+    if count > 0 and lines[count - 1] == "" { count = count - 1; }
+    return count;
 }
 
-fn _bus_text() {
-    return try FS.read(BUS_PATH) catch "";
+fn _bus_path(args = nil) {
+    if args == nil { return BUS_PATH; }
+    return sec.safe_rel_path(try args._bus_path catch BUS_PATH, BUS_PATH);
 }
 
-fn _messages() {
-    let raw = _bus_text();
+fn _bus_snapshot(args = nil) {
+    let path = _bus_path(args);
+    if not (try FS.exists(path) catch false) {
+        return map{
+            path: path, exists: false, text: "", size_bytes: 0,
+            truncated: false, race_resistant: platform() == "linux"
+        };
+    }
+    let loaded = sec.read_project_text_info(path, sec.MAX_PROJECT_READ_CHARS);
+    return map{
+        path: loaded.path, exists: true, text: loaded.text,
+        size_bytes: loaded.size_bytes, truncated: loaded.truncated,
+        race_resistant: loaded.race_resistant
+    };
+}
+
+fn _valid_message(v) {
+    if type(v) != "map" { return false; }
+    if type(try v.id catch nil) != "string" or len(v.id) == 0 or len(v.id) > 120 { return false; }
+    if type(try v.ts_ms catch nil) != "number" or v.ts_ms != v.ts_ms or
+       v.ts_ms < 0 or v.ts_ms > 9007199254740991 { return false; }
+    if type(try v.from_agent catch nil) != "string" or len(v.from_agent) > 128 { return false; }
+    if type(try v.to_agent catch "") != "string" or len(try v.to_agent catch "") > 128 { return false; }
+    if type(try v.kind catch "") != "string" or len(try v.kind catch "") > 64 { return false; }
+    if type(try v.topic catch "") != "string" or len(try v.topic catch "") > 256 { return false; }
+    if type(try v.body catch "") != "string" or len(try v.body catch "") > 200000 { return false; }
+    return true;
+}
+
+fn _parse_bus(snapshot, max_records = 10000) {
+    max_records = sec.clamp(max_records, 1, 10000);
+    let raw = snapshot.text;
     let lines = str_split(raw, "\n");
-    let out = [];
+    let messages = [];
+    let malformed = 0;
+    let skipped_by_limit = 0;
     for i len(lines) {
         let t = str_trim(lines[i]);
         if t != "" {
             let v = try JSON.parse(t) catch nil;
-            if v != nil { out[len(out)] = v; }
+            if v == nil or not _valid_message(v) {
+                malformed = malformed + 1;
+            } else if len(messages) >= max_records {
+                skipped_by_limit = skipped_by_limit + 1;
+            } else {
+                messages[len(messages)] = v;
+            }
         }
     }
-    return out;
+    return map{
+        messages: messages, malformed_lines: malformed,
+        skipped_by_limit: skipped_by_limit,
+        record_limit_reached: skipped_by_limit > 0,
+        scan_complete: not snapshot.truncated and skipped_by_limit == 0
+    };
+}
+
+fn _bus_state(args = nil) {
+    let snapshot = _bus_snapshot(args);
+    let parsed = _parse_bus(snapshot, try args.max_records catch 10000);
+    parsed.snapshot = snapshot;
+    return parsed;
+}
+
+fn _messages(args = nil) {
+    return _bus_state(args).messages;
 }
 
 fn _clip(s, max_chars) {
@@ -86,6 +144,57 @@ fn _matches(m, args) {
     return true;
 }
 
+fn _require_complete_bus(state) {
+    if not state.scan_complete {
+        throw "agent bus read is incomplete; increase the bounded storage design before querying this log";
+    }
+}
+
+fn _require_text(value, name, min_chars, max_chars) {
+    if type(value) != "string" or len(value) < min_chars or len(value) > max_chars {
+        throw name + " must be a string with " + str(min_chars) + " to " + str(max_chars) + " characters";
+    }
+    if str_contains(value, "\n") or str_contains(value, "\r") or str_contains(value, "\u0000") {
+        throw name + " must not contain line breaks or NUL";
+    }
+    return value;
+}
+
+fn _require_optional_text(value, name, max_chars) {
+    if value == nil { return nil; }
+    return _require_text(value, name, 1, max_chars);
+}
+
+fn _require_limit(value, fallback, maximum) {
+    let limit = if value == nil { fallback } else { value };
+    if type(limit) != "number" or num_floor(limit) != limit or limit < 1 or limit > maximum {
+        throw "limit must be an integer in 1.." + str(maximum);
+    }
+    return limit;
+}
+
+fn _require_since(value) {
+    if value == nil { return nil; }
+    if type(value) != "number" or num_floor(value) != value or value < 0 or value > 9007199254740991 {
+        throw "since_ts_ms must be a non-negative safe integer";
+    }
+    return value;
+}
+
+fn _message_copy(m, show_body = true, max_body_chars = 5000) {
+    let out = map{};
+    let keys = map_keys(m);
+    for i len(keys) { out[keys[i]] = m[keys[i]]; }
+    if show_body {
+        out.body = _clip(try m.body catch "", max_body_chars);
+        out.body_truncated = len(str(try m.body catch "")) > max_body_chars;
+    } else {
+        out.body = "";
+        out.body_elided = true;
+    }
+    return out;
+}
+
 fn _tail(arr, limit) {
     limit = sec.clamp(limit, 1, 1000);
     let out = [];
@@ -95,113 +204,279 @@ fn _tail(arr, limit) {
     return out;
 }
 
+fn _head(arr, limit) {
+    limit = sec.clamp(limit, 1, 1000);
+    let out = [];
+    let count = if len(arr) < limit { len(arr) } else { limit };
+    for i count { out[len(out)] = arr[i]; }
+    return out;
+}
+
 fn agent_ping(args) {
+    if args == nil { args = map{}; }
+    let snapshot = _bus_snapshot(args);
     return map{
-        ok: true,
+        ok: true, format: "pb_mcp.agent_ping.v1",
         runtime: "pblang",
         ts_ms: _now_ms(),
-        bus_path: BUS_PATH,
-        bus_exists: try FS.exists(BUS_PATH) catch false,
+        bus_path: snapshot.path,
+        bus_exists: snapshot.exists,
         network_profile: sec.network_profile(),
         public_profile: sec.is_public_profile(),
+        read_only: true,
+        race_resistant: snapshot.race_resistant,
+        max_bus_bytes: sec.MAX_PROJECT_READ_CHARS,
+        max_bus_records: 10000
     };
 }
 
 fn agent_bus_status(args) {
-    let raw = _bus_text();
-    return map{ path: BUS_PATH, exists: raw != "", bytes: len(raw), approx_lines: _line_count(raw), messages: len(_messages()) };
+    if args == nil { args = map{}; }
+    let state = _bus_state(args);
+    return _status_from_state(state);
+}
+
+fn _status_from_state(state) {
+    let snapshot = state.snapshot;
+    return map{
+        ok: true, format: "pb_mcp.agent_bus_status.v1",
+        path: snapshot.path, exists: snapshot.exists,
+        bytes: snapshot.size_bytes, loaded_chars: len(snapshot.text),
+        approx_lines: _line_count(snapshot.text), messages: len(state.messages),
+        malformed_lines: state.malformed_lines,
+        skipped_by_limit: state.skipped_by_limit,
+        source_truncated: snapshot.truncated,
+        scan_complete: state.scan_complete,
+        race_resistant: snapshot.race_resistant
+    };
 }
 
 fn agent_recent(args) {
-    let msgs = _messages();
+    if args == nil { args = map{}; }
+    let limit = try args.limit catch 25;
+    let since = try args.since_ts_ms catch nil;
+    if type(limit) != "number" or num_floor(limit) != limit or limit < 1 or limit > 150 {
+        throw "limit must be an integer in 1..150";
+    }
+    if since != nil and (type(since) != "number" or num_floor(since) != since or since < 0) {
+        throw "since_ts_ms must be a non-negative integer";
+    }
+    let state = _bus_state(args);
+    let msgs = state.messages;
     let filtered = [];
     for i len(msgs) {
-        if _matches(msgs[i], args) { filtered[len(filtered)] = msgs[i]; }
+        if since == nil or (try msgs[i].ts_ms catch 0) > since {
+            filtered[len(filtered)] = msgs[i];
+        }
     }
-    return _tail(filtered, try args.limit catch try args.max_messages catch 25);
+    return map{
+        ok: true, format: "pb_mcp.agent_recent.v1",
+        messages: _tail(filtered, limit), eligible_count: len(filtered),
+        returned_count: if len(filtered) < limit { len(filtered) } else { limit },
+        limit: limit, since_ts_ms: since,
+        malformed_lines: state.malformed_lines,
+        source_truncated: state.snapshot.truncated,
+        scan_complete: state.scan_complete,
+        race_resistant: state.snapshot.race_resistant
+    };
 }
 
 fn agent_get_message(args) {
-    let id = str(try args.id catch "");
-    let msgs = _messages();
-    for i len(msgs) {
-        if str(try msgs[i].id catch "") == id { return msgs[i]; }
+    if args == nil { args = map{}; }
+    let id = try args.message_id catch try args.id catch nil;
+    if type(id) != "string" or len(id) == 0 or len(id) > 120 or
+       not regex_match(id, "^[A-Za-z0-9_-]+$") {
+        throw "message_id must contain 1 to 120 ASCII letters, digits, hyphen, or underscore";
     }
-    return nil;
+    let state = _bus_state(args);
+    let msgs = state.messages;
+    for i len(msgs) {
+        if str(try msgs[i].id catch "") == id {
+            return map{
+                ok: true, format: "pb_mcp.agent_message.v1", found: true,
+                message: msgs[i], malformed_lines: state.malformed_lines,
+                source_truncated: state.snapshot.truncated,
+                scan_complete: state.scan_complete,
+                race_resistant: state.snapshot.race_resistant
+            };
+        }
+    }
+    return map{
+        ok: true, format: "pb_mcp.agent_message.v1", found: false,
+        message: nil, malformed_lines: state.malformed_lines,
+        source_truncated: state.snapshot.truncated,
+        scan_complete: state.scan_complete,
+        race_resistant: state.snapshot.race_resistant
+    };
 }
 
 fn agent_bus_search(args) {
-    let needle = str_lower(str(try args.needle catch try args.query catch ""));
-    let msgs = _messages();
-    let out = [];
-    let limit = sec.clamp(try args.limit catch 100, 1, 1000);
+    if args == nil { args = map{}; }
+    let needle = _require_text(try args.needle catch try args.query catch nil, "needle", 1, 4096);
+    let case_sensitive = try args.case_sensitive catch true;
+    let show_bodies = try args.show_bodies catch true;
+    if type(case_sensitive) != "bool" { throw "case_sensitive must be boolean"; }
+    if type(show_bodies) != "bool" { throw "show_bodies must be boolean"; }
+    let max_body_chars = try args.max_body_chars catch 5000;
+    if type(max_body_chars) != "number" or num_floor(max_body_chars) != max_body_chars or
+       max_body_chars < 20 or max_body_chars > 5000 {
+        throw "max_body_chars must be an integer in 20..5000";
+    }
+    let from_agent = _require_optional_text(try args.from_agent catch nil, "from_agent", 128);
+    let to_agent = _require_optional_text(try args.to_agent catch nil, "to_agent", 128);
+    let kind = _require_optional_text(try args.kind catch nil, "kind", 64);
+    let topic = _require_optional_text(try args.topic catch nil, "topic", 256);
+    let limit = _require_limit(try args.limit catch nil, 50, 200);
+    let state = _bus_state(args);
+    _require_complete_bus(state);
+    let msgs = state.messages;
+    let matches = [];
+    let wanted = if case_sensitive { needle } else { str_lower(needle) };
     for i len(msgs) {
-        if len(out) >= limit { return out; }
-        if _matches(msgs[i], args) {
-            let hay = str_lower(JSON.stringify(msgs[i]));
-            if needle == "" or str_contains(hay, needle) { out[len(out)] = msgs[i]; }
+        let m = msgs[i];
+        if from_agent != nil and m.from_agent != from_agent { continue; }
+        if to_agent != nil and m.to_agent != to_agent { continue; }
+        if kind != nil and m.kind != kind { continue; }
+        if topic != nil and m.topic != topic { continue; }
+        let body = str(try m.body catch "");
+        let hay = if case_sensitive { body } else { str_lower(body) };
+        if str_contains(hay, wanted) {
+            matches[len(matches)] = _message_copy(m, show_bodies, max_body_chars);
         }
     }
-    return out;
+    return _tail(matches, limit);
 }
 
 fn agent_inbox(args) {
-    let who = str(try args.for_agent catch try args.agent catch "");
-    let include_self_broadcasts = try args.include_self_broadcasts catch false;
-    let msgs = _messages();
+    if args == nil { args = map{}; }
+    let who = _require_text(try args.for_agent catch try args.agent catch nil, "for_agent", 1, 128);
+    let limit = _require_limit(try args.limit catch nil, 50, 200);
+    let since = _require_since(try args.since_ts_ms catch nil);
+    let skip_own = try args.skip_own_broadcasts catch not (try args.include_self_broadcasts catch false);
+    if type(skip_own) != "bool" { throw "skip_own_broadcasts must be boolean"; }
+    let topic = _require_optional_text(try args.topic catch nil, "topic", 256);
+    let kind = _require_optional_text(try args.kind catch nil, "kind", 64);
+    let from_agent = _require_optional_text(try args.from_agent catch nil, "from_agent", 128);
+    let state = _bus_state(args);
+    _require_complete_bus(state);
+    let msgs = state.messages;
     let out = [];
     for i len(msgs) {
-        if _matches(msgs[i], args) {
-            let to = str(try msgs[i].to_agent catch "");
-            let from = str(try msgs[i].from_agent catch "");
-            if to == who or to == "" {
-                if include_self_broadcasts == true or not (to == "" and from == who) {
-                    out[len(out)] = msgs[i];
-                }
-            }
-        }
+        let m = msgs[i];
+        if since != nil and m.ts_ms <= since { continue; }
+        if topic != nil and m.topic != topic { continue; }
+        if kind != nil and m.kind != kind { continue; }
+        if from_agent != nil and m.from_agent != from_agent { continue; }
+        let direct = m.to_agent == who;
+        let broadcast = m.to_agent == "" and not (skip_own and m.from_agent == who);
+        if direct or broadcast { out[len(out)] = m; }
     }
-    return _tail(out, try args.limit catch 100);
+    return _tail(out, limit);
 }
 
 fn agent_multi_inbox(args) {
-    let agents = try args.for_agents catch try args.agents catch [];
+    if args == nil { args = map{}; }
+    let agents = try args.for_agents catch try args.agents catch nil;
+    if type(agents) != "array" or len(agents) < 1 or len(agents) > 16 {
+        throw "for_agents must contain 1 to 16 agent ids";
+    }
+    let limit = _require_limit(try args.limit catch nil, 50, 200);
+    let since = _require_since(try args.since_ts_ms catch nil);
+    let skip_own = try args.skip_own_broadcasts catch true;
+    if type(skip_own) != "bool" { throw "skip_own_broadcasts must be boolean"; }
+    let state = _bus_state(args);
+    _require_complete_bus(state);
+    let msgs = state.messages;
     let out = map{};
-    let limit = sec.clamp(try args.limit catch 100, 1, 1000);
     for i len(agents) {
-        out[str(agents[i])] = agent_inbox(map{ for_agent: agents[i], limit: limit, since_ts_ms: try args.since_ts_ms catch nil });
+        let who = _require_text(agents[i], "for_agents[" + str(i) + "]", 1, 128);
+        if map_has(out, who) { continue; }
+        let picked = [];
+        for j len(msgs) {
+            let m = msgs[j];
+            if since != nil and m.ts_ms <= since { continue; }
+            let direct = m.to_agent == who;
+            let broadcast = m.to_agent == "" and not (skip_own and m.from_agent == who);
+            if direct or broadcast { picked[len(picked)] = m; }
+        }
+        out[who] = _tail(picked, limit);
     }
     return out;
 }
 
 fn agent_thread(args) {
-    let topic = str(try args.topic catch "");
-    let msgs = _messages();
+    if args == nil { args = map{}; }
+    let topic = _require_text(try args.topic catch nil, "topic", 1, 256);
+    let limit = _require_limit(try args.limit catch nil, 100, 200);
+    let since = _require_since(try args.since_ts_ms catch nil);
+    let state = _bus_state(args);
+    _require_complete_bus(state);
+    let msgs = state.messages;
     let out = [];
     for i len(msgs) {
-        if str(try msgs[i].topic catch "") == topic and _matches(msgs[i], args) {
+        if msgs[i].topic == topic and (since == nil or msgs[i].ts_ms >= since) {
             out[len(out)] = msgs[i];
         }
     }
-    return _tail(out, try args.limit catch 200);
+    return _tail(out, limit);
 }
 
 fn agent_list_topics(args) {
-    let msgs = _messages();
+    if args == nil { args = map{}; }
+    let limit = _require_limit(try args.limit catch nil, 50, 200);
+    let state = _bus_state(args);
+    _require_complete_bus(state);
+    return _topics_from_messages(state.messages, limit);
+}
+
+fn _stable_recent_sort(rows) {
+    for i in 1 to len(rows) - 1 {
+        let value = rows[i];
+        let j = i - 1;
+        while j >= 0 and rows[j].last_ts_ms < value.last_ts_ms {
+            rows[j + 1] = rows[j];
+            j = j - 1;
+        }
+        rows[j + 1] = value;
+    }
+    return rows;
+}
+
+fn _stable_post_sort(rows) {
+    for i in 1 to len(rows) - 1 {
+        let value = rows[i];
+        let j = i - 1;
+        while j >= 0 and rows[j].posts < value.posts {
+            rows[j + 1] = rows[j];
+            j = j - 1;
+        }
+        rows[j + 1] = value;
+    }
+    return rows;
+}
+
+fn _topics_from_messages(msgs, limit) {
     let stats = map{};
+    let rows = [];
     for i len(msgs) {
-        let topic = str(try msgs[i].topic catch "");
+        let topic = msgs[i].topic;
         if topic != "" {
-            let cur = try stats[topic] catch map{ topic: topic, count: 0, first_ts_ms: try msgs[i].ts_ms catch 0, last_ts_ms: 0 };
+            if not map_has(stats, topic) {
+                stats[topic] = len(rows);
+                rows[len(rows)] = map{
+                    topic: topic, count: 0,
+                    first_ts_ms: msgs[i].ts_ms, last_ts_ms: msgs[i].ts_ms
+                };
+            }
+            let index = stats[topic];
+            let cur = rows[index];
             cur.count = cur.count + 1;
-            cur.last_ts_ms = try msgs[i].ts_ms catch cur.last_ts_ms;
-            stats[topic] = cur;
+            if msgs[i].ts_ms < cur.first_ts_ms { cur.first_ts_ms = msgs[i].ts_ms; }
+            if msgs[i].ts_ms > cur.last_ts_ms { cur.last_ts_ms = msgs[i].ts_ms; }
+            rows[index] = cur;
         }
     }
-    let keys = map_keys(stats);
-    let out = [];
-    for i len(keys) { out[len(out)] = stats[keys[i]]; }
-    return out;
+    return _head(_stable_recent_sort(rows), limit);
 }
 
 fn _inc_map(counts, key) {
@@ -211,31 +486,130 @@ fn _inc_map(counts, key) {
 }
 
 fn agent_roster(args) {
-    let msgs = _messages();
+    if args == nil { args = map{}; }
+    let state = _bus_state(args);
+    _require_complete_bus(state);
+    return _roster_from_messages(state.messages);
+}
+
+fn _roster_from_messages(msgs) {
     let senders = map{};
     let receivers = map{};
     let kinds = map{};
+    let sender_index = map{};
+    let receiver_index = map{};
+    let sender_rows = [];
+    let receiver_rows = [];
     for i len(msgs) {
-        _inc_map(senders, str(try msgs[i].from_agent catch ""));
-        let to = str(try msgs[i].to_agent catch "");
-        if to != "" { _inc_map(receivers, to); }
-        _inc_map(kinds, str(try msgs[i].kind catch ""));
+        let m = msgs[i];
+        _inc_map(senders, m.from_agent);
+        _inc_map(kinds, m.kind);
+        if not map_has(sender_index, m.from_agent) {
+            sender_index[m.from_agent] = len(sender_rows);
+            sender_rows[len(sender_rows)] = map{
+                agent: m.from_agent, posts: 0, last_ts_ms: m.ts_ms, kinds: map{}
+            };
+        }
+        let si = sender_index[m.from_agent];
+        let sender = sender_rows[si];
+        sender.posts = sender.posts + 1;
+        if m.ts_ms > sender.last_ts_ms { sender.last_ts_ms = m.ts_ms; }
+        _inc_map(sender.kinds, m.kind);
+        sender_rows[si] = sender;
+
+        let to = m.to_agent;
+        if to != "" {
+            _inc_map(receivers, to);
+            if not map_has(receiver_index, to) {
+                receiver_index[to] = len(receiver_rows);
+                receiver_rows[len(receiver_rows)] = map{
+                    agent: to, direct_messages: 0, last_ts_ms: m.ts_ms
+                };
+            }
+            let ri = receiver_index[to];
+            let receiver = receiver_rows[ri];
+            receiver.direct_messages = receiver.direct_messages + 1;
+            if m.ts_ms > receiver.last_ts_ms { receiver.last_ts_ms = m.ts_ms; }
+            receiver_rows[ri] = receiver;
+        }
     }
-    return map{ senders: senders, receivers: receivers, kinds: kinds, messages: len(msgs) };
+    return map{
+        format: "pb_mcp.agent_roster.v1",
+        senders: senders, receivers: receivers, kinds: kinds,
+        sender_rows: _stable_recent_sort(sender_rows),
+        receiver_rows: _stable_recent_sort(receiver_rows),
+        messages: len(msgs), unique_senders: len(sender_rows),
+        unique_dm_recipients: len(receiver_rows)
+    };
+}
+
+fn _bounded_message_window(msgs, limit, show_bodies, max_body_chars) {
+    let source = _tail(msgs, limit);
+    let out = [];
+    let remaining = 100000;
+    let bodies_truncated = false;
+    for i len(source) {
+        if not show_bodies or remaining <= 0 {
+            out[len(out)] = _message_copy(source[i], false, max_body_chars);
+            if show_bodies { bodies_truncated = true; }
+        } else {
+            let allowed = if remaining < max_body_chars { remaining } else { max_body_chars };
+            let copied = _message_copy(source[i], true, allowed);
+            if copied.body_truncated { bodies_truncated = true; }
+            remaining = remaining - len(copied.body);
+            out[len(out)] = copied;
+        }
+    }
+    return map{
+        messages: out, source_count: len(source),
+        body_characters: 100000 - remaining,
+        bodies_truncated: bodies_truncated
+    };
 }
 
 fn agent_bus_compact(args) {
-    let msgs = _messages();
+    if args == nil { args = map{}; }
+    let limit = _require_limit(try args.limit catch try args.recent_limit catch nil, 50, 500);
+    let show_bodies = try args.show_bodies catch true;
+    if type(show_bodies) != "bool" { throw "show_bodies must be boolean"; }
+    let max_body_chars = try args.max_body_chars catch 400;
+    if type(max_body_chars) != "number" or num_floor(max_body_chars) != max_body_chars or
+       max_body_chars < 20 or max_body_chars > 5000 {
+        throw "max_body_chars must be an integer in 20..5000";
+    }
+    let state = _bus_state(args);
+    _require_complete_bus(state);
+    let msgs = state.messages;
+    let window = _bounded_message_window(msgs, limit, show_bodies, max_body_chars);
     return map{
-        status: agent_bus_status(args),
-        roster: agent_roster(args),
-        topics: agent_list_topics(args),
-        recent: _tail(msgs, try args.recent_limit catch 10),
+        ok: true, format: "pb_mcp.agent_bus_compact.v1",
+        status: _status_from_state(state),
+        roster: _roster_from_messages(msgs),
+        topics: _topics_from_messages(msgs, 100),
+        recent: window.messages,
+        recent_source_count: window.source_count,
+        body_characters: window.body_characters,
+        bodies_truncated: window.bodies_truncated,
+        single_snapshot: true
     };
 }
 
 fn agent_coordination_snapshot(args) {
-    return agent_bus_compact(args);
+    if args == nil { args = map{}; }
+    let topics_limit = _require_limit(try args.topics_limit catch nil, 20, 100);
+    let recent_limit = _require_limit(try args.recent_limit catch nil, 20, 80);
+    let state = _bus_state(args);
+    _require_complete_bus(state);
+    let msgs = state.messages;
+    let roster = _roster_from_messages(msgs);
+    return map{
+        ok: true, format: "pb_mcp.agent_coordination_snapshot.v1",
+        status: _status_from_state(state),
+        top_senders: _head(_stable_post_sort(roster.sender_rows), 12),
+        topics: _topics_from_messages(msgs, topics_limit),
+        recent: _bounded_message_window(msgs, recent_limit, true, 400).messages,
+        single_snapshot: true
+    };
 }
 
 fn agent_coordination_playbook(args) {

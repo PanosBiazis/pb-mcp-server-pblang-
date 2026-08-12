@@ -1,0 +1,28 @@
+let FILES=import("src/file_tools.sapp");
+let REGISTRY=import("src/functional_registry.sapp");
+let PROTOCOL=import("src/mcp_protocol.sapp");
+let ROOT=".pb-mcp-checksum-contract"; let PATH=ROOT+"/binary.bin"; let OUTSIDE=".pb-mcp-checksum-outside.bin";
+fn expect(c,m){if not c{throw m;}}
+fn call(args){return PROTOCOL.handle(map{jsonrpc:"2.0",id:1,method:"tools/call",params:map{name:"sandbox_checksum",arguments:args}});}
+fn cleanup(){try fs_remove(ROOT+"/escape") catch nil;try fs_remove(PATH) catch nil;try fs_remove(ROOT) catch nil;try fs_remove(OUTSIDE) catch nil;}
+fn main(){
+ if platform()!="linux"{print "pb_mcp_checksum_contract_skipped_non_linux";return;}
+ cleanup();fs_mkdirs(ROOT);let bytes=[0,255,1,2,3,10,128,42];fs_write_bytes(PATH,bytes);
+ let expected=map{sha256:"a5593b93830c00c065e672da8130b05078d21ad80d104a27d9dda704c5252075",
+  sha1:"51c5b8469c7e188950cf4887b224c9023c1830a9",md5:"090bbaeb1a251e376226c2dc54049dbf"};
+ for name in ["sha256","sha1","md5"]{let r=FILES.sandbox_checksum(map{path:PATH,algorithm:name});
+  expect(r.ok and r.hash==expected[name] and r.bytes==8 and r.binary_safe and r.immutable_snapshot and r.race_resistant,"binary "+name+" parity");}
+ let b3=FILES.sandbox_checksum(map{path:PATH,algorithm:"blake3"});
+ expect(b3.ok and len(b3.hash)==64 and not b3.legacy_algorithm and b3.implementation=="pblang-native","native blake3 file digest");
+ expect(FILES.sandbox_checksum(map{path:PATH,algorithm:"md5"}).legacy_algorithm and FILES.sandbox_checksum(map{path:PATH,algorithm:"sha1"}).legacy_algorithm,"weak algorithms labelled legacy");
+ expect(not FILES.sandbox_checksum(map{path:PATH,max_bytes:7}).ok,"oversized file fails before hashing");
+ fs_write_bytes(OUTSIDE,[1,2,3]);let linked=proc_spawn_wait("/bin/ln",["-s","../"+OUTSIDE,ROOT+"/escape"]);
+ if linked.exit_code==0{expect(not FILES.sandbox_checksum(map{path:ROOT+"/escape"}).ok,"symlink checksum refused");}
+ let traversal=try FILES.sandbox_checksum(map{path:"../"+OUTSIDE}) catch "blocked";
+ let unknown=try FILES.sandbox_checksum(map{path:PATH,algorithm:"rot13"}) catch "blocked";
+ expect(traversal=="blocked" and unknown=="blocked","invalid path and algorithm rejected");
+ let status=REGISTRY.classify("sandbox_checksum",true);expect(status.status=="complete" and not status.public_mcp,"checksum complete/private");
+ expect(call(map{path:PATH,algorithm:"blake3"}).value.error.code==-32001,"trusted checksum unavailable over public MCP");
+ cleanup();print "pb_mcp_checksum_contract_pass";
+}
+main();

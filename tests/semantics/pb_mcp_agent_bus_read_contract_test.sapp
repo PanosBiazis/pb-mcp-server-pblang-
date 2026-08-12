@@ -1,0 +1,57 @@
+let agent = import("src/agent_tools.sapp");
+let protocol = import("src/mcp_protocol.sapp");
+
+fn expect(condition, message) {
+    if not condition { throw message; }
+}
+
+fn mcp_call(id, name, arguments) {
+    return protocol.handle(map{
+        jsonrpc: "2.0", id: id, method: "tools/call",
+        params: map{ name: name, arguments: arguments }
+    });
+}
+
+fn main() {
+    let fixture = "tests/fixtures/agent_bus_read.jsonl";
+    let status = agent.agent_bus_status(map{ _bus_path: fixture });
+    expect(status.exists and status.messages == 3 and status.malformed_lines == 2 and
+           status.scan_complete and status.bytes > status.loaded_chars,
+        "status must count UTF-8 bytes, valid records, and malformed lines exactly");
+    if platform() == "linux" {
+        expect(status.race_resistant, "bus reads must use the confined Linux snapshot");
+    }
+
+    let recent = agent.agent_recent(map{ _bus_path: fixture, limit: 2, since_ts_ms: 100 });
+    expect(recent.eligible_count == 2 and recent.returned_count == 2 and
+           recent.messages[0].id == "msg-2" and recent.messages[1].id == "msg-3",
+        "recent must use strict greater-than timestamp semantics and ordered tailing");
+    let one = agent.agent_get_message(map{ _bus_path: fixture, message_id: "msg-2" });
+    expect(one.found and one.message.body == "second",
+        "exact message lookup must return a structured record");
+    let absent = agent.agent_get_message(map{ _bus_path: fixture, message_id: "msg-404" });
+    expect(not absent.found and absent.message == nil,
+        "missing messages must return an explicit not-found result");
+    let bad_id = try agent.agent_get_message(map{ _bus_path: fixture, message_id: "../bad" }) catch "message_id";
+    expect(type(bad_id) == "string" and str_contains(bad_id, "message_id"),
+        "unsafe message ids must fail closed");
+
+    let public_ping = mcp_call(1, "agent_ping", map{});
+    expect(not public_ping.value.result.isError and
+           public_ping.value.result.structuredContent.read_only,
+        "verified agent ping must be public through MCP");
+    let public_recent = mcp_call(2, "agent_recent", map{ limit: 2, since_ts_ms: 0 });
+    expect(not public_recent.value.result.isError,
+        "verified recent bus reads must be public through MCP");
+    let alias_rejected = mcp_call(3, "agent_get_message", map{ id: "msg-1" });
+    expect(alias_rejected.value.error.code == -32602,
+        "public lookup must require the canonical message_id field");
+    let unsafe_id = mcp_call(4, "agent_get_message", map{ message_id: "../bad" });
+    expect(unsafe_id.value.error.code == -32602,
+        "public message ids must satisfy the schema pattern before dispatch");
+    let override_rejected = mcp_call(5, "agent_bus_status", map{ _bus_path: fixture });
+    expect(override_rejected.value.error.code == -32602,
+        "internal fixture paths must never be exposed through MCP");
+
+    print("pb_mcp_agent_bus_read_contract_pass");
+}

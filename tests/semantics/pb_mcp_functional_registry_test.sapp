@@ -1,0 +1,44 @@
+let CATALOG = import("src/catalog.sapp");
+let FUNCTIONAL = import("src/functional_registry.sapp");
+
+fn expect(value, message) { if not value { throw "FAIL " + message; } }
+
+let report = CATALOG.functional_registry();
+expect(report.format == "pb_mcp.functional_registry.v1", "registry format is versioned");
+expect(report.total == 556 and len(report.records) == 556, "every generated catalog tool is classified exactly once");
+expect(report.classification_coverage_percent == 100, "classification coverage is complete");
+let counted = report.counts.complete + report.counts["plan-only"] + report.counts.blocked + report.counts.missing;
+expect(counted == report.total, "functional state counts sum to catalog total");
+expect(report.counts.complete >= 9, "verified generated deterministic tools are complete");
+expect(report.counts["plan-only"] > 0, "external-effect planners remain explicit plan-only entries");
+expect(report.counts.blocked > 0, "privileged effects remain explicitly blocked");
+expect(report.counts.missing > 0, "unverified routed tools fail closed as missing");
+expect(report.functional_completion_percent > 0 and report.functional_completion_percent < 100,
+       "completion is measured without claiming false parity");
+expect(report.production_ready == false, "incomplete registry cannot be production ready");
+
+let complete = FUNCTIONAL.classify("text_stats", true);
+expect(complete.status == "complete" and len(complete.evidence_ids) >= 1,
+       "complete entries require evidence");
+expect(complete.input_schema.required[0] == "text" and complete.input_schema.additionalProperties == false,
+       "complete entries publish strict schemas");
+expect(FUNCTIONAL.validate_arguments("text_stats", map{ text: "hello" }).ok,
+       "valid complete-tool arguments pass");
+expect(not FUNCTIONAL.validate_arguments("text_stats", map{}).ok,
+       "missing required arguments fail");
+expect(not FUNCTIONAL.validate_arguments("text_stats", map{ text: "hello", typo: 1 }).ok,
+       "unknown complete-tool arguments fail");
+expect(FUNCTIONAL.classify("web_search", true).status == "plan-only",
+       "web external effect remains plan-only");
+expect(FUNCTIONAL.classify("git_push", true).status == "blocked",
+       "privileged git effect remains blocked");
+expect(FUNCTIONAL.classify("pb_network_node_status", true).status == "missing",
+       "unverified routed behavior remains missing");
+
+let status = CATALOG.status();
+expect(status.functional_completion_measured == true, "product status publishes measured completion");
+expect(status.functional_classification_coverage_percent == 100, "product status publishes full classification coverage");
+expect(status.functional_counts.complete == report.counts.complete, "product status is derived from canonical registry");
+expect(status.production_ready == false, "product status stays fail closed");
+
+print "pb_mcp_functional_registry_pass";
