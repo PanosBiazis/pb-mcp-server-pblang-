@@ -1,0 +1,46 @@
+// Reproducible warm-path benchmark for the functional registry and MCP layer.
+// Run from products/pb-mcp-server after `pblang --lock .`.
+
+let BENCH = import("stdlib:benchmark.sapp");
+let CATALOG = import("src/catalog.sapp");
+let FUNCTIONAL = import("src/functional_registry.sapp");
+let MCP = import("src/mcp_protocol.sapp");
+
+let ITERATIONS = 25;
+let LIST_REQUEST = map{ jsonrpc: "2.0", id: 1, method: "tools/list", params: map{} };
+let CALL_REQUEST = map{
+    jsonrpc: "2.0", id: 2, method: "tools/call",
+    params: map{ name: "text_stats", arguments: map{ text: "alpha beta gamma" } }
+};
+
+// Construct the report once to warm immutable module caches before collecting
+// warm request-path samples. Process-level startup remains a separate metric.
+let report = CATALOG.functional_registry();
+MCP.handle(LIST_REQUEST);
+MCP.handle(CALL_REQUEST);
+
+let results = [
+    BENCH.run("classify_cached", fn() {
+        return FUNCTIONAL.classify("text_stats", true).status;
+    }, ITERATIONS * 100),
+    BENCH.run("validate_arguments", fn() {
+        return FUNCTIONAL.validate_arguments("text_stats", map{ text: "alpha beta gamma" }).ok;
+    }, ITERATIONS * 100),
+    BENCH.run("catalog_status", fn() {
+        return CATALOG.status().functional_counts.complete;
+    }, ITERATIONS),
+    BENCH.run("mcp_tools_list_first_page", fn() {
+        return MCP.handle(LIST_REQUEST).value.result.tools;
+    }, ITERATIONS),
+    BENCH.run("mcp_tools_call_text_stats", fn() {
+        return MCP.handle(CALL_REQUEST).value.result.structuredContent.chars;
+    }, ITERATIONS * 10)
+];
+
+print json_stringify(map{
+    format: "pb_mcp.functional_registry.benchmark.v1",
+    generated_tools: report.total,
+    functional_counts: report.counts,
+    iterations: ITERATIONS,
+    results: results
+});

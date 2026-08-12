@@ -1,0 +1,28 @@
+let FILES = import("src/file_tools.sapp");
+
+let ROOT = ".pb-mcp-file-crypto-example";
+let PATH = ROOT + "/message.bin";
+let ENC = PATH + ".enc";
+let MESSAGE = [80, 66, 76, 97, 110, 103, 0, 255];
+let PASS = "example-only strong passphrase";
+
+fn cleanup() {
+    try fs_remove(ENC) catch nil;
+    try fs_remove(PATH) catch nil;
+    try fs_remove(ROOT) catch nil;
+}
+
+cleanup(); fs_mkdirs(ROOT); fs_write_bytes(PATH, MESSAGE);
+let encrypted = FILES.file_encrypt(map{ path: PATH, passphrase: PASS });
+fs_remove(PATH);
+let decrypted = FILES.file_decrypt(map{ path: encrypted.output_path, passphrase: PASS });
+if fs_read_bytes(decrypted.output_path) != MESSAGE {
+    cleanup(); throw "file crypto example round trip failed";
+}
+print json_stringify(map{
+    ok: true, format: encrypted.format, algorithm: encrypted.algorithm,
+    original_bytes: encrypted.original_bytes,
+    decrypted_bytes: decrypted.decrypted_bytes,
+    native_pblang_worker: encrypted.native_pblang_worker
+});
+cleanup();

@@ -1,0 +1,88 @@
+let algorithm = import("src/algorithm_tools.sapp");
+let protocol = import("src/mcp_protocol.sapp");
+
+fn expect(condition, message) {
+    if not condition { throw message; }
+}
+
+fn close_enough(a, b, tolerance) {
+    let delta = a - b;
+    if delta < 0 { delta = 0 - delta; }
+    return delta <= tolerance;
+}
+
+fn mcp_call(id, name, arguments) {
+    return protocol.handle(map{
+        jsonrpc: "2.0", id: id, method: "tools/call",
+        params: map{ name: name, arguments: arguments }
+    });
+}
+
+fn main() {
+    let positive = algorithm.algo_stats_correlation(map{
+        x: [1, 2, 3, 4, 5], y: [2, 4, 6, 8, 10]
+    });
+    expect(positive.method == "pearson" and positive.n == 5 and
+           close_enough(positive.correlation, 1, 0.000000000001),
+        "Pearson perfect positive correlation");
+    let negative = algorithm.algo_stats_correlation(map{
+        x: [1, 2, 3, 4, 5], y: [10, 8, 6, 4, 2], method: "pearson"
+    });
+    expect(close_enough(negative.correlation, -1, 0.000000000001),
+        "Pearson perfect negative correlation");
+
+    let tied = algorithm.algo_stats_correlation(map{
+        x: [1, 2, 2, 4], y: [10, 20, 20, 40], method: "spearman"
+    });
+    expect(tied.method == "spearman" and close_enough(tied.correlation, 1, 0.000000000001),
+        "Spearman uses average ranks for ties");
+    let reverse_ranked = algorithm.algo_stats_correlation(map{
+        x: [4, 1, 3, 2], y: [40, 10, 30, 20], method: "spearman"
+    });
+    expect(close_enough(reverse_ranked.correlation, 1, 0.000000000001),
+        "Spearman writes ranks safely for non-sorted original positions");
+    let near_tied = algorithm.algo_stats_correlation(map{
+        x: [1, 1.0000000000005, 3], y: [4, 4.0000000000005, 9], method: "spearman"
+    });
+    expect(close_enough(near_tied.correlation, 1, 0.000000000001),
+        "Spearman follows the reference 1e-12 tie tolerance");
+    let constant = algorithm.algo_stats_correlation(map{ x: [5, 5, 5], y: [1, 2, 3] });
+    expect(constant.correlation == 0 and constant.n == 3,
+        "constant-input Pearson matches the zero-correlation reference contract");
+
+    let regression = algorithm.algo_stats_regression(map{
+        x: [1, 2, 3, 4, 5], y: [3, 5, 7, 9, 11]
+    });
+    expect(close_enough(regression.slope, 2, 0.000000000001) and
+           close_enough(regression.intercept, 1, 0.000000000001) and
+           close_enough(regression.r_squared, 1, 0.000000000001) and regression.n == 5,
+        "ordinary least squares exact-line contract");
+    let offset = algorithm.algo_stats_regression(map{
+        x: [100000000000, 100000000001, 100000000002, 100000000003],
+        y: [200000000001, 200000000003, 200000000005, 200000000007]
+    });
+    expect(close_enough(offset.slope, 2, 0.000000001) and
+           close_enough(offset.intercept, 1, 0.0001) and
+           close_enough(offset.r_squared, 1, 0.000000001),
+        "online moments preserve large-offset regression stability");
+
+    let mismatched = mcp_call(1, "algo_stats_correlation", map{ x: [1, 2], y: [1] });
+    expect(mismatched.value.result.isError,
+        "mismatched pairs fail instead of truncating to the shorter array");
+    let zero_variance = mcp_call(2, "algo_stats_regression", map{
+        x: [5, 5, 5], y: [1, 2, 3]
+    });
+    expect(zero_variance.value.result.isError, "undefined constant-x regression fails closed");
+    let unknown_method = mcp_call(3, "algo_stats_correlation", map{
+        x: [1, 2], y: [1, 2], method: "kendall"
+    });
+    expect(unknown_method.value.error.code == -32602, "unknown correlation method fails schema validation");
+    let public_regression = mcp_call(4, "algo_stats_regression", map{
+        x: [1, 2, 3], y: [2, 4, 6]
+    });
+    expect(not public_regression.value.result.isError and
+           close_enough(public_regression.value.result.structuredContent.slope, 2, 0.000000000001),
+        "verified regression is public through MCP");
+
+    print("pb_mcp_statistics_contract_pass");
+}

@@ -1,0 +1,94 @@
+let algorithm = import("src/algorithm_tools.sapp");
+let router = import("src/router.sapp");
+let protocol = import("src/mcp_protocol.sapp");
+let functional = import("src/functional_registry.sapp");
+
+fn expect(condition, message) {
+    if not condition { throw message; }
+}
+
+fn close_enough(a, b, tolerance) {
+    let delta = a - b;
+    if delta < 0 { delta = 0 - delta; }
+    return delta <= tolerance;
+}
+
+fn mcp_call(id, name, arguments) {
+    return protocol.handle(map{
+        jsonrpc: "2.0", id: id, method: "tools/call",
+        params: map{ name: name, arguments: arguments }
+    });
+}
+
+fn repeat_text(text, count) {
+    let out = "";
+    for i count { out = out + text; }
+    return out;
+}
+
+fn main() {
+    let edit = algorithm.algo_edit_distance(map{ a: "kitten", b: "sitting" });
+    expect(edit.distance == 3 and edit.a_len == 6 and edit.b_len == 7,
+        "edit distance returns the canonical exact contract");
+    let unicode_edit = algorithm.algo_edit_distance(map{ a: "καλη", b: "καλημερα" });
+    expect(unicode_edit.distance == 4 and unicode_edit.a_len == 4 and unicode_edit.b_len == 8,
+        "edit distance counts Unicode scalars instead of UTF-8 bytes");
+    let empty_edit = algorithm.algo_edit_distance(map{ a: "", b: "abc" });
+    expect(empty_edit.distance == 3, "edit distance handles an empty side");
+    let edit_budget = functional.validate_arguments("algo_edit_distance", map{
+        a: repeat_text("x", 2001), b: "x"
+    });
+    expect(not edit_budget.ok, "edit-distance schema enforces the exact-work budget");
+
+    let ngram = algorithm.algo_ngram_similarity(map{ a: "night", b: "nacht", n: 2 });
+    expect(ngram.intersection == 1 and ngram.union == 7 and
+           close_enough(ngram.similarity, 1.0 / 7.0, 0.000000000001),
+        "n-gram Jaccard returns exact set counts");
+    let short_ngram = algorithm.algo_ngram_similarity(map{ a: "α", b: "α", n: 2 });
+    expect(short_ngram.ngrams_a == 1 and short_ngram.ngrams_b == 1 and short_ngram.similarity == 1,
+        "short Unicode strings form one n-gram");
+    let empty_ngram = algorithm.algo_ngram_similarity(map{ a: "", b: "", n: 2 });
+    expect(empty_ngram.ngrams_a == 0 and empty_ngram.ngrams_b == 0 and empty_ngram.similarity == 1,
+        "two empty n-gram sets are identical");
+    let invalid_ngram = mcp_call(1, "algo_ngram_similarity", map{ a: "a", b: "b", n: 0 });
+    expect(invalid_ngram.value.error.code == -32602, "MCP rejects an invalid n-gram size");
+
+    let cosine = algorithm.algo_cosine_similarity(map{ a: [1, 0], b: [1, 1] });
+    expect(cosine.mode == "vector" and cosine.dimensions == 2 and
+           close_enough(cosine.similarity, 0.7071067811865475, 0.000000000001),
+        "cosine similarity returns the canonical vector contract");
+    let unequal = mcp_call(2, "algo_cosine_similarity", map{ a: [1, 2], b: [1] });
+    expect(unequal.value.result.isError, "unequal vector lengths fail instead of truncating");
+    let zero = mcp_call(3, "algo_cosine_similarity", map{ a: [0, 0], b: [1, 1] });
+    expect(zero.value.result.isError, "zero-vector cosine is explicitly undefined");
+
+    let hash_empty = algorithm.algo_hash_text(map{ text: "", algorithm: "sha256" });
+    expect(hash_empty.hex == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855" and
+           hash_empty.input_bytes == 0, "SHA-256 empty-string test vector");
+    let hash_hello = algorithm.algo_hash_text(map{ text: "hello" });
+    expect(hash_hello.hex == "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824" and
+           hash_hello.algorithm == "sha256" and hash_hello.input_bytes == 5,
+        "SHA-256 default and known hello vector");
+    let hash_unicode = algorithm.algo_hash_text(map{ text: "λ" });
+    expect(hash_unicode.input_bytes == 2 and hash_unicode.hex == sha256("λ"),
+        "hash byte count uses UTF-8 bytes");
+    let unsupported_hash = mcp_call(4, "algo_hash_text", map{ text: "x", algorithm: "blake3" });
+    expect(unsupported_hash.value.error.code == -32602,
+        "unsupported hash names are rejected instead of mislabeled fallbacks");
+
+    let roman = mcp_call(5, "algo_roman_numeral", map{ number: 1994 });
+    expect(not roman.value.result.isError and roman.value.result.structuredContent.roman == "MCMXCIV" and
+           roman.value.result.structuredContent.number == 1994,
+        "Roman numeral uses the canonical public contract");
+    let roman_alias = router.call("algo_roman_numeral", map{ value: 42 });
+    expect(roman_alias.ok and roman_alias.value.roman == "XLII" and roman_alias.value.number == 42,
+        "legacy direct value alias remains backward compatible");
+    let roman_zero = mcp_call(6, "algo_roman_numeral", map{ number: 0 });
+    expect(roman_zero.value.error.code == -32602, "Roman numeral zero fails closed");
+
+    let public_edit = mcp_call(7, "algo_edit_distance", map{ a: "abc", b: "adc" });
+    expect(not public_edit.value.result.isError and public_edit.value.result.structuredContent.distance == 1,
+        "verified edit distance is public through MCP");
+
+    print("pb_mcp_text_math_contract_pass");
+}

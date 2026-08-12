@@ -1,0 +1,62 @@
+let ROOT = ".pb-mcp-file-crypto-concurrency";
+
+fn expect(condition, message) { if not condition { throw message; } }
+
+fn queue_entries() {
+    return array_sort(try fs_listdir("/tmp/pb-mcp-crypto-runtime") catch []);
+}
+
+fn cleanup() {
+    try fs_remove(ROOT + "/a.bin.enc") catch nil;
+    try fs_remove(ROOT + "/b.bin.enc") catch nil;
+    try fs_remove(ROOT + "/a.bin") catch nil;
+    try fs_remove(ROOT + "/b.bin") catch nil;
+    try fs_remove(ROOT) catch nil;
+}
+
+fn invalidate_worker() {
+    try fs_remove(".pb-mcp-private/bin/file_crypto_worker.meta") catch nil;
+    try fs_remove(".pb-mcp-private/bin/file_crypto_worker") catch nil;
+    for entry in try fs_listdir(".pb-mcp-private/bin") catch [] {
+        if str_starts_with(entry, "file_crypto_worker.stage-") {
+            try fs_remove(".pb-mcp-private/bin/" + entry) catch nil;
+        }
+    }
+}
+
+fn worker_stage_entries() {
+    let stages = [];
+    for entry in try fs_listdir(".pb-mcp-private/bin") catch [] {
+        if str_starts_with(entry, "file_crypto_worker.stage-") { array_push(stages, entry); }
+    }
+    return array_sort(stages);
+}
+
+fn main() {
+    if platform() != "linux" {
+        print "pb_mcp_file_crypto_concurrency_skipped_non_linux"; return;
+    }
+    cleanup(); invalidate_worker(); fs_mkdirs(ROOT);
+    fs_write_bytes(ROOT + "/a.bin", [1, 2, 3, 4]);
+    fs_write_bytes(ROOT + "/b.bin", [250, 251, 252, 253]);
+    let before = queue_entries();
+
+    let command = "../pblang/target/release/pblang run tests/fixtures/file_crypto_concurrent_client.sapp --allow-all -- a >/dev/null & "
+        + "a=$!; ../pblang/target/release/pblang run tests/fixtures/file_crypto_concurrent_client.sapp --allow-all -- b >/dev/null & "
+        + "b=$!; wait $a; ar=$?; wait $b; br=$?; test $ar -eq 0 -a $br -eq 0";
+    let ran = proc_spawn_wait("/bin/sh", ["-c", command]);
+    expect(ran.exit_code == 0,
+        "both concurrent PBLang crypto processes must complete: " + ran.stderr);
+    expect(fs_exists(ROOT + "/a.bin.enc") and fs_exists(ROOT + "/b.bin.enc"),
+        "each concurrent caller must publish only its own output");
+    expect(fs_read(ROOT + "/a.bin.enc") != fs_read(ROOT + "/b.bin.enc"),
+        "independent payloads and nonces must produce distinct envelopes");
+    expect(queue_entries() == before,
+        "concurrent crypto calls must leave no request, secret, status, or response files");
+    expect(len(worker_stage_entries()) == 0,
+        "concurrent cold builds must leave no executable or compiler staging files");
+
+    cleanup(); print "pb_mcp_file_crypto_concurrency_pass";
+}
+
+main();

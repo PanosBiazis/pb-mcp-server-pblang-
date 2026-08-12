@@ -1,0 +1,94 @@
+let agent = import("src/agent_tools.sapp");
+let protocol = import("src/mcp_protocol.sapp");
+
+fn expect(condition, message) {
+    if not condition { throw message; }
+}
+
+fn mcp_call(id, name, arguments) {
+    return protocol.handle(map{
+        jsonrpc: "2.0", id: id, method: "tools/call",
+        params: map{ name: name, arguments: arguments }
+    });
+}
+
+fn main() {
+    let fixture = "tests/fixtures/agent_bus_query.jsonl";
+
+    let exact = agent.agent_bus_search(map{
+        _bus_path: fixture, needle: "Needle", case_sensitive: true, limit: 10
+    });
+    expect(len(exact) == 1 and exact[0].id == "msg-5",
+        "search must inspect bodies only and honor case sensitivity");
+    let newest = agent.agent_bus_search(map{
+        _bus_path: fixture, needle: "needle", case_sensitive: false,
+        topic: "build", limit: 1, show_bodies: false
+    });
+    expect(len(newest) == 1 and newest[0].id == "msg-6" and
+           newest[0].body == "" and newest[0].body_elided,
+        "search must return the newest bounded window and support body elision");
+
+    let beta = agent.agent_inbox(map{
+        _bus_path: fixture, for_agent: "beta", since_ts_ms: 100, limit: 20
+    });
+    expect(len(beta) == 3 and beta[0].id == "msg-2" and
+           beta[1].id == "msg-5" and beta[2].id == "msg-6",
+        "inbox must include DMs and broadcasts, skip own broadcasts, and use ts > since");
+    let beta_with_own = agent.agent_inbox(map{
+        _bus_path: fixture, for_agent: "beta", since_ts_ms: 100,
+        skip_own_broadcasts: false, limit: 20
+    });
+    expect(len(beta_with_own) == 4 and beta_with_own[1].id == "msg-3",
+        "inbox must expose an explicit self-broadcast policy");
+
+    let multi = agent.agent_multi_inbox(map{
+        _bus_path: fixture, for_agents: ["beta", "alpha", "beta"],
+        since_ts_ms: 100, limit: 20
+    });
+    expect(len(map_keys(multi)) == 2 and len(multi.beta) == 3 and
+           len(multi.alpha) == 3 and multi.alpha[1].id == "msg-4",
+        "multi-inbox must deduplicate identities and derive all sections from one snapshot");
+
+    let thread = agent.agent_thread(map{
+        _bus_path: fixture, topic: "build", since_ts_ms: 200, limit: 2
+    });
+    expect(len(thread) == 2 and thread[0].id == "msg-4" and thread[1].id == "msg-6",
+        "thread must use inclusive ts >= since before selecting the ordered tail");
+    let inclusive = agent.agent_thread(map{
+        _bus_path: fixture, topic: "build", since_ts_ms: 200, limit: 20
+    });
+    expect(len(inclusive) == 3 and inclusive[0].id == "msg-3",
+        "thread must retain a record exactly at since_ts_ms");
+
+    let incomplete = try agent.agent_thread(map{
+        _bus_path: fixture, max_records: 1, topic: "build"
+    }) catch "incomplete";
+    expect(type(incomplete) == "string" and str_contains(incomplete, "incomplete"),
+        "queries must fail closed when the bounded record scan is incomplete");
+
+    let public_search = mcp_call(1, "agent_bus_search", map{
+        needle: "definitely-not-present", case_sensitive: false, limit: 5
+    });
+    expect(not public_search.value.result.isError,
+        "verified body search must be available through MCP");
+    let public_thread = mcp_call(2, "agent_thread", map{
+        topic: "pb-mcp-port-test-topic", limit: 5
+    });
+    expect(not public_thread.value.result.isError,
+        "verified thread reads must be available through MCP");
+    let empty_identity = mcp_call(3, "agent_inbox", map{ for_agent: "" });
+    expect(empty_identity.value.error.code == -32602,
+        "public inbox must reject empty identities at schema validation");
+    let too_many = [];
+    for i in 0 to 16 { too_many[len(too_many)] = "agent-" + str(i); }
+    let oversized_multi = mcp_call(4, "agent_multi_inbox", map{ for_agents: too_many });
+    expect(oversized_multi.value.error.code == -32602,
+        "public multi-inbox must reject more than sixteen identities");
+    let internal_override = mcp_call(5, "agent_thread", map{
+        topic: "build", _bus_path: fixture
+    });
+    expect(internal_override.value.error.code == -32602,
+        "public query tools must reject internal snapshot overrides");
+
+    print("pb_mcp_agent_bus_query_contract_pass");
+}

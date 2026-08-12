@@ -7,25 +7,22 @@
 let FS = import("stdlib:fs.sapp");
 let sec = import("src/security.sapp");
 let texttools = import("src/text_tools.sapp");
+let core = import("src/core_tools.sapp");
 
 let COMPLETION_TOOLS = [
     "agent_inbox_wait", "agent_topic_wait", "agent_sync_all_tool",
     "agent_sync_confirm_tool", "thinking_session_append",
     "thinking_session_read", "ai_ollama_embed", "ai_ollama_generate",
-    "algo_bloom_filter", "algo_bootstrap_mean_ci", "algo_confusion_matrix",
-    "algo_fft", "algo_kmeans", "algo_minhash_signature",
-    "algo_minhash_similarity", "algo_roc_auc", "algo_roman_numeral",
-    "algo_stratified_split", "algo_task_schedule", "code_ast_dump",
+    "algo_roman_numeral", "code_ast_dump",
     "code_complexity_score", "code_dead_code_hints", "code_detect_language",
     "code_extract_imports", "compress_context",
     "compress_drop_lines_matching_regex", "compress_file",
     "compress_gzip_base64", "decompress_gzip_base64",
     "convert_archive_extract", "convert_archive_list", "convert_document",
-    "convert_pdf_extract", "convert_qr_generate", "data_csv_analyze",
-    "data_diff_jsonl", "data_parquet_read", "data_regex_extract",
-    "data_timeseries_detect", "db_sqlite_exec", "db_sqlite_query",
-    "db_sqlite_schema", "file_decrypt", "file_deduplicate",
-    "file_encrypt", "file_sign", "file_verify_signature", "file_watch",
+    "convert_pdf_extract", "convert_qr_generate",
+    "data_parquet_read",
+    "db_sqlite_exec", "db_sqlite_query",
+    "db_sqlite_schema",
     "git_add_or_commit", "git_branch", "git_checkout", "git_fetch",
     "git_pull", "git_push", "git_stash", "git_stash_list",
     "git_stash_push", "git_worktree", "gk_git_add_or_commit",
@@ -178,33 +175,16 @@ fn ai_ollama_embed(args) {
     return _plan("ai_ollama_embed", "ollama", ["ollama", "embed", _s(args, "model", "nomic-embed-text")], map{ model: _s(args, "model", "nomic-embed-text"), text_chars: len(_s(args, "text", "")) });
 }
 
-fn algo_confusion_matrix(args) {
-    if args == nil { args = map{}; }
-    let expected = try args.expected catch try args.y_true catch [];
-    let predicted = try args.predicted catch try args.y_pred catch [];
-    let labels_map = map{};
-    let matrix = map{};
-    let n = len(expected);
-    if len(predicted) < n { n = len(predicted); }
-    for i n {
-        let e = str(expected[i]);
-        let p = str(predicted[i]);
-        labels_map[e] = true;
-        labels_map[p] = true;
-        let key = e + "->" + p;
-        let cur = try matrix[key] catch 0;
-        matrix[key] = cur + 1;
-    }
-    let correct = 0;
-    for i n {
-        if str(expected[i]) == str(predicted[i]) { correct = correct + 1; }
-    }
-    return map{ ok: true, labels: map_keys(labels_map), matrix: matrix, total: n, accuracy: if n == 0 { 0 } else { correct / n } };
-}
-
 fn algo_roman_numeral(args) {
     if args == nil { args = map{}; }
-    let n = sec.clamp(try args.value catch try args.number catch 0, 0, 3999);
+    let raw = 0;
+    let supplied = false;
+    if map_has(args, "number") { raw = args.number; supplied = true; }
+    else if map_has(args, "value") { raw = args.value; supplied = true; }
+    if not supplied or type(raw) != "number" or num_floor(raw) != raw or raw < 1 or raw > 3999 {
+        throw "number must be an integer in 1..3999";
+    }
+    let n = raw;
     let vals = [1000, 900, 500, 400, 100, 90, 50, 40, 10, 9, 5, 4, 1];
     let syms = ["M", "CM", "D", "CD", "C", "XC", "L", "XL", "X", "IX", "V", "IV", "I"];
     let out = "";
@@ -215,202 +195,1203 @@ fn algo_roman_numeral(args) {
             x = x - vals[i];
         }
     }
-    return map{ ok: true, value: n, roman: out };
+    return map{ ok: true, number: n, value: n, roman: out };
 }
 
-fn algo_bloom_filter(args) {
-    if args == nil { args = map{}; }
-    let items = try args.items catch [];
-    let query = _s(args, "query", "");
-    let size = sec.clamp(try args.size catch 1024, 8, 1000000);
-    let hashes = [];
-    for i sec.clamp(len(items), 0, 10000) {
-        hashes[len(hashes)] = num_mod(_hash_int(items[i]), size);
+fn _language_from_extension(path) {
+    let lower = str_lower(path);
+    let suffixes = [
+        ["pblang", [".sapp", ".pb"]], ["rust", [".rs"]],
+        ["python", [".py", ".pyw"]],
+        ["javascript", [".js", ".mjs", ".cjs", ".jsx"]],
+        ["typescript", [".ts", ".tsx"]], ["go", [".go"]],
+        ["java", [".java"]], ["c", [".c", ".h"]],
+        ["cpp", [".cpp", ".cc", ".cxx", ".hpp", ".hxx"]],
+        ["ruby", [".rb"]], ["php", [".php"]], ["swift", [".swift"]],
+        ["kotlin", [".kt", ".kts"]], ["csharp", [".cs"]],
+        ["shell", [".sh", ".bash", ".zsh"]], ["sql", [".sql"]],
+        ["json", [".json", ".jsonl"]], ["yaml", [".yaml", ".yml"]],
+        ["html", [".html", ".htm"]], ["css", [".css"]],
+        ["markdown", [".md", ".markdown"]]
+    ];
+    for language_index len(suffixes) {
+        for suffix_index len(suffixes[language_index][1]) {
+            if str_ends_with(lower, suffixes[language_index][1][suffix_index]) {
+                return suffixes[language_index][0];
+            }
+        }
     }
-    let qhash = if query == "" { nil } else { num_mod(_hash_int(query), size) };
-    let probable = false;
-    for i len(hashes) {
-        if qhash != nil and hashes[i] == qhash { probable = true; }
+    if str_ends_with(lower, "makefile") { return "make"; }
+    if str_ends_with(lower, "dockerfile") { return "dockerfile"; }
+    return "unknown";
+}
+
+fn _language_score(scores, evidence, index, points, signal) {
+    scores[index] = scores[index] + points;
+    evidence[index][len(evidence[index])] = signal;
+}
+
+fn _language_from_content(text) {
+    let languages = [
+        "pblang", "rust", "python", "javascript", "typescript", "go", "java",
+        "c", "cpp", "ruby", "php", "swift", "kotlin", "csharp", "shell", "sql"
+    ];
+    let scores = [];
+    let evidence = [];
+    for language_index len(languages) {
+        scores[language_index] = 0;
+        evidence[language_index] = [];
     }
-    return map{ ok: true, size: size, item_count: len(items), hashes: hashes, query_hash: qhash, probable_member: probable, method: "single-hash pblang fallback" };
-}
 
-fn algo_bootstrap_mean_ci(args) {
-    if args == nil { args = map{}; }
-    let values = try args.values catch [];
-    let n = len(values);
-    if n == 0 { return map{ ok: false, error: "values are required" }; }
-    let sum = 0.0;
-    for i n { sum = sum + values[i]; }
-    let mean = sum / n;
-    let var = 0.0;
-    for i n { let d = values[i] - mean; var = var + d * d; }
-    let sd = num_sqrt(var / n);
-    let half = 1.96 * sd / num_sqrt(n);
-    return map{ ok: true, mean: mean, ci_low: mean - half, ci_high: mean + half, method: "normal approximation fallback" };
-}
-
-fn algo_fft(args) {
-    if args == nil { args = map{}; }
-    let values = try args.values catch [];
-    return map{ ok: true, executed: false, input_len: len(values), output: values, method: "identity placeholder plan; native complex FFT kernel not yet in pblang port" };
-}
-
-fn algo_kmeans(args) {
-    if args == nil { args = map{}; }
-    let points = try args.points catch try args.values catch [];
-    let k = sec.clamp(try args.k catch 2, 1, 100);
-    let clusters = [];
-    for i sec.clamp(len(points), 0, 10000) {
-        clusters[len(clusters)] = map{ index: i, cluster: num_mod(i, k), point: points[i] };
+    if str_contains(text, "import(\"") and str_contains(text, "let ") {
+        _language_score(scores, evidence, 0, 3, "PBLang import expression and let binding");
     }
-    return map{ ok: true, k: k, assignments: clusters, method: "deterministic round-robin fallback" };
-}
-
-fn _minhash(text) {
-    let ws = _words(text);
-    let minv = nil;
-    for i len(ws) {
-        let h = _hash_int(ws[i]);
-        if minv == nil or h < minv { minv = h; }
+    if str_contains(text, "map{") or str_contains(text, " catch nil") {
+        _language_score(scores, evidence, 0, 2, "PBLang map/catch syntax");
     }
-    return if minv == nil { 0 } else { minv };
-}
-
-fn algo_minhash_signature(args) {
-    if args == nil { args = map{}; }
-    let text = _s(args, "text", "");
-    return map{ ok: true, signature: [_minhash(text)], method: "single-minhash pblang fallback" };
-}
-
-fn algo_minhash_similarity(args) {
-    if args == nil { args = map{}; }
-    let a = _minhash(_s(args, "text_a", ""));
-    let b = _minhash(_s(args, "text_b", ""));
-    return map{ ok: true, similarity: if a == b { 1 } else { 0 }, sig_a: a, sig_b: b, method: "single-minhash pblang fallback" };
-}
-
-fn algo_roc_auc(args) {
-    if args == nil { args = map{}; }
-    let labels = try args.labels catch [];
-    let scores = try args.scores catch [];
-    let pos = 0;
-    let neg = 0;
-    for i len(labels) {
-        if labels[i] == 1 or labels[i] == true { pos = pos + 1; } else { neg = neg + 1; }
+    if str_contains(text, "pub fn ") or str_contains(text, "impl ") or
+       str_contains(text, "use std::") or str_contains(text, "let mut ") {
+        _language_score(scores, evidence, 1, 3, "Rust declaration/module syntax");
     }
-    return map{ ok: true, auc_estimate: 0.5, positives: pos, negatives: neg, scores: len(scores), method: "baseline fallback; ranking kernel pending" };
-}
-
-fn algo_stratified_split(args) {
-    if args == nil { args = map{}; }
-    let items = try args.items catch [];
-    let train = [];
-    let valid = [];
-    let every = sec.clamp(try args.validation_every catch 5, 2, 1000);
-    for i len(items) {
-        if num_mod(i, every) == 0 { valid[len(valid)] = items[i]; } else { train[len(train)] = items[i]; }
+    if str_contains(text, "fn ") and str_contains(text, "&self") {
+        _language_score(scores, evidence, 1, 2, "Rust receiver syntax");
     }
-    return map{ ok: true, train: train, validation: valid, train_count: len(train), validation_count: len(valid) };
-}
+    if str_contains(text, "def ") and (str_contains(text, "import ") or
+       str_contains(text, "if __name__")) {
+        _language_score(scores, evidence, 2, 3, "Python definition/import syntax");
+    }
+    if str_contains(text, "self.") and str_contains(text, "class ") {
+        _language_score(scores, evidence, 2, 2, "Python class receiver syntax");
+    }
+    if str_contains(text, "function ") or str_contains(text, "module.exports") or
+       (str_contains(text, "const ") and str_contains(text, "=>")) {
+        _language_score(scores, evidence, 3, 3, "JavaScript function/module syntax");
+    }
+    if str_contains(text, "interface ") or str_contains(text, ": string") or
+       str_contains(text, ": number") or str_contains(text, ": boolean") {
+        _language_score(scores, evidence, 4, 3, "TypeScript type syntax");
+    }
+    if str_contains(text, "package ") and str_contains(text, "func ") {
+        _language_score(scores, evidence, 5, 4, "Go package/function syntax");
+    }
+    if str_contains(text, "public class ") or
+       (str_contains(text, "package ") and str_contains(text, "import java.")) {
+        _language_score(scores, evidence, 6, 3, "Java class/package syntax");
+    }
+    if str_contains(text, "#include <") and str_contains(text, "int main(") {
+        _language_score(scores, evidence, 7, 4, "C include/main syntax");
+    }
+    if str_contains(text, "std::") or str_contains(text, "#include <iostream>") {
+        _language_score(scores, evidence, 8, 4, "C++ standard-library syntax");
+    }
+    if str_contains(text, "require '") and str_contains(text, "def ") and
+       str_contains(text, "end") {
+        _language_score(scores, evidence, 9, 3, "Ruby require/def/end syntax");
+    }
+    if str_contains(text, "<?php") or str_contains(text, "->") and str_contains(text, "$") {
+        _language_score(scores, evidence, 10, 4, "PHP tag/member syntax");
+    }
+    if str_contains(text, "import Foundation") or str_contains(text, "func ") and
+       str_contains(text, "let ") {
+        _language_score(scores, evidence, 11, 2, "Swift import/function syntax");
+    }
+    if str_contains(text, "fun ") and (str_contains(text, "val ") or str_contains(text, "var ")) {
+        _language_score(scores, evidence, 12, 3, "Kotlin function/value syntax");
+    }
+    if str_contains(text, "using System") or str_contains(text, "namespace ") and
+       str_contains(text, "public class ") {
+        _language_score(scores, evidence, 13, 4, "C# using/namespace syntax");
+    }
+    if str_starts_with(str_trim(text), "#!/bin/sh") or
+       str_starts_with(str_trim(text), "#!/usr/bin/env bash") {
+        _language_score(scores, evidence, 14, 4, "shell shebang");
+    }
+    let upper = str_upper(text);
+    if (str_contains(upper, "SELECT ") and str_contains(upper, " FROM ")) or
+       str_contains(upper, "CREATE TABLE ") {
+        _language_score(scores, evidence, 15, 4, "SQL statement syntax");
+    }
 
-fn algo_task_schedule(args) {
-    if args == nil { args = map{}; }
-    let tasks = try args.tasks catch [];
-    return map{ ok: true, ordered: tasks, levels: [tasks], method: "input-order fallback; dependency solver pending" };
+    let best = -1;
+    let best_score = 0;
+    for language_index len(languages) {
+        if scores[language_index] > best_score {
+            best = language_index;
+            best_score = scores[language_index];
+        }
+    }
+    if best < 0 or best_score < 2 {
+        return map{ language: "unknown", score: 0, signals: [] };
+    }
+    return map{ language: languages[best], score: best_score, signals: evidence[best] };
 }
 
 fn code_detect_language(args) {
     if args == nil { args = map{}; }
-    let path = _s(args, "path", "");
-    let text = _read_text_arg(args);
-    let lower = str_lower(path);
-    let lang = "text";
-    if str_ends_with(lower, ".rs") { lang = "rust"; }
-    else if str_ends_with(lower, ".sapp") { lang = "pblang"; }
-    else if str_ends_with(lower, ".py") { lang = "python"; }
-    else if str_ends_with(lower, ".js") { lang = "javascript"; }
-    else if str_contains(text, "fn ") and str_contains(text, "{") { lang = "pblang-or-rust"; }
-    return map{ ok: true, language: lang, path: path };
+    let path = try args.path catch nil;
+    let content = try args.content catch nil;
+    if type(path) != "string" or len(path) == 0 or len(path) > 4096 {
+        throw "path must contain 1 to 4096 characters";
+    }
+    let safe_path = sec.safe_rel_path(path, "");
+    if content != nil and (type(content) != "string" or len(content) > sec.MAX_READ_CHARS) {
+        throw "content must be a string of at most 200000 characters";
+    }
+    let source = nil;
+    let text = content;
+    if content == nil {
+        source = sec.read_project_text_info(safe_path, sec.MAX_READ_CHARS);
+        text = source.text;
+    }
+    let extension_language = _language_from_extension(safe_path);
+    let content_result = _language_from_content(text);
+    let language = "unknown";
+    let confidence = "low";
+    let reason = "No known extension or decisive content signal";
+    if extension_language != "unknown" and content_result.language == extension_language {
+        language = extension_language;
+        confidence = "high";
+        reason = "Extension and content signals agree";
+    } else if extension_language != "unknown" and content_result.language != "unknown" {
+        language = extension_language;
+        confidence = "medium";
+        reason = "Extension retained despite conflicting content signals";
+    } else if extension_language != "unknown" {
+        language = extension_language;
+        confidence = "high";
+        reason = "Known extension; content is inconclusive";
+    } else if content_result.language != "unknown" {
+        language = content_result.language;
+        confidence = "medium";
+        reason = "Content signals only; extension is unknown";
+    }
+    return map{
+        ok: true, format: "pb_mcp.code_language.v1", language: language,
+        confidence: confidence, path: safe_path,
+        extension_language: extension_language,
+        content_language: content_result.language,
+        content_score: content_result.score,
+        signals: content_result.signals, evidence: reason,
+        source: if content == nil { "confined_file" } else { "content_override" },
+        source_truncated: if source == nil { false } else { source.truncated },
+        race_resistant: if source == nil { nil } else { source.race_resistant }
+    };
+}
+
+fn _starts_any(value, prefixes) {
+    for prefix_index len(prefixes) {
+        if str_starts_with(value, prefixes[prefix_index]) { return true; }
+    }
+    return false;
+}
+
+fn _strip_import_wrapper(value) {
+    let out = str_trim(value);
+    while len(out) > 0 and (str_ends_with(out, ";") or str_ends_with(out, ",")) {
+        out = str_trim(str_slice(out, 0, len(out) - 1));
+    }
+    if len(out) >= 2 {
+        let first = str_slice(out, 0, 1);
+        let last = str_slice(out, len(out) - 1, len(out));
+        if (first == "\"" and last == "\"") or (first == "'" and last == "'") or
+           (first == "<" and last == ">") or (first == "`" and last == "`") {
+            out = str_slice(out, 1, len(out) - 1);
+        }
+    }
+    return str_trim(out);
+}
+
+fn _import_category(language, module, raw) {
+    let m = str_lower(module);
+    if _starts_any(m, ["./", "../", ".", "crate::", "self::", "super::", "src/", "tests/"]) {
+        return "local";
+    }
+    if (language == "c" or language == "cpp") and str_contains(raw, "\"") {
+        return "local";
+    }
+    let standard = [];
+    if language == "pblang" {
+        standard = ["stdlib:"];
+    } else if language == "rust" {
+        standard = ["std::", "core::", "alloc::", "proc_macro::"];
+    } else if language == "python" {
+        standard = ["os", "sys", "io", "re", "json", "math", "time", "datetime",
+            "collections", "functools", "itertools", "pathlib", "logging", "unittest",
+            "hashlib", "abc", "typing", "dataclasses", "subprocess", "threading",
+            "multiprocessing", "asyncio", "socket", "sqlite3"];
+    } else if language == "javascript" or language == "typescript" {
+        standard = ["node:", "fs", "path", "http", "https", "url", "util", "stream",
+            "crypto", "os", "net", "child_process", "events", "buffer", "assert"];
+    } else if language == "go" {
+        if not str_contains(m, ".") { return "standard"; }
+    } else if language == "java" or language == "kotlin" {
+        standard = ["java.", "javax.", "kotlin."];
+    } else if language == "csharp" {
+        standard = ["system", "microsoft."];
+    } else if language == "swift" {
+        standard = ["foundation", "swift", "dispatch", "darwin"];
+    } else if language == "ruby" {
+        standard = ["json", "time", "date", "socket", "thread", "logger", "set", "digest",
+            "fileutils", "pathname", "optparse"];
+    } else if language == "c" or language == "cpp" {
+        standard = ["stdio.h", "stdlib.h", "string.h", "math.h", "stdint.h", "stdbool.h",
+            "iostream", "string", "vector", "map", "set", "algorithm", "memory", "thread"];
+    }
+    for standard_index len(standard) {
+        if m == standard[standard_index] or str_starts_with(m, standard[standard_index]) {
+            return "standard";
+        }
+    }
+    return "external";
+}
+
+fn _emit_import(state, language, module, line_number, kind, raw, max_imports) {
+    module = _strip_import_wrapper(module);
+    if module == "" { return; }
+    if len(module) > 4096 { module = str_slice(module, 0, 4096); }
+    let category = _import_category(language, module, raw);
+    state.total = state.total + 1;
+    state.category_counts[category] = state.category_counts[category] + 1;
+    if len(state.imports) >= max_imports {
+        state.truncated = true;
+        return;
+    }
+    let record = map{
+        module: module, line: line_number, kind: kind, category: category,
+        raw: if len(raw) > 4096 { str_slice(raw, 0, 4096) } else { raw }
+    };
+    let record_chars = len(json_stringify(record));
+    if state.detail_chars + record_chars > 100000 {
+        state.truncated = true;
+        return;
+    }
+    state.imports[len(state.imports)] = record;
+    state.detail_chars = state.detail_chars + record_chars;
+}
+
+fn _capture_import(line, pattern, group_index) {
+    let captures = regex_capture(line, pattern);
+    if captures == nil or len(captures) <= group_index { return nil; }
+    return captures[group_index];
+}
+
+fn _extract_python_imports(state, line, line_number, max_imports) {
+    let from_module = _capture_import(line, "^from[ \\t]+([^ \\t]+)[ \\t]+import[ \\t]+", 1);
+    if from_module != nil {
+        _emit_import(state, "python", from_module, line_number, "from", line, max_imports);
+        return;
+    }
+    let modules = _capture_import(line, "^import[ \\t]+(.+)$", 1);
+    if modules == nil { return; }
+    let parts = str_split(modules, ",");
+    for part_index len(parts) {
+        let words = str_split(str_trim(parts[part_index]), " ");
+        if len(words) > 0 {
+            _emit_import(state, "python", words[0], line_number, "import", line, max_imports);
+        }
+    }
+}
+
+fn _extract_line_import(state, language, line, line_number, go_block, max_imports) {
+    let module = nil;
+    let kind = "import";
+    if language == "pblang" {
+        module = _capture_import(line, "^(?:let[ \\t]+[A-Za-z_][A-Za-z0-9_]*[ \\t]*=[ \\t]*)?import\\([ \\t]*[\"']([^\"']+)[\"']", 1);
+    } else if language == "rust" {
+        module = _capture_import(line, "^(?:pub[ \\t]+)?use[ \\t]+([^;]+)[ \\t]*;", 1);
+        if module == nil {
+            module = _capture_import(line, "^extern[ \\t]+crate[ \\t]+([A-Za-z_][A-Za-z0-9_]*)", 1);
+            kind = "extern_crate";
+        } else { kind = "use"; }
+    } else if language == "python" {
+        _extract_python_imports(state, line, line_number, max_imports);
+        return go_block;
+    } else if language == "javascript" or language == "typescript" {
+        module = _capture_import(line, "^import(?:[^\"']*from[ \\t]+)?[ \\t]*[\"']([^\"']+)[\"']", 1);
+        if module == nil {
+            module = _capture_import(line, "^(?:const|let|var)[^=]*=[ \\t]*require\\([ \\t]*[\"']([^\"']+)[\"']", 1);
+            kind = "require";
+        }
+    } else if language == "go" {
+        if str_starts_with(line, "import (") { return true; }
+        if go_block and line == ")" { return false; }
+        if go_block {
+            module = _capture_import(line, "^(?:[._A-Za-z][A-Za-z0-9_]*[ \\t]+)?[\"`]([^\"`]+)[\"`]", 1);
+        } else {
+            module = _capture_import(line, "^import[ \\t]+(?:[._A-Za-z][A-Za-z0-9_]*[ \\t]+)?[\"`]([^\"`]+)[\"`]", 1);
+        }
+    } else if language == "java" or language == "kotlin" {
+        module = _capture_import(line, "^import[ \\t]+(?:static[ \\t]+)?([^; \\t]+)", 1);
+    } else if language == "c" or language == "cpp" {
+        module = _capture_import(line, "^#include[ \\t]+([<\"][^>\"]+[>\"])", 1);
+        kind = "include";
+    } else if language == "ruby" {
+        module = _capture_import(line, "^(?:require|require_relative)[ \\t]+[\"']([^\"']+)[\"']", 1);
+        kind = "require";
+    } else if language == "php" {
+        module = _capture_import(line, "^(?:use|require|require_once|include|include_once)[ \\t]+[\"']?([^\"';]+)", 1);
+    } else if language == "swift" {
+        module = _capture_import(line, "^import[ \\t]+([A-Za-z_][A-Za-z0-9_.]*)", 1);
+    } else if language == "csharp" {
+        module = _capture_import(line, "^using[ \\t]+(?:static[ \\t]+)?([^;]+)", 1);
+        kind = "using";
+    } else if language == "shell" {
+        module = _capture_import(line, "^(?:source|\\.)[ \\t]+([^ \\t]+)", 1);
+        kind = "source";
+    } else if language == "css" {
+        module = _capture_import(line, "^@import[ \\t]+(?:url\\()?['\"]?([^'\"\\);]+)", 1);
+    } else {
+        module = _capture_import(line, "^(?:use|import|require|include)[ \\t(]+[\"']?([^\"';)]+)", 1);
+    }
+    if module != nil {
+        _emit_import(state, language, module, line_number, kind, line, max_imports);
+    }
+    return go_block;
 }
 
 fn code_extract_imports(args) {
     if args == nil { args = map{}; }
-    let raw = _read_text_arg(args);
-    let lines = str_split(raw, "\n");
-    let out = [];
-    for i len(lines) {
-        let t = str_trim(lines[i]);
-        if str_starts_with(t, "use ") or str_starts_with(t, "import ") or str_contains(t, " import(") or str_starts_with(t, "let ") and str_contains(t, "import(") {
-            out[len(out)] = map{ line: i + 1, text: t };
+    let path = try args.path catch nil;
+    let max_imports = try args.max_imports catch 1000;
+    if type(path) != "string" or len(path) == 0 or len(path) > 4096 {
+        throw "path must contain 1 to 4096 characters";
+    }
+    if type(max_imports) != "number" or num_floor(max_imports) != max_imports or
+       max_imports < 0 or max_imports > 5000 {
+        throw "max_imports must be an integer in 0..5000";
+    }
+    let source = sec.read_project_text_info(path, sec.MAX_READ_CHARS);
+    let language = _language_from_extension(source.path);
+    if language == "unknown" {
+        language = _language_from_content(source.text).language;
+    }
+    let state = map{
+        imports: [], total: 0, detail_chars: 0, truncated: false,
+        category_counts: map{ standard: 0, local: 0, external: 0 }
+    };
+    let lines = _context_lines(source.text);
+    let block_comment = false;
+    let go_block = false;
+    for line_index len(lines) {
+        let line = str_trim(lines[line_index]);
+        if block_comment {
+            if str_contains(line, "*/") { block_comment = false; }
+        } else if str_starts_with(line, "/*") {
+            if not str_contains(line, "*/") { block_comment = true; }
+        } else if line == "" or str_starts_with(line, "//") or
+                  str_starts_with(line, "--") or
+                  (str_starts_with(line, "#") and language != "c" and language != "cpp") {
+            // Comments and blank lines cannot introduce dependencies.
+        } else {
+            go_block = _extract_line_import(state, language, line, line_index + 1,
+                go_block, max_imports);
         }
     }
-    return map{ ok: true, imports: out, count: len(out) };
+    return map{
+        ok: true, format: "pb_mcp.code_imports.v1", path: source.path,
+        language: language, imports: state.imports, count: state.total,
+        total_count: state.total, returned_count: len(state.imports),
+        category_counts: state.category_counts, truncated: state.truncated,
+        max_imports: max_imports, source_lines: len(lines),
+        source_chars: len(source.text), source_truncated: source.truncated,
+        race_resistant: source.race_resistant,
+        method: "bounded-language-aware-imports-v1"
+    };
+}
+
+fn _sanitize_code_line(raw, language, in_block_comment) {
+    let out = "";
+    let quote = "";
+    let escaped = false;
+    let index = 0;
+    while index < len(raw) {
+        let ch = str_slice(raw, index, index + 1);
+        let next = if index + 1 < len(raw) { str_slice(raw, index + 1, index + 2) } else { "" };
+        if in_block_comment {
+            if ch == "*" and next == "/" {
+                in_block_comment = false;
+                out = out + "  ";
+                index = index + 2;
+            } else {
+                out = out + " ";
+                index = index + 1;
+            }
+        } else if quote != "" {
+            out = out + " ";
+            if escaped {
+                escaped = false;
+            } else if ch == "\\" {
+                escaped = true;
+            } else if ch == quote {
+                quote = "";
+            }
+            index = index + 1;
+        } else if ch == "/" and next == "*" {
+            in_block_comment = true;
+            out = out + "  ";
+            index = index + 2;
+        } else if ch == "/" and next == "/" {
+            while index < len(raw) { out = out + " "; index = index + 1; }
+        } else if language == "sql" and ch == "-" and next == "-" {
+            while index < len(raw) { out = out + " "; index = index + 1; }
+        } else if (language == "python" or language == "ruby" or language == "shell") and ch == "#" {
+            while index < len(raw) { out = out + " "; index = index + 1; }
+        } else if ch == "\"" or ch == "'" or ch == "`" {
+            quote = ch;
+            out = out + " ";
+            index = index + 1;
+        } else {
+            out = out + ch;
+            index = index + 1;
+        }
+    }
+    return map{ clean: out, in_block_comment: in_block_comment };
+}
+
+fn _count_pattern(text, pattern) {
+    return len(regex_find_all(text, pattern));
+}
+
+fn _complexity_decisions(clean, language) {
+    let counts = map{
+        conditional: 0, loop: 0, branch: 0, exception: 0,
+        boolean: 0, ternary: 0
+    };
+    counts.conditional = _count_pattern(clean, "\\b(?:if|elif)\\b");
+    counts.loop = _count_pattern(clean, "\\b(?:for|while)\\b");
+    counts.exception = _count_pattern(clean, "\\b(?:catch|except)\\b");
+    counts.boolean = _count_pattern(clean, "(?:&&|\\|\\||\\band\\b|\\bor\\b)");
+    if language == "rust" or language == "pblang" {
+        counts.branch = _count_pattern(clean, "=>") + _count_pattern(clean, "\\bmatch\\b");
+    } else if language == "python" {
+        counts.branch = _count_pattern(clean, "\\bcase\\b");
+    } else {
+        counts.branch = _count_pattern(clean, "\\bcase\\b");
+        counts.ternary = _count_pattern(clean, "\\?");
+        counts.ternary = counts.ternary - _count_pattern(clean, "\\?\\.") -
+            (2 * _count_pattern(clean, "\\?\\?"));
+        if counts.ternary < 0 { counts.ternary = 0; }
+    }
+    return counts;
+}
+
+fn _decision_total(counts) {
+    return counts.conditional + counts.loop + counts.branch + counts.exception +
+        counts.boolean + counts.ternary;
+}
+
+fn _function_start(clean, language) {
+    let trimmed = str_trim(clean);
+    if language == "pblang" or language == "rust" {
+        if not str_contains(trimmed, "fn ") { return nil; }
+    } else if language == "python" {
+        if not str_contains(trimmed, "def ") { return nil; }
+    } else if language == "javascript" or language == "typescript" {
+        if not str_contains(trimmed, "function ") and
+           not ((_starts_any(trimmed, ["const ", "let ", "var ", "export "])) and
+                str_contains(trimmed, "=")) { return nil; }
+    } else if language == "go" {
+        if not str_starts_with(trimmed, "func ") { return nil; }
+    } else if language == "kotlin" {
+        if not str_contains(trimmed, "fun ") { return nil; }
+    } else if language == "swift" {
+        if not str_contains(trimmed, "func ") { return nil; }
+    } else if language == "ruby" {
+        if not str_starts_with(trimmed, "def ") { return nil; }
+    } else if language == "php" {
+        if not str_contains(trimmed, "function ") { return nil; }
+    } else if language == "shell" {
+        if not str_contains(trimmed, "()") { return nil; }
+    } else if not str_contains(trimmed, "(") {
+        return nil;
+    }
+    let patterns = [];
+    if language == "pblang" or language == "rust" {
+        patterns = ["^(?:pub[ \\t]+)?(?:async[ \\t]+)?fn[ \\t]+([A-Za-z_][A-Za-z0-9_]*)"];
+    } else if language == "python" {
+        patterns = ["^(?:async[ \\t]+)?def[ \\t]+([A-Za-z_][A-Za-z0-9_]*)"];
+    } else if language == "javascript" or language == "typescript" {
+        patterns = [
+            "^(?:export[ \\t]+)?(?:async[ \\t]+)?function[ \\t]+([A-Za-z_$][A-Za-z0-9_$]*)",
+            "^(?:export[ \\t]+)?(?:const|let|var)[ \\t]+([A-Za-z_$][A-Za-z0-9_$]*)[ \\t]*="
+        ];
+    } else if language == "go" {
+        patterns = ["^func[ \\t]+(?:\\([^)]*\\)[ \\t]+)?([A-Za-z_][A-Za-z0-9_]*)"];
+    } else if language == "kotlin" or language == "swift" {
+        patterns = ["^(?:public[ \\t]+|private[ \\t]+|internal[ \\t]+)?fun(?:c)?[ \\t]+([A-Za-z_][A-Za-z0-9_]*)"];
+    } else if language == "ruby" {
+        patterns = ["^def[ \\t]+(?:self\\.)?([A-Za-z_][A-Za-z0-9_!?=]*)"];
+    } else if language == "php" {
+        patterns = ["^(?:public[ \\t]+|private[ \\t]+|protected[ \\t]+)?function[ \\t]+([A-Za-z_][A-Za-z0-9_]*)"];
+    } else if language == "shell" {
+        patterns = ["^(?:function[ \\t]+)?([A-Za-z_][A-Za-z0-9_]*)[ \\t]*\\(\\)"];
+    } else {
+        patterns = ["^(?:public[ \\t]+|private[ \\t]+|protected[ \\t]+|static[ \\t]+|inline[ \\t]+)*[A-Za-z_][A-Za-z0-9_<>,:*& \\t]*[ \\t]+([A-Za-z_][A-Za-z0-9_]*)[ \\t]*\\("];
+    }
+    for pattern_index len(patterns) {
+        let captures = regex_capture(trimmed, patterns[pattern_index]);
+        if captures != nil and len(captures) > 1 {
+            let name = captures[1];
+            if not _contains(["if", "for", "while", "switch", "catch", "return"], name) {
+                return name;
+            }
+        }
+    }
+    return nil;
+}
+
+fn _complexity_risk(score) {
+    if score <= 5 { return "low"; }
+    if score <= 10 { return "moderate"; }
+    if score <= 20 { return "high"; }
+    return "very_high";
 }
 
 fn code_complexity_score(args) {
     if args == nil { args = map{}; }
-    let raw = _read_text_arg(args);
-    let score = 1;
-    let tokens = [" if ", " while ", " for ", " catch ", " and ", " or ", "?", "match "];
-    for i len(tokens) {
-        if str_contains(raw, tokens[i]) { score = score + 1; }
+    let path = try args.path catch nil;
+    let content = try args.content catch nil;
+    let max_functions = try args.max_functions catch 500;
+    if type(path) != "string" or len(path) == 0 or len(path) > 4096 {
+        throw "path must contain 1 to 4096 characters";
     }
-    return map{ ok: true, complexity_score: score, method: "keyword heuristic" };
+    let safe_path = sec.safe_rel_path(path, "");
+    if content != nil and (type(content) != "string" or len(content) > sec.MAX_READ_CHARS) {
+        throw "content must be a string of at most 200000 characters";
+    }
+    if type(max_functions) != "number" or num_floor(max_functions) != max_functions or
+       max_functions < 0 or max_functions > 1000 {
+        throw "max_functions must be an integer in 0..1000";
+    }
+    let source = nil;
+    let raw = content;
+    if content == nil {
+        source = sec.read_project_text_info(safe_path, sec.MAX_READ_CHARS);
+        raw = source.text;
+    }
+    let language = _language_from_extension(safe_path);
+    if language == "unknown" { language = _language_from_content(raw).language; }
+    let lines = _context_lines(raw);
+    let line_decisions = [];
+    let functions = [];
+    let decision_counts = map{
+        conditional: 0, loop: 0, branch: 0, exception: 0,
+        boolean: 0, ternary: 0
+    };
+    let code_lines = 0;
+    let comment_lines = 0;
+    let blank_lines = 0;
+    let in_block_comment = false;
+    for line_index len(lines) {
+        let trimmed = str_trim(lines[line_index]);
+        let was_block_comment = in_block_comment;
+        let sanitized = _sanitize_code_line(lines[line_index], language, in_block_comment);
+        in_block_comment = sanitized.in_block_comment;
+        let clean = str_trim(sanitized.clean);
+        if trimmed == "" {
+            blank_lines = blank_lines + 1;
+        } else if clean == "" and (was_block_comment or in_block_comment or
+                  str_starts_with(trimmed, "//") or str_starts_with(trimmed, "/*") or
+                  ((language == "python" or language == "ruby" or language == "shell") and
+                   str_starts_with(trimmed, "#")) or str_starts_with(trimmed, "--")) {
+            comment_lines = comment_lines + 1;
+        } else {
+            code_lines = code_lines + 1;
+        }
+        let counts = _complexity_decisions(clean, language);
+        let decisions = _decision_total(counts);
+        line_decisions[line_index] = decisions;
+        decision_counts.conditional = decision_counts.conditional + counts.conditional;
+        decision_counts.loop = decision_counts.loop + counts.loop;
+        decision_counts.branch = decision_counts.branch + counts.branch;
+        decision_counts.exception = decision_counts.exception + counts.exception;
+        decision_counts.boolean = decision_counts.boolean + counts.boolean;
+        decision_counts.ternary = decision_counts.ternary + counts.ternary;
+        let function_name = _function_start(clean, language);
+        if function_name != nil {
+            functions[len(functions)] = map{ name: function_name, line: line_index + 1 };
+        }
+    }
+    let function_details = [];
+    let detail_chars = 0;
+    let details_truncated = false;
+    for function_index len(functions) {
+        let start_index = functions[function_index].line - 1;
+        let end_index = if function_index + 1 < len(functions) {
+            functions[function_index + 1].line - 1
+        } else { len(lines) };
+        let score = 1;
+        let scan_index = start_index;
+        while scan_index < end_index {
+            score = score + line_decisions[scan_index];
+            scan_index = scan_index + 1;
+        }
+        if len(function_details) < max_functions {
+            let detail = map{
+                name: functions[function_index].name, line: functions[function_index].line,
+                end_line: end_index, complexity: score, risk: _complexity_risk(score)
+            };
+            let chars = len(json_stringify(detail));
+            if detail_chars + chars <= 100000 {
+                function_details[len(function_details)] = detail;
+                detail_chars = detail_chars + chars;
+            } else { details_truncated = true; }
+        } else { details_truncated = true; }
+    }
+    let complexity = 1 + _decision_total(decision_counts);
+    return map{
+        ok: true, format: "pb_mcp.code_complexity.v1", path: safe_path,
+        language: language, complexity_score: complexity, complexity: complexity,
+        risk: _complexity_risk(complexity), decision_points: complexity - 1,
+        decision_counts: decision_counts, total_lines: len(lines),
+        source_chars: len(raw),
+        code_lines: code_lines, comment_lines: comment_lines, blank_lines: blank_lines,
+        function_count: len(functions), functions: function_details,
+        returned_function_count: len(function_details), truncated: details_truncated,
+        source: if content == nil { "confined_file" } else { "content_override" },
+        source_truncated: if source == nil { false } else { source.truncated },
+        race_resistant: if source == nil { nil } else { source.race_resistant },
+        method: "lexical-cyclomatic-occurrence-v1"
+    };
+}
+
+fn _code_source_language(path) {
+    let language = _language_from_extension(path);
+    if _contains(["pblang", "rust", "python", "javascript", "typescript", "go",
+        "java", "kotlin", "csharp", "c", "cpp", "ruby", "php", "swift", "shell"], language) {
+        return language;
+    }
+    return nil;
+}
+
+fn _definition_visibility(raw, language, kind, name) {
+    let trimmed = str_trim(raw);
+    if _contains(["main", "init", "setup", "teardown"], name) {
+        return "entrypoint";
+    }
+    if language == "rust" and str_starts_with(trimmed, "pub ") { return "public"; }
+    if language == "python" and not str_starts_with(name, "_") { return "public"; }
+    if language == "javascript" or language == "typescript" {
+        if str_starts_with(trimmed, "export ") { return "public"; }
+    }
+    if language == "java" or language == "kotlin" or language == "csharp" or
+       language == "swift" {
+        if str_contains(trimmed, "public ") { return "public"; }
+    }
+    if kind == "type" or kind == "class" or kind == "struct" or kind == "enum" or
+       kind == "trait" or kind == "interface" {
+        return "type";
+    }
+    return "private";
+}
+
+fn _target_definitions(source, language) {
+    let definitions = [];
+    let lines = _context_lines(source);
+    let in_block_comment = false;
+    for line_index len(lines) {
+        let sanitized = _sanitize_code_line(lines[line_index], language, in_block_comment);
+        in_block_comment = sanitized.in_block_comment;
+        let items = _outline_line(str_trim(sanitized.clean), language);
+        for item_index len(items) {
+            let item = items[item_index];
+            if _contains(["function", "type", "class", "struct", "enum", "trait", "interface"], item.kind) {
+                definitions[len(definitions)] = map{
+                    name: item.name, kind: item.kind, line: line_index + 1,
+                    visibility: _definition_visibility(lines[line_index], language, item.kind, item.name)
+                };
+            }
+        }
+    }
+    return definitions;
+}
+
+fn _index_identifiers(index, text, language) {
+    let lines = _context_lines(text);
+    let in_block_comment = false;
+    for line_index len(lines) {
+        let sanitized = _sanitize_code_line(lines[line_index], language, in_block_comment);
+        in_block_comment = sanitized.in_block_comment;
+        let identifiers = regex_find_all(sanitized.clean, "[A-Za-z_][A-Za-z0-9_]*");
+        for identifier_index len(identifiers) {
+            let identifier = identifiers[identifier_index];
+            index[identifier] = (try index[identifier] catch 0) + 1;
+        }
+    }
 }
 
 fn code_dead_code_hints(args) {
     if args == nil { args = map{}; }
-    let raw = _read_text_arg(args);
-    let lines = str_split(raw, "\n");
-    let hints = [];
-    for i len(lines) {
-        let t = str_trim(lines[i]);
-        if str_contains(t, "TODO dead") or str_contains(t, "unused") or str_starts_with(t, "// fn ") {
-            hints[len(hints)] = map{ line: i + 1, text: t };
+    let path = try args.path catch nil;
+    let max_files = try args.max_files catch 500;
+    let max_project_chars = try args.max_project_chars catch 2000000;
+    let max_hints = try args.max_hints catch 500;
+    let include_public = try args.include_public catch false;
+    if type(path) != "string" or len(path) == 0 or len(path) > 4096 {
+        throw "path must contain 1 to 4096 characters";
+    }
+    if type(max_files) != "number" or num_floor(max_files) != max_files or
+       max_files < 1 or max_files > 1000 {
+        throw "max_files must be an integer in 1..1000";
+    }
+    if type(max_project_chars) != "number" or num_floor(max_project_chars) != max_project_chars or
+       max_project_chars < 1 or max_project_chars > 5000000 {
+        throw "max_project_chars must be an integer in 1..5000000";
+    }
+    if type(max_hints) != "number" or num_floor(max_hints) != max_hints or
+       max_hints < 0 or max_hints > 1000 {
+        throw "max_hints must be an integer in 0..1000";
+    }
+    if type(include_public) != "bool" { throw "include_public must be boolean"; }
+
+    let target = sec.read_project_text_info(path, sec.MAX_READ_CHARS);
+    let language = _code_source_language(target.path);
+    if language == nil { throw "unsupported source language for dead-code analysis"; }
+    let definitions = _target_definitions(target.text, language);
+    let identifier_counts = map{};
+    let all_paths = core.list_files(".", sec.MAX_LIST_ENTRIES, sec.MAX_DEPTH);
+    let scanned_files = 0;
+    let scanned_chars = 0;
+    let read_errors = 0;
+    let scan_complete = len(all_paths) < sec.MAX_LIST_ENTRIES;
+    for path_index len(all_paths) {
+        let source_language = _code_source_language(all_paths[path_index]);
+        if source_language != nil {
+            if scanned_files >= max_files or scanned_chars >= max_project_chars {
+                scan_complete = false;
+            } else {
+                let remaining = max_project_chars - scanned_chars;
+                let limit = if remaining < sec.MAX_READ_CHARS { remaining } else { sec.MAX_READ_CHARS };
+                let loaded = try sec.read_project_text_info(all_paths[path_index], limit) catch nil;
+                if loaded == nil {
+                    read_errors = read_errors + 1;
+                    scan_complete = false;
+                } else {
+                    scanned_files = scanned_files + 1;
+                    scanned_chars = scanned_chars + len(loaded.text);
+                    if loaded.truncated { scan_complete = false; }
+                    _index_identifiers(identifier_counts, loaded.text, source_language);
+                }
+            }
         }
     }
-    return map{ ok: true, hints: hints, count: len(hints), method: "heuristic" };
+
+    let hints = [];
+    let candidates = 0;
+    let excluded_public = 0;
+    let excluded_entrypoints = 0;
+    let details_truncated = false;
+    for definition_index len(definitions) {
+        let definition = definitions[definition_index];
+        let references = try identifier_counts[definition.name] catch 0;
+        if definition.visibility == "entrypoint" {
+            excluded_entrypoints = excluded_entrypoints + 1;
+        } else if definition.visibility == "public" and not include_public {
+            excluded_public = excluded_public + 1;
+        } else if references <= 1 {
+            candidates = candidates + 1;
+            if len(hints) < max_hints {
+                hints[len(hints)] = map{
+                    name: definition.name, kind: definition.kind, line: definition.line,
+                    visibility: definition.visibility, project_references: references,
+                    confidence: if scan_complete { "medium" } else { "low" },
+                    reason: "definition has no lexical reference outside its declaration"
+                };
+            } else { details_truncated = true; }
+        }
+    }
+    return map{
+        ok: true, format: "pb_mcp.code_dead_hints.v1", path: target.path,
+        language: language, hints: hints, count: candidates,
+        candidate_count: candidates, returned_count: len(hints),
+        definition_count: len(definitions), scanned_files: scanned_files,
+        scanned_chars: scanned_chars, max_files: max_files,
+        max_project_chars: max_project_chars, scan_complete: scan_complete,
+        read_errors: read_errors, excluded_public: excluded_public,
+        excluded_entrypoints: excluded_entrypoints, include_public: include_public,
+        truncated: details_truncated, race_resistant: target.race_resistant,
+        destructive: false, certainty: "conservative_lexical_hint_only",
+        method: "bounded-project-reference-index-v1"
+    };
+}
+
+fn _outline_match(clean, pattern, kind, group_index = 1) {
+    let captures = regex_capture(str_trim(clean), pattern);
+    if captures == nil or len(captures) <= group_index { return nil; }
+    return map{ kind: kind, name: str_trim(captures[group_index]) };
+}
+
+fn _outline_line(clean, language) {
+    let out = [];
+    let item = nil;
+    if language == "pblang" {
+        item = _outline_match(clean, "^(?:pub[ \\t]+)?fn[ \\t]+([A-Za-z_][A-Za-z0-9_]*)", "function");
+        if item == nil { item = _outline_match(clean, "^(?:pub[ \\t]+)?(?:class|struct)[ \\t]+([A-Za-z_][A-Za-z0-9_]*)", "type"); }
+        if item == nil { item = _outline_match(clean, "^(?:pub[ \\t]+)?enum[ \\t]+([A-Za-z_][A-Za-z0-9_]*)", "enum"); }
+        if item == nil { item = _outline_match(clean, "^let[ \\t]+([A-Za-z_][A-Za-z0-9_]*)[ \\t]*=", "binding"); }
+        if item != nil and str_contains(clean, "import(") { item.kind = "import"; }
+    } else if language == "rust" {
+        item = _outline_match(clean, "^(?:pub[ \\t]+)?(?:async[ \\t]+)?fn[ \\t]+([A-Za-z_][A-Za-z0-9_]*)", "function");
+        if item == nil { item = _outline_match(clean, "^(?:pub[ \\t]+)?struct[ \\t]+([A-Za-z_][A-Za-z0-9_]*)", "struct"); }
+        if item == nil { item = _outline_match(clean, "^(?:pub[ \\t]+)?enum[ \\t]+([A-Za-z_][A-Za-z0-9_]*)", "enum"); }
+        if item == nil { item = _outline_match(clean, "^(?:pub[ \\t]+)?trait[ \\t]+([A-Za-z_][A-Za-z0-9_]*)", "trait"); }
+        if item == nil { item = _outline_match(clean, "^impl(?:<[^>]+>)?[ \\t]+([^\\{]+)", "impl"); }
+        if item == nil { item = _outline_match(clean, "^(?:pub[ \\t]+)?(?:const|static|type)[ \\t]+([A-Za-z_][A-Za-z0-9_]*)", "binding"); }
+        if item == nil { item = _outline_match(clean, "^(?:pub[ \\t]+)?use[ \\t]+([^;]+)", "import"); }
+    } else if language == "python" {
+        item = _outline_match(clean, "^(?:async[ \\t]+)?def[ \\t]+([A-Za-z_][A-Za-z0-9_]*)", "function");
+        if item == nil { item = _outline_match(clean, "^class[ \\t]+([A-Za-z_][A-Za-z0-9_]*)", "class"); }
+        if item == nil { item = _outline_match(clean, "^(?:from|import)[ \\t]+([^ \\t]+)", "import"); }
+        if item == nil { item = _outline_match(clean, "^([A-Z][A-Z0-9_]*)[ \\t]*=", "constant"); }
+    } else if language == "javascript" or language == "typescript" {
+        item = _outline_match(clean, "^(?:export[ \\t]+)?(?:async[ \\t]+)?function[ \\t]+([A-Za-z_$][A-Za-z0-9_$]*)", "function");
+        if item == nil { item = _outline_match(clean, "^(?:export[ \\t]+)?(?:default[ \\t]+)?class[ \\t]+([A-Za-z_$][A-Za-z0-9_$]*)", "class"); }
+        if item == nil { item = _outline_match(clean, "^(?:export[ \\t]+)?interface[ \\t]+([A-Za-z_$][A-Za-z0-9_$]*)", "interface"); }
+        if item == nil { item = _outline_match(clean, "^(?:export[ \\t]+)?type[ \\t]+([A-Za-z_$][A-Za-z0-9_$]*)", "type"); }
+        if item == nil and str_starts_with(str_trim(clean), "import ") { item = map{ kind: "import", name: str_trim(clean) }; }
+        if item == nil { item = _outline_match(clean, "^(?:export[ \\t]+)?(?:const|let|var)[ \\t]+([A-Za-z_$][A-Za-z0-9_$]*)", "binding"); }
+    } else if language == "go" {
+        item = _outline_match(clean, "^package[ \\t]+([A-Za-z_][A-Za-z0-9_]*)", "package");
+        if item == nil { item = _outline_match(clean, "^func[ \\t]+(?:\\([^)]*\\)[ \\t]+)?([A-Za-z_][A-Za-z0-9_]*)", "function"); }
+        if item == nil { item = _outline_match(clean, "^type[ \\t]+([A-Za-z_][A-Za-z0-9_]*)[ \\t]+(?:struct|interface)", "type"); }
+        if item == nil and str_starts_with(str_trim(clean), "import") { item = map{ kind: "import", name: str_trim(clean) }; }
+        if item == nil { item = _outline_match(clean, "^(?:var|const)[ \\t]+([A-Za-z_][A-Za-z0-9_]*)", "binding"); }
+    } else if language == "java" or language == "kotlin" or language == "csharp" {
+        item = _outline_match(clean, "^package[ \\t]+([^;]+)", "package");
+        if item == nil { item = _outline_match(clean, "^(?:import|using)[ \\t]+([^;]+)", "import"); }
+        if item == nil { item = _outline_match(clean, "^(?:public[ \\t]+|private[ \\t]+|protected[ \\t]+|internal[ \\t]+|abstract[ \\t]+|final[ \\t]+)*(?:class|interface|enum|record)[ \\t]+([A-Za-z_][A-Za-z0-9_]*)", "type"); }
+        if item == nil and language == "kotlin" { item = _outline_match(clean, "^(?:public[ \\t]+|private[ \\t]+|internal[ \\t]+)?fun[ \\t]+([A-Za-z_][A-Za-z0-9_]*)", "function"); }
+        if item == nil { item = _function_start(clean, language); if item != nil { item = map{ kind: "function", name: item }; } }
+    } else if language == "c" or language == "cpp" {
+        item = _outline_match(clean, "^#include[ \\t]+(.+)$", "include");
+        if item == nil { item = _outline_match(clean, "^#define[ \\t]+([A-Za-z_][A-Za-z0-9_]*)", "define"); }
+        if item == nil { item = _outline_match(clean, "^(?:typedef[ \\t]+)?(?:struct|class|enum|union)[ \\t]+([A-Za-z_][A-Za-z0-9_]*)", "type"); }
+        if item == nil { item = _function_start(clean, language); if item != nil { item = map{ kind: "function", name: item }; } }
+    } else if language == "ruby" or language == "php" or language == "swift" or language == "shell" {
+        let name = _function_start(clean, language);
+        if name != nil { item = map{ kind: "function", name: name }; }
+        if item == nil { item = _outline_match(clean, "^(?:class|module|struct|enum)[ \\t]+([A-Za-z_][A-Za-z0-9_]*)", "type"); }
+        if item == nil and _starts_any(str_trim(clean), ["import ", "require ", "require_once ", "include ", "source ", ". "]) {
+            item = map{ kind: "import", name: str_trim(clean) };
+        }
+    }
+    if item != nil { out[len(out)] = item; }
+    return out;
+}
+
+fn _char_count(text, target) {
+    let count = 0;
+    for char_index len(text) {
+        if str_slice(text, char_index, char_index + 1) == target { count = count + 1; }
+    }
+    return count;
+}
+
+fn _leading_indent(text) {
+    let index = 0;
+    let width = 0;
+    while index < len(text) {
+        let ch = str_slice(text, index, index + 1);
+        if ch == " " { width = width + 1; }
+        else if ch == "\t" { width = width + 4; }
+        else { return width; }
+        index = index + 1;
+    }
+    return width;
 }
 
 fn code_ast_dump(args) {
     if args == nil { args = map{}; }
-    let raw = _read_text_arg(args);
-    let lines = str_split(raw, "\n");
-    let nodes = [];
-    for i len(lines) {
-        let t = str_trim(lines[i]);
-        if str_starts_with(t, "fn ") { nodes[len(nodes)] = map{ kind: "function", line: i + 1, text: t }; }
-        else if str_starts_with(t, "let ") { nodes[len(nodes)] = map{ kind: "binding", line: i + 1, text: t }; }
-        else if str_starts_with(t, "class ") { nodes[len(nodes)] = map{ kind: "class", line: i + 1, text: t }; }
+    let path = try args.path catch nil;
+    let language_hint = try args.language catch nil;
+    let max_nodes = try args.max_nodes catch 1000;
+    if type(path) != "string" or len(path) == 0 or len(path) > 4096 {
+        throw "path must contain 1 to 4096 characters";
     }
-    return map{ ok: true, nodes: nodes, count: len(nodes), format: "heuristic-ast" };
+    if language_hint != nil and (type(language_hint) != "string" or
+       len(language_hint) == 0 or len(language_hint) > 32) {
+        throw "language must contain 1 to 32 characters";
+    }
+    if type(max_nodes) != "number" or num_floor(max_nodes) != max_nodes or
+       max_nodes < 0 or max_nodes > 5000 {
+        throw "max_nodes must be an integer in 0..5000";
+    }
+    let source = sec.read_project_text_info(path, sec.MAX_READ_CHARS);
+    let language = if language_hint == nil {
+        _language_from_extension(source.path)
+    } else { str_lower(str_trim(language_hint)) };
+    if language == "unknown" { language = _language_from_content(source.text).language; }
+    let allowed_languages = ["pblang", "rust", "python", "javascript", "typescript", "go",
+        "java", "kotlin", "csharp", "c", "cpp", "ruby", "php", "swift", "shell"];
+    if not _contains(allowed_languages, language) {
+        throw "unsupported language for lexical outline: " + language;
+    }
+    let lines = _context_lines(source.text);
+    let nodes = [];
+    let kind_counts = map{};
+    let total_nodes = 0;
+    let detail_chars = 0;
+    let truncated = false;
+    let brace_depth = 0;
+    let in_block_comment = false;
+    for line_index len(lines) {
+        let sanitized = _sanitize_code_line(lines[line_index], language, in_block_comment);
+        in_block_comment = sanitized.in_block_comment;
+        let clean = str_trim(sanitized.clean);
+        let closing = _char_count(clean, "}");
+        let opening = _char_count(clean, "{");
+        let node_depth = brace_depth;
+        if closing > 0 and str_starts_with(clean, "}") {
+            node_depth = node_depth - 1;
+            if node_depth < 0 { node_depth = 0; }
+        }
+        if language == "python" { node_depth = num_floor(_leading_indent(lines[line_index]) / 4); }
+        let matches = _outline_line(clean, language);
+        for match_index len(matches) {
+            total_nodes = total_nodes + 1;
+            let kind = matches[match_index].kind;
+            kind_counts[kind] = (try kind_counts[kind] catch 0) + 1;
+            if len(nodes) < max_nodes {
+                let signature = str_trim(lines[line_index]);
+                let node = map{
+                    kind: kind, name: matches[match_index].name,
+                    line: line_index + 1, depth: node_depth,
+                    signature: if len(signature) > 4096 { str_slice(signature, 0, 4096) } else { signature }
+                };
+                let chars = len(json_stringify(node));
+                if detail_chars + chars <= 100000 {
+                    nodes[len(nodes)] = node;
+                    detail_chars = detail_chars + chars;
+                } else { truncated = true; }
+            } else { truncated = true; }
+        }
+        if language != "python" {
+            brace_depth = brace_depth + opening - closing;
+            if brace_depth < 0 { brace_depth = 0; }
+        }
+    }
+    return map{
+        ok: true, format: "pb_mcp.code_outline.v1", path: source.path,
+        language: language, nodes: nodes, count: total_nodes,
+        total_nodes: total_nodes, returned_nodes: len(nodes), kind_counts: kind_counts,
+        max_nodes: max_nodes, truncated: truncated, total_lines: len(lines),
+        source_chars: len(source.text), source_truncated: source.truncated,
+        race_resistant: source.race_resistant,
+        method: "bounded-language-aware-lexical-outline-v1",
+        parser_kind: "lexical_outline", semantic_ast: false
+    };
+}
+
+fn _context_lines(text) {
+    let lines = str_split(text, "\n");
+    let count = len(lines);
+    if count > 0 and lines[count - 1] == "" { count = count - 1; }
+    let out = [];
+    for line_index count {
+        let line = lines[line_index];
+        if str_ends_with(line, "\r") { line = str_slice(line, 0, len(line) - 1); }
+        out[len(out)] = line;
+    }
+    return out;
+}
+
+fn _dedupe_context_lines(lines) {
+    let seen = map{};
+    let out = [];
+    for line_index len(lines) {
+        let key = "l:" + lines[line_index];
+        if not map_has(seen, key) {
+            seen[key] = true;
+            out[len(out)] = lines[line_index];
+        }
+    }
+    return out;
+}
+
+fn _collapse_context_whitespace(text) {
+    let normalized = str_replace_all(str_replace_all(text, "\n", " "), "\t", " ");
+    let parts = str_split(normalized, " ");
+    let out = [];
+    for part_index len(parts) {
+        let part = str_trim(parts[part_index]);
+        if part != "" { out[len(out)] = part; }
+    }
+    return str_join(out, " ");
+}
+
+fn _context_head_tail(text, max_chars) {
+    if len(text) <= max_chars { return text; }
+    let marker = "\n... context omitted ...\n";
+    if max_chars <= len(marker) { return str_slice(text, 0, max_chars); }
+    let payload = max_chars - len(marker);
+    let head = num_ceil(payload / 2);
+    let tail = payload - head;
+    return str_slice(text, 0, head) + marker + str_slice(text, len(text) - tail, len(text));
+}
+
+fn _context_complete_lines(lines, max_chars) {
+    let out = [];
+    let used = 0;
+    for line_index len(lines) {
+        let cost = len(lines[line_index]) + if len(out) == 0 { 0 } else { 1 };
+        if used + cost > max_chars { return str_join(out, "\n"); }
+        out[len(out)] = lines[line_index];
+        used = used + cost;
+    }
+    return str_join(out, "\n");
 }
 
 fn compress_context(args) {
     if args == nil { args = map{}; }
-    let raw = _read_text_arg(args);
-    return map{ ok: true, text: texttools.summarize_text(raw, try args.max_chars catch 2000, try args.max_sentences catch 8), method: "summarize_text" };
+    let raw = try args.text catch nil;
+    let max_chars = try args.max_chars catch 4000;
+    let mode = try args.mode catch "head_tail";
+    let dedupe_lines = try args.dedupe_lines catch false;
+    let collapse_whitespace = try args.collapse_whitespace catch false;
+    if type(raw) != "string" or len(raw) > sec.MAX_READ_CHARS {
+        throw "text must be a string of at most 200000 characters";
+    }
+    if type(max_chars) != "number" or num_floor(max_chars) != max_chars or
+       max_chars < 1 or max_chars > sec.MAX_READ_CHARS {
+        throw "max_chars must be an integer in 1..200000";
+    }
+    if not _contains(["truncate", "head_tail", "lines_only", "dense"], mode) {
+        throw "mode must be truncate, head_tail, lines_only, or dense";
+    }
+    if type(dedupe_lines) != "bool" or type(collapse_whitespace) != "bool" {
+        throw "dedupe_lines and collapse_whitespace must be boolean";
+    }
+    let lines = _context_lines(raw);
+    if dedupe_lines { lines = _dedupe_context_lines(lines); }
+    let processed = str_join(lines, "\n");
+    if collapse_whitespace or mode == "dense" {
+        processed = _collapse_context_whitespace(processed);
+    }
+    let output = processed;
+    if mode == "truncate" or mode == "dense" {
+        if len(output) > max_chars { output = str_slice(output, 0, max_chars); }
+    } else if mode == "head_tail" {
+        output = _context_head_tail(output, max_chars);
+    } else {
+        output = _context_complete_lines(_context_lines(processed), max_chars);
+    }
+    return map{
+        ok: true, format: "pb_mcp.compress_context.v1", text: output, mode: mode,
+        original_chars: len(raw), processed_chars: len(processed), output_chars: len(output),
+        input_lines: len(_context_lines(raw)), processed_lines: len(_context_lines(processed)),
+        truncated: len(output) < len(processed), max_chars: max_chars,
+        dedupe_lines: dedupe_lines,
+        collapse_whitespace: collapse_whitespace or mode == "dense",
+        method: "deterministic-bounded-context-v1"
+    };
 }
 
 fn compress_drop_lines_matching_regex(args) {
     if args == nil { args = map{}; }
-    let raw = _read_text_arg(args);
-    let pattern = _s(args, "pattern", _s(args, "regex", ""));
+    let raw = try args.text catch nil;
+    let pattern = try args.pattern catch nil;
+    let case_insensitive = try args.case_insensitive catch false;
+    let max_chars = try args.max_chars catch 200000;
+    if type(raw) != "string" or len(raw) > sec.MAX_READ_CHARS {
+        throw "text must be a string of at most 200000 characters";
+    }
+    if type(pattern) != "string" or len(pattern) == 0 or len(pattern) > 4096 {
+        throw "pattern must contain 1 to 4096 characters";
+    }
+    if type(case_insensitive) != "bool" { throw "case_insensitive must be boolean"; }
+    if type(max_chars) != "number" or num_floor(max_chars) != max_chars or
+       max_chars < 1 or max_chars > sec.MAX_READ_CHARS {
+        throw "max_chars must be an integer in 1..200000";
+    }
+    let effective = if case_insensitive { "(?i:" + pattern + ")" } else { pattern };
+    let syntax_probe = try regex_replace("", effective, "") catch nil;
+    if type(syntax_probe) != "string" { throw "pattern is not a valid RE2-style regular expression"; }
     let lines = str_split(raw, "\n");
+    let line_count = len(lines);
+    if line_count > 0 and lines[line_count - 1] == "" { line_count = line_count - 1; }
     let out = [];
     let dropped = 0;
-    for i len(lines) {
-        if pattern != "" and str_contains(lines[i], pattern) { dropped = dropped + 1; }
-        else { out[len(out)] = lines[i]; }
+    let match_cache = map{};
+    for line_index line_count {
+        let line = lines[line_index];
+        if str_ends_with(line, "\r") { line = str_slice(line, 0, len(line) - 1); }
+        let cache_key = "l:" + line;
+        let matches = try match_cache[cache_key] catch nil;
+        if matches == nil {
+            matches = regex_match(line, effective);
+            match_cache[cache_key] = matches;
+        }
+        if matches {
+            dropped = dropped + 1;
+        } else {
+            out[len(out)] = line;
+        }
     }
-    return map{ ok: true, text: str_join(out, "\n"), dropped: dropped, method: "substring fallback, not full regex" };
+    let complete = str_join(out, "\n");
+    let truncated = len(complete) > max_chars;
+    return map{
+        ok: true, format: "pb_mcp.compress_regex_lines.v1",
+        text: if truncated { str_slice(complete, 0, max_chars) } else { complete },
+        dropped: dropped, dropped_lines: dropped,
+        kept_lines: len(out), input_lines: line_count,
+        truncated: truncated, max_chars: max_chars,
+        case_insensitive: case_insensitive, method: "pblang-re2-per-line-v1"
+    };
 }
 
 fn compress_file(args) {
     if args == nil { args = map{}; }
-    let raw = _read_text_arg(args);
-    return map{ ok: true, text: texttools.compress_ws_collapse(raw, try args.max_chars catch 4000), method: "ws-collapse" };
+    let path = try args.path catch nil;
+    let start_line = try args.start_line catch nil;
+    let end_line = try args.end_line catch nil;
+    if type(path) != "string" or len(path) == 0 or len(path) > 4096 {
+        throw "path must contain 1 to 4096 characters";
+    }
+    if start_line != nil and (type(start_line) != "number" or
+       num_floor(start_line) != start_line or start_line < 1 or start_line > 100000000) {
+        throw "start_line must be an integer in 1..100000000";
+    }
+    if end_line != nil and (type(end_line) != "number" or
+       num_floor(end_line) != end_line or end_line < 1 or end_line > 100000000) {
+        throw "end_line must be an integer in 1..100000000";
+    }
+    if start_line != nil and end_line != nil and end_line < start_line {
+        throw "end_line must be greater than or equal to start_line";
+    }
+
+    // One confined snapshot avoids a path re-resolution race between slicing
+    // and compression. Linux uses the openat/O_NOFOLLOW secure-file backend.
+    let source = sec.read_project_text_info(path, sec.MAX_READ_CHARS);
+    let lines = _context_lines(source.text);
+    let first = if start_line == nil { 1 } else { start_line };
+    let last = if end_line == nil or end_line > len(lines) { len(lines) } else { end_line };
+    let selected = [];
+    if first <= last and first <= len(lines) {
+        let line_number = first;
+        while line_number <= last {
+            selected[len(selected)] = lines[line_number - 1];
+            line_number = line_number + 1;
+        }
+    }
+    let compressed = compress_context(map{
+        text: str_join(selected, "\n"),
+        max_chars: try args.max_chars catch 4000,
+        mode: try args.mode catch "head_tail",
+        dedupe_lines: try args.dedupe_lines catch false,
+        collapse_whitespace: try args.collapse_whitespace catch false
+    });
+    compressed.format = "pb_mcp.compress_file.v1";
+    compressed.path = source.path;
+    compressed.source_chars = len(source.text);
+    compressed.source_size_bytes = source.size_bytes;
+    compressed.source_lines = len(lines);
+    compressed.selected_lines = len(selected);
+    compressed.start_line = first;
+    compressed.end_line = if len(selected) == 0 { nil } else { first + len(selected) - 1 };
+    compressed.source_truncated = source.truncated;
+    compressed.race_resistant = source.race_resistant;
+    compressed.method = "confined-file-context-v1";
+    return compressed;
 }
 
 fn compress_gzip_base64(args) {
@@ -422,46 +1403,6 @@ fn compress_gzip_base64(args) {
 fn decompress_gzip_base64(args) {
     if args == nil { args = map{}; }
     return _plan("decompress_gzip_base64", "gzip", ["base64", "-d", "|", "gzip", "-d"], map{ input_chars: len(_s(args, "text", _s(args, "data", ""))) });
-}
-
-fn data_csv_analyze(args) {
-    if args == nil { args = map{}; }
-    let raw = _read_text_arg(args);
-    let lines = str_split(raw, "\n");
-    let header = if len(lines) > 0 { str_split(lines[0], ",") } else { [] };
-    return map{ ok: true, rows: if len(lines) == 0 { 0 } else { len(lines) - 1 }, columns: len(header), header: header };
-}
-
-fn data_regex_extract(args) {
-    if args == nil { args = map{}; }
-    let raw = _read_text_arg(args);
-    let pattern = _s(args, "pattern", "");
-    let lines = str_split(raw, "\n");
-    let out = [];
-    for i len(lines) {
-        if pattern != "" and str_contains(lines[i], pattern) { out[len(out)] = map{ line: i + 1, text: lines[i] }; }
-    }
-    return map{ ok: true, matches: out, count: len(out), method: "substring fallback, not full regex" };
-}
-
-fn data_diff_jsonl(args) {
-    if args == nil { args = map{}; }
-    let a = str(try args.text_a catch "");
-    let b = str(try args.text_b catch "");
-    let aa = str_split(a, "\n");
-    let bb = str_split(b, "\n");
-    return map{ ok: true, left_lines: len(aa), right_lines: len(bb), equal: a == b };
-}
-
-fn data_timeseries_detect(args) {
-    if args == nil { args = map{}; }
-    let raw = _read_text_arg(args);
-    let lines = str_split(raw, "\n");
-    let time_like = 0;
-    for i len(lines) {
-        if str_contains(lines[i], "-") and (str_contains(lines[i], ":") or str_contains(lines[i], "T")) { time_like = time_like + 1; }
-    }
-    return map{ ok: true, rows: len(lines), time_like_rows: time_like, likely_timeseries: time_like > 0 };
 }
 
 fn data_parquet_read(args) {
@@ -487,35 +1428,6 @@ fn sqlite_plan(tool, args) {
     let db = _safe_path(try args.path catch try args.db_path catch "database.sqlite", "database.sqlite");
     let sql = _s(args, "sql", _s(args, "query", ""));
     return _plan(tool, "sqlite3", ["sqlite3", db, sql], map{ db_path: db, sql_chars: len(sql), write_possible: tool == "db_sqlite_exec" });
-}
-
-fn file_crypto_plan(tool, args) {
-    if args == nil { args = map{}; }
-    let path = _safe_path(try args.path catch "", "");
-    let outp = _safe_path(try args.output_path catch "output.bin", "output.bin");
-    let program = if str_contains(tool, "sign") or str_contains(tool, "verify") { "openssl dgst" } else { "openssl enc" };
-    return _plan(tool, program, [program, path, outp], map{ path: path, output_path: outp, sensitive_fields_redacted: true, authenticated_crypto_required: true });
-}
-
-fn file_deduplicate(args) {
-    if args == nil { args = map{}; }
-    let paths = try args.paths catch [];
-    let seen = map{};
-    let duplicates = [];
-    for i sec.clamp(len(paths), 0, 10000) {
-        let p = _safe_path(paths[i], "");
-        let raw = try FS.read(p) catch "";
-        let h = sha256(raw);
-        if try seen[h] catch nil != nil { duplicates[len(duplicates)] = map{ path: p, duplicate_of: seen[h], hash: h }; }
-        else { seen[h] = p; }
-    }
-    return map{ ok: true, duplicates: duplicates, duplicate_count: len(duplicates) };
-}
-
-fn file_watch(args) {
-    if args == nil { args = map{}; }
-    let path = _safe_path(try args.path catch "", "");
-    return _plan("file_watch", "file-watch", ["watch-once", path], map{ path: path, poll_ms: sec.clamp(try args.poll_ms catch 1000, 100, 60000) });
 }
 
 fn git_plan(tool, args) {
@@ -567,17 +1479,7 @@ fn call_completion(tool, args) {
     if tool == "thinking_session_read" { return thinking_session_read(args); }
     if tool == "ai_ollama_generate" { return ai_ollama_generate(args); }
     if tool == "ai_ollama_embed" { return ai_ollama_embed(args); }
-    if tool == "algo_confusion_matrix" { return algo_confusion_matrix(args); }
     if tool == "algo_roman_numeral" { return algo_roman_numeral(args); }
-    if tool == "algo_bloom_filter" { return algo_bloom_filter(args); }
-    if tool == "algo_bootstrap_mean_ci" { return algo_bootstrap_mean_ci(args); }
-    if tool == "algo_fft" { return algo_fft(args); }
-    if tool == "algo_kmeans" { return algo_kmeans(args); }
-    if tool == "algo_minhash_signature" { return algo_minhash_signature(args); }
-    if tool == "algo_minhash_similarity" { return algo_minhash_similarity(args); }
-    if tool == "algo_roc_auc" { return algo_roc_auc(args); }
-    if tool == "algo_stratified_split" { return algo_stratified_split(args); }
-    if tool == "algo_task_schedule" { return algo_task_schedule(args); }
     if tool == "code_detect_language" { return code_detect_language(args); }
     if tool == "code_extract_imports" { return code_extract_imports(args); }
     if tool == "code_complexity_score" { return code_complexity_score(args); }
@@ -588,16 +1490,9 @@ fn call_completion(tool, args) {
     if tool == "compress_file" { return compress_file(args); }
     if tool == "compress_gzip_base64" { return compress_gzip_base64(args); }
     if tool == "decompress_gzip_base64" { return decompress_gzip_base64(args); }
-    if tool == "data_csv_analyze" { return data_csv_analyze(args); }
-    if tool == "data_regex_extract" { return data_regex_extract(args); }
-    if tool == "data_diff_jsonl" { return data_diff_jsonl(args); }
-    if tool == "data_timeseries_detect" { return data_timeseries_detect(args); }
     if tool == "data_parquet_read" { return data_parquet_read(args); }
     if str_starts_with(tool, "convert_") { return convert_plan(tool, args); }
     if str_starts_with(tool, "db_sqlite_") { return sqlite_plan(tool, args); }
-    if str_starts_with(tool, "file_encrypt") or str_starts_with(tool, "file_decrypt") or str_starts_with(tool, "file_sign") or str_starts_with(tool, "file_verify") { return file_crypto_plan(tool, args); }
-    if tool == "file_deduplicate" { return file_deduplicate(args); }
-    if tool == "file_watch" { return file_watch(args); }
     if str_starts_with(tool, "git_") or str_starts_with(tool, "gk_git_") { return git_plan(tool, args); }
     if str_starts_with(tool, "protect_") { return protect_plan(tool, args); }
     if str_starts_with(tool, "sys_") { return sys_plan(tool, args); }

@@ -1,0 +1,48 @@
+// Warm benchmark for bounded, binary-safe, descriptor-confined file stats.
+
+let BENCH = import("stdlib:benchmark.sapp");
+let FILES = import("src/file_tools.sapp");
+
+let PATH = ".pb-mcp-file-stats-benchmark.bin";
+let FIXTURE_BYTES = 65536;
+let SCAN_BYTES = 32768;
+let fixture = [];
+for i FIXTURE_BYTES {
+    fixture[len(fixture)] = if i % 79 == 78 { 10 } else { i % 251 };
+}
+fs_write_bytes(PATH, fixture);
+fixture = nil;
+
+let ARGS = map{ path: PATH, max_bytes: SCAN_BYTES, preview_bytes: 512 };
+let BATCH_PATHS = [];
+for i 30 { BATCH_PATHS[len(BATCH_PATHS)] = PATH; }
+
+fn stats() { return FILES.file_stats(ARGS); }
+fn metadata() { return FILES.file_info(map{ path: PATH }); }
+fn metadata_batch() { return FILES.batch_file_info(map{ paths: BATCH_PATHS }); }
+
+BENCH.warmup(stats, 2);
+let result = BENCH.run("file_stats_confined_prefix", stats, 15);
+BENCH.warmup(metadata, 1);
+let metadata_result = BENCH.run("file_info_descriptor_metadata", metadata, 9);
+BENCH.warmup(metadata_batch, 1);
+let batch_result = BENCH.run("batch_file_info_30_paths", metadata_batch, 5);
+let check = stats();
+let metadata_check = metadata();
+let batch_check = metadata_batch();
+try fs_remove(PATH) catch nil;
+print json_stringify(map{
+    format: "pb_mcp.file_stats_contract.benchmark.v1",
+    iterations: 15, result: result,
+    metadata_iterations: 9, metadata_result: metadata_result,
+    batch_iterations: 5, batch_result: batch_result,
+    correctness: map{
+        bytes: check.bytes, bytes_scanned: check.bytes_scanned,
+        lines: check.lines, scan_complete: check.scan_complete,
+        race_resistant: check.race_resistant,
+        metadata_complete: metadata_check.metadata_complete,
+        metadata_size_bytes: metadata_check.size_bytes,
+        metadata_mtime_unix: metadata_check.mtime_unix,
+        batch_rows: len(batch_check), batch_all_complete: batch_check[29].metadata_complete
+    }
+});

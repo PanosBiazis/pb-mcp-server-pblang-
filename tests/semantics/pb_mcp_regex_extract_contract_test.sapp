@@ -1,0 +1,93 @@
+let data = import("src/data_tools.sapp");
+let protocol = import("src/mcp_protocol.sapp");
+
+fn expect(condition, message) {
+    if not condition { throw message; }
+}
+
+fn mcp_call(id, arguments) {
+    return protocol.handle(map{
+        jsonrpc: "2.0", id: id, method: "tools/call",
+        params: map{ name: "data_regex_extract", arguments: arguments }
+    });
+}
+
+fn main() {
+    let log = "connect from 192.168.1.1 port 22\n" +
+              "connect from 10.0.0.5 port 80\nno peer here\n";
+    let report = data.data_regex_extract(map{
+        text: log,
+        pattern: "(?P<ip>\\d+\\.\\d+\\.\\d+\\.\\d+)",
+        max_matches: 10
+    });
+    expect(report.format == "pb_mcp.data_regex_extract.v1" and
+           report.syntax == "RE2-style" and report.total_matches == 2,
+        "real regex matching finds both addresses");
+    expect(report.matches[0].line == 1 and report.matches[1].line == 2 and
+           report.matches[0].groups.ip == "192.168.1.1" and
+           report.matches[0].groups["0"] == "192.168.1.1",
+        "named captures use the reference key and preserve source lines");
+    expect(report.matches[0].match == "192.168.1.1" and
+           str_contains(report.matches[0].text, "port 22"),
+        "match text and complete source line are both reported");
+
+    let numbered = data.data_regex_extract(map{
+        text: "2024-01-15 and 2025-12-31",
+        pattern: "(\\d{4})-(\\d{2})-(\\d{2})"
+    });
+    expect(numbered.total_matches == 2 and numbered.matches[1].groups["1"] == "2025" and
+           numbered.matches[1].groups["3"] == "31",
+        "unnamed capture groups use numeric keys for every match");
+
+    let anchored = data.data_regex_extract(map{
+        text: "first\nsecond\nthird", pattern: "^second$"
+    });
+    expect(anchored.total_matches == 1 and anchored.matches[0].line == 2,
+        "the fast path preserves line-local anchor behavior");
+
+    let line_fallback = data.data_regex_extract(map{
+        text: "left 7\nright 8", pattern: "\\s(\\d)"
+    });
+    expect(line_fallback.total_matches == 2 and
+           line_fallback.method == "bounded-line-regex-v1",
+        "potentially cross-line tokens use the bounded reference-compatible fallback");
+
+    let crlf = data.data_regex_extract(map{
+        text: "first\r\nsecond\r\n", pattern: "^second$"
+    });
+    expect(crlf.total_matches == 1 and crlf.matches[0].line == 2 and
+           crlf.matches[0].text == "second",
+        "CRLF input uses normalized line-local matching");
+
+    let absolute_anchor = data.data_regex_extract(map{
+        text: "same\nsame", pattern: "\\Asame\\z"
+    });
+    expect(absolute_anchor.total_matches == 2 and
+           absolute_anchor.method == "bounded-line-regex-v1",
+        "absolute anchors retain the reference per-line semantics");
+
+    let bounded = data.data_regex_extract(map{
+        text: "a1 a2 a3 a4", pattern: "a\\d", max_matches: 2
+    });
+    expect(bounded.total_matches == 4 and len(bounded.matches) == 2 and bounded.truncated,
+        "detail truncation preserves the exact total match count");
+
+    let malformed = try data.data_regex_extract(map{
+        text: "anything", pattern: "(?P<unclosed"
+    }) catch "refused";
+    expect(malformed == "refused", "invalid expressions fail the direct boundary");
+    let empty_match = try data.data_regex_extract(map{
+        text: "anything", pattern: "a*"
+    }) catch "refused";
+    expect(empty_match == "refused", "empty-string matching expressions fail closed");
+    let extra = mcp_call(1, map{ text: "a1", pattern: "a\\d", path: "secret" });
+    expect(extra.value.error.code == -32602, "the public text-only schema rejects paths");
+    let public_result = mcp_call(2, map{
+        text: log, pattern: "port (\\d+)", max_matches: 10
+    });
+    expect(not public_result.value.result.isError and
+           public_result.value.result.structuredContent.total_matches == 2,
+        "verified regex extraction is public through MCP");
+
+    print("pb_mcp_regex_extract_contract_pass");
+}

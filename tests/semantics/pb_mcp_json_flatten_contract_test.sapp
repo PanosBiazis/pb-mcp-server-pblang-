@@ -1,0 +1,52 @@
+let data = import("src/data_tools.sapp");
+let protocol = import("src/mcp_protocol.sapp");
+
+fn expect(condition, message) {
+    if not condition { throw message; }
+}
+
+fn mcp_call(id, arguments) {
+    return protocol.handle(map{
+        jsonrpc: "2.0", id: id, method: "tools/call",
+        params: map{ name: "data_json_flatten", arguments: arguments }
+    });
+}
+
+fn main() {
+    let flat = data.data_json_flatten(map{
+        text: "{\"a\":{\"b\":1},\"c\":[10,{\"d\":20}],\"empty\":{},\"none\":[]}"
+    });
+    expect(flat["a.b"] == 1 and flat["c.0"] == 10 and flat["c.1.d"] == 20,
+        "nested objects and arrays use separator paths");
+    expect(type(flat.empty) == "map" and type(flat.none) == "array",
+        "empty containers are preserved instead of silently discarded");
+
+    let custom = data.data_json_flatten(map{
+        text: "{\"a\":{\"b\":[1]}}", separator: "::", array_style: "brackets"
+    });
+    expect(custom["a::b[0]"] == 1,
+        "custom separators and legacy bracket arrays compose safely");
+
+    let scalar = data.data_json_flatten(map{ text: "42" });
+    expect(scalar["$"] == 42, "root scalars receive an explicit stable key");
+    let collision = try data.data_json_flatten(map{
+        text: "{\"a.b\":1,\"a\":{\"b\":2}}"
+    }) catch "refused";
+    expect(collision == "refused", "ambiguous flattened keys fail closed");
+    let bounded = try data.data_json_flatten(map{
+        text: "{\"a\":1,\"b\":2}", max_entries: 1
+    }) catch "refused";
+    expect(bounded == "refused", "entry limits are enforced at the direct boundary");
+    let malformed = mcp_call(1, map{ text: "{" });
+    expect(malformed.value.result.isError, "malformed JSON returns a bounded tool error");
+    let path = mcp_call(2, map{ text: "{}", path: "secret" });
+    expect(path.value.error.code == -32602, "the public contract is inline and read-only");
+    let public_result = mcp_call(3, map{
+        text: "{\"x\":{\"y\":true}}", separator: "/"
+    });
+    expect(not public_result.value.result.isError and
+           public_result.value.result.structuredContent["x/y"],
+        "verified flattening is public through MCP");
+
+    print("pb_mcp_json_flatten_contract_pass");
+}

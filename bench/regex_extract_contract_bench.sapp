@@ -1,0 +1,31 @@
+// Warm bounded benchmark for PBLang-native RE2-style extraction.
+
+let BENCH = import("stdlib:benchmark.sapp");
+let DATA = import("src/data_tools.sapp");
+
+let ITERATIONS = 5;
+let lines = [];
+for line_index 10000 {
+    lines[line_index] = "peer=10.20." + str(line_index % 250) + "." +
+        str((line_index * 7) % 250) + " port=" + str(1000 + line_index % 50000);
+}
+let args = map{
+    text: str_join(lines, "\n"),
+    pattern: "(?P<ip>\\d+\\.\\d+\\.\\d+\\.\\d+)",
+    max_matches: 100
+};
+
+BENCH.warmup(fn() { return DATA.data_regex_extract(args); }, 1);
+let result = BENCH.run("regex_extract_10000_lines", fn() {
+    return DATA.data_regex_extract(args);
+}, ITERATIONS);
+let check = DATA.data_regex_extract(args);
+print json_stringify(map{
+    format: "pb_mcp.regex_extract_contract.benchmark.v1", iterations: ITERATIONS,
+    result: result,
+    correctness: map{
+        lines: len(lines), total_matches: check.total_matches,
+        details: len(check.matches), truncated: check.truncated,
+        first_ip: check.matches[0].groups.ip
+    }
+});

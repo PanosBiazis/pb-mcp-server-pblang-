@@ -1,0 +1,32 @@
+// Warm bounded benchmark for deterministic context modes.
+
+let BENCH = import("stdlib:benchmark.sapp");
+let COMPLETION = import("src/completion_tools.sapp");
+
+let ITERATIONS = 7;
+let lines = [];
+for line_index 5000 {
+    lines[line_index] = if line_index % 5 == 0 {
+        "repeated diagnostic line"
+    } else {
+        "record " + str(line_index) + " completed with status ok"
+    };
+}
+let args = map{
+    text: str_join(lines, "\n"), max_chars: 12000,
+    mode: "head_tail", dedupe_lines: true, collapse_whitespace: false
+};
+
+BENCH.warmup(fn() { return COMPLETION.call_completion("compress_context", args); }, 1);
+let result = BENCH.run("compress_context_5000_lines", fn() {
+    return COMPLETION.call_completion("compress_context", args);
+}, ITERATIONS);
+let check = COMPLETION.call_completion("compress_context", args);
+print json_stringify(map{
+    format: "pb_mcp.compress_context_contract.benchmark.v1", iterations: ITERATIONS,
+    result: result,
+    correctness: map{
+        input_lines: check.input_lines, processed_lines: check.processed_lines,
+        output_chars: check.output_chars, truncated: check.truncated
+    }
+});

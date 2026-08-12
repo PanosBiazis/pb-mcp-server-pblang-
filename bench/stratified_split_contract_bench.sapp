@@ -1,0 +1,24 @@
+// Warm bounded benchmark for deterministic seeded stratified splitting.
+
+let BENCH = import("stdlib:benchmark.sapp");
+let ALGORITHM = import("src/algorithm_tools.sapp");
+
+let ITERATIONS = 5;
+let labels = [];
+for sample_index 10000 { labels[sample_index] = "class-" + str(sample_index % 100); }
+let args = map{ labels: labels, validation_ratio: 0.2, seed: 12345 };
+
+BENCH.warmup(fn() { return ALGORITHM.algo_stratified_split(args); }, 2);
+let split = BENCH.run("stratified_split_10000_samples_100_classes", fn() {
+    return ALGORITHM.algo_stratified_split(args);
+}, ITERATIONS);
+let check = ALGORITHM.algo_stratified_split(args);
+print json_stringify(map{
+    format: "pb_mcp.stratified_split_contract.benchmark.v1", iterations: ITERATIONS,
+    split: split,
+    correctness: map{
+        samples: len(labels), classes: len(check.label_counts),
+        train: len(check.train_indices), validation: len(check.validation_indices),
+        first_class_validation: check.label_counts[0].validation
+    }
+});

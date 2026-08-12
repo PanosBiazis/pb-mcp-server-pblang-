@@ -1,0 +1,44 @@
+// Warm bounded benchmark for stable Pearson, Spearman, and OLS contracts.
+
+let BENCH = import("stdlib:benchmark.sapp");
+let ALGORITHM = import("src/algorithm_tools.sapp");
+
+let ITERATIONS = 5;
+let x = [];
+let y = [];
+for sample_index 10000 {
+    x[sample_index] = 100000000000 + sample_index;
+    y[sample_index] = 3 * x[sample_index] + (sample_index % 7);
+}
+let pearson_args = map{ x: x, y: y, method: "pearson" };
+let spearman_args = map{ x: x, y: y, method: "spearman" };
+let regression_args = map{ x: x, y: y };
+
+BENCH.warmup(fn() { return ALGORITHM.algo_stats_correlation(pearson_args); }, 2);
+BENCH.warmup(fn() { return ALGORITHM.algo_stats_correlation(spearman_args); }, 2);
+BENCH.warmup(fn() { return ALGORITHM.algo_stats_regression(regression_args); }, 2);
+
+let pearson = BENCH.run("online_pearson_10000_pairs", fn() {
+    return ALGORITHM.algo_stats_correlation(pearson_args);
+}, ITERATIONS);
+let spearman = BENCH.run("tie_aware_spearman_10000_pairs", fn() {
+    return ALGORITHM.algo_stats_correlation(spearman_args);
+}, ITERATIONS);
+let regression = BENCH.run("online_ols_10000_pairs", fn() {
+    return ALGORITHM.algo_stats_regression(regression_args);
+}, ITERATIONS);
+
+let pearson_check = ALGORITHM.algo_stats_correlation(pearson_args);
+let spearman_check = ALGORITHM.algo_stats_correlation(spearman_args);
+let regression_check = ALGORITHM.algo_stats_regression(regression_args);
+print json_stringify(map{
+    format: "pb_mcp.statistics_contract.benchmark.v1",
+    pairs: len(x), iterations: ITERATIONS,
+    pearson: pearson, spearman: spearman, regression: regression,
+    correctness: map{
+        pearson: pearson_check.correlation,
+        spearman: spearman_check.correlation,
+        slope: regression_check.slope,
+        r_squared: regression_check.r_squared
+    }
+});

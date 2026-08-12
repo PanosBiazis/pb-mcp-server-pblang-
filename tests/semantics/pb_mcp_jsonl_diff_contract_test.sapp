@@ -1,0 +1,80 @@
+let data = import("src/data_tools.sapp");
+let protocol = import("src/mcp_protocol.sapp");
+
+fn expect(condition, message) {
+    if not condition { throw message; }
+}
+
+fn mcp_call(id, arguments) {
+    return protocol.handle(map{
+        jsonrpc: "2.0", id: id, method: "tools/call",
+        params: map{ name: "data_diff_jsonl", arguments: arguments }
+    });
+}
+
+fn main() {
+    let left = "{\"id\":\"a\",\"value\":1,\"nested\":{\"x\":true}}\n" +
+               "{\"id\":\"b\",\"value\":2}\n" +
+               "{\"id\":\"gone\",\"value\":3}\n";
+    let right = "{\"nested\":{\"x\":true},\"value\":1,\"id\":\"a\"}\n" +
+                "{\"id\":\"b\",\"value\":20}\n" +
+                "{\"id\":\"new\",\"value\":4}\n";
+    let keyed = data.data_diff_jsonl(map{ text_a: left, text_b: right, key_field: "id" });
+    expect(keyed.mode == "key" and keyed.left_count == 3 and keyed.right_count == 3,
+        "key mode reports input sizes");
+    expect(keyed.added_count == 1 and keyed.removed_count == 1 and
+           keyed.modified_count == 1 and keyed.unchanged_count == 1 and not keyed.equal,
+        "key mode distinguishes added, removed, modified, and structurally equal records");
+    expect(keyed.modified[0].key == "b" and keyed.modified[0].before.value == 2 and
+           keyed.modified[0].after.value == 20 and keyed.removed[0].id == "gone" and
+           keyed.added[0].id == "new",
+        "key-mode details follow deterministic source order");
+
+    let positional = data.data_diff_jsonl(map{
+        text_a: "{\"v\":1}\n{\"v\":2}\n",
+        text_b: "{\"v\":1}\n{\"v\":3}\n{\"v\":4}\n"
+    });
+    expect(positional.mode == "position" and positional.modified_count == 1 and
+           positional.added_count == 1 and positional.removed_count == 0 and
+           positional.modified[0].position == 1 and positional.added[0].v == 4,
+        "position mode aligns records and reports trailing additions");
+
+    let typed = data.data_diff_jsonl(map{
+        text_a: "{\"id\":1,\"v\":1}\n{\"id\":\"1\",\"v\":2}\n",
+        text_b: "{\"id\":\"1\",\"v\":2}\n{\"id\":1,\"v\":1}\n",
+        key_field: "id"
+    });
+    expect(typed.equal and typed.unchanged_count == 2,
+        "numeric and string keys remain distinct typed identities");
+
+    let malformed = mcp_call(1, map{ text_a: "{bad}\n", text_b: "{}\n" });
+    expect(malformed.value.result.isError, "malformed JSONL fails closed instead of being skipped");
+    let scalar = mcp_call(2, map{ text_a: "1\n", text_b: "{}\n" });
+    expect(scalar.value.result.isError, "non-object JSONL records fail closed");
+    let missing_key = mcp_call(3, map{ text_a: "{\"x\":1}\n", text_b: "{\"id\":1}\n", key_field: "id" });
+    expect(missing_key.value.result.isError, "missing key fields fail closed");
+    let duplicate = mcp_call(4, map{
+        text_a: "{\"id\":1}\n{\"id\":1}\n", text_b: "{\"id\":1}\n", key_field: "id"
+    });
+    expect(duplicate.value.result.isError, "duplicate keys fail closed");
+    let invalid_key = mcp_call(5, map{
+        text_a: "{\"id\":null}\n", text_b: "{\"id\":null}\n", key_field: "id"
+    });
+    expect(invalid_key.value.result.isError, "null or composite keys fail closed");
+
+    let bounded = data.data_diff_jsonl(map{
+        text_a: "{\"v\":1}\n{\"v\":2}\n", text_b: "{\"v\":3}\n{\"v\":4}\n",
+        max_changes: 1
+    });
+    expect(bounded.modified_count == 2 and len(bounded.modified) == 1 and
+           bounded.details_emitted == 1 and bounded.details_truncated,
+        "detail limits never alter exact aggregate counts");
+    let schema = mcp_call(6, map{ text_a: "{}\n", text_b: "{}\n", extra: true });
+    expect(schema.value.error.code == -32602, "public schema rejects unknown arguments");
+    let public_result = mcp_call(7, map{ text_a: left, text_b: right, key_field: "id" });
+    expect(not public_result.value.result.isError and
+           public_result.value.result.structuredContent.modified_count == 1,
+        "verified JSONL diff is public through MCP");
+
+    print("pb_mcp_jsonl_diff_contract_pass");
+}

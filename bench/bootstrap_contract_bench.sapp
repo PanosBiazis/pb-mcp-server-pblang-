@@ -1,0 +1,23 @@
+// Warm bounded benchmark for deterministic percentile bootstrap intervals.
+
+let BENCH = import("stdlib:benchmark.sapp");
+let ALGORITHM = import("src/algorithm_tools.sapp");
+
+let ITERATIONS = 5;
+let values = [];
+for value_index 1000 { values[value_index] = (value_index % 101) - 50; }
+let args = map{ values: values, samples: 2000, confidence: 0.95, seed: 12345 };
+
+BENCH.warmup(fn() { return ALGORITHM.algo_bootstrap_mean_ci(args); }, 2);
+let bootstrap = BENCH.run("bootstrap_2000000_draws", fn() {
+    return ALGORITHM.algo_bootstrap_mean_ci(args);
+}, ITERATIONS);
+let check = ALGORITHM.algo_bootstrap_mean_ci(args);
+print json_stringify(map{
+    format: "pb_mcp.bootstrap_contract.benchmark.v1", iterations: ITERATIONS,
+    bootstrap: bootstrap,
+    correctness: map{
+        values: len(values), samples: check.samples, draws: check.draws,
+        mean: check.mean, lower: check.ci.lower, upper: check.ci.upper
+    }
+});

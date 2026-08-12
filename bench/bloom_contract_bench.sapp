@@ -1,0 +1,33 @@
+// Warm bounded benchmark for multi-hash Bloom build and query.
+
+let BENCH = import("stdlib:benchmark.sapp");
+let ALGORITHM = import("src/algorithm_tools.sapp");
+
+let ITERATIONS = 5;
+let items = [];
+for item_index 10000 { items[item_index] = "item-" + str(item_index); }
+let build_args = map{
+    operation: "build", items: items, size: 100000, hash_count: 16
+};
+let query_args = map{
+    operation: "query", items: items, query: "item-9999", size: 100000, hash_count: 16
+};
+
+BENCH.warmup(fn() { return ALGORITHM.algo_bloom_filter(build_args); }, 2);
+BENCH.warmup(fn() { return ALGORITHM.algo_bloom_filter(query_args); }, 2);
+let build = BENCH.run("bloom_build_10000_items_16_hashes", fn() {
+    return ALGORITHM.algo_bloom_filter(build_args);
+}, ITERATIONS);
+let query = BENCH.run("bloom_query_10000_items_16_hashes", fn() {
+    return ALGORITHM.algo_bloom_filter(query_args);
+}, ITERATIONS);
+let build_check = ALGORITHM.algo_bloom_filter(build_args);
+let query_check = ALGORITHM.algo_bloom_filter(query_args);
+print json_stringify(map{
+    format: "pb_mcp.bloom_contract.benchmark.v1", iterations: ITERATIONS,
+    build: build, query: query,
+    correctness: map{
+        items: len(items), bits: build_check.size, bits_set: build_check.bits_set,
+        hash_count: build_check.hash_count, present: query_check.possibly_present
+    }
+});

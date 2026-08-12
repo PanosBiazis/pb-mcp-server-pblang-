@@ -1,0 +1,74 @@
+let agent = import("src/agent_tools.sapp");
+let protocol = import("src/mcp_protocol.sapp");
+
+fn expect(condition, message) {
+    if not condition { throw message; }
+}
+
+fn mcp_call(id, name, arguments) {
+    return protocol.handle(map{
+        jsonrpc: "2.0", id: id, method: "tools/call",
+        params: map{ name: name, arguments: arguments }
+    });
+}
+
+fn main() {
+    let fixture = "tests/fixtures/agent_bus_query.jsonl";
+
+    let topics = agent.agent_list_topics(map{ _bus_path: fixture, limit: 10 });
+    expect(len(topics) == 2 and topics[0].topic == "build" and
+           topics[0].count == 5 and topics[0].first_ts_ms == 100 and
+           topics[0].last_ts_ms == 350 and topics[1].topic == "other",
+        "topics must expose exact counts and newest-activity ordering");
+    let topic_limit = agent.agent_list_topics(map{ _bus_path: fixture, limit: 1 });
+    expect(len(topic_limit) == 1 and topic_limit[0].topic == "build",
+        "topic limit must select from the recent-order head");
+
+    let roster = agent.agent_roster(map{ _bus_path: fixture });
+    expect(roster.messages == 6 and roster.unique_senders == 4 and
+           roster.unique_dm_recipients == 2 and roster.senders.alpha == 2 and
+           roster.senders.beta == 2 and roster.receivers.beta == 2 and
+           roster.kinds.reply == 2 and roster.sender_rows[0].agent == "delta" and
+           roster.sender_rows[1].agent == "gamma",
+        "roster must retain exact maps plus recent structured rows");
+    expect(roster.sender_rows[2].kinds.reply == 1 and
+           roster.receiver_rows[0].agent == "beta" and
+           roster.receiver_rows[0].last_ts_ms == 300,
+        "roster must preserve per-sender kinds and recipient activity");
+
+    let compact = agent.agent_bus_compact(map{
+        _bus_path: fixture, limit: 3, show_bodies: false, max_body_chars: 20
+    });
+    expect(compact.single_snapshot and compact.status.messages == 6 and
+           compact.roster.messages == 6 and compact.recent_source_count == 3 and
+           len(compact.recent) == 3 and compact.recent[0].id == "msg-4" and
+           compact.recent[0].body_elided and compact.body_characters == 0,
+        "compact must derive all sections from one snapshot with bounded bodies");
+
+    let snapshot = agent.agent_coordination_snapshot(map{
+        _bus_path: fixture, topics_limit: 1, recent_limit: 2
+    });
+    expect(snapshot.single_snapshot and snapshot.status.messages == 6 and
+           len(snapshot.topics) == 1 and snapshot.topics[0].topic == "build" and
+           len(snapshot.recent) == 2 and snapshot.recent[0].id == "msg-5" and
+           snapshot.top_senders[0].agent == "alpha" and
+           snapshot.top_senders[0].posts == 2,
+        "coordination snapshot must expose bounded top senders, topics, and recent tail");
+
+    let public_topics = mcp_call(1, "agent_list_topics", map{ limit: 5 });
+    expect(not public_topics.value.result.isError,
+        "verified topic aggregates must be public through MCP");
+    let public_roster = mcp_call(2, "agent_roster", map{});
+    expect(not public_roster.value.result.isError,
+        "verified roster must be public through MCP");
+    let invalid_compact = mcp_call(3, "agent_bus_compact", map{ max_body_chars: 10 });
+    expect(invalid_compact.value.error.code == -32602,
+        "compact body limits must be enforced before dispatch");
+    let internal_override = mcp_call(4, "agent_coordination_snapshot", map{
+        topics_limit: 1, _bus_path: fixture
+    });
+    expect(internal_override.value.error.code == -32602,
+        "aggregate tools must reject internal snapshot overrides through MCP");
+
+    print("pb_mcp_agent_bus_aggregate_contract_pass");
+}

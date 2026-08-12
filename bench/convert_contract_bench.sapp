@@ -1,0 +1,30 @@
+// Correctness and throughput evidence for the current native array_sort path.
+// The former implementation used unsupported string `>` comparisons and is
+// therefore recorded as a runtime-error baseline, not as a fake timing.
+
+let BENCH = import("stdlib:benchmark.sapp");
+let CONVERT = import("src/convert_tools.sapp");
+
+let LINES = [];
+for i 3000 { LINES[len(LINES)] = "line-" + str(3000 - i); }
+let TEXT = str_join(LINES, "\n");
+let ITERATIONS = 7;
+
+BENCH.warmup(fn() { return CONVERT.convert_format(map{ operation: "sort_lines", text: TEXT }); }, 3);
+let optimized = BENCH.run("native_array_line_sort", fn() {
+    return CONVERT.convert_format(map{ operation: "sort_lines", text: TEXT });
+}, ITERATIONS);
+
+print json_stringify(map{
+    format: "pb_mcp.convert_contract.benchmark.v1",
+    lines: len(LINES), iterations: ITERATIONS,
+    baseline: map{
+        implementation: "insertion_string_comparison",
+        status: "runtime_error", reason: "PBLang ordering operators require numbers"
+    },
+    optimized: optimized,
+    correctness: map{
+        first: str_split(CONVERT.convert_format(map{ operation: "sort_lines", text: TEXT }), "\n")[0],
+        output_lines: len(str_split(CONVERT.convert_format(map{ operation: "sort_lines", text: TEXT }), "\n"))
+    }
+});

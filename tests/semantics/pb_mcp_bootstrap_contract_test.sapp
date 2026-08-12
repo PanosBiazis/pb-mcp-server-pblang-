@@ -1,0 +1,67 @@
+let algorithm = import("src/algorithm_tools.sapp");
+let protocol = import("src/mcp_protocol.sapp");
+
+fn expect(condition, message) {
+    if not condition { throw message; }
+}
+
+fn close_enough(a, b, tolerance) {
+    let delta = a - b;
+    if delta < 0 { delta = 0 - delta; }
+    return delta <= tolerance;
+}
+
+fn mcp_call(id, name, arguments) {
+    return protocol.handle(map{
+        jsonrpc: "2.0", id: id, method: "tools/call",
+        params: map{ name: name, arguments: arguments }
+    });
+}
+
+fn main() {
+    let estimate = algorithm.algo_bootstrap_mean_ci(map{
+        values: [1, 2, 3, 4, 5], samples: 1000, confidence: 0.95, seed: 7
+    });
+    expect(close_enough(estimate.mean, 3, 0.000000000001) and estimate.samples == 1000 and
+           estimate.draws == 5000 and estimate.ci.lower <= estimate.mean and
+           estimate.ci.upper >= estimate.mean and estimate.ci.lower < estimate.ci.upper,
+        "percentile bootstrap returns a bounded interval around the observed mean");
+    let repeated = algorithm.algo_bootstrap_mean_ci(map{
+        values: [1, 2, 3, 4, 5], samples: 1000, confidence: 0.95, seed: 7
+    });
+    expect(json_stringify(estimate) == json_stringify(repeated),
+        "same seed produces byte-for-byte deterministic bootstrap output");
+    let changed_seed = algorithm.algo_bootstrap_mean_ci(map{
+        values: [1, 2, 3, 4, 5], samples: 1000, confidence: 0.95, seed: 8
+    });
+    expect(json_stringify(estimate.ci) != json_stringify(changed_seed.ci),
+        "seed changes the sampled interval");
+    let constant = algorithm.algo_bootstrap_mean_ci(map{
+        values: [7, 7, 7], samples: 100, confidence: 0.9, seed: 1
+    });
+    expect(constant.mean == 7 and constant.ci.lower == 7 and constant.ci.upper == 7,
+        "constant input produces the exact point interval");
+
+    let malformed = mcp_call(1, "algo_bootstrap_mean_ci", map{
+        values: [1, "2"], samples: 100
+    });
+    expect(malformed.value.error.code == -32602, "public schema rejects numeric coercion");
+    let confidence_failure = mcp_call(2, "algo_bootstrap_mean_ci", map{
+        values: [1, 2], confidence: 1
+    });
+    expect(confidence_failure.value.error.code == -32602,
+        "confidence outside the contract fails instead of clamping");
+    let budget_failure = mcp_call(3, "algo_bootstrap_mean_ci", map{
+        values: [1, 2, 3, 4, 5], samples: 10
+    });
+    expect(not budget_failure.value.result.isError,
+        "small valid bootstrap remains available through MCP");
+    let public_estimate = mcp_call(4, "algo_bootstrap_mean_ci", map{
+        values: [1, 2, 3], samples: 100, confidence: 0.9, seed: 2
+    });
+    expect(not public_estimate.value.result.isError and
+           public_estimate.value.result.structuredContent.samples == 100,
+        "verified bootstrap is public through MCP");
+
+    print("pb_mcp_bootstrap_contract_pass");
+}

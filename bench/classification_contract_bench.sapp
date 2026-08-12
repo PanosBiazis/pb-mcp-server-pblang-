@@ -1,0 +1,40 @@
+// Warm bounded benchmark for classification matrix and ROC-AUC contracts.
+
+let BENCH = import("stdlib:benchmark.sapp");
+let ALGORITHM = import("src/algorithm_tools.sapp");
+
+let ITERATIONS = 5;
+let expected = [];
+let predicted = [];
+let labels = [];
+let scores = [];
+for sample_index 10000 {
+    expected[sample_index] = "class-" + str(sample_index % 100);
+    predicted[sample_index] = "class-" + str((sample_index + (if sample_index % 5 == 0 { 1 } else { 0 })) % 100);
+    labels[sample_index] = sample_index % 2;
+    scores[sample_index] = ((sample_index * 37) % 1000) / 1000;
+}
+let confusion_args = map{ expected: expected, predicted: predicted };
+let auc_args = map{ labels: labels, scores: scores, threshold: 0.5 };
+
+BENCH.warmup(fn() { return ALGORITHM.algo_confusion_matrix(confusion_args); }, 2);
+BENCH.warmup(fn() { return ALGORITHM.algo_roc_auc(auc_args); }, 2);
+
+let confusion = BENCH.run("confusion_10000_samples_100_classes", fn() {
+    return ALGORITHM.algo_confusion_matrix(confusion_args);
+}, ITERATIONS);
+let auc = BENCH.run("rank_auc_10000_samples", fn() {
+    return ALGORITHM.algo_roc_auc(auc_args);
+}, ITERATIONS);
+
+let confusion_check = ALGORITHM.algo_confusion_matrix(confusion_args);
+let auc_check = ALGORITHM.algo_roc_auc(auc_args);
+print json_stringify(map{
+    format: "pb_mcp.classification_contract.benchmark.v1", iterations: ITERATIONS,
+    confusion_matrix: confusion, roc_auc: auc,
+    correctness: map{
+        samples: confusion_check.total, classes: len(confusion_check.labels),
+        accuracy: confusion_check.accuracy, auc: auc_check.auc,
+        positives: auc_check.positive_count, negatives: auc_check.negative_count
+    }
+});

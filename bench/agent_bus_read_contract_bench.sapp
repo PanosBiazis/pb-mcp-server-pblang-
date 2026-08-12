@@ -1,0 +1,22 @@
+// Warm benchmark for bounded secure JSONL agent-bus reads.
+
+let BENCH = import("stdlib:benchmark.sapp");
+let AGENT = import("src/agent_tools.sapp");
+
+let ITERATIONS = 9;
+let args = map{ _bus_path: "tests/fixtures/agent_bus_read.jsonl", limit: 2, since_ts_ms: 100 };
+
+BENCH.warmup(fn() { return AGENT.agent_recent(args); }, 1);
+let result = BENCH.run("agent_bus_recent_secure_fixture", fn() {
+    return AGENT.agent_recent(args);
+}, ITERATIONS);
+let check = AGENT.agent_recent(args);
+print json_stringify(map{
+    format: "pb_mcp.agent_bus_read_contract.benchmark.v1", iterations: ITERATIONS,
+    result: result,
+    correctness: map{
+        eligible_count: check.eligible_count, returned_count: check.returned_count,
+        malformed_lines: check.malformed_lines, scan_complete: check.scan_complete,
+        race_resistant: check.race_resistant
+    }
+});

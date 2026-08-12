@@ -1,0 +1,131 @@
+let FILES = import("src/file_tools.sapp");
+let REGISTRY = import("src/functional_registry.sapp");
+let PROTOCOL = import("src/mcp_protocol.sapp");
+
+let ROOT = ".pb-mcp-file-stats-contract";
+let TEXT = ROOT + "/text.txt";
+let BINARY = ROOT + "/binary.bin";
+let OUTSIDE = ".pb-mcp-file-stats-outside.bin";
+
+fn expect(condition, message) {
+    if not condition { throw message; }
+}
+
+fn cleanup() {
+    try fs_remove(ROOT + "/escape") catch nil;
+    try fs_remove(TEXT) catch nil;
+    try fs_remove(BINARY) catch nil;
+    try fs_remove(ROOT) catch nil;
+    try fs_remove(OUTSIDE) catch nil;
+}
+
+fn mcp_call_named(name, arguments) {
+    return PROTOCOL.handle(map{
+        jsonrpc: "2.0", id: 1, method: "tools/call",
+        params: map{ name: name, arguments: arguments }
+    });
+}
+
+fn mcp_call(arguments) { return mcp_call_named("file_stats", arguments); }
+
+fn main() {
+    if platform() != "linux" {
+        print("pb_mcp_file_stats_contract_skipped_non_linux");
+        return;
+    }
+    cleanup();
+    fs_mkdirs(ROOT);
+    fs_write(TEXT, "alpha\nbeta\ngamma");
+    let bytes = [];
+    for i 64 { bytes[len(bytes)] = if i == 5 { 0 } else { i }; }
+    fs_write_bytes(BINARY, bytes);
+
+    let binary_info = FILES.file_info(map{ path: BINARY });
+    let directory_info = FILES.file_info(map{ path: ROOT });
+    let missing_info = FILES.file_info(map{ path: ROOT + "/missing" });
+    expect(binary_info.ok and binary_info.format == "pb_mcp.file_info.v1" and
+           binary_info.kind == "file" and binary_info.bytes == 64 and
+           binary_info.size_bytes == 64 and binary_info.mtime_unix > 0 and
+           binary_info.mtime_ms == binary_info.mtime_unix * 1000 and
+           binary_info.race_resistant and binary_info.metadata_complete,
+        "file_info must return complete binary metadata from one held descriptor");
+    expect(directory_info.ok and directory_info.kind == "directory" and
+           directory_info.bytes >= 0 and directory_info.mtime_unix > 0 and
+           directory_info.race_resistant and directory_info.metadata_complete,
+        "file_info must return complete confined directory metadata");
+    expect(not missing_info.ok and missing_info.kind == "missing",
+        "file_info must return an explicit missing record without fabricating metadata");
+
+    let batch = FILES.batch_file_info(map{ paths: [BINARY, ROOT + "/missing", ROOT] });
+    expect(len(batch) == 3 and batch[0].ok and not batch[1].ok and batch[2].ok and
+           batch[0].path == BINARY and batch[2].kind == "directory",
+        "batch_file_info must preserve order and isolate per-path failures");
+    let invalid_batch = try FILES.batch_file_info(map{ paths: [] }) catch "blocked";
+    let wrong_batch = try FILES.batch_file_info(map{ paths: "not-an-array" }) catch "blocked";
+    expect(invalid_batch == "blocked" and wrong_batch == "blocked",
+        "direct batch metadata must enforce the same typed bounds as public MCP");
+
+    let text = FILES.file_stats(map{ path: TEXT, max_bytes: 1024, preview_bytes: 8 });
+    expect(text.ok and text.format == "pb_mcp.file_stats.v1" and
+           text.bytes == 16 and text.bytes_scanned == 16 and text.scan_complete and
+           not text.truncated and text.lines == 3 and text.newline_count == 2 and
+           not text.contains_nul and not text.likely_binary and
+           text.preview_utf8 == "alpha\nbe" and text.race_resistant,
+        "complete UTF-8 files must expose exact line and bounded preview statistics");
+
+    let binary = FILES.file_stats(map{ path: BINARY, max_bytes: 16, preview_bytes: 16 });
+    expect(binary.ok and binary.bytes == 64 and binary.bytes_scanned == 16 and
+           not binary.scan_complete and binary.truncated and not binary.lines_exact and
+           binary.lines == binary.newline_count and
+           binary.contains_nul and binary.likely_binary and len(binary.preview_base64) > 0,
+        "large binary files must return a bounded prefix without claiming full line counts");
+
+    let via_alias = FILES.file_stats(map{ path: BINARY, max_chars: 7, preview_bytes: 0 });
+    expect(via_alias.ok and via_alias.bytes_scanned == 7 and via_alias.preview_base64 == "",
+        "legacy max_chars callers must retain bounded compatibility");
+
+    fs_write_bytes(OUTSIDE, [9, 8, 7]);
+    let linked = try proc_spawn_wait("/bin/ln", ["-s", "../" + OUTSIDE, ROOT + "/escape"]) catch nil;
+    if linked != nil and linked.exit_code == 0 {
+        let escaped_link = FILES.file_stats(map{ path: ROOT + "/escape" });
+        expect(not escaped_link.ok, "final symlinks must not be followed by file_stats");
+        let escaped_info = FILES.file_info(map{ path: ROOT + "/escape" });
+        expect(not escaped_info.ok, "final symlinks must not be followed by file_info");
+    }
+    let traversal = try FILES.file_stats(map{ path: "../" + OUTSIDE }) catch "blocked";
+    expect(traversal == "blocked", "parent traversal must fail closed");
+
+    let status = REGISTRY.classify("file_stats", true);
+    let info_status = REGISTRY.classify("file_info", true);
+    let batch_status = REGISTRY.classify("batch_file_info", true);
+    expect(status.status == "complete" and status.public_mcp,
+        "file_stats must be public only after exact schema and regression evidence exist");
+    expect(info_status.status == "complete" and info_status.public_mcp and
+           batch_status.status == "complete" and batch_status.public_mcp,
+        "metadata tools must be public only with exact schemas and evidence");
+    let public_info = mcp_call_named("file_info", map{ path: BINARY });
+    let public_batch = mcp_call_named("batch_file_info", map{ paths: [TEXT, ROOT + "/missing"] });
+    expect(public_info.value.result.structuredContent.metadata_complete and
+           public_info.value.result.structuredContent.size_bytes == 64,
+        "public MCP file_info must execute the descriptor-bound implementation");
+    expect(len(public_batch.value.result.structuredContent) == 2 and
+           public_batch.value.result.structuredContent[0].ok and
+           not public_batch.value.result.structuredContent[1].ok,
+        "public MCP batch metadata must preserve bounded error isolation");
+    let public_result = mcp_call(map{ path: TEXT, max_bytes: 1024, preview_bytes: 4 });
+    expect(public_result.value.result.structuredContent.scan_complete and
+           public_result.value.result.structuredContent.lines == 3,
+        "public MCP file_stats must execute the same verified implementation");
+    let unknown_argument = mcp_call(map{ path: TEXT, unbounded: true });
+    expect(unknown_argument.value.error.code == -32602,
+        "public MCP must reject unknown file_stats arguments");
+    let oversized_paths = [];
+    for pi 31 { oversized_paths[len(oversized_paths)] = TEXT; }
+    expect(mcp_call_named("batch_file_info", map{ paths: oversized_paths }).value.error.code == -32602,
+        "public MCP must reject metadata batches above 30 paths");
+    expect(mcp_call_named("file_info", map{ path: TEXT, follow_links: true }).value.error.code == -32602,
+        "public MCP must reject unknown file_info arguments");
+
+    cleanup();
+    print("pb_mcp_file_stats_contract_pass");
+}

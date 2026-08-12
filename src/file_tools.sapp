@@ -1,13 +1,34 @@
 // Native pblang translations for lightweight file metadata/stat tools.
 
-let FS = import("stdlib:fs.sapp");
 let sec = import("src/security.sapp");
 let core = import("src/core_tools.sapp");
+let DIRFS = import("stdlib:linux_dirfs.sapp");
+let SHA256 = import("stdlib:sha256_pb.sapp");
+let DIGEST = import("stdlib:digest.sapp");
+let SECURE_FILE = import("stdlib:secure_file.sapp");
+let BUILD = import("stdlib:build.sapp");
+
+let MAX_SCAN_FILES = 2000;
+let MAX_SCAN_ENTRIES = 4000;
+let MAX_SCAN_FILE_BYTES = 16777216;
+let MAX_SCAN_TOTAL_BYTES = 67108864;
+let MAX_SCAN_ERRORS = 100;
+let MAX_CRYPTO_PLAINTEXT_BYTES = 50000000;
+let MAX_CRYPTO_ENVELOPE_BYTES = 67108864;
+let MAX_CHECKSUM_BYTES = 16777216;
+let MAX_DIFF_BYTES = 1048576;
+let MAX_DIFF_LINES = 10000;
+let MAX_DIFF_CELLS = 1000000;
+let MAX_DIFF_OUTPUT_CHARS = 200000;
+let CRYPTO_WORKER_SOURCE = "workers/file_crypto_worker.sapp";
+let CRYPTO_WORKER_BINARY = ".pb-mcp-private/bin/file_crypto_worker";
+let CRYPTO_WORKER_META = "bin/file_crypto_worker.meta";
+let CRYPTO_QUEUE_PATH = "/tmp/pb-mcp-crypto-runtime";
 
 fn _kind(path) {
-    let items = try FS.listdir(path) catch nil;
+    let items = try sec.list_project_dir(path, 1) catch nil;
     if type(items) == "array" { return "dir"; }
-    let raw = try FS.read(path) catch nil;
+    let raw = try sec.read_project_text(path, sec.MAX_READ_CHARS) catch nil;
     if type(raw) == "string" { return "file"; }
     return "missing";
 }
@@ -22,15 +43,22 @@ fn file_info(args) {
     if args == nil { args = map{}; }
     let path = sec.safe_rel_path(try args.path catch "", "");
     if path == "" { return map{ ok: false, error: "path is required" }; }
-    let k = _kind(path);
-    let size = try FS.size(path) catch nil;
+    if platform() != "linux" or not DIRFS.available().ok {
+        return map{ ok: false, path: path, error: "race-resistant complete file metadata currently requires Linux" };
+    }
+    let fs = DIRFS.open(".", false, false);
+    if not fs.ok { return map{ ok: false, path: path, error: "project root cannot be opened safely" }; }
+    let metadata = DIRFS.metadata(fs, path);
+    DIRFS.close(fs);
+    if not metadata.ok {
+        return map{ ok: false, path: path, kind: "missing", error: try metadata.error catch "confined metadata failed" };
+    }
     return map{
-        ok: k != "missing",
-        path: path,
-        kind: k,
-        bytes: size,
-        mtime_ms: nil,
-        boundary: "pblang fallback reports kind and size; mtime requires a future stat builtin",
+        ok: true, format: "pb_mcp.file_info.v1", path: path,
+        kind: metadata.kind, bytes: metadata.size, size_bytes: metadata.size,
+        mtime_unix: metadata.mtime_unix, mtime_ms: metadata.mtime_ms,
+        race_resistant: true, metadata_complete: true,
+        boundary: "type, size, and mtime come from one held openat/O_NOFOLLOW descriptor",
     };
 }
 
@@ -38,97 +66,1057 @@ fn file_stats(args) {
     if args == nil { args = map{}; }
     let path = sec.safe_rel_path(try args.path catch "", "");
     if path == "" { return map{ ok: false, error: "path is required" }; }
-    let max_chars = sec.clamp(try args.max_chars catch 8000, 1, sec.MAX_READ_CHARS);
-    let raw = try FS.read(path) catch nil;
-    if type(raw) != "string" { return map{ ok: false, path: path, error: "file is not readable as text" }; }
-    let scan = _preview(raw, max_chars);
-    let lines = str_split(scan, "\n");
-    let nul = str_contains(scan, "\x00");
+    let max_bytes = sec.clamp(try args.max_bytes catch try args.max_chars catch 1048576, 1, 4194304);
+    if platform() != "linux" or not DIRFS.available().ok {
+        return map{ ok: false, path: path, error: "binary-safe confined file stats currently require Linux" };
+    }
+    let fs = DIRFS.open(".", false, false);
+    if not fs.ok { return map{ ok: false, path: path, error: "project root cannot be opened safely" }; }
+    let loaded = DIRFS.read_prefix_bytes(fs, path, max_bytes);
+    DIRFS.close(fs);
+    if not loaded.ok { return map{ ok: false, path: path, error: "confined binary snapshot failed" }; }
+    let newline_count = 0;
+    let contains_nul = false;
+    for i len(loaded.bytes) {
+        if loaded.bytes[i] == 10 { newline_count = newline_count + 1; }
+        if loaded.bytes[i] == 0 { contains_nul = true; }
+    }
+    let complete = not loaded.truncated;
+    let line_count = newline_count;
+    if complete and loaded.source_size > 0 and loaded.bytes[len(loaded.bytes) - 1] != 10 { line_count = line_count + 1; }
+    let preview_count = try args.preview_bytes catch 512;
+    preview_count = sec.clamp(preview_count, 0, 4096);
+    if preview_count > len(loaded.bytes) { preview_count = len(loaded.bytes); }
+    let preview_bytes = [];
+    for i preview_count { preview_bytes[len(preview_bytes)] = loaded.bytes[i]; }
+    let preview = try bytes_to_str(preview_bytes) catch nil;
     return map{
         ok: true,
+        format: "pb_mcp.file_stats.v1",
         path: path,
-        bytes: try FS.size(path) catch len(raw),
-        scanned_chars: len(scan),
-        truncated: len(raw) > len(scan),
-        lines: len(lines),
-        newline_count: len(lines) - 1,
-        contains_nul: nul,
-        preview: _preview(scan, try args.preview_chars catch 240),
+        bytes: loaded.source_size,
+        bytes_scanned: loaded.size,
+        scan_complete: complete,
+        truncated: not complete,
+        // Preserve the legacy numeric field for callers that used file_stats as
+        // a cheap line probe. On a truncated prefix it is explicitly a lower
+        // bound; lines_exact prevents it from being mistaken for a full count.
+        lines: line_count,
+        lines_exact: complete,
+        line_count_lower_bound: line_count,
+        newline_count: newline_count,
+        contains_nul: contains_nul,
+        likely_binary: contains_nul or preview == nil,
+        preview_utf8: if preview == nil { "" } else { preview },
+        preview_base64: base64_encode_bytes(preview_bytes),
+        preview_lossy: preview == nil,
+        race_resistant: true,
     };
 }
 
 fn batch_file_info(args) {
     if args == nil { args = map{}; }
     let paths = try args.paths catch [];
+    if type(paths) != "array" or len(paths) < 1 or len(paths) > 30 {
+        throw "paths must be an array containing 1 to 30 confined paths";
+    }
     let out = [];
-    let n = sec.clamp(len(paths), 0, 30);
-    for i n {
+    for i len(paths) {
+        if type(paths[i]) != "string" or len(paths[i]) < 1 or len(paths[i]) > 4096 {
+            throw "each metadata path must be a non-empty string up to 4096 characters";
+        }
         out[len(out)] = file_info(map{ path: paths[i] });
     }
     return out;
 }
 
+fn _bounded_integer(value, fallback, minimum, maximum, name) {
+    if value == nil { return fallback; }
+    if type(value) != "number" or value != num_floor(value) or value < minimum or value > maximum {
+        throw name + " must be an integer between " + str(minimum) + " and " + str(maximum);
+    }
+    return value;
+}
+
+fn _git_revision(value) {
+    if type(value) != "string" or len(value) < 1 or len(value) > 256 { throw "ref must be 1 to 256 characters"; }
+    let allowed = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._/@{}^~+-";
+    for i len(value) {
+        let char = str_slice(value, i, i + 1);
+        if not str_contains(allowed, char) { throw "ref contains an unsupported character"; }
+    }
+    return value;
+}
+
+fn _repository_alias(primary, alias, name) {
+    if primary != "" and alias != "" and primary != alias { throw "conflicting " + name + " aliases"; }
+    return if primary != "" { primary } else { alias };
+}
+
+fn _repository_ref(args) {
+    let refname = try args.ref catch "";
+    let revision = try args.revision catch "";
+    let git_ref = try args.git_ref catch "";
+    let selected = _repository_alias(refname, revision, "ref");
+    return _repository_alias(selected, git_ref, "ref");
+}
+
+fn _repository_path(value) {
+    let path = sec.safe_rel_path(value, "");
+    if path == "" { throw "path is required"; }
+    if str_contains(path, ":") { throw "repository paths containing ':' are unsupported"; }
+    return path;
+}
+
+fn _git_oid(value) {
+    let oid = str_lower(str_trim(str(value)));
+    if len(oid) != 40 and len(oid) != 64 { return nil; }
+    for i len(oid) {
+        let code = strcharcodeat(oid, i);
+        if not ((code >= 48 and code <= 57) or (code >= 97 and code <= 102)) { return nil; }
+    }
+    return oid;
+}
+
+fn _git_run(timeout, git, git_dir, work_tree, argv) {
+    let command = ["5s", git, "--git-dir", git_dir, "--work-tree", work_tree];
+    for i len(argv) { command[len(command)] = argv[i]; }
+    let result = try proc_spawn_wait(timeout, command) catch nil;
+    if result == nil { return map{ ok: false, error: "git process could not start" }; }
+    if result.exit_code == 124 { return map{ ok: false, error: "git object lookup timed out", exit_code: 124 }; }
+    if result.exit_code != 0 {
+        return map{ ok: false, error: "git object lookup failed", exit_code: result.exit_code };
+    }
+    return map{ ok: true, stdout: try result.stdout catch "" };
+}
+
+fn _clip_repository_text(text, maximum) {
+    if len(text) <= maximum { return map{ text: text, truncated: false }; }
+    let suffix = "...[truncated]";
+    if maximum <= len(suffix) { return map{ text: str_slice(text, 0, maximum), truncated: true }; }
+    return map{ text: str_slice(text, 0, maximum - len(suffix)) + suffix, truncated: true };
+}
+
 fn repository_get_file_content(args) {
     if args == nil { args = map{}; }
-    let path = try args.path catch try args.file_path catch "";
-    let refname = try args.ref catch try args.revision catch "";
+    let path = _repository_path(_repository_alias(
+        try args.path catch "", try args.file_path catch "", "path"));
+    let refname = _repository_ref(args);
+    let directory = sec.safe_rel_path(try args.directory catch ".", ".");
+    let maximum = _bounded_integer(try args.max_chars catch nil, sec.MAX_READ_CHARS, 1, sec.MAX_READ_CHARS, "max_chars");
+    let start_line = _bounded_integer(try args.start_line catch nil, nil, 1, 100000000, "start_line");
+    let end_line = _bounded_integer(try args.end_line catch nil, nil, 1, 100000000, "end_line");
+    if start_line != nil and end_line != nil and end_line < start_line { throw "end_line must not precede start_line"; }
     if refname != "" {
+        if start_line != nil or end_line != nil { throw "line ranges are available only for working-tree reads"; }
+        let revision = _git_revision(refname);
+        let git = try os_which("git") catch nil;
+        let timeout = try os_which("timeout") catch nil;
+        if git == nil or timeout == nil { return map{ ok: false, path: path, ref: revision, error: "git and timeout are required" }; }
+        let repo = DIRFS.open(directory, false, false);
+        if not repo.ok { return map{ ok: false, path: path, ref: revision, error: "repository root cannot be opened safely" }; }
+        let git_state = DIRFS.open(sec.join_path(directory, ".git"), false, false);
+        if not git_state.ok { DIRFS.close(repo); return map{ ok: false, path: path, ref: revision, error: "repository .git directory must be a confined real directory" }; }
+        let repo_path = DIRFS.descriptor_path(repo); let git_path = DIRFS.descriptor_path(git_state);
+        if not repo_path.ok or not git_path.ok {
+            DIRFS.close(git_state); DIRFS.close(repo);
+            return map{ ok: false, path: path, ref: revision, error: "repository descriptors are unavailable" };
+        }
+        let resolved = _git_run(timeout, git, git_path.path, repo_path.path,
+            ["rev-parse", "--verify", "--end-of-options", revision + "^{commit}"]);
+        if not resolved.ok {
+            DIRFS.close(git_state); DIRFS.close(repo);
+            return map{ ok: false, path: path, ref: revision, error: resolved.error };
+        }
+        let oid = _git_oid(resolved.stdout);
+        if oid == nil {
+            DIRFS.close(git_state); DIRFS.close(repo);
+            return map{ ok: false, path: path, ref: revision, error: "git returned an invalid commit object ID" };
+        }
+        let object = oid + ":" + path;
+        let kind = _git_run(timeout, git, git_path.path, repo_path.path, ["cat-file", "-t", object]);
+        if not kind.ok or str_trim(kind.stdout) != "blob" {
+            DIRFS.close(git_state); DIRFS.close(repo);
+            return map{ ok: false, path: path, ref: revision, commit: oid, error: "revision path is not a readable blob" };
+        }
+        let measured = _git_run(timeout, git, git_path.path, repo_path.path, ["cat-file", "-s", object]);
+        if not measured.ok {
+            DIRFS.close(git_state); DIRFS.close(repo);
+            return map{ ok: false, path: path, ref: revision, commit: oid, error: measured.error };
+        }
+        let size = try parse_number(str_trim(measured.stdout)) catch nil;
+        if size == nil or size != num_floor(size) or size < 0 or size > 1048576 {
+            DIRFS.close(git_state); DIRFS.close(repo);
+            return map{ ok: false, path: path, ref: revision, commit: oid, error: "git blob exceeds the one-megabyte text limit" };
+        }
+        let loaded = _git_run(timeout, git, git_path.path, repo_path.path, ["cat-file", "blob", object]);
+        DIRFS.close(git_state); DIRFS.close(repo);
+        if not loaded.ok { return map{ ok: false, path: path, ref: revision, commit: oid, error: loaded.error }; }
+        let clipped = _clip_repository_text(loaded.stdout, maximum);
         return map{
-            ok: false,
-            path: path,
-            ref: refname,
-            error: "revision-backed repository reads are catalog-only in the pblang port; omit ref to read the working tree",
+            ok: true, format: "pb_mcp.repository_file_content.v1",
+            directory: directory, path: path, ref: revision, commit: oid, source: "git-object",
+            content: clipped.text, bytes: size, truncated: clipped.truncated,
+            immutable: true, argv_only: true
         };
     }
-    return map{ ok: true, path: sec.safe_rel_path(path, ""), content: core.read_file(path, try args.start_line catch nil, try args.end_line catch nil, try args.max_chars catch sec.MAX_READ_CHARS) };
+    let working_path = sec.join_path(directory, path);
+    return map{
+        ok: true, format: "pb_mcp.repository_file_content.v1",
+        directory: directory, path: path, ref: nil, source: "working-tree",
+        content: core.read_file(working_path, start_line, end_line, maximum),
+        immutable: false, argv_only: false
+    };
 }
 
 fn sandbox_checksum(args) {
     if args == nil { args = map{}; }
     let path = sec.safe_rel_path(try args.path catch "", "");
-    if path == "" { return map{ ok: false, error: "path is required" }; }
+    if path == "" { throw "path is required"; }
     let algorithm = str_lower(str(try args.algorithm catch "sha256"));
-    if algorithm != "sha256" {
-        return map{ ok: false, path: path, algorithm: algorithm, error: "pblang native checksum currently supports sha256 only" };
+    if algorithm != "sha256" and algorithm != "sha1" and algorithm != "md5" and algorithm != "blake3" {
+        throw "algorithm must be sha256, sha1, md5, or blake3";
     }
-    let raw = FS.read(path);
-    return map{ ok: true, path: path, algorithm: "sha256", hash: sha256(raw), bytes: len(raw) };
+    let maximum = _bounded_integer(try args.max_bytes catch nil,
+        MAX_CHECKSUM_BYTES, 1, MAX_CHECKSUM_BYTES, "max_bytes");
+    if platform() != "linux" or not DIRFS.available().ok {
+        return map{ ok: false, path: path, algorithm: algorithm,
+            error: "race-resistant binary checksums currently require Linux" };
+    }
+    let fs = DIRFS.open(".", false, false);
+    if not fs.ok { return map{ ok: false, path: path, algorithm: algorithm,
+        error: "project root cannot be opened safely" }; }
+    let snapshot = DIRFS.read_bytes(fs, path, maximum);
+    DIRFS.close(fs);
+    if not snapshot.ok {
+        return map{ ok: false, path: path, algorithm: algorithm,
+            error: try snapshot.error catch "confined checksum read failed" };
+    }
+    let digest = DIGEST.hash_hex_bytes(algorithm, snapshot.bytes);
+    return map{
+        ok: true, format: "pb_mcp.sandbox_checksum.v1", path: path,
+        algorithm: algorithm, hash: digest, bytes: snapshot.size,
+        race_resistant: true, binary_safe: true, immutable_snapshot: true,
+        implementation: "pblang-native",
+        legacy_algorithm: algorithm == "sha1" or algorithm == "md5"
+    };
 }
 
-fn _line_diff(a, b) {
-    let aa = str_split(str(a), "\n");
-    let bb = str_split(str(b), "\n");
+fn _diff_alias(primary, alias, name) {
+    if primary != "" and alias != "" and primary != alias { throw "conflicting " + name + " aliases"; }
+    return if primary != "" { primary } else { alias };
+}
+
+fn _diff_lines(text) {
+    if text == "" { return []; }
+    let pieces = str_split(text, "\n");
+    let terminal_newline = str_ends_with(text, "\n");
+    let count = len(pieces);
+    if terminal_newline { count = count - 1; }
+    if count > MAX_DIFF_LINES { throw "diff input exceeds the line limit"; }
     let out = [];
-    let maxn = len(aa);
-    if len(bb) > maxn { maxn = len(bb); }
-    maxn = sec.clamp(maxn, 0, 10000);
-    for i maxn {
-        let av = if i < len(aa) { aa[i] } else { nil };
-        let bv = if i < len(bb) { bb[i] } else { nil };
-        if av != bv {
-            if av != nil { out[len(out)] = map{ line: i + 1, kind: "remove", text: av }; }
-            if bv != nil { out[len(out)] = map{ line: i + 1, kind: "add", text: bv }; }
-        }
+    for i count {
+        out[len(out)] = map{ text: pieces[i], terminated: i < count - 1 or terminal_newline };
     }
     return out;
 }
 
+fn _diff_line_equal(a, b) { return a.text == b.text and a.terminated == b.terminated; }
+
+fn _diff_op(kind, line, old_before, new_before) {
+    return map{
+        kind: kind, text: line.text, terminated: line.terminated,
+        old_before: old_before, new_before: new_before
+    };
+}
+
+fn _diff_operations(a, b) {
+    let prefix = 0;
+    while prefix < len(a) and prefix < len(b) and _diff_line_equal(a[prefix], b[prefix]) {
+        prefix = prefix + 1;
+    }
+    let suffix = 0;
+    while suffix < len(a) - prefix and suffix < len(b) - prefix
+          and _diff_line_equal(a[len(a) - suffix - 1], b[len(b) - suffix - 1]) {
+        suffix = suffix + 1;
+    }
+    let rows = len(a) - prefix - suffix;
+    let cols = len(b) - prefix - suffix;
+    if (rows + 1) * (cols + 1) > MAX_DIFF_CELLS {
+        throw "diff edit region exceeds the bounded comparison budget";
+    }
+    let table = [];
+    let i = 0;
+    while i <= rows {
+        let row = [];
+        let j = 0; while j <= cols { row[len(row)] = 0; j = j + 1; }
+        table[len(table)] = row; i = i + 1;
+    }
+    i = rows - 1;
+    while i >= 0 {
+        let j = cols - 1;
+        while j >= 0 {
+            if _diff_line_equal(a[prefix + i], b[prefix + j]) {
+                table[i][j] = table[i + 1][j + 1] + 1;
+            } else {
+                table[i][j] = table[i + 1][j];
+                if table[i][j + 1] > table[i][j] { table[i][j] = table[i][j + 1]; }
+            }
+            j = j - 1;
+        }
+        i = i - 1;
+    }
+    let operations = [];
+    let old_line = 1;
+    let new_line = 1;
+    i = 0;
+    while i < prefix {
+        operations[len(operations)] = _diff_op("equal", a[i], old_line, new_line);
+        old_line = old_line + 1; new_line = new_line + 1; i = i + 1;
+    }
+    let ai = 0; let bi = 0;
+    while ai < rows or bi < cols {
+        if ai < rows and bi < cols and _diff_line_equal(a[prefix + ai], b[prefix + bi]) {
+            operations[len(operations)] = _diff_op("equal", a[prefix + ai], old_line, new_line);
+            old_line = old_line + 1; new_line = new_line + 1; ai = ai + 1; bi = bi + 1;
+        } elif ai < rows and (bi >= cols or table[ai + 1][bi] >= table[ai][bi + 1]) {
+            operations[len(operations)] = _diff_op("remove", a[prefix + ai], old_line, new_line);
+            old_line = old_line + 1; ai = ai + 1;
+        } else {
+            operations[len(operations)] = _diff_op("add", b[prefix + bi], old_line, new_line);
+            new_line = new_line + 1; bi = bi + 1;
+        }
+    }
+    i = suffix;
+    while i > 0 {
+        let index = len(a) - i;
+        operations[len(operations)] = _diff_op("equal", a[index], old_line, new_line);
+        old_line = old_line + 1; new_line = new_line + 1; i = i - 1;
+    }
+    return operations;
+}
+
+fn _diff_range(start, count) {
+    if count == 0 { return str(start - 1) + ",0"; }
+    if count == 1 { return str(start); }
+    return str(start) + "," + str(count);
+}
+
+fn _diff_append(state, text, maximum) {
+    if state.chars + len(text) > maximum { throw "unified diff exceeds max_output_chars"; }
+    state.text = state.text + text; state.chars = state.chars + len(text);
+}
+
+fn _unified_diff(operations, label_a, label_b, context, maximum) {
+    let state = map{ text: "", chars: 0 };
+    let changes = [];
+    for i len(operations) { if operations[i].kind != "equal" { changes[len(changes)] = i; } }
+    if len(changes) == 0 { return map{ text: "", hunks: [], change_count: 0 }; }
+    _diff_append(state, "--- " + label_a + "\n+++ " + label_b + "\n", maximum);
+    let hunks = [];
+    let change_index = 0;
+    while change_index < len(changes) {
+        let first_change = changes[change_index];
+        let last_change = first_change;
+        while change_index + 1 < len(changes)
+              and changes[change_index + 1] - last_change <= context * 2 + 1 {
+            change_index = change_index + 1; last_change = changes[change_index];
+        }
+        let start = first_change - context; if start < 0 { start = 0; }
+        let end = last_change + context + 1; if end > len(operations) { end = len(operations); }
+        let old_count = 0; let new_count = 0; let removed = 0; let added = 0;
+        let i = start;
+        while i < end {
+            if operations[i].kind != "add" { old_count = old_count + 1; }
+            if operations[i].kind != "remove" { new_count = new_count + 1; }
+            if operations[i].kind == "remove" { removed = removed + 1; }
+            if operations[i].kind == "add" { added = added + 1; }
+            i = i + 1;
+        }
+        let old_start = operations[start].old_before;
+        let new_start = operations[start].new_before;
+        let header = "@@ -" + _diff_range(old_start, old_count)
+            + " +" + _diff_range(new_start, new_count) + " @@";
+        _diff_append(state, header + "\n", maximum);
+        i = start;
+        while i < end {
+            let marker = " ";
+            if operations[i].kind == "add" { marker = "+"; }
+            elif operations[i].kind == "remove" { marker = "-"; }
+            _diff_append(state, marker + operations[i].text + "\n", maximum);
+            if not operations[i].terminated {
+                _diff_append(state, "\\ No newline at end of file\n", maximum);
+            }
+            i = i + 1;
+        }
+        hunks[len(hunks)] = map{
+            header: header, old_start: old_start, old_count: old_count,
+            new_start: new_start, new_count: new_count, removed: removed, added: added
+        };
+        change_index = change_index + 1;
+    }
+    return map{ text: state.text, hunks: hunks, change_count: len(changes) };
+}
+
+fn _diff_path_text(fs, path) {
+    let loaded = DIRFS.read_bytes(fs, path, MAX_DIFF_BYTES);
+    if not loaded.ok { return map{ ok: false, error: try loaded.error catch "confined diff read failed" }; }
+    let text = try bytes_to_str(loaded.bytes) catch nil;
+    if text == nil or str_contains(text, "\x00") {
+        return map{ ok: false, error: "sandbox_diff requires UTF-8 text files without NUL bytes" };
+    }
+    return map{ ok: true, text: text, bytes: loaded.size };
+}
+
 fn sandbox_diff(args) {
     if args == nil { args = map{}; }
-    let a = try args.text_a catch nil;
-    let b = try args.text_b catch nil;
-    let path_a = try args.path_a catch try args.from catch "";
-    let path_b = try args.path_b catch try args.to catch "";
-    if a == nil {
-        if path_a == "" { return map{ ok: false, error: "text_a or path_a is required" }; }
-        a = FS.read(sec.safe_rel_path(path_a, ""));
+    sec.require_trusted("sandbox diff");
+    let text_a = try args.text_a catch nil;
+    let text_b = try args.text_b catch nil;
+    let path_a = _diff_alias(try args.path_a catch "", try args.from catch "", "path_a");
+    let path_b = _diff_alias(try args.path_b catch "", try args.to catch "", "path_b");
+    let text_mode = text_a != nil or text_b != nil;
+    let path_mode = path_a != "" or path_b != "";
+    if text_mode and path_mode { throw "sandbox_diff cannot mix text and path inputs"; }
+    if text_mode and (type(text_a) != "string" or type(text_b) != "string") {
+        throw "text_a and text_b are both required strings";
     }
-    if b == nil {
-        if path_b == "" { return map{ ok: false, error: "text_b or path_b is required" }; }
-        b = FS.read(sec.safe_rel_path(path_b, ""));
+    if not text_mode and (path_a == "" or path_b == "") { throw "path_a and path_b are both required"; }
+    let context = _bounded_integer(try args.context_lines catch nil, 3, 0, 100, "context_lines");
+    let maximum = _bounded_integer(try args.max_output_chars catch nil,
+        100000, 1, MAX_DIFF_OUTPUT_CHARS, "max_output_chars");
+    let label_a = "text_a"; let label_b = "text_b";
+    let bytes_a = 0; let bytes_b = 0;
+    let race_resistant = false;
+    if text_mode {
+        bytes_a = len(str_to_bytes(text_a)); bytes_b = len(str_to_bytes(text_b));
+        if bytes_a > MAX_DIFF_BYTES or bytes_b > MAX_DIFF_BYTES { throw "diff text exceeds the byte limit"; }
+    } else {
+        if platform() != "linux" or not DIRFS.available().ok {
+            return map{ ok: false, error: "race-resistant file diff currently requires Linux" };
+        }
+        path_a = sec.safe_rel_path(path_a, ""); path_b = sec.safe_rel_path(path_b, "");
+        let fs = DIRFS.open(".", false, false);
+        if not fs.ok { return map{ ok: false, error: "project root cannot be opened safely" }; }
+        let loaded_a = _diff_path_text(fs, path_a);
+        let loaded_b = _diff_path_text(fs, path_b);
+        DIRFS.close(fs);
+        if not loaded_a.ok { return map{ ok: false, path_a: path_a, error: loaded_a.error }; }
+        if not loaded_b.ok { return map{ ok: false, path_b: path_b, error: loaded_b.error }; }
+        text_a = loaded_a.text; text_b = loaded_b.text;
+        bytes_a = loaded_a.bytes; bytes_b = loaded_b.bytes;
+        label_a = path_a; label_b = path_b; race_resistant = true;
     }
-    let changes = _line_diff(a, b);
-    return map{ ok: true, changes: changes, change_count: len(changes), format: "pblang-line-diff" };
+    let lines_a = _diff_lines(text_a); let lines_b = _diff_lines(text_b);
+    let operations = _diff_operations(lines_a, lines_b);
+    let rendered = _unified_diff(operations, label_a, label_b, context, maximum);
+    return map{
+        ok: true, format: "pb_mcp.unified_diff.v1", mode: if text_mode { "text" } else { "path" },
+        path_a: if text_mode { nil } else { path_a }, path_b: if text_mode { nil } else { path_b },
+        bytes_a: bytes_a, bytes_b: bytes_b, lines_a: len(lines_a), lines_b: len(lines_b),
+        context_lines: context, identical: rendered.change_count == 0,
+        diff: rendered.text, hunks: rendered.hunks, hunk_count: len(rendered.hunks),
+        change_count: rendered.change_count, race_resistant: race_resistant,
+        implementation: "pblang-native-bounded-lcs"
+    };
+}
+
+fn _scan_error(state, path, message) {
+    state.scan_complete = false;
+    if len(state.errors) < MAX_SCAN_ERRORS {
+        state.errors[len(state.errors)] = map{ path: path, error: message };
+    } else {
+        state.errors_truncated = true;
+    }
+}
+
+fn _budget_exhausted(state) {
+    if now_ms() >= state.deadline_ms {
+        state.scan_complete = false;
+        state.timed_out = true;
+        return true;
+    }
+    if state.files >= state.max_files or state.entries >= state.max_entries {
+        state.scan_complete = false;
+        state.entry_budget_exhausted = true;
+        return true;
+    }
+    return false;
+}
+
+fn _file_record(fs, path, state, expose_hash) {
+    if _budget_exhausted(state) { return nil; }
+    let remaining = state.max_total_bytes - state.total_bytes;
+    if remaining < 0 { remaining = 0; }
+    let limit = state.max_file_bytes;
+    if remaining < limit { limit = remaining; }
+    if limit < 1 {
+        state.scan_complete = false;
+        state.byte_budget_exhausted = true;
+        return nil;
+    }
+    let loaded = DIRFS.read_bytes(fs, path, limit);
+    if not loaded.ok {
+        _scan_error(state, path, str(try loaded.error catch "confined file read failed"));
+        return nil;
+    }
+    let digest = SHA256.sha256_hex_bytes(loaded.bytes);
+    state.files = state.files + 1;
+    state.entries = state.entries + 1;
+    state.total_bytes = state.total_bytes + loaded.size;
+    let record = map{
+        path: path, type: "file", size: loaded.size,
+        mtime_ms: nil, content_digest: digest,
+        race_resistant: true
+    };
+    if expose_hash { record.sha256 = digest; }
+    return record;
+}
+
+fn _walk_snapshot(fs, dir, depth, state, expose_hash) {
+    if _budget_exhausted(state) { return; }
+    let listed = DIRFS.list(fs, dir, state.max_entries - state.entries);
+    if not listed.ok {
+        _scan_error(state, dir, str(try listed.error catch "confined directory listing failed"));
+        return;
+    }
+    let names = array_sort(listed.entries);
+    if listed.truncated { state.scan_complete = false; state.entry_budget_exhausted = true; }
+    for i len(names) {
+        if _budget_exhausted(state) { return; }
+        let path = sec.join_path(dir, names[i]);
+        let child = DIRFS.list(fs, path, state.max_entries - state.entries);
+        if child.ok {
+            state.directories = state.directories + 1;
+            state.entries = state.entries + 1;
+            state.records[len(state.records)] = map{
+                path: path, type: "directory", mtime_ms: nil,
+                race_resistant: true
+            };
+            if depth < state.max_depth {
+                _walk_snapshot(fs, path, depth + 1, state, expose_hash);
+            } else if len(child.entries) > 0 {
+                state.scan_complete = false;
+                state.depth_budget_exhausted = true;
+            }
+        } else {
+            let record = _file_record(fs, path, state, expose_hash);
+            if record != nil { state.records[len(state.records)] = record; }
+        }
+    }
+}
+
+fn _scanner(args, require_directory) {
+    if platform() != "linux" or not DIRFS.available().ok {
+        throw "race-resistant file scanning currently requires Linux openat/O_NOFOLLOW support";
+    }
+    sec.require_trusted("bounded file content scan");
+    let path = sec.safe_rel_path(try args.path catch "", "");
+    if path == "" { throw "path is required"; }
+    let max_depth = sec.clamp(try args.max_depth catch 10, 0, sec.MAX_DEPTH);
+    let max_files = sec.clamp(try args.max_files catch 1000, 1, MAX_SCAN_FILES);
+    let max_entries = sec.clamp(try args.max_entries catch 2000, 1, MAX_SCAN_ENTRIES);
+    let max_file_bytes = sec.clamp(try args.max_file_bytes catch 4194304, 1, MAX_SCAN_FILE_BYTES);
+    let max_total_bytes = sec.clamp(try args.max_total_bytes catch 33554432, 1, MAX_SCAN_TOTAL_BYTES);
+    let max_runtime_ms = sec.clamp(try args.max_runtime_ms catch 10000, 1, 30000);
+    let fs = DIRFS.open(".", false, false);
+    if not fs.ok { throw "project root cannot be opened through the confined directory backend"; }
+    let root_listing = DIRFS.list(fs, path, max_entries);
+    if require_directory and not root_listing.ok {
+        DIRFS.close(fs);
+        throw "path must be a confined directory";
+    }
+    let state = map{
+        records: [], errors: [], errors_truncated: false,
+        files: 0, directories: 0, entries: 0, total_bytes: 0,
+        scan_complete: true, timed_out: false,
+        entry_budget_exhausted: false, byte_budget_exhausted: false,
+        depth_budget_exhausted: false,
+        max_depth: max_depth, max_files: max_files, max_entries: max_entries,
+        max_file_bytes: max_file_bytes, max_total_bytes: max_total_bytes,
+        deadline_ms: now_ms() + max_runtime_ms
+    };
+    return map{ fs: fs, path: path, root_listing: root_listing, state: state };
+}
+
+fn _snapshot_digest(records) {
+    let framed = "pb_mcp.file_snapshot.v1\n";
+    for i len(records) {
+        let record = records[i];
+        framed = framed + str(len(record.path)) + ":" + record.path + ":" + record.type + ":" +
+                 str(try record.size catch 0) + ":" + str(try record.content_digest catch "") + "\n";
+    }
+    return sha256(framed);
+}
+
+fn _hex_nibble(char) {
+    let code = strcharcodeat(char, 0);
+    if code >= 48 and code <= 57 { return code - 48; }
+    if code >= 65 and code <= 70 { return code - 55; }
+    if code >= 97 and code <= 102 { return code - 87; }
+    throw "invalid hexadecimal value";
+}
+
+fn _hex_bytes(value) {
+    if type(value) != "string" or len(value) % 2 != 0 { throw "invalid hexadecimal value"; }
+    let out = [];
+    let i = 0;
+    while i < len(value) {
+        out[len(out)] = _hex_nibble(str_slice(value, i, i + 1)) * 16 +
+                        _hex_nibble(str_slice(value, i + 1, i + 2));
+        i = i + 2;
+    }
+    return out;
+}
+
+fn _append_bytes(out, values) {
+    for i len(values) { out[len(out)] = values[i]; }
+    return out;
+}
+
+fn _derive_signing_key(passphrase, minimum_chars = 12) {
+    if type(passphrase) != "string" or len(passphrase) < minimum_chars or len(passphrase) > 1024 or
+       str_contains(passphrase, "\u0000") {
+        throw "passphrase length or encoding is outside policy";
+    }
+    let first_input = str_to_bytes(passphrase + "pb-mcp-server-salt-v1");
+    let first = _hex_bytes(SHA256.sha256_hex_bytes(first_input));
+    let second_input = [];
+    _append_bytes(second_input, first);
+    _append_bytes(second_input, str_to_bytes(passphrase));
+    return _hex_bytes(SHA256.sha256_hex_bytes(second_input));
+}
+
+fn _hmac_sha256_bytes(message, key) {
+    if type(message) != "array" or type(key) != "array" { throw "HMAC requires byte arrays"; }
+    let normalized = key;
+    if len(normalized) > 64 { normalized = _hex_bytes(SHA256.sha256_hex_bytes(normalized)); }
+    let block = [];
+    for i 64 { block[len(block)] = if i < len(normalized) { normalized[i] } else { 0 }; }
+    let inner_input = [];
+    let outer_input = [];
+    for i 64 {
+        inner_input[len(inner_input)] = bit_xor(block[i], 0x36);
+        outer_input[len(outer_input)] = bit_xor(block[i], 0x5c);
+    }
+    _append_bytes(inner_input, message);
+    let inner = _hex_bytes(SHA256.sha256_hex_bytes(inner_input));
+    _append_bytes(outer_input, inner);
+    return SHA256.sha256_hex_bytes(outer_input);
+}
+
+fn _read_confined_file(path, max_bytes) {
+    if platform() != "linux" or not SECURE_FILE.available().ok {
+        throw "race-resistant file integrity operations currently require Linux";
+    }
+    let safe = sec.safe_rel_path(path, "");
+    if safe == "" { throw "path is required"; }
+    let loaded = SECURE_FILE.read_bytes(safe, max_bytes, false);
+    if not loaded.ok { throw "confined file read refused"; }
+    return map{ path: safe, bytes: loaded.bytes, size: loaded.size };
+}
+
+fn _signature_fields(text) {
+    let hmac = "";
+    let digest = "";
+    let has_hmac = false;
+    let has_digest = false;
+    let lines = str_split(text, "\n");
+    for i len(lines) {
+        let line = str_trim(lines[i]);
+        if str_starts_with(line, "hmac-sha256:") {
+            if has_hmac { throw "signature file contains duplicate HMAC fields"; }
+            hmac = str_trim(str_slice(line, len("hmac-sha256:"), len(line)));
+            has_hmac = true;
+        } elif str_starts_with(line, "sha256:") {
+            if has_digest { throw "signature file contains duplicate SHA-256 fields"; }
+            digest = str_trim(str_slice(line, len("sha256:"), len(line)));
+            has_digest = true;
+        } elif line != "" {
+            throw "signature file contains an unknown field";
+        }
+    }
+    if not has_hmac or not regex_match(hmac, "^[0-9A-Fa-f]{64}$") {
+        throw "signature file does not contain a valid HMAC-SHA256 field";
+    }
+    if not has_digest or not regex_match(digest, "^[0-9A-Fa-f]{64}$") {
+        throw "signature file does not contain a valid SHA-256 field";
+    }
+    return map{ hmac: str_lower(hmac), digest: str_lower(digest) };
+}
+
+fn file_sign(args) {
+    if args == nil { args = map{}; }
+    sec.require_trusted("file signing");
+    let max_bytes = sec.clamp(try args.max_bytes catch 16777216, 1, 67108864);
+    let source = _read_confined_file(try args.path catch "", max_bytes);
+    let key = _derive_signing_key(try args.passphrase catch nil, 12);
+    let signature = _hmac_sha256_bytes(source.bytes, key);
+    let digest = SHA256.sha256_hex_bytes(source.bytes);
+    let sig_path = source.path + ".sig";
+    let content = "hmac-sha256:" + signature + "\nsha256:" + digest + "\n";
+    let wrote = SECURE_FILE.write_text_atomic(sig_path, content, true, false);
+    if not wrote.ok { throw "atomic confined signature write failed"; }
+    return map{
+        ok: true, format: "pb_mcp.file_signature.v1", path: source.path,
+        sig_path: sig_path, algorithm: "hmac-sha256",
+        key_derivation: "rust-compatible-double-sha256-v1",
+        signature_hex: signature, file_sha256: digest,
+        file_bytes: source.size, signature_bytes: len(str_to_bytes(content)),
+        atomic: true, race_resistant: true
+    };
+}
+
+fn file_verify_signature(args) {
+    if args == nil { args = map{}; }
+    sec.require_trusted("file signature verification");
+    let max_bytes = sec.clamp(try args.max_bytes catch 16777216, 1, 67108864);
+    let source = _read_confined_file(try args.path catch "", max_bytes);
+    let signature_file = _read_confined_file(try args.sig_path catch "", 4096);
+    let signature_text = try bytes_to_str(signature_file.bytes) catch nil;
+    if signature_text == nil { throw "signature file must be valid UTF-8"; }
+    let fields = _signature_fields(signature_text);
+    let passphrase = try args.passphrase catch nil;
+    let key = _derive_signing_key(passphrase, 1);
+    let expected_hmac = _hmac_sha256_bytes(source.bytes, key);
+    let expected_digest = SHA256.sha256_hex_bytes(source.bytes);
+    let hmac_match = constant_time_eq(fields.hmac, expected_hmac);
+    let digest_match = constant_time_eq(fields.digest, expected_digest);
+    return map{
+        ok: true, format: "pb_mcp.file_signature_verification.v1",
+        path: source.path, sig_path: signature_file.path,
+        verified: hmac_match and digest_match,
+        hmac_match: hmac_match, sha256_match: digest_match,
+        algorithm: "hmac-sha256",
+        key_derivation: "rust-compatible-double-sha256-v1",
+        legacy_short_passphrase: len(passphrase) < 12,
+        file_bytes: source.size, race_resistant: true
+    };
+}
+
+fn _crypto_worker_fingerprint() {
+    let source = _read_confined_file(CRYPTO_WORKER_SOURCE, 1048576);
+    let lock = _read_confined_file("pblang.lock", 16777216);
+    return sha256("pb-mcp-file-crypto-worker-v2\n"
+        + base64_encode_bytes(source.bytes) + "\n" + base64_encode_bytes(lock.bytes));
+}
+
+fn _verified_worker(root, fingerprint) {
+    let meta = DIRFS.read_bytes(root, CRYPTO_WORKER_META, 256);
+    let binary = DIRFS.read_bytes(root, "bin/file_crypto_worker", 2097152);
+    if not meta.ok or not binary.ok { return false; }
+    let fields = try json_parse(bytes_to_str(meta.bytes)) catch nil;
+    if type(fields) != "map" or (try fields.source_sha256 catch "") != fingerprint { return false; }
+    let digest = SHA256.sha256_hex_bytes(binary.bytes);
+    return constant_time_eq(str(try fields.artifact_sha256 catch ""), digest);
+}
+
+fn _crypto_worker_stage() {
+    return "bin/file_crypto_worker.stage-"
+        + str_slice(SHA256.sha256_hex_bytes(random_bytes(32)), 0, 32);
+}
+
+fn _cleanup_crypto_worker_stage(root, stage) {
+    try DIRFS.remove(root, stage) catch nil;
+    try DIRFS.remove(root, stage + ".c") catch nil;
+    try DIRFS.remove(root, stage + ".inlined.sapp") catch nil;
+}
+
+fn _publish_crypto_worker_metadata(root, fingerprint) {
+    let attempts = 0;
+    while attempts < 8 {
+        let binary = DIRFS.read_bytes(root, "bin/file_crypto_worker", 2097152);
+        if not binary.ok { return false; }
+        let artifact_digest = SHA256.sha256_hex_bytes(binary.bytes);
+        let recorded = DIRFS.write_atomic(root, CRYPTO_WORKER_META, str_to_bytes(json_stringify(map{
+            format: "pb_mcp.file_crypto_worker.v1", source_sha256: fingerprint,
+            artifact_sha256: artifact_digest, backend: "pblang-c99"
+        })), true);
+        if recorded.ok and _verified_worker(root, fingerprint) { return true; }
+        attempts = attempts + 1;
+    }
+    return false;
+}
+
+fn _ensure_crypto_worker() {
+    if platform() != "linux" or not DIRFS.available().ok { throw "native file encryption currently requires Linux"; }
+    let root = DIRFS.open(".pb-mcp-private", true, false);
+    if not root.ok { throw "private crypto state cannot be opened safely"; }
+    let made = DIRFS.mkdir(root, "bin");
+    if not made.ok { DIRFS.close(root); throw "private crypto binary directory cannot be created"; }
+    let fingerprint = _crypto_worker_fingerprint();
+    if _verified_worker(root, fingerprint) { DIRFS.close(root); return CRYPTO_WORKER_BINARY; }
+    DIRFS.close(root);
+    // Each process compiles into an exclusive name. This keeps compiler and
+    // linker outputs disjoint during simultaneous cold starts; renameat then
+    // publishes one fully verified executable atomically.
+    let stage = _crypto_worker_stage();
+    let stage_path = ".pb-mcp-private/" + stage;
+    let built = BUILD.smart_build(CRYPTO_WORKER_SOURCE, stage_path, map{
+        backend: "c99", goal: "speed", fallback: false,
+        security_mode: "protect", security_scope: "dependencies",
+        project_root: ".",
+        security: map{
+            taint_sources: ["os_args", "env_get", "http_get", "http_post",
+                "tcp_read", "tcp_read_until", "read_line", "input"],
+            taint_sanitizers: ["_checked_id"]
+        }
+    });
+    if not built.ok {
+        root = DIRFS.open(".pb-mcp-private", false, false);
+        if root.ok { _cleanup_crypto_worker_stage(root, stage); DIRFS.close(root); }
+        throw "PBLang-native crypto worker build failed: " + str(try built.error catch "unknown build error");
+    }
+    root = DIRFS.open(".pb-mcp-private", false, false);
+    if not root.ok { throw "private crypto state disappeared after build"; }
+    let staged = DIRFS.read_bytes(root, stage, 2097152);
+    if not staged.ok or len(staged.bytes) == 0 {
+        _cleanup_crypto_worker_stage(root, stage); DIRFS.close(root);
+        throw "crypto worker staging verification failed";
+    }
+    let published = DIRFS.move(root, stage, "bin/file_crypto_worker", true);
+    if not published.ok {
+        _cleanup_crypto_worker_stage(root, stage); DIRFS.close(root);
+        throw "crypto worker atomic publication failed";
+    }
+    if not _publish_crypto_worker_metadata(root, fingerprint) {
+        DIRFS.close(root); throw "crypto worker metadata publication failed";
+    }
+    DIRFS.close(root);
+    return CRYPTO_WORKER_BINARY;
+}
+
+fn _queue_remove(root, id, suffix) { try DIRFS.remove(root, id + suffix) catch nil; }
+fn _queue_cleanup(root, id) {
+    _queue_remove(root, id, ".request"); _queue_remove(root, id, ".pass");
+    _queue_remove(root, id, ".salt"); _queue_remove(root, id, ".nonce");
+    _queue_remove(root, id, ".input"); _queue_remove(root, id, ".response");
+    _queue_remove(root, id, ".status");
+}
+
+fn _private_crypto_queue() {
+    let queue = DIRFS.open_absolute(CRYPTO_QUEUE_PATH, true, true);
+    if not queue.ok { throw "private crypto queue cannot be created safely"; }
+    return queue;
+}
+
+fn _queue_write(root, id, suffix, bytes) { return DIRFS.write_atomic(root, id + suffix, bytes, false); }
+
+fn _require_queue_write(result, suffix) {
+    if not result.ok { throw "private crypto request publication failed for " + suffix
+        + ": " + str(try result.error catch "unknown error"); }
+}
+
+fn _crypto_worker_call(mode, passphrase, salt, nonce, input) {
+    let worker = _ensure_crypto_worker();
+    let id = str_slice(SHA256.sha256_hex_bytes(random_bytes(32)), 0, 32);
+    let publish_queue = _private_crypto_queue();
+    _queue_cleanup(publish_queue, id);
+    let pass_write = _queue_write(publish_queue, id, ".pass", str_to_bytes(passphrase));
+    if not pass_write.ok { _queue_cleanup(publish_queue, id); DIRFS.close(publish_queue); _require_queue_write(pass_write, ".pass"); }
+    let salt_write = _queue_write(publish_queue, id, ".salt", salt);
+    if not salt_write.ok { _queue_cleanup(publish_queue, id); DIRFS.close(publish_queue); _require_queue_write(salt_write, ".salt"); }
+    let nonce_write = _queue_write(publish_queue, id, ".nonce", nonce);
+    if not nonce_write.ok { _queue_cleanup(publish_queue, id); DIRFS.close(publish_queue); _require_queue_write(nonce_write, ".nonce"); }
+    let input_write = _queue_write(publish_queue, id, ".input", input);
+    if not input_write.ok { _queue_cleanup(publish_queue, id); DIRFS.close(publish_queue); _require_queue_write(input_write, ".input"); }
+    // The marker is always last, so a worker cannot observe a partial request.
+    let marker_write = _queue_write(publish_queue, id, ".request", str_to_bytes(mode));
+    if not marker_write.ok { _queue_cleanup(publish_queue, id); DIRFS.close(publish_queue); _require_queue_write(marker_write, ".request"); }
+    DIRFS.close(publish_queue);
+    let timeout = try os_which("timeout") catch nil;
+    if timeout == nil {
+        let failed_queue = DIRFS.open_absolute(CRYPTO_QUEUE_PATH, false, true);
+        if failed_queue.ok { _queue_cleanup(failed_queue, id); DIRFS.close(failed_queue); }
+        throw "bounded crypto worker execution requires the timeout utility";
+    }
+    let ran = try proc_spawn_wait(timeout, ["20s", worker]) catch nil;
+    let response_queue = DIRFS.open_absolute(CRYPTO_QUEUE_PATH, false, true);
+    if not response_queue.ok { throw "private crypto queue disappeared"; }
+    let status_bytes = DIRFS.read_bytes(response_queue, id + ".status", 64);
+    // A concurrently spawned worker may claim this caller's request while this
+    // caller's worker claims another. Wait only for this random request ID.
+    let response_deadline = now_ms() + 20000;
+    while not status_bytes.ok and now_ms() < response_deadline {
+        sleep_ms(10);
+        status_bytes = DIRFS.read_bytes(response_queue, id + ".status", 64);
+    }
+    let status = if status_bytes.ok { try str_trim(bytes_to_str(status_bytes.bytes)) catch "error" } else { "error" };
+    let response = if status == "ok" { DIRFS.read_bytes(response_queue, id + ".response", MAX_CRYPTO_ENVELOPE_BYTES) }
+        else { map{ ok: false } };
+    _queue_cleanup(response_queue, id); DIRFS.close(response_queue);
+    if ran == nil or ran.exit_code != 0 or status == "error" { throw "native crypto worker failed closed"; }
+    if status == "auth-error" { throw "AES-GCM authentication failed: wrong passphrase or modified file"; }
+    if status != "ok" or not response.ok { throw "native crypto worker returned no verified result"; }
+    return response.bytes;
+}
+
+fn _validate_crypto_passphrase(value, minimum) {
+    if type(value) != "string" or len(value) < minimum or len(value) > 1024
+        or str_contains(value, "\u0000") { throw "passphrase length or encoding is outside policy"; }
+    return value;
+}
+
+fn file_encrypt(args) {
+    if args == nil { args = map{}; }
+    sec.require_trusted("file encryption");
+    let maximum = sec.clamp(try args.max_bytes catch 16777216, 1, MAX_CRYPTO_PLAINTEXT_BYTES);
+    let source = _read_confined_file(try args.path catch "", maximum);
+    let passphrase = _validate_crypto_passphrase(try args.passphrase catch nil, 12);
+    let salt = random_bytes(16); let nonce = random_bytes(12);
+    let sealed = _crypto_worker_call("encrypt-v2", passphrase, salt, nonce, source.bytes);
+    let payload = []; _append_bytes(payload, salt); _append_bytes(payload, nonce); _append_bytes(payload, sealed);
+    let text = "ENCV2:" + base64_encode_bytes(payload);
+    let output = source.path + ".enc";
+    let wrote = SECURE_FILE.write_text_atomic(output, text, true, false);
+    if not wrote.ok { throw "atomic confined encrypted-file write failed"; }
+    return map{
+        ok: true, format: "ENCV2", algorithm: "aes-256-gcm+pbkdf2-sha256",
+        kdf: "pbkdf2-hmac-sha256", kdf_iterations: 210000,
+        aead: "aes-256-gcm", output_path: output,
+        original_bytes: source.size, encrypted_bytes: len(str_to_bytes(text)),
+        atomic: true, race_resistant: true, native_pblang_worker: true
+    };
+}
+
+fn _decrypt_output_path(path) {
+    if str_ends_with(path, ".enc") { return str_slice(path, 0, len(path) - 4); }
+    let slash = -1; let dot = -1; let i = 0;
+    while i < len(path) {
+        let c = strcharcodeat(path, i);
+        if c == 47 { slash = i; dot = -1; }
+        elif c == 46 and i > slash + 1 { dot = i; }
+        i = i + 1;
+    }
+    if dot >= 0 { return str_slice(path, 0, dot); }
+    return path;
+}
+
+fn file_decrypt(args) {
+    if args == nil { args = map{}; }
+    sec.require_trusted("file decryption");
+    let source = _read_confined_file(try args.path catch "", MAX_CRYPTO_ENVELOPE_BYTES);
+    let passphrase = _validate_crypto_passphrase(try args.passphrase catch nil, 1);
+    let raw = try str_trim(bytes_to_str(source.bytes)) catch nil;
+    if raw == nil or (not str_starts_with(raw, "ENCV2:") and not str_starts_with(raw, "ENCV1:")) {
+        throw "File does not appear to be encrypted by this tool (missing ENCV2:/ENCV1: header)";
+    }
+    let format = ""; let plaintext = []; let warning: any = nil;
+    if str_starts_with(raw, "ENCV2:") {
+        let payload = try base64_decode_bytes(str_slice(raw, 6, len(raw))) catch nil;
+        if type(payload) != "array" or len(payload) < 44 or len(payload) > MAX_CRYPTO_ENVELOPE_BYTES {
+            throw "encrypted payload is invalid or too short";
+        }
+        let salt = []; let nonce = []; let sealed = [];
+        for i len(payload) {
+            if i < 16 { salt[len(salt)] = payload[i]; }
+            elif i < 28 { nonce[len(nonce)] = payload[i]; }
+            else { sealed[len(sealed)] = payload[i]; }
+        }
+        plaintext = _crypto_worker_call("decrypt-v2", passphrase, salt, nonce, sealed);
+        format = "ENCV2";
+    } else {
+        let xored = try base64_decode_bytes(str_slice(raw, 6, len(raw))) catch nil;
+        if type(xored) != "array" or len(xored) > MAX_CRYPTO_PLAINTEXT_BYTES { throw "legacy encrypted payload is invalid"; }
+        let key = _derive_signing_key(passphrase, 1);
+        for i len(xored) { plaintext[len(plaintext)] = bit_xor(xored[i], key[i % len(key)]); }
+        format = "ENCV1-legacy";
+        warning = "XOR+base64 obfuscation only; not AES-GCM, not authenticated encryption.";
+    }
+    let output = _decrypt_output_path(source.path);
+    if output == "" or output == source.path { throw "encrypted input path has no removable extension"; }
+    let wrote = SECURE_FILE.write_atomic(output, plaintext, true, false);
+    if not wrote.ok { throw "atomic confined decrypted-file write failed"; }
+    return map{
+        ok: true, format: format,
+        algorithm: if format == "ENCV2" { "aes-256-gcm+pbkdf2-sha256" } else { "xor-base64-obfuscation" },
+        warning: warning, output_path: output, decrypted_bytes: len(plaintext),
+        atomic: true, race_resistant: true, native_pblang_worker: format == "ENCV2"
+    };
+}
+
+fn file_deduplicate(args) {
+    if args == nil { args = map{}; }
+    let scan = _scanner(args, true);
+    _walk_snapshot(scan.fs, scan.path, 0, scan.state, true);
+    DIRFS.close(scan.fs);
+
+    let by_hash = map{};
+    for i len(scan.state.records) {
+        let record = scan.state.records[i];
+        if record.type == "file" {
+            if not map_has(by_hash, record.sha256) { by_hash[record.sha256] = []; }
+            by_hash[record.sha256][len(by_hash[record.sha256])] = record;
+        }
+    }
+    let groups = [];
+    let hashes = array_sort(map_keys(by_hash));
+    let duplicate_files = 0;
+    for i len(hashes) {
+        let records = by_hash[hashes[i]];
+        if len(records) > 1 {
+            let paths = [];
+            for ri len(records) { paths[len(paths)] = records[ri].path; }
+            groups[len(groups)] = map{
+                hash: hashes[i], size: records[0].size,
+                count: len(paths), paths: array_sort(paths)
+            };
+            duplicate_files = duplicate_files + len(paths);
+        }
+    }
+    return map{
+        ok: true, format: "pb_mcp.file_deduplicate.v1", path: scan.path,
+        total_files_scanned: scan.state.files,
+        total_bytes_scanned: scan.state.total_bytes,
+        duplicate_groups: len(groups), duplicate_files: duplicate_files,
+        groups: groups, errors: scan.state.errors,
+        errors_truncated: scan.state.errors_truncated,
+        scan_complete: scan.state.scan_complete,
+        limits: map{
+            timed_out: scan.state.timed_out,
+            entry_budget_exhausted: scan.state.entry_budget_exhausted,
+            byte_budget_exhausted: scan.state.byte_budget_exhausted,
+            depth_budget_exhausted: scan.state.depth_budget_exhausted
+        },
+        race_resistant: true, mutates_files: false
+    };
+}
+
+fn file_watch(args) {
+    if args == nil { args = map{}; }
+    let expose_hash = try args.compute_hash catch true;
+    let scan = _scanner(args, false);
+    let root_record = nil;
+    if scan.root_listing.ok {
+        scan.state.directories = 1;
+        _walk_snapshot(scan.fs, scan.path, 0, scan.state, expose_hash);
+    } else {
+        root_record = _file_record(scan.fs, scan.path, scan.state, expose_hash);
+        if root_record != nil { scan.state.records[len(scan.state.records)] = root_record; }
+    }
+    DIRFS.close(scan.fs);
+    if len(scan.state.records) == 0 and not scan.root_listing.ok {
+        throw "path is not a readable confined file or directory";
+    }
+    let digest = _snapshot_digest(scan.state.records);
+    return map{
+        ok: true, format: "pb_mcp.file_watch.v1", path: scan.path,
+        type: if scan.root_listing.ok { "directory" } else { "file" },
+        snapshot_time_ms: num_floor(now_ms()), snapshot_digest: digest,
+        file_count: scan.state.files, dir_count: scan.state.directories,
+        total_size: scan.state.total_bytes, entries: scan.state.records,
+        compute_hash: expose_hash, internal_content_integrity: true,
+        mtime_ms: nil, scan_complete: scan.state.scan_complete,
+        errors: scan.state.errors, errors_truncated: scan.state.errors_truncated,
+        limits: map{
+            timed_out: scan.state.timed_out,
+            entry_budget_exhausted: scan.state.entry_budget_exhausted,
+            byte_budget_exhausted: scan.state.byte_budget_exhausted,
+            depth_budget_exhausted: scan.state.depth_budget_exhausted
+        },
+        race_resistant: true,
+        boundary: "snapshot_digest binds deterministic path/type/size/content; mtime awaits a portable handle-stat primitive"
+    };
 }
 
 fn call_file(tool, args) {
@@ -138,6 +1126,12 @@ fn call_file(tool, args) {
     if tool == "repository_get_file_content" { return repository_get_file_content(args); }
     if tool == "sandbox_checksum" { return sandbox_checksum(args); }
     if tool == "sandbox_diff" { return sandbox_diff(args); }
+    if tool == "file_deduplicate" { return file_deduplicate(args); }
+    if tool == "file_watch" { return file_watch(args); }
+    if tool == "file_sign" { return file_sign(args); }
+    if tool == "file_verify_signature" { return file_verify_signature(args); }
+    if tool == "file_encrypt" { return file_encrypt(args); }
+    if tool == "file_decrypt" { return file_decrypt(args); }
     return nil;
 }
 
@@ -149,9 +1143,16 @@ fn implemented_tools() {
         "repository_get_file_content",
         "sandbox_checksum",
         "sandbox_diff",
+        "file_deduplicate",
+        "file_watch",
+        "file_sign",
+        "file_verify_signature",
+        "file_encrypt",
+        "file_decrypt",
     ];
 }
 
 export implemented_tools, call_file,
        file_info, file_stats, batch_file_info, repository_get_file_content,
-       sandbox_checksum, sandbox_diff;
+       sandbox_checksum, sandbox_diff, file_deduplicate, file_watch,
+       file_sign, file_verify_signature, file_encrypt, file_decrypt;

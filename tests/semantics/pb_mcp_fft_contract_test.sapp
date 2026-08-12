@@ -1,0 +1,70 @@
+let algorithm = import("src/algorithm_tools.sapp");
+let protocol = import("src/mcp_protocol.sapp");
+let mathlib = import("stdlib:math.sapp");
+
+fn expect(condition, message) {
+    if not condition { throw message; }
+}
+
+fn near(actual, expected, tolerance) {
+    let delta = actual - expected;
+    if delta < 0 { delta = 0 - delta; }
+    return delta <= tolerance;
+}
+
+fn mcp_call(id, arguments) {
+    return protocol.handle(map{
+        jsonrpc: "2.0", id: id, method: "tools/call",
+        params: map{ name: "algo_fft", arguments: arguments }
+    });
+}
+
+fn main() {
+    let impulse = algorithm.algo_fft(map{ values: [1, 0, 0, 0, 0, 0, 0, 0] });
+    expect(impulse.method == "radix2-cooley-tukey-v1" and impulse.n == 8 and
+           impulse.bin_count == 4,
+        "power-of-two input uses radix-2 and preserves the half-spectrum contract");
+    for bin_index len(impulse.bins) {
+        expect(near(impulse.bins[bin_index].magnitude, 0.125, 0.0000001),
+            "an impulse has a flat normalized spectrum");
+    }
+
+    let sine_values = [];
+    for sample_index 16 {
+        sine_values[sample_index] = mathlib.sin(mathlib.TAU * 2 * sample_index / 16);
+    }
+    let sine = algorithm.algo_fft(map{ values: sine_values });
+    expect(sine.bins[2].magnitude > 0.49 and sine.bins[2].magnitude < 0.51,
+        "a two-cycle real sine wave peaks at frequency bin two");
+    for bin_index len(sine.bins) {
+        if bin_index != 2 {
+            expect(sine.bins[bin_index].magnitude < 0.000001,
+                "non-target sine bins remain near zero");
+        }
+    }
+
+    let direct = algorithm.algo_fft(map{ values: [1, 0, 0, 0, 0, 0] });
+    expect(direct.method == "direct-dft-v1" and direct.bin_count == 3,
+        "non-power-of-two input uses the exact bounded DFT fallback");
+    for bin_index len(direct.bins) {
+        expect(near(direct.bins[bin_index].magnitude, 1 / 6, 0.0000001),
+            "direct DFT matches the impulse spectrum");
+    }
+
+    let malformed = mcp_call(1, map{ values: [1, "x"] });
+    expect(malformed.value.error.code == -32602,
+        "public schema rejects non-numeric samples");
+    let empty = mcp_call(2, map{ values: [] });
+    expect(empty.value.error.code == -32602, "empty signals fail schema validation");
+    let expensive = [];
+    for sample_index 1500 { expensive[sample_index] = sample_index % 5; }
+    let excessive = mcp_call(3, map{ values: expensive });
+    expect(excessive.value.result.isError,
+        "large non-power-of-two DFT requests fail before quadratic execution");
+    let public_result = mcp_call(4, map{ values: [1, 0, 0, 0, 0, 0, 0, 0] });
+    expect(not public_result.value.result.isError and
+           public_result.value.result.structuredContent.method == "radix2-cooley-tukey-v1",
+        "verified FFT is public through MCP");
+
+    print("pb_mcp_fft_contract_pass");
+}

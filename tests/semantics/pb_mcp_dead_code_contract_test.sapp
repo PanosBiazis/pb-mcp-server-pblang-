@@ -1,0 +1,55 @@
+let completion = import("src/completion_tools.sapp");
+let protocol = import("src/mcp_protocol.sapp");
+
+fn expect(condition, message) {
+    if not condition { throw message; }
+}
+
+fn call(args) { return completion.call_completion("code_dead_code_hints", args); }
+
+fn mcp_call(id, arguments) {
+    return protocol.handle(map{
+        jsonrpc: "2.0", id: id, method: "tools/call",
+        params: map{ name: "code_dead_code_hints", arguments: arguments }
+    });
+}
+
+fn main() {
+    let result = call(map{
+        path: "tests/fixtures/dead_code_target.sapp", max_files: 1000,
+        max_project_chars: 5000000, include_public: true
+    });
+    expect(result.definition_count == 3 and result.candidate_count == 1 and
+           result.hints[0].name == "unused_helper",
+        "cross-file index must separate referenced and unreferenced definitions");
+    expect(result.excluded_entrypoints == 1 and result.hints[0].project_references == 1,
+        "entrypoints must be excluded and declaration references counted exactly");
+    expect(not result.destructive and result.certainty == "conservative_lexical_hint_only",
+        "dead-code output must remain an explicit non-destructive hint");
+
+    let bounded = call(map{
+        path: "tests/fixtures/dead_code_target.sapp", max_files: 1,
+        max_project_chars: 1000, include_public: true
+    });
+    expect(not bounded.scan_complete,
+        "file/character budget exhaustion must make the analysis explicitly incomplete");
+    if platform() == "linux" {
+        expect(result.race_resistant,
+            "target analysis must use a confined Linux snapshot");
+    }
+
+    let escaped = try call(map{ path: "../outside.sapp" }) catch "refused";
+    expect(type(escaped) == "string" and str_contains(escaped, "refused"),
+        "project traversal must fail closed");
+    let extra = mcp_call(1, map{ path: "main.sapp", delete: true });
+    expect(extra.value.error.code == -32602, "mutation arguments must fail closed");
+    let public_result = mcp_call(2, map{
+        path: "tests/fixtures/dead_code_target.sapp", max_files: 1000,
+        max_project_chars: 5000000, include_public: true
+    });
+    expect(not public_result.value.result.isError and
+           public_result.value.result.structuredContent.candidate_count == 1,
+        "verified dead-code hints are public through MCP");
+
+    print("pb_mcp_dead_code_contract_pass");
+}

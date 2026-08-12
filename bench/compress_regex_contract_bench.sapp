@@ -1,0 +1,33 @@
+// Warm bounded benchmark for cached per-line regex filtering.
+
+let BENCH = import("stdlib:benchmark.sapp");
+let COMPLETION = import("src/completion_tools.sapp");
+
+let ITERATIONS = 7;
+let lines = [];
+for line_index 6000 {
+    lines[line_index] = if line_index % 10 == 0 {
+        "DEBUG repeated cache=42"
+    } else {
+        "INFO repeated request complete"
+    };
+}
+let args = map{
+    text: str_join(lines, "\n"), pattern: "^DEBUG\\s+.*=\\d+$", max_chars: 200000
+};
+
+BENCH.warmup(fn() {
+    return COMPLETION.call_completion("compress_drop_lines_matching_regex", args);
+}, 1);
+let result = BENCH.run("compress_regex_6000_repeated_lines", fn() {
+    return COMPLETION.call_completion("compress_drop_lines_matching_regex", args);
+}, ITERATIONS);
+let check = COMPLETION.call_completion("compress_drop_lines_matching_regex", args);
+print json_stringify(map{
+    format: "pb_mcp.compress_regex_contract.benchmark.v1", iterations: ITERATIONS,
+    result: result,
+    correctness: map{
+        input_lines: check.input_lines, kept_lines: check.kept_lines,
+        dropped_lines: check.dropped_lines, truncated: check.truncated
+    }
+});

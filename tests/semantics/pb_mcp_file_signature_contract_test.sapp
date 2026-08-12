@@ -1,0 +1,100 @@
+let FILES = import("src/file_tools.sapp");
+let REGISTRY = import("src/functional_registry.sapp");
+let PROTOCOL = import("src/mcp_protocol.sapp");
+
+let ROOT = ".pb-mcp-file-signature-contract";
+let PATH = ROOT + "/payload.bin";
+let SIG = PATH + ".sig";
+let PASSPHRASE = "correct horse battery staple";
+let EXPECTED_DIGEST = "4be72cf29a33b5f223067ab9d5dd9567e0c14978e6ed54e2d556ddc9e2cc6038";
+let EXPECTED_HMAC = "90abf4dff571dc6001f6340db1d55c385ee5f35e63734ba012fd71276c353b8c";
+
+fn expect(condition, message) {
+    if not condition { throw message; }
+}
+
+fn cleanup() {
+    try fs_remove(SIG) catch nil;
+    try fs_remove(PATH) catch nil;
+    try fs_remove(ROOT) catch nil;
+}
+
+fn mcp_call(name, arguments) {
+    return PROTOCOL.handle(map{
+        jsonrpc: "2.0", id: 1, method: "tools/call",
+        params: map{ name: name, arguments: arguments }
+    });
+}
+
+fn main() {
+    if platform() != "linux" {
+        print("pb_mcp_file_signature_contract_skipped_non_linux");
+        return;
+    }
+    cleanup();
+    fs_mkdirs(ROOT);
+    fs_write_bytes(PATH, [0, 255, 1, 2, 3]);
+
+    let signed = FILES.file_sign(map{
+        path: PATH, passphrase: PASSPHRASE, max_bytes: 1024
+    });
+    expect(signed.ok and signed.signature_hex == EXPECTED_HMAC and
+           signed.file_sha256 == EXPECTED_DIGEST and signed.sig_path == SIG and
+           signed.atomic and signed.race_resistant,
+        "PBLang signing must exactly match the Rust double-SHA256/HMAC binary vector");
+    let sig_text = fs_read(SIG);
+    expect(sig_text == "hmac-sha256:" + EXPECTED_HMAC + "\nsha256:" + EXPECTED_DIGEST + "\n",
+        "signature file format must remain byte-compatible with the Rust implementation");
+
+    let verified = FILES.file_verify_signature(map{
+        path: PATH, sig_path: SIG, passphrase: PASSPHRASE, max_bytes: 1024
+    });
+    expect(verified.ok and verified.verified and verified.hmac_match and
+           verified.sha256_match and not verified.legacy_short_passphrase and
+           verified.race_resistant,
+        "correct signatures must verify through confined constant-time checks");
+
+    let wrong = FILES.file_verify_signature(map{
+        path: PATH, sig_path: SIG, passphrase: "wrong passphrase", max_bytes: 1024
+    });
+    expect(not wrong.verified and not wrong.hmac_match and wrong.sha256_match,
+        "wrong passphrases must fail HMAC without hiding intact file content");
+
+    fs_write_bytes(PATH, [0, 255, 1, 2, 4]);
+    let tampered = FILES.file_verify_signature(map{
+        path: PATH, sig_path: SIG, passphrase: PASSPHRASE, max_bytes: 1024
+    });
+    expect(not tampered.verified and not tampered.hmac_match and not tampered.sha256_match,
+        "content tampering must fail both independent integrity checks");
+
+    fs_write_bytes(PATH, [0, 255, 1, 2, 3]);
+    fs_write(SIG, "hmac-sha256:" + EXPECTED_HMAC + "\nhmac-sha256:" + EXPECTED_HMAC +
+                  "\nsha256:" + EXPECTED_DIGEST + "\n");
+    let duplicate_field = try FILES.file_verify_signature(map{
+        path: PATH, sig_path: SIG, passphrase: PASSPHRASE, max_bytes: 1024
+    }) catch "blocked";
+    expect(duplicate_field == "blocked", "ambiguous duplicate signature fields must fail closed");
+
+    let short_sign = try FILES.file_sign(map{
+        path: PATH, passphrase: "short", max_bytes: 1024
+    }) catch "blocked";
+    expect(short_sign == "blocked", "new signatures must enforce a stronger passphrase floor");
+    let escaped = try FILES.file_sign(map{
+        path: "../outside", passphrase: PASSPHRASE, max_bytes: 1024
+    }) catch "blocked";
+    expect(escaped == "blocked", "signature creation must reject project traversal");
+
+    let sign_status = REGISTRY.classify("file_sign", true);
+    let verify_status = REGISTRY.classify("file_verify_signature", true);
+    expect(sign_status.status == "complete" and verify_status.status == "complete" and
+           not sign_status.public_mcp and not verify_status.public_mcp,
+        "verified integrity tools must remain trusted-profile private tools");
+    let public_denied = mcp_call("file_verify_signature", map{
+        path: PATH, sig_path: SIG, passphrase: PASSPHRASE
+    });
+    expect(public_denied.value.error.code == -32001,
+        "direct MCP invocation must not bypass private tool visibility");
+
+    cleanup();
+    print("pb_mcp_file_signature_contract_pass");
+}

@@ -1,0 +1,141 @@
+let network = import("src/model_network_protocol.sapp");
+
+let REQUESTER_KEY = "requester-key-00000000000000000000001";
+let MODEL_A_KEY = "model-a-key-0000000000000000000000001";
+let MODEL_B_KEY = "model-b-key-0000000000000000000000001";
+let REVIEW_A_KEY = "review-a-key-000000000000000000000001";
+let REVIEW_B_KEY = "review-b-key-000000000000000000000001";
+
+fn expect(condition, message) {
+    if not condition { throw message; }
+}
+
+fn request() {
+    return network.create_request(map{
+        requester_id: "device.alpha", prompt: "Summarize the verified result.",
+        model_ids: ["model.b", "model.a"], quorum: 2, required_reviews: 1,
+        tool_capabilities: ["net.fetch", "fs.read"],
+        issued_ts_ms: 1000, expires_ts_ms: 2000, nonce: "request-nonce",
+        request_id: "request-1", key: REQUESTER_KEY
+    });
+}
+
+fn answer(req, model, answer_id, body, confidence, tools, nonce, key) {
+    return network.create_answer(map{
+        request: req, model_id: model, answer_id: answer_id, answer: body,
+        confidence: confidence, evidence: ["source-b", "source-a"],
+        requested_tools: tools, issued_ts_ms: 1200, nonce: nonce, key: key
+    });
+}
+
+fn review(req, ans, reviewer, review_id, verdict, score, nonce, key) {
+    return network.create_review(map{
+        request: req, answer: ans, reviewer_id: reviewer, review_id: review_id,
+        verdict: verdict, score: score, rationale: "Independent verification.",
+        evidence: ["check-b", "check-a"], issued_ts_ms: 1300,
+        nonce: nonce, key: key
+    });
+}
+
+fn keyring() {
+    return map{
+        "device.alpha": REQUESTER_KEY,
+        "model.a": MODEL_A_KEY, "model.b": MODEL_B_KEY,
+        "review.a": REVIEW_A_KEY, "review.b": REVIEW_B_KEY
+    };
+}
+
+fn tampered_request(req) {
+    return map{
+        format: req.format, request_id: req.request_id, requester_id: req.requester_id,
+        prompt: "tampered", model_ids: req.model_ids, quorum: req.quorum,
+        required_reviews: req.required_reviews, tool_capabilities: req.tool_capabilities,
+        issued_ts_ms: req.issued_ts_ms, expires_ts_ms: req.expires_ts_ms,
+        nonce: req.nonce, auth_tag: req.auth_tag
+    };
+}
+
+fn tampered_answer(ans) {
+    return map{
+        format: ans.format, answer_id: ans.answer_id, request_id: ans.request_id,
+        model_id: ans.model_id, answer: "forged", confidence: ans.confidence,
+        evidence: ans.evidence, requested_tools: ans.requested_tools,
+        issued_ts_ms: ans.issued_ts_ms, nonce: ans.nonce, auth_tag: ans.auth_tag
+    };
+}
+
+fn main() {
+    let req = request();
+    expect(req.model_ids[0] == "model.a" and req.tool_capabilities[0] == "fs.read",
+        "request creation must canonicalize identity and capability arrays");
+    let verified = network.verify_request(req, REQUESTER_KEY, 1500);
+    expect(verified.ok and verified.expires_in_ms == 500,
+        "a correctly authenticated live request must verify");
+
+    let tampered = tampered_request(req);
+    expect(not network.verify_request(tampered, REQUESTER_KEY, 1500).ok,
+        "tampering must invalidate the request authentication tag");
+    expect(not network.verify_request(req, REQUESTER_KEY, 2001).ok,
+        "expired requests must fail closed");
+    expect(not network.verify_request(req, MODEL_A_KEY, 1500).ok,
+        "a key belonging to another identity must not authenticate a request");
+
+    let a = answer(req, "model.a", "answer-a", "Answer A", 0.70,
+                   ["fs.read"], "answer-a-nonce", MODEL_A_KEY);
+    let b = answer(req, "model.b", "answer-b", "Answer B", 0.90,
+                   ["net.fetch"], "answer-b-nonce", MODEL_B_KEY);
+    let ra = review(req, a, "review.a", "review-a", "confirm", 0.80,
+                    "review-a-nonce", REVIEW_A_KEY);
+    let rb = review(req, b, "review.b", "review-b", "confirm", 0.85,
+                    "review-b-nonce", REVIEW_B_KEY);
+    let resolved = network.resolve(map{
+        request: req, answers: [a, b], reviews: [ra, rb],
+        keyring: keyring(), at_ms: 1500
+    });
+    expect(resolved.ok and resolved.status == "resolved" and
+           resolved.selected_answer.answer_id == "answer-b" and
+           resolved.approved_tools[0] == "net.fetch" and
+           not resolved.tool_execution_performed,
+        "quorum resolution must be deterministic and return only granted tools without executing them");
+
+    let ungranted = try answer(req, "model.a", "bad-answer", "bad", 0.5,
+                               ["proc.exec"], "bad-tool-nonce", MODEL_A_KEY) catch "blocked";
+    expect(ungranted == "blocked", "ungranted tool capabilities must fail closed");
+    let self_review = try review(req, a, "model.a", "self-review", "confirm", 1,
+                                 "self-review-nonce", MODEL_A_KEY) catch "blocked";
+    expect(self_review == "blocked", "models must not review their own answers");
+
+    let duplicate_model = answer(req, "model.a", "answer-a-2", "duplicate", 0.8,
+                                 [], "answer-a-2-nonce", MODEL_A_KEY);
+    let duplicate_result = try network.resolve(map{
+        request: req, answers: [a, duplicate_model], reviews: [],
+        keyring: keyring(), at_ms: 1500
+    }) catch "blocked";
+    expect(duplicate_result == "blocked", "one model identity must contribute at most one answer");
+
+    let replayed_nonce = answer(req, "model.b", "answer-b-2", "replay", 0.8,
+                                [], "answer-a-nonce", MODEL_B_KEY);
+    let replay_result = try network.resolve(map{
+        request: req, answers: [a, replayed_nonce], reviews: [],
+        keyring: keyring(), at_ms: 1500
+    }) catch "blocked";
+    expect(replay_result == "blocked", "nonces must be unique across a model-network round");
+
+    let duplicate_review = review(req, a, "review.a", "review-a-2", "confirm", 0.9,
+                                  "review-a-2-nonce", REVIEW_A_KEY);
+    let duplicate_review_result = try network.resolve(map{
+        request: req, answers: [a, b], reviews: [ra, duplicate_review, rb],
+        keyring: keyring(), at_ms: 1500
+    }) catch "blocked";
+    expect(duplicate_review_result == "blocked",
+        "one reviewer identity must not vote twice on the same answer");
+
+    let forged = tampered_answer(a);
+    let forged_result = try network.resolve(map{
+        request: req, answers: [forged, b], reviews: [],
+        keyring: keyring(), at_ms: 1500
+    }) catch "blocked";
+    expect(forged_result == "blocked", "answer payload tampering must fail authentication");
+
+    print("pb_mcp_model_network_protocol_contract_pass");
+}

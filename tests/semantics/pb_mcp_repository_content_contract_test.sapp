@@ -1,0 +1,91 @@
+let FILES = import("src/file_tools.sapp");
+let REGISTRY = import("src/functional_registry.sapp");
+let PROTOCOL = import("src/mcp_protocol.sapp");
+
+let ROOT = ".pb-mcp-repository-content-contract";
+let WORKING = ROOT + "/working.txt";
+
+fn expect(condition, message) { if not condition { throw message; } }
+
+fn mcp_call(arguments) {
+    return PROTOCOL.handle(map{
+        jsonrpc: "2.0", id: 1, method: "tools/call",
+        params: map{ name: "repository_get_file_content", arguments: arguments }
+    });
+}
+
+fn cleanup() {
+    try fs_remove(WORKING) catch nil;
+    try fs_remove(ROOT) catch nil;
+}
+
+fn main() {
+    if platform() != "linux" {
+        print "pb_mcp_repository_content_contract_skipped_non_linux";
+        return;
+    }
+    cleanup();
+    fs_mkdirs(ROOT);
+    fs_write(WORKING, "alpha\nbeta\ngamma\n");
+
+    let working = FILES.repository_get_file_content(map{
+        file_path: "working.txt", directory: ROOT, start_line: 2, end_line: 2
+    });
+    expect(working.ok and working.source == "working-tree" and
+           working.content == "beta" and not working.immutable,
+        "working-tree reads must support the Rust file_path alias and bounded line ranges");
+
+    let git = os_which("git");
+    let oracle = proc_spawn_wait(git, ["show", "HEAD:README.md"]);
+    expect(oracle.exit_code == 0, "the repository fixture must expose committed README.md content");
+    let immutable = FILES.repository_get_file_content(map{
+        path: "README.md", ref: "HEAD", max_chars: 200000
+    });
+    expect(immutable.ok and immutable.source == "git-object" and immutable.immutable and
+           immutable.argv_only and immutable.content == oracle.stdout and
+           (len(immutable.commit) == 40 or len(immutable.commit) == 64),
+        "ref reads must resolve once and load the exact immutable Git blob through argv-only execution");
+
+    let alias = FILES.repository_get_file_content(map{
+        file_path: "README.md", git_ref: "HEAD", max_chars: 32
+    });
+    expect(alias.ok and alias.truncated and len(alias.content) == 32 and alias.commit == immutable.commit,
+        "Rust-compatible aliases and caller text bounds must preserve immutable object identity");
+
+    let missing_ref = FILES.repository_get_file_content(map{ path: WORKING, ref: "missing-ref" });
+    expect(not missing_ref.ok and (try missing_ref.source catch nil) == nil,
+        "a missing ref must never fall back silently to mutable working-tree content");
+    let missing_blob = FILES.repository_get_file_content(map{ path: "not-present.txt", ref: "HEAD" });
+    expect(not missing_blob.ok and missing_blob.commit == immutable.commit,
+        "missing revision blobs must fail closed after immutable commit resolution");
+
+    let traversal = try FILES.repository_get_file_content(map{ path: "../README.md" }) catch "blocked";
+    let colon = try FILES.repository_get_file_content(map{ path: "README.md:payload", ref: "HEAD" }) catch "blocked";
+    let injection = try FILES.repository_get_file_content(map{ path: "README.md", ref: "HEAD;touch-pwn" }) catch "blocked";
+    let path_conflict = try FILES.repository_get_file_content(map{ path: "README.md", file_path: "main.sapp" }) catch "blocked";
+    let ref_conflict = try FILES.repository_get_file_content(map{ path: "README.md", ref: "HEAD", revision: "HEAD~1" }) catch "blocked";
+    expect(traversal == "blocked" and colon == "blocked" and injection == "blocked" and
+           path_conflict == "blocked" and ref_conflict == "blocked",
+        "repository paths, refs, and compatibility aliases must reject ambiguity or injection");
+
+    let status = REGISTRY.classify("repository_get_file_content", true);
+    expect(status.status == "complete" and status.public_mcp,
+        "repository content must be public only with exact schema and regression evidence");
+    let public_path = mcp_call(map{ path: "README.md", ref: "HEAD", max_chars: 64 });
+    let public_alias = mcp_call(map{ file_path: "README.md", git_ref: "HEAD", max_chars: 64 });
+    expect(not public_path.value.result.isError and not public_alias.value.result.isError and
+           public_path.value.result.structuredContent.commit == immutable.commit and
+           public_alias.value.result.structuredContent.commit == immutable.commit,
+        "both canonical and Rust-compatible public calls must execute the same immutable backend");
+    expect(mcp_call(map{}).value.error.code == -32602,
+        "public MCP must require exactly one repository path alias");
+    expect(mcp_call(map{ path: "README.md", file_path: "README.md" }).value.error.code == -32602,
+        "public MCP must reject ambiguous duplicate path aliases before dispatch");
+    expect(mcp_call(map{ path: "README.md", shell: true }).value.error.code == -32602,
+        "public MCP must reject unknown repository arguments");
+
+    cleanup();
+    print "pb_mcp_repository_content_contract_pass";
+}
+
+main();

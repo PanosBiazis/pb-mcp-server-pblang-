@@ -1,0 +1,73 @@
+let data = import("src/data_tools.sapp");
+let protocol = import("src/mcp_protocol.sapp");
+
+fn expect(condition, message) {
+    if not condition { throw message; }
+}
+
+fn near(actual, expected, tolerance) {
+    let delta = actual - expected;
+    if delta < 0 { delta = 0 - delta; }
+    return delta <= tolerance;
+}
+
+fn mcp_call(id, arguments) {
+    return protocol.handle(map{
+        jsonrpc: "2.0", id: id, method: "tools/call",
+        params: map{ name: "data_timeseries_detect", arguments: arguments }
+    });
+}
+
+fn main() {
+    let values = [];
+    for value_index 40 { values[value_index] = 10; }
+    values[25] = 100;
+    let report = data.data_timeseries_detect(map{
+        values: values, window: 10, threshold: 2.5
+    });
+    expect(report.method == "rolling-population-zscore-welford-v1" and
+           report.total_points == 40 and report.window == 10,
+        "the detector publishes its bounded rolling method");
+    expect(report.anomaly_count == 1 and report.anomalies[0].index == 25 and
+           report.anomalies[0].value == 100 and report.anomalies[0].zscore > 2.9,
+        "the known spike is detected once at its true index");
+    expect(near(report.stats.mean, 12.25, 0.000001) and report.stats.min == 10 and
+           report.stats.max == 100,
+        "global online statistics are accurate");
+
+    let flat = data.data_timeseries_detect(map{
+        values: [5, 5, 5, 5, 5], window: 3, threshold: 1
+    });
+    expect(flat.anomaly_count == 0 and flat.stats.std == 0,
+        "zero-variance series produce no artificial anomalies");
+
+    let bounded_values = [];
+    for value_index 60 {
+        bounded_values[value_index] = if value_index % 3 == 2 { 100 } else { 0 };
+    }
+    let bounded = data.data_timeseries_detect(map{
+        values: bounded_values, window: 3, threshold: 1, max_anomalies: 2
+    });
+    expect(bounded.anomaly_count > 2 and len(bounded.anomalies) == 2 and
+           bounded.details_truncated,
+        "detail truncation preserves the exact total anomaly count");
+
+    let empty = mcp_call(1, map{ values: [] });
+    expect(empty.value.error.code == -32602, "empty arrays fail public schema validation");
+    let too_wide = mcp_call(2, map{ values: [1, 2, 3], window: 4 });
+    expect(too_wide.value.result.isError, "windows cannot exceed the actual series");
+    let malformed = mcp_call(3, map{ values: [1, "x", 3] });
+    expect(malformed.value.error.code == -32602, "non-numeric points fail schema validation");
+    let infinite = try data.data_timeseries_detect(map{
+        values: [1, parse_number("inf")], window: 2
+    }) catch "refused";
+    expect(infinite == "refused", "non-finite points fail the direct-call boundary");
+    let public_result = mcp_call(4, map{
+        values: values, window: 10, threshold: 2.5, max_anomalies: 10
+    });
+    expect(not public_result.value.result.isError and
+           public_result.value.result.structuredContent.anomaly_count == 1,
+        "verified rolling anomaly detection is public through MCP");
+
+    print("pb_mcp_timeseries_detect_contract_pass");
+}

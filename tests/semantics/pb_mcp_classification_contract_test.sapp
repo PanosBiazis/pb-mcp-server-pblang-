@@ -1,0 +1,80 @@
+let algorithm = import("src/algorithm_tools.sapp");
+let protocol = import("src/mcp_protocol.sapp");
+
+fn expect(condition, message) {
+    if not condition { throw message; }
+}
+
+fn close_enough(a, b, tolerance) {
+    let delta = a - b;
+    if delta < 0 { delta = 0 - delta; }
+    return delta <= tolerance;
+}
+
+fn mcp_call(id, name, arguments) {
+    return protocol.handle(map{
+        jsonrpc: "2.0", id: id, method: "tools/call",
+        params: map{ name: name, arguments: arguments }
+    });
+}
+
+fn main() {
+    let confusion = algorithm.algo_confusion_matrix(map{
+        expected: ["cat", "cat", "dog", "dog"],
+        predicted: ["cat", "dog", "dog", "dog"]
+    });
+    expect(json_stringify(confusion.labels) == "[\"cat\",\"dog\"]" and
+           json_stringify(confusion.matrix) == "[[1,1],[0,2]]" and
+           confusion.total == 4 and close_enough(confusion.accuracy, 0.75, 0.000000000001),
+        "confusion matrix uses deterministic labels and expected-row/predicted-column cells");
+    expect(close_enough(confusion.per_label[0].precision, 1, 0.000000000001) and
+           close_enough(confusion.per_label[0].recall, 0.5, 0.000000000001) and
+           close_enough(confusion.per_label[0].f1, 2 / 3, 0.000000000001) and
+           confusion.per_label[0].support == 2 and
+           close_enough(confusion.macro_avg.f1, 0.7333333333333334, 0.000000000001) and
+           close_enough(confusion.weighted_avg.f1, 0.7333333333333334, 0.000000000001),
+        "confusion matrix reports canonical per-class, macro, and weighted metrics");
+    let shape_failure = mcp_call(1, "algo_confusion_matrix", map{
+        expected: ["a", "b"], predicted: ["a"]
+    });
+    expect(shape_failure.value.result.isError,
+        "mismatched classification arrays fail instead of truncating");
+    let type_failure = mcp_call(2, "algo_confusion_matrix", map{
+        expected: ["a", 1], predicted: ["a", "a"]
+    });
+    expect(type_failure.value.error.code == -32602,
+        "public confusion schema rejects label coercion");
+
+    let auc = algorithm.algo_roc_auc(map{
+        labels: [0, 0, 1, 1], scores: [0.1, 0.4, 0.35, 0.8], threshold: 0.5
+    });
+    expect(close_enough(auc.auc, 0.75, 0.000000000001) and
+           auc.positive_count == 2 and auc.negative_count == 2 and
+           auc.threshold_metrics.tp == 1 and auc.threshold_metrics.fp == 0 and
+           auc.threshold_metrics.tn == 2 and auc.threshold_metrics.fn == 1,
+        "ROC-AUC uses rank statistics and returns threshold confusion metrics");
+    let tied = algorithm.algo_roc_auc(map{
+        labels: [0, 1, 0, 1], scores: [0.5, 0.5, 0.2, 0.8], threshold: 0.5
+    });
+    expect(close_enough(tied.auc, 0.875, 0.000000000001) and
+           close_enough(tied.threshold_metrics.precision, 2 / 3, 0.000000000001) and
+           tied.threshold_metrics.recall == 1,
+        "equal scores receive average ranks without ordering bias");
+    let bad_label = mcp_call(3, "algo_roc_auc", map{
+        labels: [0, 2], scores: [0.1, 0.9]
+    });
+    expect(bad_label.value.error.code == -32602,
+        "ROC-AUC public contract accepts only explicit binary labels");
+    let one_class = mcp_call(4, "algo_roc_auc", map{
+        labels: [1, 1], scores: [0.1, 0.9]
+    });
+    expect(one_class.value.result.isError,
+        "ROC-AUC is undefined and fails closed for a single observed class");
+    let public_auc = mcp_call(5, "algo_roc_auc", map{
+        labels: [0, 1], scores: [0.1, 0.9]
+    });
+    expect(not public_auc.value.result.isError and public_auc.value.result.structuredContent.auc == 1,
+        "verified ROC-AUC is public through MCP");
+
+    print("pb_mcp_classification_contract_pass");
+}

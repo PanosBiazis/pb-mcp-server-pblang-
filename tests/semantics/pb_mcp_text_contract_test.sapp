@@ -1,0 +1,29 @@
+let CORE = import("src/core_tools.sapp");
+let ROUTER = import("src/router.sapp");
+let FUNCTIONAL = import("src/functional_registry.sapp");
+
+fn expect(value, message) { if not value { throw "FAIL " + message; } }
+
+expect(CORE.format_prefix_lines("alpha\nbeta", "# ", 100) == "# alpha\n# beta",
+    "every logical line receives the requested prefix");
+expect(CORE.format_prefix_lines("alpha\nbeta", "", 100) == "> alpha\n> beta",
+    "empty prefix uses the documented quote default");
+expect(CORE.format_prefix_lines("λ😀\nκόσμος", "• ", 100) == "• λ😀\n• κόσμος",
+    "prefixing preserves Unicode scalar content");
+
+let bounded = CORE.format_prefix_lines("abcdefghij\nklmnopqrst", "x", 12);
+expect(len(bounded) == 12, "truncated output never exceeds max_chars");
+expect(str_starts_with(bounded, "xabcdefghij"), "bounded output preserves its leading content");
+
+let routed = ROUTER.call("format_prefix_lines", map{ text: "a\nb", prefix: "// ", max_chars: 40 });
+expect(routed.ok and routed.value == "// a\n// b", "router exposes the completed behavior");
+expect(FUNCTIONAL.classify("format_prefix_lines", true).status == "complete",
+    "registry marks only the tested contract complete");
+expect(FUNCTIONAL.validate_arguments("format_prefix_lines", map{ text: "ok" }).ok,
+    "optional prefix and max_chars use defaults");
+expect(not FUNCTIONAL.validate_arguments("format_prefix_lines", map{ text: "ok", max_chars: 0 }).ok,
+    "invalid output bound fails before dispatch");
+expect(not FUNCTIONAL.validate_arguments("format_prefix_lines", map{ text: "ok", extra: 1 }).ok,
+    "unknown arguments fail closed");
+
+print "pb_mcp_text_contract_pass";

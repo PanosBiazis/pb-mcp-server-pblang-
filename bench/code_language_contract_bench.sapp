@@ -1,0 +1,27 @@
+// Warm deterministic extension and content classification benchmark.
+
+let BENCH = import("stdlib:benchmark.sapp");
+let COMPLETION = import("src/completion_tools.sapp");
+
+let ITERATIONS = 9;
+let source = "";
+for line_index 4000 {
+    source = source + "let value" + str(line_index) + " = map{ok: true};\n";
+}
+source = "let FS = import(\"stdlib:fs.sapp\");\nfn main() {\n" + source + "}\n";
+let args = map{ path: "generated.sapp", content: source };
+
+BENCH.warmup(fn() { return COMPLETION.call_completion("code_detect_language", args); }, 1);
+let result = BENCH.run("code_language_4000_lines", fn() {
+    return COMPLETION.call_completion("code_detect_language", args);
+}, ITERATIONS);
+let check = COMPLETION.call_completion("code_detect_language", args);
+print json_stringify(map{
+    format: "pb_mcp.code_language_contract.benchmark.v1", iterations: ITERATIONS,
+    result: result,
+    correctness: map{
+        input_chars: len(source), language: check.language,
+        confidence: check.confidence, content_score: check.content_score,
+        signal_count: len(check.signals)
+    }
+});

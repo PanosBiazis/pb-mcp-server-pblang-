@@ -1,0 +1,80 @@
+// Reproducible comparison of the previous nested-window implementation and
+// the current rolling-sum moving average. Both run in the same PBLang process.
+
+let BENCH = import("stdlib:benchmark.sapp");
+let ALGORITHM = import("src/algorithm_tools.sapp");
+
+let VALUES = [];
+for i 3000 { VALUES[len(VALUES)] = i % 101; }
+let WINDOW = 1000;
+let ITERATIONS = 7;
+let ROLLING_VALUES = [];
+for i 1200 { ROLLING_VALUES[len(ROLLING_VALUES)] = i % 101; }
+let ROLLING_WINDOW = 400;
+let ROLLING_ITERATIONS = 5;
+
+fn previous_nested_average(values, window) {
+    let out = [];
+    for i len(values) {
+        let start = i - window + 1;
+        if start < 0 { start = 0; }
+        let sum = 0.0;
+        let count = 0;
+        for j in start to i {
+            sum = sum + values[j];
+            count = count + 1;
+        }
+        out[len(out)] = sum / count;
+    }
+    return out;
+}
+
+fn previous_rolling_stats(values, window) {
+    let out = [];
+    for i len(values) {
+        let start = i - window + 1;
+        if start < 0 { start = 0; }
+        let slice = [];
+        let sum = 0.0;
+        for j in start to i { slice[len(slice)] = values[j]; sum = sum + values[j]; }
+        let sorted = array_sort(slice);
+        let mean = sum / len(slice);
+        let sum_sq = 0.0;
+        for j len(slice) {
+            let delta = slice[j] - mean;
+            sum_sq = sum_sq + delta * delta;
+        }
+        out[len(out)] = map{
+            index: i, mean: mean, min: sorted[0], max: sorted[len(sorted) - 1],
+            std_dev: num_sqrt(sum_sq / len(slice))
+        };
+    }
+    return out;
+}
+
+BENCH.warmup(fn() { return ALGORITHM.algo_moving_average(map{ values: VALUES, window: WINDOW }); }, 3);
+
+let baseline = BENCH.run("previous_nested_window", fn() {
+    return previous_nested_average(VALUES, WINDOW);
+}, ITERATIONS);
+let optimized = BENCH.run("rolling_sum_window", fn() {
+    return ALGORITHM.algo_moving_average(map{ values: VALUES, window: WINDOW });
+}, ITERATIONS);
+let rolling_baseline = BENCH.run("previous_allocate_sort_rolling_stats", fn() {
+    return previous_rolling_stats(ROLLING_VALUES, ROLLING_WINDOW);
+}, ROLLING_ITERATIONS);
+let rolling_optimized = BENCH.run("linear_rolling_stats", fn() {
+    return ALGORITHM.algo_rolling_stats(map{ values: ROLLING_VALUES, window: ROLLING_WINDOW });
+}, ROLLING_ITERATIONS);
+
+print json_stringify(map{
+    format: "pb_mcp.algorithm_contract.benchmark.v1",
+    values: len(VALUES), window: WINDOW, iterations: ITERATIONS,
+    baseline: baseline, optimized: optimized,
+    speedup_median: baseline.median_ms / optimized.median_ms,
+    rolling_stats: map{
+        values: len(ROLLING_VALUES), window: ROLLING_WINDOW, iterations: ROLLING_ITERATIONS,
+        baseline: rolling_baseline, optimized: rolling_optimized,
+        speedup_median: rolling_baseline.median_ms / rolling_optimized.median_ms
+    }
+});

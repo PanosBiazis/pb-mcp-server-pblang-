@@ -1,0 +1,24 @@
+let FILES = import("src/file_tools.sapp");
+let BENCH = import("stdlib:benchmark.sapp");
+
+let LEFT = ""; let RIGHT = "";
+for i 400 {
+    LEFT = LEFT + "record-" + str(i) + "\n";
+    RIGHT = RIGHT + if i % 71 == 0 { "changed-" + str(i) + "\n" } else { "record-" + str(i) + "\n" };
+}
+
+fn run_diff() { return FILES.sandbox_diff(map{ text_a: LEFT, text_b: RIGHT, context_lines: 3 }); }
+
+fn main() {
+    BENCH.warmup(run_diff, 1);
+    let report = BENCH.run("pb-mcp-sandbox-diff-400-lines", run_diff, 7);
+    let check = run_diff();
+    if not check.ok or check.change_count != 12 { throw "sandbox diff benchmark correctness gate failed"; }
+    print json_stringify(map{
+        format: "pb_mcp.sandbox_diff_benchmark.v1", report: report,
+        algorithm: "pblang-native-bounded-lcs", changed_lines: 6,
+        change_count: check.change_count, hunk_count: check.hunk_count, output_chars: len(check.diff)
+    });
+}
+
+main();

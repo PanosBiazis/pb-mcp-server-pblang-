@@ -1,0 +1,26 @@
+// Warm benchmark including the confined file snapshot and context compression.
+
+let BENCH = import("stdlib:benchmark.sapp");
+let COMPLETION = import("src/completion_tools.sapp");
+
+let ITERATIONS = 7;
+let args = map{
+    path: "src/completion_tools.sapp", max_chars: 12000,
+    mode: "head_tail", dedupe_lines: true, collapse_whitespace: false
+};
+
+BENCH.warmup(fn() { return COMPLETION.call_completion("compress_file", args); }, 1);
+let result = BENCH.run("compress_file_confined_source", fn() {
+    return COMPLETION.call_completion("compress_file", args);
+}, ITERATIONS);
+let check = COMPLETION.call_completion("compress_file", args);
+print json_stringify(map{
+    format: "pb_mcp.compress_file_contract.benchmark.v1", iterations: ITERATIONS,
+    result: result,
+    correctness: map{
+        source_chars: check.source_chars, source_lines: check.source_lines,
+        selected_lines: check.selected_lines, output_chars: check.output_chars,
+        source_truncated: check.source_truncated,
+        race_resistant: check.race_resistant
+    }
+});

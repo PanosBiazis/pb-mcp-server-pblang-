@@ -1,0 +1,46 @@
+// Warm benchmark for authenticated request, answer, review, and resolution.
+
+let BENCH = import("stdlib:benchmark.sapp");
+let NETWORK = import("src/model_network_protocol.sapp");
+
+let REQUESTER_KEY = "requester-key-00000000000000000000001";
+let MODEL_KEY = "model-key-000000000000000000000000001";
+let REVIEW_KEY = "review-key-00000000000000000000000001";
+let KEYRING = map{
+    requester: REQUESTER_KEY, model: MODEL_KEY, reviewer: REVIEW_KEY
+};
+
+fn round() {
+    let req = NETWORK.create_request(map{
+        requester_id: "requester", prompt: "benchmark", model_ids: ["model"],
+        quorum: 1, required_reviews: 1, tool_capabilities: ["fs.read"],
+        issued_ts_ms: 1000, expires_ts_ms: 2000, nonce: "req-nonce",
+        request_id: "req-1", key: REQUESTER_KEY
+    });
+    let ans = NETWORK.create_answer(map{
+        request: req, model_id: "model", answer_id: "answer-1", answer: "result",
+        confidence: 0.9, evidence: [], requested_tools: ["fs.read"],
+        issued_ts_ms: 1200, nonce: "answer-nonce", key: MODEL_KEY
+    });
+    let rev = NETWORK.create_review(map{
+        request: req, answer: ans, reviewer_id: "reviewer", review_id: "review-1",
+        verdict: "confirm", score: 0.9, rationale: "verified", evidence: [],
+        issued_ts_ms: 1300, nonce: "review-nonce", key: REVIEW_KEY
+    });
+    return NETWORK.resolve(map{
+        request: req, answers: [ans], reviews: [rev], keyring: KEYRING, at_ms: 1500
+    });
+}
+
+BENCH.warmup(round, 1);
+let result = BENCH.run("model_network_authenticated_round", round, 9);
+let check = round();
+print json_stringify(map{
+    format: "pb_mcp.model_network_protocol.benchmark.v1",
+    iterations: 9, result: result,
+    correctness: map{
+        resolved: check.ok, selected_answer: check.selected_answer.answer_id,
+        approved_tools: check.approved_tools,
+        tool_execution_performed: check.tool_execution_performed
+    }
+});

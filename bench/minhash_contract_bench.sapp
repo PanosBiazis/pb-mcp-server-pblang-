@@ -1,0 +1,37 @@
+// Warm bounded benchmark for exact-shingle and multi-hash MinHash contracts.
+
+let BENCH = import("stdlib:benchmark.sapp");
+let ALGORITHM = import("src/algorithm_tools.sapp");
+
+let ITERATIONS = 5;
+let text_a = "";
+let text_b = "";
+for item_index 2000 {
+    text_a = text_a + "item-" + str(item_index) + "|";
+    text_b = text_b + "item-" + str(if item_index % 10 == 0 { item_index + 1 } else { item_index }) + "|";
+}
+let signature_args = map{ text: text_a, ngram: 5, hashes: 64 };
+let exact_args = map{ text_a: text_a, text_b: text_b, ngram: 5 };
+
+BENCH.warmup(fn() { return ALGORITHM.algo_minhash_signature(signature_args); }, 2);
+BENCH.warmup(fn() { return ALGORITHM.algo_minhash_similarity(exact_args); }, 2);
+
+let signature = BENCH.run("minhash64_18890_chars", fn() {
+    return ALGORITHM.algo_minhash_signature(signature_args);
+}, ITERATIONS);
+let exact = BENCH.run("exact_shingle_similarity_2x18890_chars", fn() {
+    return ALGORITHM.algo_minhash_similarity(exact_args);
+}, ITERATIONS);
+
+let signature_check = ALGORITHM.algo_minhash_signature(signature_args);
+let exact_check = ALGORITHM.algo_minhash_similarity(exact_args);
+print json_stringify(map{
+    format: "pb_mcp.minhash_contract.benchmark.v1", iterations: ITERATIONS,
+    signature: signature, exact_similarity: exact,
+    correctness: map{
+        input_chars: len(text_a), hashes: signature_check.hashes,
+        shingle_count: signature_check.shingle_count,
+        exact_similarity: exact_check.similarity,
+        intersection: exact_check.intersection, union: exact_check.union
+    }
+});
