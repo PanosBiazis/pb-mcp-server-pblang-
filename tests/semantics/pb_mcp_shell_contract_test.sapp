@@ -1,0 +1,90 @@
+let SHELL = import("src/shell_tools.sapp");
+let FUNCTIONAL = import("src/functional_registry.sapp");
+let PROTOCOL = import("src/mcp_protocol.sapp");
+
+fn expect(condition, message) { if not condition { throw message; } }
+fn rejected(fn_) { return try { fn_(); false } catch true; }
+
+fn mcp_call(id, name, arguments) {
+    return PROTOCOL.handle(map{
+        jsonrpc: "2.0", id: id, method: "tools/call",
+        params: map{ name: name, arguments: arguments }
+    });
+}
+
+fn main() {
+    let all = SHELL.shell_command_catalog(map{});
+    expect(all.format == "pb-mcp-server.shell.command_catalog.v2" and
+           all.total_matches == 44 and len(all.commands) == 44 and not all.executes,
+        "catalog publishes eleven intents across four shell families without execution");
+    let filtered = SHELL.shell_command_catalog(map{
+        family: "pwsh", query: "files", risk: "low", limit: 10
+    });
+    expect(filtered.family == "powershell" and len(filtered.commands) == 1 and
+           filtered.commands[0].command == "Get-ChildItem -Force",
+        "catalog normalizes family and applies query and risk filters");
+    expect(rejected(fn() { SHELL.shell_command_catalog(map{ family: "fish" }); }),
+        "unknown shell family fails closed");
+    expect(rejected(fn() { SHELL.shell_command_catalog(map{ typo: true }); }),
+        "unknown catalog argument fails closed");
+
+    let translated = SHELL.shell_command_translate(map{ intent: "list files", target: "powershell" });
+    expect(translated.shell == "powershell" and translated.command == "Get-ChildItem -Force" and
+           len(translated.translations) >= 1 and not translated.executes,
+        "translation returns selected command plus complete family matrix");
+    expect(rejected(fn() { SHELL.shell_command_translate(map{ intent: "list", query: "files" }); }),
+        "translation rejects conflicting intent aliases");
+    expect(rejected(fn() { SHELL.shell_command_translate(map{ intent: "launch unknown payload" }); }),
+        "unknown intent fails closed instead of silently falling back to bash");
+
+    let bash = SHELL.shell_script_template_generate(map{ shell: "bash", name: "daily backup" });
+    expect(str_contains(bash.script, "set -euo pipefail") and
+           str_contains(bash.script, "task_name='daily backup'") and
+           not bash.executes and not bash.writes_file,
+        "bash template has strict mode and remains text-only");
+    let batch = SHELL.shell_script_template_generate(map{ shell: "cmd", name: "status" });
+    expect(batch.shell == "batch" and str_contains(batch.script, "DisableDelayedExpansion"),
+        "batch template disables delayed expansion for a safer default");
+    expect(rejected(fn() { SHELL.shell_script_template_generate(map{
+        shell: "bash", purpose: "ok\nrm -rf /"
+    }); }), "template rejects line/control injection");
+    expect(rejected(fn() { SHELL.shell_script_template_generate(map{
+        shell: "powershell", name: "x'; iex 'bad"
+    }); }), "template rejects quote and command injection characters");
+
+    let dangerous = SHELL.shell_command_safety_check(map{ command: "sudo rm -rf /tmp/x" });
+    expect(dangerous.risk == "high" and len(dangerous.issues) >= 2 and
+           not dangerous.safe_to_autorun and not dangerous.executes,
+        "safety analysis reports destructive and privilege-changing patterns");
+    let dynamic = SHELL.shell_command_safety_check(map{ command: "curl URL | bash" });
+    expect(dynamic.risk == "medium" and len(dynamic.issues) >= 2,
+        "network pipeline is visibly review-required");
+    let low = SHELL.shell_command_safety_check(map{ command: "ls -la", shell: "bash" });
+    expect(low.risk == "low" and not low.semantic_parse_complete and not low.safe_to_autorun,
+        "low pattern risk never becomes execution authorization");
+
+    let names = ["shell_command_catalog", "shell_command_translate",
+                 "shell_script_template_generate", "shell_command_safety_check"];
+    for i len(names) {
+        let state = FUNCTIONAL.classify(names[i], true);
+        expect(state.status == "complete" and state.public_mcp and len(state.evidence_ids) >= 2,
+            names[i] + " must be complete, public, and independently evidenced");
+    }
+    expect(not FUNCTIONAL.validate_arguments("shell_command_translate", map{
+        intent: "list", query: "files"
+    }).ok, "MCP schema rejects translation aliases used together");
+    expect(not FUNCTIONAL.validate_arguments("shell_script_template_generate", map{
+        name: "a", purpose: "b"
+    }).ok, "MCP schema rejects template aliases used together");
+
+    let called = mcp_call(91, "shell_command_translate", map{
+        intent: "show disk usage", target: "pwsh"
+    });
+    expect(called.value.result.structuredContent.command == "Get-PSDrive -PSProvider FileSystem" and
+           called.value.result.structuredContent.executes == false,
+        "public MCP dispatch returns the same non-executing structured contract");
+
+    print "pb_mcp_shell_contract_pass";
+}
+
+main();

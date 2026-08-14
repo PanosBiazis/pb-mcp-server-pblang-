@@ -1,0 +1,31 @@
+// Bounded-read latency over a large sparse source. The source size is large
+// enough to expose accidental whole-file allocation while consuming no equal
+// amount of physical storage.
+
+let BENCH = import("stdlib:benchmark.sapp");
+let SECURITY = import("src/security.sapp");
+
+let path = ".pb-mcp-bounded-read-benchmark.bin";
+let created = try proc_spawn_wait("/usr/bin/truncate", ["-s", "268435456", path]) catch nil;
+if created == nil or created.exit_code != 0 { throw "sparse benchmark fixture cannot be created"; }
+
+fn preview() { return SECURITY.read_project_text_info(path, 4096); }
+
+BENCH.warmup(preview, 2);
+let result = BENCH.run("descriptor_bounded_4k_view_of_256m_source", preview, 21);
+let check = preview();
+try fs_remove(path) catch nil;
+
+if not check.truncated or not check.race_resistant or not check.bounded_prefix
+   or check.size_bytes != 268435456 or check.returned_bytes > 16384 {
+    throw "bounded-read benchmark correctness contract failed";
+}
+
+print json_stringify(map{
+    format: "pb_mcp.bounded_file_read.benchmark.v1",
+    source_bytes: check.size_bytes,
+    max_view_chars: 4096,
+    maximum_snapshot_bytes: 16384,
+    iterations: 21,
+    result: result
+});

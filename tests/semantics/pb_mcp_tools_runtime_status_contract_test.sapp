@@ -1,0 +1,38 @@
+let R = import("src/router.sapp");
+let F = import("src/functional_registry.sapp");
+
+fn expect(condition, message) {
+    if not condition { throw "FAIL tools runtime status: " + message; }
+}
+
+let result = R.call("tools_runtime_status", map{});
+expect(result.ok and result.value.format == "pb_mcp.tools_runtime_status.v2" and
+       result.value.generated_tool_count == 556 and
+       result.value.generated_public_complete_count + result.value.generated_private_complete_count ==
+           result.value.functional_counts.complete,
+    "runtime status must reconcile public/private complete counts exactly");
+expect(result.value.current_profile_generated_candidate_count >= result.value.generated_public_complete_count and
+       result.value.current_profile_generated_candidate_count <= result.value.functional_counts.complete and
+       result.value.native_extra_complete_count >= 0 and
+       not result.value.production_ready,
+    "profile candidates must remain bounded and non-complete states keep readiness false");
+expect(len(result.value.capability_gates) >= 20 and
+       len(result.value.external_prerequisites) == 12,
+    "status must publish bounded capability and external prerequisite hints");
+for i len(result.value.capability_gates) {
+    expect(str_starts_with(result.value.capability_gates[i].name, "PB_") and
+           type(result.value.capability_gates[i].enabled) == "bool",
+        "capability status must expose names and booleans only");
+}
+for i len(result.value.external_prerequisites) {
+    expect(type(result.value.external_prerequisites[i].available) == "bool" and
+           not map_has(result.value.external_prerequisites[i], "path"),
+        "binary hints must not disclose filesystem paths");
+}
+let state = F.classify("tools_runtime_status", true);
+expect(state.status == "complete" and state.public_mcp and len(state.evidence_ids) == 2 and
+       F.validate_arguments("tools_runtime_status", map{}).ok and
+       not F.validate_arguments("tools_runtime_status", map{ verbose: true }).ok,
+    "runtime status must have an exact empty public schema and evidence");
+
+print "pb_mcp_tools_runtime_status_contract_pass";

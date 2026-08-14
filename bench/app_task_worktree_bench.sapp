@@ -1,0 +1,31 @@
+let APP = import("src/app_tools.sapp");
+let BENCH = import("stdlib:benchmark.sapp");
+let JSON = import("stdlib:json.sapp");
+
+let tasks = [];
+for i 256 {
+    let deps = [];
+    if i > 0 { deps[len(deps)] = "task-" + str(num_floor((i - 1) / 8) * 8); }
+    tasks[len(tasks)] = map{ id: "task-" + str(i), deps: deps };
+}
+BENCH.warmup(fn() { return APP.app_task_queue_plan(map{ tasks: tasks }); }, 2);
+let queue_result = BENCH.run("app_task_queue_plan_256", fn() {
+    return APP.app_task_queue_plan(map{ tasks: tasks });
+}, 20);
+let session_result = BENCH.run("app_worktree_session_plan", fn() {
+    return APP.app_worktree_session_plan(map{
+        goal: "Improve parser security and diagnostics",
+        files: ["src/parser.sapp", "tests/parser.sapp"]
+    });
+}, 200);
+let check = APP.app_task_queue_plan(map{ tasks: tasks });
+let session = APP.app_worktree_session_plan(map{ goal: "Improve parser security" });
+if check.completed != 256 or check.blocked != 0 or len(check.levels) != 33
+   or session.branch != "work/improve-parser-security" or check.executed or session.creates_worktree {
+    throw "app task/worktree benchmark correctness gate failed";
+}
+print JSON.stringify(map{
+    format: "pb_mcp.app_task_worktree.benchmark.v1",
+    task_queue: queue_result, worktree_plan: session_result,
+    correctness: map{ strict: true, deterministic: true, external_effects: false }
+});

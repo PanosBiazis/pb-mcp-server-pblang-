@@ -2,6 +2,15 @@
 
 let sec = import("src/security.sapp");
 let core = import("src/core_tools.sapp");
+let system = import("src/system_tools.sapp");
+let terminal = import("src/terminal_tools.sapp");
+let formatter = import("stdlib:compiler/formatter.sapp");
+let diagnostics = import("stdlib:diagnostics.sapp");
+let sha = import("stdlib:sha256_pb.sapp");
+
+let MAX_SOURCE_CHARS = 500000;
+let MAX_DIAGNOSTICS = 400;
+let MAX_EDITOR_OUTPUT = 64000;
 
 fn _clip(s, max_chars) {
     s = str(s);
@@ -14,126 +23,511 @@ fn _safe_path(path) {
     return sec.safe_rel_path(path, "");
 }
 
-fn _open_plan(editor, path, line) {
-    path = _safe_path(path);
-    line = sec.clamp(line, 1, 1000000);
-    let target = path + ":" + str(line);
-    let cmd = [editor, target];
-    if editor == "code" { cmd = ["code", "--goto", target]; }
-    if editor == "zed" { cmd = ["zed", target]; }
-    if editor == "cursor" { cmd = ["cursor", target]; }
-    return map{ ok: true, executed: false, editor: editor, command: cmd, path: path, line: line, message: "pblang port returns an editor command plan; use terminal_run with an allowlisted editor to execute" };
+fn _strict(args, allowed, tool) {
+    if args == nil { return map{}; }
+    if not is_map(args) { throw tool + " arguments must be an object"; }
+    let keys = map_keys(args);
+    for i len(keys) {
+        let found = false;
+        for j len(allowed) { if keys[i] == allowed[j] { found = true; } }
+        if not found { throw tool + " received unknown argument: " + keys[i]; }
+    }
+    return args;
 }
 
-fn _diff_plan(editor, left, right) {
-    left = _safe_path(left);
-    right = _safe_path(right);
-    if editor == "code" { return map{ ok: true, executed: false, command: ["code", "--diff", left, right], left: left, right: right }; }
-    return map{ ok: true, executed: false, command: [editor, left, right], left: left, right: right };
+fn _bounded_text(value, minimum, maximum, label) {
+    if type(value) != "string" or len(value) < minimum or len(value) > maximum
+       or str_contains(value, strfromcharcode(0)) { throw label + " is invalid"; }
+    for i len(value) {
+        let code = strcharcodeat(value, i);
+        if code < 32 and code != 9 and code != 10 and code != 13 { throw label + " contains control characters"; }
+        if code == 127 { throw label + " contains control characters"; }
+    }
+    return value;
+}
+
+fn _project_file(path) {
+    path = _safe_path(path);
+    if path == "" { throw "path is required"; }
+    let info = sec.project_path_info(path);
+    if not info.ok or (try info.kind catch "") != "file" { throw "path must identify a confined regular project file"; }
+    return path;
+}
+
+fn _editor_target(path, line, column) {
+    line = sec.clamp(line, 1, 1000000);
+    column = sec.clamp(column, 1, 1000000);
+    return path + ":" + str(line) + ":" + str(column);
+}
+
+fn _open_editor(editor, path, line, column) {
+    path = _project_file(path);
+    let target = _editor_target(path, line, column);
+    sec.require_trusted("open project file in " + editor, "PB_IDE_OPEN_ENABLE");
+    let argv = if editor == "zed" { ["--existing", target] } else { ["--goto", target] };
+    let result = terminal.ide_cli_run(editor, argv, ".", 15000, 16000);
+    result.format = "pb_mcp.ide-open.v1"; result.editor = editor;
+    result.path = path; result.line = sec.clamp(line, 1, 1000000);
+    result.column = sec.clamp(column, 1, 1000000);
+    result.opened = result.ok and result.command_ok;
+    return result;
 }
 
 fn ide_find_references(args) {
     if args == nil { args = map{}; }
     let symbol = str(try args.symbol catch try args.query catch "");
     let dir = try args.path catch try args.dir catch ".";
-    let matches = core.grep_code(symbol, dir, try args.max_matches catch 50);
-    return map{ symbol: symbol, references: matches, total_returned: len(matches), engine: "pblang-grep" };
+    let result = core.symbol_search(symbol, dir, try args.max_matches catch 50, false);
+    return map{ ok: true, format: "pb_mcp.ide-symbol-search.v1", symbol: result.symbol,
+        references: result.matches, total_returned: result.returned,
+        scanned_files: result.scanned_files, scanned_bytes: result.scanned_bytes,
+        truncated: result.truncated, race_resistant: result.race_resistant,
+        engine: "pblang-bounded-identifier-search" };
 }
 
 fn ide_goto_definition(args) {
     if args == nil { args = map{}; }
     let symbol = str(try args.symbol catch try args.query catch "");
     let dir = try args.path catch try args.dir catch ".";
-    let patterns = ["fn " + symbol, "def " + symbol, "class " + symbol, "struct " + symbol, "function " + symbol, "const " + symbol];
+    let result = core.symbol_search(symbol, dir, try args.max_matches catch 50, true);
+    return map{ ok: true, format: "pb_mcp.ide-symbol-search.v1", symbol: result.symbol,
+        definitions: result.matches, total_returned: result.returned,
+        scanned_files: result.scanned_files, scanned_bytes: result.scanned_bytes,
+        truncated: result.truncated, race_resistant: result.race_resistant,
+        engine: "pblang-bounded-definition-search" };
+}
+
+fn _words(line) {
+    let parts = str_split(str_trim(line), " "); let out = [];
+    for i len(parts) { if parts[i] != "" { out[len(out)] = parts[i]; } }
+    return out;
+}
+
+fn _detect_from_process_rows(rows, maximum) {
     let out = [];
-    for i len(patterns) {
-        let hits = core.grep_code(patterns[i], dir, try args.max_matches catch 50);
-        for j len(hits) { out[len(out)] = hits[j]; }
+    let names = ["code", "cursor", "zed", "idea", "pycharm", "clion", "rustrover", "android-studio", "vim", "nvim", "emacs"];
+    let seen = map{};
+    for i len(rows) {
+        let fields = _words(rows[i]);
+        if len(fields) >= 4 and len(out) < maximum {
+            let command = str_lower(fields[3]);
+            for j len(names) {
+                if command == names[j] and not map_has(seen, fields[0]) {
+                    seen[fields[0]] = true;
+                    out[len(out)] = map{ pid: parse_number(fields[0]), name: names[j] };
+                }
+            }
+        }
     }
-    return map{ symbol: symbol, definitions: out, total_returned: len(out), engine: "pblang-grep" };
+    return out;
 }
 
 fn ide_detect(args) {
-    let out = [];
-    let raw = try exec("ps -eo pid,comm,args") catch "";
-    let lines = str_split(raw, "\n");
-    let names = ["code", "cursor", "zed", "idea", "pycharm", "clion", "rustrover", "android-studio", "vim", "nvim", "emacs"];
-    for i len(lines) {
-        let l = str_lower(lines[i]);
-        for j len(names) {
-            if str_contains(l, names[j]) { out[len(out)] = map{ name: names[j], line: lines[i] }; }
-        }
+    if args == nil { args = map{}; }
+    let maximum = sec.clamp(try args.max_entries catch 50, 1, 200);
+    let snapshot = system.system_process_list(map{ max_entries: 200 });
+    if not snapshot.ok or not snapshot.command_ok {
+        return map{ ok: false, executed: try snapshot.executed catch false,
+            blocked: try snapshot.blocked catch false,
+            error: try snapshot.error catch "bounded IDE process detection failed" };
     }
-    return map{ detected: out, engine: "ps-scan", trusted_profile: not sec.is_public_profile() };
+    let detected = _detect_from_process_rows(snapshot.processes, maximum);
+    return map{ ok: true, format: "pb_mcp.ide-detect.v1", executed: true,
+        detected: detected, returned_entries: len(detected), max_entries: maximum,
+        engine: "bounded-process-metadata", trusted_profile: true,
+        arguments_exposed: false, environment_exposed: false, raw_output_exposed: false,
+        shell_used: false, process_group_terminated: snapshot.process_group_terminated };
 }
 
 fn ide_format_document(args) {
+    if args == nil { args = map{}; }
     let path = _safe_path(try args.path catch "");
-    let formatter = str(try args.formatter catch "auto");
-    return map{ ok: true, executed: false, path: path, formatter: formatter, message: "formatting is planned only in the pblang port; use terminal_run/project tools with explicit allowlist to execute" };
+    let selected = str_lower(str(try args.formatter catch "pblang"));
+    if selected != "pblang" and selected != "auto" { throw "formatter must be pblang or auto"; }
+    let max_chars = sec.clamp(try args.max_chars catch 200000, 1, MAX_SOURCE_CHARS);
+    let max_line_length = sec.clamp(try args.max_line_length catch 120, 40, 240);
+    sec.require_trusted("PBLang source formatting", "PB_IDE_WRITE_ENABLE");
+    let transform = fn(source) { return formatter.format_source(source, max_line_length); };
+    let result = sec.update_project_text_atomic(path, max_chars, transform);
+    return map{ ok: true, format: "pb_mcp.pblang-format.v1", executed: true,
+        path: path, formatter: "pblang", changed: result.changed, atomic: result.atomic,
+        race_resistant: true, original_bytes: result.original_bytes,
+        formatted_bytes: result.updated_bytes,
+        original_sha256: sha.sha256_hex(result.original),
+        formatted_sha256: sha.sha256_hex(result.updated),
+        max_chars: max_chars, max_line_length: max_line_length,
+        cooperative_writer_serialization: result.cooperative_writer_serialization,
+        external_writer_conflict_detection: result.external_writer_conflict_detection };
+}
+
+fn pblang_format_preview(args) {
+    if args == nil { args = map{}; }
+    let path = _safe_path(try args.path catch "");
+    let max_chars = sec.clamp(try args.max_chars catch 200000, 1, MAX_SOURCE_CHARS);
+    let max_line_length = sec.clamp(try args.max_line_length catch 120, 40, 240);
+    let preview_chars = sec.clamp(try args.preview_chars catch 12000, 1, 100000);
+    let loaded = sec.read_project_text_info(path, max_chars);
+    if loaded.truncated { throw "source exceeds max_chars; formatting a partial file is refused"; }
+    let formatted = formatter.format_source(loaded.text, max_line_length);
+    if len(formatted) > MAX_SOURCE_CHARS { throw "formatted source exceeds the output limit"; }
+    let preview = formatted;
+    let preview_truncated = len(preview) > preview_chars;
+    if preview_truncated { preview = str_slice(preview, 0, preview_chars); }
+    return map{ ok: true, format: "pb_mcp.pblang-format-preview.v1", executed: true,
+        path: path, formatter: "pblang", changed: formatted != loaded.text,
+        preview: preview, preview_truncated: preview_truncated,
+        original_bytes: loaded.returned_bytes, formatted_bytes: len(str_to_bytes(formatted)),
+        original_sha256: sha.sha256_hex(loaded.text), formatted_sha256: sha.sha256_hex(formatted),
+        max_chars: max_chars, max_line_length: max_line_length,
+        race_resistant: loaded.race_resistant, bounded_prefix: loaded.bounded_prefix };
+}
+
+fn pblang_source_diagnostics(args, client = "pblang") {
+    if args == nil { args = map{}; }
+    let path = _safe_path(try args.path catch "");
+    let severity = str_lower(str(try args.severity catch "all"));
+    if severity != "all" and severity != "error" and severity != "warning" and severity != "hint" {
+        throw "severity must be all, error, warning, or hint";
+    }
+    let max_chars = sec.clamp(try args.max_chars catch 200000, 1, MAX_SOURCE_CHARS);
+    let max_diagnostics = sec.clamp(try args.max_diagnostics catch 200, 1, MAX_DIAGNOSTICS);
+    let loaded = sec.read_project_text_info(path, max_chars);
+    if loaded.truncated { throw "source exceeds max_chars; diagnostics on partial source are refused"; }
+    let report = diagnostics.diagnose(loaded.text);
+    let selected = [];
+    let total_matching = 0;
+    for i len(report.diagnostics) {
+        let item = report.diagnostics[i];
+        if severity == "all" or item.severity == severity {
+            total_matching = total_matching + 1;
+            if len(selected) < max_diagnostics { selected[len(selected)] = item; }
+        }
+    }
+    return map{ ok: true, analysis_ok: report.ok, executed: true,
+        format: "pb_mcp.pblang-diagnostics.v1", client: client,
+        path: path, severity: severity, diagnostics: selected,
+        counts: report.counts, total_matching: total_matching,
+        returned: len(selected), truncated: total_matching > len(selected),
+        source_bytes: loaded.returned_bytes, max_chars: max_chars,
+        race_resistant: loaded.race_resistant, bounded_prefix: loaded.bounded_prefix,
+        engine: "pblang-selfhost-ast-semantic-diagnostics" };
 }
 
 fn ide_run_test(args) {
+    if args == nil { args = map{}; }
     let path = _safe_path(try args.path catch try args.test_path catch ".");
-    let kind = str(try args.kind catch "auto");
-    return map{ ok: true, executed: false, path: path, kind: kind, message: "test run is planned only; project_cargo_test/project_pytest remain catalog-only until full argv policy is ported" };
+    let argv_path = if str_starts_with(path, "-") { "./" + path } else { path };
+    let language = str_lower(str(try args.language catch try args.kind catch "pblang"));
+    if language == "py" { language = "python"; }
+    if language == "js" { language = "javascript"; }
+    if language == "ts" { language = "typescript"; }
+    if language != "pblang" and language != "rust" and language != "python"
+       and language != "javascript" and language != "typescript" {
+        throw "language must be pblang, rust, python/py, javascript/js, or typescript/ts";
+    }
+    sec.require_trusted("IDE test execution", "PB_IDE_TEST_ENABLE");
+    let program = "pblang"; let argv = [];
+    if language == "pblang" {
+        if str_ends_with(path, ".sapp") { argv = ["run", argv_path]; }
+        else { argv = ["test", argv_path, "--quiet", "--jobs", str(sec.clamp(try args.jobs catch 1, 1, 16))]; }
+    } else if language == "rust" {
+        program = "cargo"; argv = ["test", "--message-format", "short"];
+        let filter = str(try args.filter catch "");
+        if filter != "" {
+            if len(filter) > 256 or str_starts_with(filter, "-") { throw "Rust test filter is invalid"; }
+            for i len(filter) {
+                let code = strcharcodeat(filter, i);
+                if code < 32 or code == 127 { throw "Rust test filter contains control characters"; }
+            }
+            argv[len(argv)] = filter;
+        }
+    } else if language == "python" {
+        program = "pytest"; argv = [argv_path, "-q"];
+    } else {
+        // Deliberately avoid `npx`: it may fetch and execute packages from the
+        // network. An operator-installed, allowlisted `jest` is deterministic.
+        program = "jest"; argv = [argv_path, "--runInBand"];
+    }
+    let result = terminal.terminal_run(map{
+        program: program, argv: argv, cwd: try args.cwd catch ".",
+        timeout_ms: sec.clamp(try args.timeout_ms catch 120000, 1, 120000),
+        max_output_bytes: sec.clamp(try args.max_output_bytes catch 80000, 1, 120000)
+    });
+    result.format = "pb_mcp.ide-test.v1";
+    result.language = language; result.path = path;
+    result.success = result.ok and result.command_ok;
+    result.output = _clip((try result.stdout catch "") + (try result.stderr catch ""),
+        sec.clamp(try args.max_output_bytes catch 80000, 1, 120000));
+    result.runner_network_fetch = false;
+    return result;
 }
 
-fn vscode_open_file(args) { return _open_plan("code", try args.path catch "", try args.line catch 1); }
-fn cursor_open_file(args) { return _open_plan("cursor", try args.path catch "", try args.line catch 1); }
-fn zed_open_file(args) { return _open_plan("zed", try args.path catch "", try args.line catch 1); }
-fn jetbrains_open_file(args) { return _open_plan(str(try args.ide catch "idea"), try args.path catch "", try args.line catch 1); }
+fn vscode_open_file(args) {
+    args = _strict(args, ["path", "line", "column"], "vscode_open_file");
+    return _open_editor("code", try args.path catch "", try args.line catch 1, try args.column catch 1);
+}
 
-fn vscode_open_diff(args) { return _diff_plan("code", try args.left catch try args.path_a catch "", try args.right catch try args.path_b catch ""); }
+fn cursor_open_file(args) {
+    args = _strict(args, ["path", "line", "column"], "cursor_open_file");
+    return _open_editor("cursor", try args.path catch "", try args.line catch 1, try args.column catch 1);
+}
+
+fn zed_open_file(args) {
+    args = _strict(args, ["path", "line", "column"], "zed_open_file");
+    return _open_editor("zed", try args.path catch "", try args.line catch 1, try args.column catch 1);
+}
+
+fn _jetbrains_ide(value) {
+    let ide = str_lower(_bounded_text(str(value), 1, 32, "ide"));
+    if ide != "idea" and ide != "android-studio" and ide != "clion" and ide != "pycharm"
+       and ide != "rustrover" and ide != "webstorm" and ide != "goland" {
+        throw "unsupported JetBrains IDE";
+    }
+    return ide;
+}
+
+fn jetbrains_open_file(args) {
+    args = _strict(args, ["path", "ide", "line", "column"], "jetbrains_open_file");
+    let ide = _jetbrains_ide(try args.ide catch "idea");
+    let path = _project_file(try args.path catch "");
+    let line = sec.clamp(try args.line catch 1, 1, 1000000);
+    let column = sec.clamp(try args.column catch 1, 1, 1000000);
+    sec.require_trusted("open project file in JetBrains IDE", "PB_IDE_OPEN_ENABLE");
+    let result = terminal.ide_cli_run(ide, [_editor_target(path, line, column)], ".", 15000, 16000);
+    result.format = "pb_mcp.ide-open.v1"; result.editor = ide; result.path = path;
+    result.line = line; result.column = column; result.opened = result.ok and result.command_ok;
+    return result;
+}
+
+fn vscode_open_diff(args) {
+    args = _strict(args, ["left", "right", "path_a", "path_b"], "vscode_open_diff");
+    let left = _project_file(try args.left catch try args.path_a catch "");
+    let right = _project_file(try args.right catch try args.path_b catch "");
+    sec.require_trusted("open project diff in VS Code", "PB_IDE_OPEN_ENABLE");
+    let result = terminal.ide_cli_run("code", ["--diff", left, right], ".", 15000, 16000);
+    result.format = "pb_mcp.ide-diff.v1"; result.editor = "code";
+    result.left = left; result.right = right; result.opened = result.ok and result.command_ok;
+    return result;
+}
 
 fn cursor_composer_send(args) {
-    let path = _safe_path(try args.path catch "");
-    return map{ ok: true, executed: false, path: path, prompt: str(try args.prompt catch try args.content catch ""), instructions: "Open Cursor Composer and paste the prompt; command execution is intentionally not automatic in pblang port" };
+    args = _strict(args, ["content", "prompt", "path", "instruction"], "cursor_composer_send");
+    let content = _bounded_text(str(try args.content catch try args.prompt catch ""), 1, 32000, "content");
+    let instruction = _bounded_text(str(try args.instruction catch "Review and improve the attached project context"), 1, 2000, "instruction");
+    let path = try args.path catch "";
+    let opened = nil;
+    if str(path) != "" { opened = cursor_open_file(map{ path: path, line: 1, column: 1 }); }
+    return map{ ok: true, executed: true, format: "pb_mcp.cursor-composer-context.v1",
+        content: content, content_sha256: sha.sha256_hex(content), content_chars: len(content),
+        instruction: instruction, path: if str(path) == "" { nil } else { _safe_path(path) },
+        editor_open: opened, context_ready: true, automatically_pasted: false,
+        privacy: "content is returned only to the authenticated caller and is never placed in argv or host clipboard" };
 }
 
 fn zed_context_attach(args) {
-    let path = _safe_path(try args.path catch "");
-    return map{ ok: true, executed: false, path: path, context_reference: "@" + path, instructions: "Use the context reference in Zed Assistant" };
+    args = _strict(args, ["path", "role", "max_chars"], "zed_context_attach");
+    let path = _project_file(try args.path catch "");
+    let role = str_lower(_bounded_text(str(try args.role catch "reference"), 1, 32, "role"));
+    if role != "reference" and role != "source" and role != "test" and role != "documentation" {
+        throw "role must be reference, source, test, or documentation";
+    }
+    let max_chars = sec.clamp(try args.max_chars catch 8000, 1, 32000);
+    let loaded = sec.read_project_text_info(path, max_chars);
+    return map{ ok: true, executed: true, attached: true,
+        format: "pb_mcp.zed-context.v1", path: path, role: role,
+        context_reference: "@" + path, content: loaded.text,
+        content_sha256: sha.sha256_hex(loaded.text), returned_bytes: loaded.returned_bytes,
+        truncated: loaded.truncated, race_resistant: loaded.race_resistant,
+        editor_required: false, engine: "pblang-descriptor-confined-context" };
 }
 
 fn zed_search_workspace(args) {
-    return map{ ok: true, executed: false, query: str(try args.query catch ""), command: ["zed", "--search", str(try args.query catch "")] };
+    args = _strict(args, ["query", "path", "dir", "max_matches"], "zed_search_workspace");
+    let query = _bounded_text(str(try args.query catch ""), 1, 256, "query");
+    let root = try args.path catch try args.dir catch ".";
+    let maximum = sec.clamp(try args.max_matches catch 100, 1, 400);
+    let matches = core.grep_code(query, root, maximum);
+    return map{ ok: true, executed: true, format: "pb_mcp.workspace-search.v1",
+        query: query, root: _safe_path(root), results: matches, returned: len(matches),
+        max_matches: maximum, truncated: len(matches) >= maximum,
+        race_resistant: platform() == "linux", editor_required: false,
+        engine: "pblang-bounded-project-search" };
 }
 
 fn vscode_get_diagnostics(args) {
-    return map{ ok: true, diagnostics: [], available_live: false, guidance: "VS Code diagnostics are not exposed through a portable pblang API; use Problems panel or an LSP bridge" };
+    return pblang_source_diagnostics(args, "vscode");
 }
 
 fn zed_get_diagnostics(args) {
-    return map{ ok: true, diagnostics: [], available_live: false, guidance: "Zed diagnostics are not exposed through a portable pblang API; use the editor UI or LSP bridge" };
+    return pblang_source_diagnostics(args, "zed");
 }
 
 fn vscode_list_extensions(args) {
-    return map{ ok: false, blocked: true, command: ["code", "--list-extensions", "--show-names"], message: "requires terminal allowlist; pblang port does not auto-run editor CLI" };
+    _strict(args, [], "vscode_list_extensions");
+    sec.require_trusted("inspect installed VS Code extensions", "PB_IDE_INSPECT_ENABLE");
+    let result = terminal.ide_cli_run("code", ["--list-extensions", "--show-versions"], ".", 30000, MAX_EDITOR_OUTPUT);
+    let extensions = [];
+    if result.ok and result.command_ok {
+        let lines = str_split(result.stdout, "\n");
+        for i len(lines) {
+            let value = str_trim(lines[i]);
+            if value != "" and len(extensions) < 2000 {
+                let split = str_split(value, "@");
+                let id = split[0]; let version = if len(split) > 1 { split[len(split) - 1] } else { "" };
+                if regex_match(id, "^[A-Za-z0-9][A-Za-z0-9_-]{0,127}\\.[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$") {
+                    array_push(extensions, map{ id: id, version: version });
+                }
+            }
+        }
+    }
+    result.format = "pb_mcp.vscode-extensions.v1"; result.extensions = extensions;
+    result.returned = len(extensions); result.truncated = result.output_truncated or len(extensions) >= 2000;
+    return result;
 }
 
 fn vscode_install_extension(args) {
-    return map{ ok: false, blocked: true, extension: str(try args.extension catch try args.id catch ""), command: ["code", "--install-extension", str(try args.extension catch try args.id catch "")], message: "installing extensions is a write action and remains gated" };
+    args = _strict(args, ["extension_id", "extension", "id", "confirm"], "vscode_install_extension");
+    let extension = str(try args.extension_id catch try args.extension catch try args.id catch "");
+    if not regex_match(extension, "^[A-Za-z0-9][A-Za-z0-9_-]{0,127}\\.[A-Za-z0-9][A-Za-z0-9_.-]{0,127}(@[A-Za-z0-9][A-Za-z0-9_.+-]{0,63})?$") {
+        throw "extension_id must be a marketplace publisher.name identifier with optional version";
+    }
+    if not (try args.confirm catch false) { throw "confirm=true is required to install an extension"; }
+    sec.require_trusted("install VS Code extension", "PB_IDE_EXTENSION_WRITE_ENABLE");
+    let result = terminal.ide_cli_run("code", ["--install-extension", extension], ".", 30000, MAX_EDITOR_OUTPUT);
+    result.format = "pb_mcp.vscode-extension-install.v1"; result.extension_id = extension;
+    result.installed = result.ok and result.command_ok;
+    return result;
 }
 
 fn jetbrains_device_list(args) {
-    return map{ ok: false, blocked: true, command: ["adb", "devices", "-l"], message: "ADB device listing requires terminal allowlist and is not auto-run by pblang port" };
+    _strict(args, [], "jetbrains_device_list");
+    sec.require_trusted("inspect connected Android devices", "PB_ANDROID_INSPECT_ENABLE");
+    let result = terminal.ide_cli_run("adb", ["devices", "-l"], ".", 15000, 32000);
+    let devices = [];
+    if result.ok and result.command_ok {
+        let lines = str_split(result.stdout, "\n");
+        for i len(lines) {
+            let line = str_trim(lines[i]);
+            if line != "" and not str_starts_with(line, "List of devices attached") and len(devices) < 128 {
+                let fields = _words(line);
+                if len(fields) >= 2 {
+                    let model = ""; let product = ""; let transport_id = "";
+                    for j len(fields) {
+                        if str_starts_with(fields[j], "model:") { model = str_slice(fields[j], 6, len(fields[j])); }
+                        if str_starts_with(fields[j], "product:") { product = str_slice(fields[j], 8, len(fields[j])); }
+                        if str_starts_with(fields[j], "transport_id:") { transport_id = str_slice(fields[j], 13, len(fields[j])); }
+                    }
+                    array_push(devices, map{ serial: fields[0], state: fields[1], model: model,
+                        product: product, transport_id: transport_id });
+                }
+            }
+        }
+    }
+    result.format = "pb_mcp.android-devices.v1"; result.devices = devices;
+    result.returned = len(devices); result.truncated = result.output_truncated or len(devices) >= 128;
+    return result;
 }
 
 fn jetbrains_logcat_tail(args) {
-    return map{ ok: false, blocked: true, command: ["adb", "logcat", "-d", "-t", str(try args.lines catch 100)], message: "logcat requires terminal allowlist and is not auto-run by pblang port" };
+    args = _strict(args, ["device", "n", "lines", "filter", "max_output_bytes"], "jetbrains_logcat_tail");
+    sec.require_trusted("read bounded Android logcat", "PB_ANDROID_LOG_READ_ENABLE");
+    let argv = []; let device = str(try args.device catch "");
+    if device != "" {
+        if not regex_match(device, "^[A-Za-z0-9._:-]{1,128}$") { throw "device serial is invalid"; }
+        array_push(argv, "-s"); array_push(argv, device);
+    }
+    let count = sec.clamp(try args.n catch try args.lines catch 100, 1, 10000);
+    array_push(argv, "logcat"); array_push(argv, "-d"); array_push(argv, "-t"); array_push(argv, str(count));
+    let filter = str_trim(str(try args.filter catch ""));
+    if filter != "" {
+        let filters = _words(filter);
+        if len(filters) > 32 { throw "logcat filter is limited to 32 tag:level terms"; }
+        for i len(filters) {
+            if not regex_match(filters[i], "^(\\*|[A-Za-z0-9_.-]{1,64}):[VDIWEFS]$") { throw "invalid logcat filter term"; }
+            array_push(argv, filters[i]);
+        }
+    }
+    let maximum = sec.clamp(try args.max_output_bytes catch 64000, 1, MAX_EDITOR_OUTPUT);
+    let result = terminal.ide_cli_run("adb", argv, ".", 30000, maximum);
+    let lines = if result.ok and result.command_ok { str_split(str_trim(result.stdout), "\n") } else { [] };
+    result.format = "pb_mcp.android-logcat.v1"; result.lines = lines;
+    result.returned = if len(lines) == 1 and lines[0] == "" { 0 } else { len(lines) };
+    result.requested_lines = count; result.device = if device == "" { nil } else { device };
+    return result;
 }
 
 fn jetbrains_adb_shell(args) {
-    return map{ ok: false, blocked: true, command: ["adb", "shell", str(try args.command catch "")], message: "ADB shell is an external command and remains gated" };
+    args = _strict(args, ["command", "argv", "device", "max_output_bytes"], "jetbrains_adb_shell");
+    let words = try args.argv catch nil;
+    if words == nil {
+        let command = _bounded_text(str(try args.command catch ""), 1, 512, "command");
+        words = _words(command);
+    }
+    if type(words) != "array" or len(words) < 1 or len(words) > 8 { throw "ADB command must contain 1..8 argv words"; }
+    let argv = []; let device = str(try args.device catch "");
+    if device != "" {
+        if not regex_match(device, "^[A-Za-z0-9._:-]{1,128}$") { throw "device serial is invalid"; }
+        array_push(argv, "-s"); array_push(argv, device);
+    }
+    array_push(argv, "shell");
+    for i len(words) {
+        let value = _bounded_text(str(words[i]), 1, 256, "ADB argv value");
+        array_push(argv, value);
+    }
+    sec.require_trusted("execute closed-policy Android diagnostic command", "PB_ANDROID_DIAGNOSTIC_ENABLE");
+    let result = terminal.ide_cli_run("adb", argv, ".", 30000,
+        sec.clamp(try args.max_output_bytes catch 32000, 1, MAX_EDITOR_OUTPUT));
+    result.format = "pb_mcp.android-diagnostic.v1";
+    result.device = if device == "" { nil } else { device };
+    result.command = words[0]; result.command_ok = result.ok and result.command_ok;
+    result.arbitrary_shell = false; result.closed_command_policy = true;
+    return result;
 }
 
 fn jetbrains_lsp_code_action(args) {
-    return map{ ok: true, executed: false, path: _safe_path(try args.path catch ""), line: try args.line catch 1, action: str(try args.action catch ""), message: "LSP code action planned only; no IDE REST call is made" };
+    args = _strict(args, ["path", "ide", "line", "column", "action", "action_kind", "port",
+        "severity", "max_chars", "max_diagnostics", "max_line_length"], "jetbrains_lsp_code_action");
+    let path = _project_file(try args.path catch "");
+    let ide = _jetbrains_ide(try args.ide catch "idea");
+    let action = str_lower(str(try args.action_kind catch try args.action catch "inspect"));
+    if action == "quickfix" { action = "inspect"; }
+    if action == "source" { action = "format"; }
+    if action != "inspect" and action != "format" { throw "action must be inspect/quickfix or format/source"; }
+    let line = sec.clamp(try args.line catch 1, 1, 1000000);
+    let column = sec.clamp(try args.column catch 1, 1, 1000000);
+    let result = nil;
+    if action == "format" {
+        result = ide_format_document(map{ path: path, formatter: "pblang",
+            max_chars: try args.max_chars catch 200000,
+            max_line_length: try args.max_line_length catch 120 });
+    } else {
+        result = pblang_source_diagnostics(map{ path: path,
+            severity: try args.severity catch "all",
+            max_chars: try args.max_chars catch 200000,
+            max_diagnostics: try args.max_diagnostics catch 200 }, ide);
+    }
+    return map{ ok: result.ok, executed: true, format: "pb_mcp.jetbrains-code-action.v1",
+        ide: ide, path: path, line: line, column: column, action: action,
+        result: result, transport: "pblang-native", localhost_http_used: false,
+        unauthenticated_ide_rest_used: false };
 }
 
 fn jetbrains_run_configuration(args) {
-    return map{ ok: false, blocked: true, configuration: str(try args.name catch try args.configuration catch ""), message: "running IDE configurations is a write/execute action and remains gated" };
+    args = _strict(args, ["ide", "config_name", "name", "configuration", "debug", "confirm",
+        "max_output_bytes", "timeout_ms"], "jetbrains_run_configuration");
+    let ide = _jetbrains_ide(try args.ide catch "idea");
+    let configuration = _bounded_text(str(try args.config_name catch try args.name catch try args.configuration catch ""), 1, 256, "configuration");
+    if str_starts_with(configuration, "-") { throw "configuration cannot begin with '-'"; }
+    if not (try args.confirm catch false) { throw "confirm=true is required to run an IDE configuration"; }
+    sec.require_trusted("run JetBrains configuration", "PB_IDE_RUN_CONFIGURATION_ENABLE");
+    let mode = if try args.debug catch false { "debug" } else { "run" };
+    let result = terminal.ide_cli_run(ide, [mode, configuration], ".",
+        sec.clamp(try args.timeout_ms catch 30000, 1, 30000),
+        sec.clamp(try args.max_output_bytes catch 32000, 1, MAX_EDITOR_OUTPUT));
+    result.format = "pb_mcp.jetbrains-run-configuration.v1"; result.ide = ide;
+    result.configuration = configuration; result.mode = mode;
+    result.started = result.ok and result.command_ok;
+    return result;
 }
 
 fn call_ide(tool, args) {
@@ -142,6 +536,8 @@ fn call_ide(tool, args) {
     if tool == "ide_find_references" { return ide_find_references(args); }
     if tool == "ide_goto_definition" { return ide_goto_definition(args); }
     if tool == "ide_format_document" { return ide_format_document(args); }
+    if tool == "pblang_format_preview" { return pblang_format_preview(args); }
+    if tool == "pblang_source_diagnostics" { return pblang_source_diagnostics(args); }
     if tool == "ide_run_test" { return ide_run_test(args); }
     if tool == "vscode_open_file" { return vscode_open_file(args); }
     if tool == "vscode_open_diff" { return vscode_open_diff(args); }
@@ -169,6 +565,8 @@ fn implemented_tools() {
         "ide_find_references",
         "ide_goto_definition",
         "ide_format_document",
+        "pblang_format_preview",
+        "pblang_source_diagnostics",
         "ide_run_test",
         "vscode_open_file",
         "vscode_open_diff",
@@ -190,12 +588,26 @@ fn implemented_tools() {
     ];
 }
 
-export implemented_tools, call_ide,
+fn catalog_entries() {
+    return [
+        map{ name: "pblang_format_preview", category: "ide", profile: "core-code",
+            read_only: true, destructive: false, open_world: false,
+            source: "src/ide_tools.sapp",
+            description: "Preview deterministic PBLang formatting from a bounded no-follow source snapshot without modifying the file." },
+        map{ name: "pblang_source_diagnostics", category: "ide", profile: "core-code",
+            read_only: true, destructive: false, open_world: false,
+            source: "src/ide_tools.sapp",
+            description: "Run bounded PBLang parser, AST and semantic diagnostics on one race-resistant project snapshot." }
+    ];
+}
+
+export implemented_tools, catalog_entries, call_ide,
        ide_detect, ide_find_references, ide_goto_definition,
-       ide_format_document, ide_run_test, vscode_open_file, vscode_open_diff,
+       ide_format_document, pblang_format_preview, pblang_source_diagnostics,
+       ide_run_test, vscode_open_file, vscode_open_diff,
        vscode_get_diagnostics, vscode_list_extensions,
        vscode_install_extension, cursor_open_file, cursor_composer_send,
        zed_open_file, zed_context_attach, zed_search_workspace,
        zed_get_diagnostics, jetbrains_open_file, jetbrains_device_list,
        jetbrains_logcat_tail, jetbrains_adb_shell, jetbrains_lsp_code_action,
-       jetbrains_run_configuration;
+       jetbrains_run_configuration, _detect_from_process_rows;

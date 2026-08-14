@@ -1,0 +1,142 @@
+let AGENT = import("src/agent_tools.sapp");
+let REGISTRY = import("src/functional_registry.sapp");
+let SEC = import("src/security.sapp");
+
+fn expect(condition, message) { if not condition { throw "FAIL agent write contract: " + message; } }
+
+fn repeat(value, count) {
+    let out = "";
+    for _i count { out = out + value; }
+    return out;
+}
+
+fn cleanup(path) {
+    if try SEC.project_path_exists(path) catch false {
+        let removed = try SEC.remove_project_file(path) catch nil;
+        expect(removed != nil and removed.ok, "fixture bus cleanup");
+    }
+    let lock = path_dirname(path) + "/" + path_basename(path) + ".lock";
+    if try SEC.project_path_exists(lock) catch false {
+        let removed = try SEC.remove_project_file(lock) catch nil;
+        expect(removed != nil and removed.ok, "fixture lock cleanup");
+    }
+}
+
+fn main() {
+    if (try env_get("PB_AGENT_WRITE_TEST_CHILD") catch "") != "1" {
+        let child = proc_spawn_wait("/usr/bin/env", [
+            "PB_AGENT_WRITE_TEST_CHILD=1", "PB_NETWORK_PROFILE=local",
+            "PB_AGENT_BUS_WRITE_ENABLE=1",
+            "../pblang/target/release/pblang", "run",
+            "tests/semantics/pb_mcp_agent_write_contract_test.sapp", "--allow-all"
+        ]);
+        expect(child.exit_code == 0 and
+            str_contains(child.stdout, "pb_mcp_agent_write_contract_pass"),
+            "isolated contract failed: " + child.stderr);
+        print "pb_mcp_agent_write_contract_pass";
+        return;
+    }
+
+    let path = "tests/fixtures/agent-write-contract.jsonl";
+    cleanup(path);
+
+    let fan_args = map{
+        _bus_path: path, from_agent: "coordinator", message: "same payload",
+        to_agents: ["worker-a", "worker-b", "worker-a"], topic: "batch-1", kind: "task"
+    };
+    let fan = AGENT.agent_fan_out(fan_args);
+    expect(fan.ok and fan.sent == 2 and fan.unique_recipients == 2 and
+           fan.duplicates_removed == 1 and fan.atomic_batch and fan.lock_serialized and
+           fan.messages[0].to_agent == "worker-a" and fan.messages[1].to_agent == "worker-b",
+        "fan-out must deduplicate and atomically publish one ordered batch");
+    expect(not map_has(fan_args, "to_agent"), "fan-out must not mutate caller arguments");
+
+    let after_fan = AGENT.agent_thread(map{ _bus_path: path, topic: "batch-1", limit: 20 });
+    expect(len(after_fan) == 2 and after_fan[0].body == "same payload" and
+           after_fan[1].body == "same payload", "fan-out durable rows");
+
+    let pipeline_args = map{
+        _bus_path: path, from_agent: "coordinator", topic: "pipeline-1",
+        steps: [
+            map{ message: "first", to_agent: "worker-a", kind: "stage" },
+            map{ body: "second", to_agent: "worker-b", kind: "stage" }
+        ]
+    };
+    let pipeline = AGENT.agent_send_pipeline(pipeline_args);
+    expect(pipeline.ok and pipeline.sent == 2 and pipeline.steps_written == 2 and
+           pipeline.strict_order and pipeline.atomic_batch and pipeline.lock_serialized,
+        "pipeline must publish one ordered atomic batch");
+    let thread = AGENT.agent_thread(map{ _bus_path: path, topic: "pipeline-1", limit: 20 });
+    expect(len(thread) == 2 and thread[0].body == "first" and thread[1].body == "second",
+        "pipeline order must match caller step order");
+
+    let before_invalid = SEC.read_project_text_info(path, 1048576).text;
+    let invalid = try AGENT.agent_send_pipeline(map{
+        _bus_path: path, from_agent: "coordinator", topic: "invalid",
+        steps: [map{ message: "valid" }, map{ message: "" }]
+    }) catch "rejected";
+    expect(invalid == "rejected" and SEC.read_project_text_info(path, 1048576).text == before_invalid,
+        "all pipeline steps must pass preflight before any write");
+
+    let self_fan = try AGENT.agent_fan_out(map{
+        _bus_path: path, from_agent: "coordinator", message: "payload",
+        to_agents: ["worker-a", "coordinator"]
+    }) catch "rejected";
+    expect(self_fan == "rejected" and SEC.read_project_text_info(path, 1048576).text == before_invalid,
+        "fan-out self-recipient rejection must not partially write valid recipients");
+
+    let oversized = try AGENT.agent_fan_out(map{
+        _bus_path: path, from_agent: "coordinator", message: "payload",
+        to_agents: ["a01", "a02", "a03", "a04", "a05", "a06", "a07", "a08",
+            "a09", "a10", "a11", "a12", "a13", "a14", "a15", "a16", "a17",
+            "a18", "a19", "a20", "a21", "a22", "a23", "a24", "a25", "a26",
+            "a27", "a28", "a29", "a30", "a31", "a32", "a33"]
+    }) catch "rejected";
+    expect(oversized == "rejected", "fan-out must enforce the 32-recipient bound");
+
+    let long_body = try AGENT.agent_send(map{
+        _bus_path: path, from_agent: "coordinator", message: repeat("x", 24001)
+    }) catch "rejected";
+    expect(long_body == "rejected", "agent sends must enforce the 24000-character body bound");
+
+    let handoff_args = map{ _bus_path: path, from_agent: "coordinator", to_agent: "worker-a",
+        headline: "Implement parser", body: "Use the verified grammar.",
+        topic: "lifecycle", correlation_id: "job-42" };
+    let handoff = AGENT.agent_handoff(handoff_args);
+    let task = AGENT.agent_subagent_task(map{ _bus_path: path, from_agent: "coordinator",
+        sub_agent: "worker-b", title: "Run checks", task_body: "Execute focused tests.",
+        topic: "lifecycle", correlation_id: "job-42" });
+    let done = AGENT.agent_subagent_done(map{ _bus_path: path, from_agent: "worker-b",
+        parent_agent: "coordinator", result_body: "Focused tests passed.",
+        topic: "lifecycle", correlation_id: "job-42" });
+    expect(handoff.kind == "handoff" and task.kind == "subagent_task" and
+           done.kind == "subagent_done" and handoff.correlation_id == "job-42" and
+           task.correlation_id == "job-42" and done.correlation_id == "job-42",
+        "structured messages must preserve kind and correlation metadata");
+    expect(not map_has(handoff_args, "kind") and not map_has(handoff_args, "message"),
+        "structured send must not mutate caller arguments");
+    let lifecycle = AGENT.agent_thread(map{ _bus_path: path, topic: "lifecycle", limit: 20 });
+    expect(len(lifecycle) == 3 and lifecycle[0].kind == "handoff" and
+           lifecycle[1].kind == "subagent_task" and lifecycle[2].kind == "subagent_done",
+        "structured lifecycle must remain ordered and queryable");
+
+    let names = ["agent_send", "agent_handoff", "agent_subagent_task",
+        "agent_subagent_done", "agent_fan_out", "agent_send_pipeline"];
+    for i len(names) {
+        let classified = REGISTRY.classify(names[i], true);
+        expect(classified.status == "complete" and not classified.public_mcp and
+               len(classified.evidence_ids) >= 3,
+            names[i] + " must be complete but private to trusted dispatch");
+    }
+    expect(REGISTRY.validate_arguments("agent_fan_out", map{
+        from_agent: "coordinator", message: "payload", to_agents: ["worker-a"]
+    }).ok, "fan-out public schema must validate its internal trusted contract");
+    expect(not REGISTRY.validate_arguments("agent_send_pipeline", map{
+        from_agent: "coordinator", steps: [map{ message: "ok", unknown: true }]
+    }).ok, "pipeline schema must reject unknown nested fields");
+
+    cleanup(path);
+    print "pb_mcp_agent_write_contract_pass";
+}
+
+main();

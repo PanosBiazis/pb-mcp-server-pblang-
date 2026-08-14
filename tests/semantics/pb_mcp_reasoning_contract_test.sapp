@@ -1,0 +1,69 @@
+let THINKING = import("src/thinking_tools.sapp");
+let ROUTER = import("src/router.sapp");
+let FUNCTIONAL = import("src/functional_registry.sapp");
+let CATALOG = import("src/catalog.sapp");
+
+fn expect(condition, message) {
+    if not condition { throw "FAIL reasoning contract: " + message; }
+}
+
+let premortem = THINKING.reasoning_premortem("release", "30 days", 4000);
+let whys = THINKING.reasoning_five_whys("server restart", 4000);
+expect(str_starts_with(premortem, "REASONING_PREMORTEM") and
+       str_contains(premortem, "What concrete failure") and str_contains(premortem, "48h") and
+       str_starts_with(whys, "REASONING_FIVE_WHYS") and
+       str_contains(whys, "5) Why") and str_contains(whys, "Verification evidence"),
+    "premortem and five-whys must be explicit deterministic evidence scaffolds");
+
+let chain = ROUTER.call("reasoning_chain", map{
+    premises: ["A is measured"], steps: ["A implies B under condition C"],
+    open_question: "Does C hold?"
+});
+expect(chain.ok and str_contains(chain.value, "## Premises / facts") and
+       str_contains(chain.value, "A is measured") and
+       str_contains(chain.value, "Does C hold?") and
+       str_contains(chain.value, "What would change your mind?"),
+    "canonical chain fields must preserve facts, explicit steps, and open decision");
+let legacy = ROUTER.call("reasoning_chain", map{
+    facts: ["legacy fact"], question: "legacy question"
+});
+expect(legacy.ok and str_contains(legacy.value, "legacy fact") and
+       str_contains(legacy.value, "legacy question"),
+    "direct PBLang callers retain prior facts/question aliases");
+
+let advocate = THINKING.reasoning_devils_advocate("The change is safe", "Tests passed", 4000);
+let matrix = THINKING.reasoning_evidence_matrix(["latency improved", "memory decreased"], 4000);
+expect(str_contains(advocate, "What exact data would disprove") and
+       str_contains(advocate, "sampling bias") and
+       str_contains(matrix, "claim | evidence_needed | source_hint") and
+       str_contains(matrix, "2. memory decreased"),
+    "counterargument and evidence matrix must request falsifiable evidence");
+
+let clipped = THINKING.reasoning_evidence_matrix([str_repeat("x", 1000)], 400);
+expect(len(clipped) == 400 and str_ends_with(clipped, "... truncated"),
+    "reasoning output clipping must include its marker inside the exact limit");
+
+let names = ["reasoning_premortem", "reasoning_five_whys", "reasoning_chain",
+    "reasoning_devils_advocate", "reasoning_evidence_matrix"];
+for i len(names) {
+    let state = FUNCTIONAL.classify(names[i], true);
+    let found = CATALOG.find_tool(names[i]);
+    expect(state.status == "complete" and len(state.evidence_ids) == 2 and
+           found != nil and found.functional_status == "complete" and found.public_mcp,
+        names[i] + " must be complete only with schema and focused evidence");
+}
+expect(FUNCTIONAL.validate_arguments("reasoning_chain", map{
+           premises: [], steps: [], open_question: "What next?"
+       }).ok and
+       not FUNCTIONAL.validate_arguments("reasoning_chain", map{
+           facts: ["legacy"], question: "legacy"
+       }).ok and
+       not FUNCTIONAL.validate_arguments("reasoning_devils_advocate", map{
+           claim: ""
+       }).ok and
+       not FUNCTIONAL.validate_arguments("reasoning_evidence_matrix", map{
+           claims: [str_repeat("x", 4097)]
+       }).ok,
+    "public schemas must require canonical fields and enforce content bounds");
+
+print "pb_mcp_reasoning_contract_pass";

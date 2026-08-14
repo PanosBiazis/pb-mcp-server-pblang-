@@ -1,0 +1,106 @@
+let RE = import("src/re_tools.sapp");
+let REGISTRY = import("src/functional_registry.sapp");
+
+fn expect(condition, message) { if not condition { throw message; } }
+fn fails(callable) { return try { callable(); false } catch true; }
+fn blank(size) { let out = []; for i size { out[i] = 0; } return out; }
+fn put16le(bytes, at, value) { bytes[at] = value % 256; bytes[at + 1] = num_floor(value / 256) % 256; }
+fn put32le(bytes, at, value) {
+    let n = value; for i 4 { bytes[at + i] = n % 256; n = num_floor(n / 256); }
+}
+fn put64le(bytes, at, value) {
+    let n = value; for i 8 { bytes[at + i] = n % 256; n = num_floor(n / 256); }
+}
+
+let root = "tests/fixtures/.pb-mcp-re-binary";
+fs_mkdirs(root);
+
+let elf = blank(256);
+elf[0] = 127; elf[1] = 69; elf[2] = 76; elf[3] = 70;
+elf[4] = 2; elf[5] = 1; elf[6] = 1; elf[7] = 0;
+put16le(elf, 16, 2); put16le(elf, 18, 62); put32le(elf, 20, 1);
+put64le(elf, 24, 4198400); put64le(elf, 32, 64); put64le(elf, 40, 128);
+put16le(elf, 52, 64); put16le(elf, 54, 56); put16le(elf, 56, 3);
+put16le(elf, 58, 64); put16le(elf, 60, 5);
+fs_write_bytes(root + "/sample.elf", elf);
+
+let pe = blank(512); pe[0] = 77; pe[1] = 90; put32le(pe, 60, 128);
+pe[128] = 80; pe[129] = 69; put16le(pe, 132, 34404); put16le(pe, 134, 3);
+put32le(pe, 136, 1700000000); put16le(pe, 148, 240); put16le(pe, 150, 34);
+put16le(pe, 152, 523); put32le(pe, 168, 4096); put64le(pe, 176, 5368709120);
+put16le(pe, 220, 2); fs_write_bytes(root + "/sample.exe", pe);
+
+let macho = blank(96);
+macho[0] = 207; macho[1] = 250; macho[2] = 237; macho[3] = 254;
+put32le(macho, 4, 16777223); put32le(macho, 8, 3); put32le(macho, 12, 2);
+put32le(macho, 16, 1); put32le(macho, 20, 24); put32le(macho, 24, 2097285);
+put32le(macho, 32, 2147483688); put32le(macho, 36, 24); put64le(macho, 40, 4096);
+fs_write_bytes(root + "/sample.macho", macho);
+
+let distribution = [];
+for repeat 4 { for value 256 { distribution[len(distribution)] = value; } }
+fs_write_bytes(root + "/distribution.bin", distribution);
+
+let elf_info = RE.re_binary_info(map{ path: root + "/sample.elf" });
+expect(elf_info.format == "elf" and elf_info.class == "ELF64" and
+       elf_info.architecture == "x86_64" and elf_info.binary_type == "executable" and
+       elf_info.entry_point_hex == "0x0000000000401000" and
+       elf_info.program_header_offset_hex == "0x0000000000000040" and
+       elf_info.section_header_offset_hex == "0x0000000000000080" and
+       elf_info.program_header_count == 3 and elf_info.section_header_count == 5 and
+       elf_info.descriptor_bound and not elf_info.shell_used,
+       "ELF64 headers are decoded natively and byte-exactly");
+
+let pe_info = RE.re_binary_info(map{ path: root + "/sample.exe" });
+expect(pe_info.format == "pe" and pe_info.class == "PE32+" and
+       pe_info.architecture == "x86_64" and pe_info.section_count == 3 and
+       pe_info.entry_point_rva_hex == "0x00001000" and
+       pe_info.image_base_hex == "0x0000000140000000" and pe_info.subsystem == 2,
+       "PE32+ COFF and optional headers are decoded natively");
+
+let macho_info = RE.re_binary_info(map{ path: root + "/sample.macho" });
+expect(macho_info.format == "mach-o" and macho_info.class == "Mach-O 64" and
+       macho_info.architecture == "x86_64" and macho_info.load_command_count == 1 and
+       macho_info.entry_file_offset_hex == "0x0000000000001000" and
+       macho_info.commands_fully_inspected,
+       "Mach-O64 header and LC_MAIN are decoded natively");
+
+let entropy = RE.re_entropy(map{ path: root + "/distribution.bin", block_size: 256,
+    max_bytes: 1024, max_blocks: 2 });
+expect(num_abs(entropy.entropy_bits_per_byte - 8.0) < 0.000000000001 and
+       entropy.block_count == 4 and len(entropy.blocks) == 2 and
+       entropy.block_results_truncated and not entropy.input_truncated and
+       entropy.blocks[0].entropy_bits_per_byte == 8 and entropy.descriptor_bound,
+       "byte entropy and bounded block publication are exact");
+
+let dump = RE.re_hexdump(map{ path: root + "/distribution.bin", offset: 250,
+    length: 20, width: 8 });
+expect(dump.inspected_bytes == 20 and len(dump.rows) == 3 and
+       dump.rows[0].offset == 250 and dump.rows[0].hex == "fa fb fc fd fe ff 00 01" and
+       dump.rows[2].hex == "0a 0b 0c 0d" and not dump.shell_used and dump.race_resistant,
+       "hexdump performs bounded random access and stable row formatting");
+let eof = RE.re_hexdump(map{ path: root + "/distribution.bin", offset: 5000, length: 16 });
+expect(eof.inspected_bytes == 0 and eof.offset_past_end and len(eof.rows) == 0,
+       "hexdump reports an offset beyond EOF without allocating the prefix");
+
+expect(fails(fn() { RE.re_hexdump(map{ path: root + "/sample.elf", length: 0 }); }),
+       "invalid hexdump length fails closed");
+expect(fails(fn() { RE.re_entropy(map{ path: root + "/sample.elf", surprise: true }); }),
+       "unknown entropy arguments fail closed");
+expect(fails(fn() { RE.re_binary_info(map{ path: "../outside" }); }),
+       "binary inspection rejects traversal");
+
+let tool_names = ["re_binary_info", "re_hexdump", "re_entropy"];
+for i len(tool_names) {
+    let name = tool_names[i];
+    let state = REGISTRY.classify(name, true);
+    expect(state.status == "complete" and not state.public_mcp and len(state.evidence_ids) == 3,
+           name + " is evidence-backed but remains private capability-gated");
+}
+
+let fixture_names = ["sample.elf", "sample.exe", "sample.macho", "distribution.bin"];
+for i len(fixture_names) {
+    fs_remove(root + "/" + fixture_names[i]);
+}
+fs_remove(root);
+print "pb_mcp_re_binary_contract_pass";

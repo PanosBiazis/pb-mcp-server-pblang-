@@ -1,0 +1,83 @@
+let NET = import("src/net_iot_tools.sapp");
+let TCP = import("stdlib:native_tcp.sapp");
+let FUNCTIONAL = import("src/functional_registry.sapp");
+let CATALOG = import("src/catalog.sapp");
+
+fn expect(value, message) { if not value { throw "FAIL net port scan: " + message; } }
+fn rejected(work) { return try { work(); false } catch true; }
+
+let defaults = NET._port_list(nil);
+expect(len(defaults) == 8 and defaults[0] == 22 and defaults[7] == 8443,
+    "Rust-compatible default port set");
+let unique = NET._port_list([443, 22, 443]);
+expect(len(unique) == 2 and unique[0] == 443 and unique[1] == 22,
+    "caller order is preserved and duplicates are removed");
+let excessive = []; for i 65 { array_push(excessive, i + 1); }
+expect(rejected(fn() { NET._port_list([]); })
+    and rejected(fn() { NET._port_list([0]); })
+    and rejected(fn() { NET._port_list([22.5]); })
+    and rejected(fn() { NET._port_list(excessive); }),
+    "empty, invalid, fractional, and excessive port lists fail closed");
+
+let listener = TCP.listen_ipv4("127.0.0.1", 0, 4);
+expect(listener.ok, "ephemeral native TCP listener is available");
+let closed_listener = TCP.listen_ipv4("127.0.0.1", 0, 1);
+expect(closed_listener.ok and closed_listener.port != listener.port,
+    "independent closed-port candidate allocated");
+let closed_port = closed_listener.port;
+TCP.close(closed_listener);
+
+let scan = NET.net_tool("net_port_scan", map{
+    host: "127.0.0.1", ports: [listener.port, closed_port, listener.port],
+    timeout_ms: 100, allow_private: true
+});
+TCP.close(listener);
+expect(scan.ok and scan.executed and scan.scanned_count == 2 and scan.open_count == 1
+    and scan.ports[0].port == listener.port and scan.ports[0].open
+    and scan.ports[0].latency_ms != nil and scan.ports[1].port == closed_port
+    and not scan.ports[1].open and scan.ports[1].latency_ms == nil,
+    "native inspection distinguishes an open listener from a closed port");
+expect(scan.dns_pinned and scan.private_target and scan.native_nonblocking
+    and scan.per_connection_deadline and scan.shell_used == false,
+    "inspection is pinned, deadline-bound, nonblocking, and shell-free");
+
+expect(rejected(fn() { NET.net_tool("net_port_scan", map{
+    host: "127.0.0.1", ports: [80], timeout_ms: 24, allow_private: true
+}); }) and rejected(fn() { NET.net_tool("net_port_scan", map{
+    host: "127.0.0.1", ports: [80], timeout_ms: 100, allow_private: "yes"
+}); }) and rejected(fn() { NET.net_tool("net_port_scan", map{
+    host: "127.0.0.1", ports: [80], timeout_ms: 100, allow_private: true, typo: 1
+}); }), "invalid runtime arguments fail before network activity");
+
+let record = FUNCTIONAL.classify("net_port_scan", true);
+expect(record.status == "complete" and not record.public_mcp
+    and len(record.evidence_ids) == 3 and not record.input_schema.additionalProperties,
+    "net_port_scan has strict private complete evidence");
+expect(FUNCTIONAL.validate_arguments("net_port_scan", map{
+    host: "127.0.0.1", ports: [22, 443], timeout_ms: 100, allow_private: true
+}).ok and not FUNCTIONAL.validate_arguments("net_port_scan", map{
+    host: "127.0.0.1", ports: [], timeout_ms: 100
+}).ok, "registry bounds match runtime");
+expect(CATALOG.find_tool("net_port_scan").functional_status == "complete",
+    "catalog publishes complete status");
+
+let runtime = "../pblang/target/release/pblang";
+for mode in ["scan", "private", "public"] {
+    let environment = ["-u", "PB_NET_PORT_SCAN_ENABLE", "-u", "PB_NET_PRIVATE_ENABLE",
+        "PB_MCP_PORT_SCAN_DENY_MODE=" + mode,
+        "PB_NETWORK_PROFILE=" + (if mode == "public" { "public" } else { "local" })];
+    if mode == "private" { array_push(environment, "PB_NET_PORT_SCAN_ENABLE=1"); }
+    if mode == "public" {
+        array_push(environment, "PB_NET_PORT_SCAN_ENABLE=1");
+        array_push(environment, "PB_NET_PRIVATE_ENABLE=1");
+    }
+    array_push(environment, runtime); array_push(environment, "run");
+    array_push(environment, "tests/fixtures/pb_mcp_net_port_scan_default_deny_fixture.sapp");
+    array_push(environment, "--allow-all");
+    let denied = proc_spawn_wait("/usr/bin/env", environment);
+    expect(denied.exit_code == 0 and str_contains(denied.stdout,
+        "pb_mcp_net_port_scan_default_deny_pass:" + mode),
+        mode + " admission must fail closed: " + denied.stderr);
+}
+
+print "pb_mcp_net_port_scan_contract_pass";

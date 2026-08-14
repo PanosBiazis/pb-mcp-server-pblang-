@@ -1,11 +1,28 @@
 let coordination = import("src/agent_coordination_tools.sapp");
 let OS = import("stdlib:os.sapp");
+let DIRFS = import("stdlib:linux_dirfs.sapp");
+
+fn key_from_file(root_path, path, agent) {
+    let root = DIRFS.open_absolute(root_path, false, true);
+    if not root.ok { throw "private key root unavailable"; }
+    let loaded = DIRFS.read_bytes(root, path, 65536);
+    DIRFS.close(root);
+    if not loaded.ok { throw "private keyring unavailable"; }
+    let keys = json_parse(bytes_to_str(loaded.bytes));
+    if not map_has(keys, agent) { throw "participant key unavailable"; }
+    return keys[agent];
+}
 
 fn main() {
     let args = OS.script_args();
-    if len(args) != 3 { throw "usage: agent_sync_confirm_worker <sync_id> <agent> <result_path>"; }
+    if len(args) != 6 { throw "usage: agent_sync_confirm_worker <sync_id> <agent> <result_path> <keyring_root> <keyring_path> <transcript_json>"; }
+    let transcript = json_parse(args[5]);
+    let key = key_from_file(args[3], args[4], args[1]);
     let result = try coordination.agent_sync_confirm_tool(map{
-        sync_id: args[0], agent: args[1]
+        sync_id: args[0], agent: args[1], _identity_key_root: args[3],
+        _identity_key_path: args[4],
+        confirmation_mac: coordination.confirmation_mac(args[0], args[1],
+            transcript.snapshot_sha256, transcript.deadline_ms, key)
     }) catch map{ ok: false, error: "confirmation failed" };
     fs_write(args[2], json_stringify(result));
 }

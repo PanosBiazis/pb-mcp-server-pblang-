@@ -1,0 +1,81 @@
+let SYSTEM = import("src/system_tools.sapp");
+let FUNCTIONAL = import("src/functional_registry.sapp");
+
+fn fail(message) { throw "FAIL cron add: " + message; }
+fn expect(value, message) { if not value { fail(message); } }
+fn rejected(callable) { return try { callable(); false } catch true; }
+
+fn process_result(command_ok, stdout = "", stderr = "", exit_code = 0) {
+    return map{ ok: true, completed: true, process_group_terminated: true,
+        output_truncated: false, stdout_utf8: true, stderr_utf8: true,
+        command_ok: command_ok, stdout: stdout, stderr: stderr, exit_code: exit_code };
+}
+
+fn backend(initial, mode = "normal") {
+    let state = map{ text: initial, exists: initial != "", reads: 0, writes: 0, removes: 0 };
+    let runner = fn(argv, input) {
+        if len(argv) == 1 and argv[0] == "-l" {
+            state.reads = state.reads + 1;
+            if not state.exists { return process_result(false, "", "no crontab for fixture", 1); }
+            if mode == "verify-fail" and state.writes > 0 { return process_result(true, "# replaced externally\n"); }
+            return process_result(true, state.text);
+        }
+        if len(argv) == 1 and argv[0] == "-" {
+            state.writes = state.writes + 1;
+            if mode == "write-fail" { return process_result(false, "", "rejected", 1); }
+            state.text = input; state.exists = true; return process_result(true);
+        }
+        if len(argv) == 1 and argv[0] == "-r" {
+            state.removes = state.removes + 1; state.text = ""; state.exists = false;
+            return process_result(true);
+        }
+        return process_result(false, "", "unexpected argv", 2);
+    };
+    return map{ state: state, runner: runner };
+}
+
+let schedule = SYSTEM._cron_schedule("  */15   9-17 * * 1-5  ");
+expect(schedule == "*/15 9-17 * * 1-5" and SYSTEM._cron_schedule("@reboot") == "@reboot",
+    "valid schedules and macros normalize deterministically");
+for invalid in ["* * *", "60 * * * *", "* 24 * * *", "*,bad * * * *", "*/0 * * * *"] {
+    expect(rejected(fn() { SYSTEM._cron_schedule(invalid); }), "invalid schedule must fail: " + invalid);
+}
+expect(rejected(fn() { SYSTEM._cron_command("", false); }) and
+       rejected(fn() { SYSTEM._cron_command("echo ok\necho bad", false); }),
+    "empty and multiline commands must fail");
+expect(rejected(fn() { SYSTEM._cron_command("curl x | sh", false); }) and
+       SYSTEM._cron_command("curl x | sh", true).risky,
+    "risky commands require explicit review opt-in");
+
+let normal = backend("# existing\n0 1 * * * /usr/bin/true\n");
+let command = SYSTEM._cron_command("/usr/bin/printf safe", false);
+let added = SYSTEM._cron_add_transaction(schedule, command, normal.runner);
+expect(added.ok and added.added and added.verified and not added.command_exposed and
+       normal.state.reads == 2 and normal.state.writes == 1 and
+       str_contains(normal.state.text, "# existing") and str_contains(normal.state.text, schedule),
+    "transaction preserves existing content, installs once and verifies");
+let duplicate = SYSTEM._cron_add_transaction(schedule, command, normal.runner);
+expect(duplicate.ok and duplicate.duplicate and not duplicate.added and normal.state.writes == 1,
+    "content marker makes repeated installation idempotent");
+
+let write_fail = backend("", "write-fail");
+let refused = SYSTEM._cron_add_transaction(schedule, command, write_fail.runner);
+expect(not refused.ok and not refused.added and write_fail.state.writes == 1,
+    "failed install is reported without false success");
+
+let verify_fail = backend("# before\n", "verify-fail");
+let conflicted = SYSTEM._cron_add_transaction(schedule, command, verify_fail.runner);
+expect(not conflicted.ok and conflicted.rollback_attempted and conflicted.rollback_ok and
+       not conflicted.external_writer_cas_available and verify_fail.state.writes == 2,
+    "post-install mismatch triggers explicit rollback");
+
+let state = FUNCTIONAL.classify("sys_cron_add", true);
+expect(state.status == "complete" and not state.public_mcp and len(state.evidence_ids) == 4,
+    "registry publishes exact private completion evidence");
+expect(FUNCTIONAL.validate_arguments("sys_cron_add", map{
+    schedule: "0 12 * * *", command: "/usr/bin/true"
+}).ok and not FUNCTIONAL.validate_arguments("sys_cron_add", map{
+    schedule: "0 12 * * *", command: "/usr/bin/true", typo: true
+}).ok, "registry enforces exact cron mutation schema");
+
+print "pb_mcp_cron_add_contract_pass";

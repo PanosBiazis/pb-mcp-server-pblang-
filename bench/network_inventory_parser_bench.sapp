@@ -1,0 +1,36 @@
+let NET = import("src/net_iot_tools.sapp");
+let BENCH = import("stdlib:benchmark.sapp");
+
+let NEIGHBORS = "";
+let WIFI = "";
+let BLUETOOTH = "";
+for i 128 {
+    NEIGHBORS = NEIGHBORS + "192.168.1." + str(i + 1)
+        + " dev wlan0 lladdr aa:bb:cc:dd:ee:ff STALE\n";
+    WIFI = WIFI + "SSID:Network:" + str(i) + "\nSIGNAL:" + str(num_mod(i * 7, 100))
+        + "\nSECURITY:WPA2 WPA3\n\n";
+    BLUETOOTH = BLUETOOTH + "Device AA:BB:CC:DD:EE:"
+        + (if i < 10 { "0" } else { "" }) + str(num_mod(i, 100)) + " Device " + str(i) + "\n";
+}
+
+fn parse_batch() {
+    let neighbors = NET._parse_ip_neigh(NEIGHBORS);
+    let wifi = NET._parse_wifi(WIFI);
+    let bluetooth = NET._parse_bluetooth(BLUETOOTH);
+    if len(neighbors) != 128 or len(wifi) != 128 or len(bluetooth) != 128 {
+        throw "network inventory benchmark correctness failure";
+    }
+    return len(neighbors) + len(wifi) + len(bluetooth);
+}
+
+BENCH.warmup(parse_batch, 2);
+let result = BENCH.run("pblang-network-inventory-384-records", parse_batch, 15);
+print json_stringify(map{
+    format: "pb_mcp.network-inventory-parser-benchmark.v1",
+    records_per_sample: 384,
+    samples: 15,
+    median_ms: result.median_ms,
+    p95_ms: result.p95_ms,
+    external_process: false,
+    active_scan: false
+});

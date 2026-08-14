@@ -2,6 +2,7 @@
 
 let JSON = import("stdlib:json.sapp");
 let sec = import("src/security.sapp");
+let texttools = import("src/text_tools.sapp");
 
 fn _truncate(s, max_chars = nil) {
     if max_chars == nil { max_chars = sec.MAX_READ_CHARS; }
@@ -23,8 +24,24 @@ fn _is_file(path) {
 }
 
 fn _skip_name(name) {
-    if name == ".git" or name == "target" or name == ".mint-mcp" { return true; }
-    if name == "node_modules" or name == "__pycache__" { return true; }
+    let lower = str_lower(name);
+    if lower == ".git" or lower == "target" or lower == ".mint-mcp" { return true; }
+    if lower == "node_modules" or lower == "__pycache__" { return true; }
+    return false;
+}
+
+fn _tree_skip_name(name) {
+    let lower = str_lower(name);
+    if _skip_name(lower) or lower == ".pb-mcp-private" or lower == "graphify-out" { return true; }
+    if lower == ".venv" or lower == "venv" or lower == "vendor" or lower == ".gradle" or
+       lower == "build" or lower == "dist" or lower == "cache" { return true; }
+    if lower == ".env" or str_starts_with(lower, ".env.") or lower == ".ssh" or
+       lower == ".gnupg" or str_contains(lower, "credential") or
+       str_contains(lower, "password") or str_contains(lower, "secret") or
+       str_contains(lower, "token") or str_starts_with(lower, "id_ed25519") or
+       str_starts_with(lower, "id_rsa") or str_ends_with(lower, ".pem") or
+       str_ends_with(lower, ".p12") or str_ends_with(lower, ".pfx") or
+       str_ends_with(lower, ".key") { return true; }
     return false;
 }
 
@@ -108,14 +125,95 @@ fn list_files(dir = ".", max_entries = nil, max_depth = nil) {
     return out;
 }
 
-fn project_tree(dir = ".", max_depth = 3, max_entries = 200) {
-    let paths = list_files(dir, max_entries, max_depth);
-    let out = "";
-    for i len(paths) {
-        if i > 0 { out = out + "\n"; }
-        out = out + paths[i];
+fn _tree_integer(value, label, low, high, fallback) {
+    if value == nil { return fallback; }
+    if type(value) != "number" or value != num_floor(value) or value < low or value > high {
+        throw label + " must be an integer between " + str(low) + " and " + str(high);
     }
+    return value;
+}
+
+fn _tree_args(args) {
+    if args == nil { args = map{}; }
+    if type(args) != "map" { throw "project_tree arguments must be an object"; }
+    let allowed = ["path", "dir", "max_depth", "max_entries"];
+    let keys = map_keys(args);
+    for i len(keys) {
+        let found = false;
+        for j len(allowed) { if keys[i] == allowed[j] { found = true; break; } }
+        if not found { throw "unknown project_tree argument: " + str(keys[i]); }
+    }
+    if map_has(args, "path") and map_has(args, "dir") { throw "path and dir are mutually exclusive"; }
+    let dir = sec.safe_rel_path(try args.path catch try args.dir catch ".", ".");
+    return map{
+        dir: dir,
+        max_depth: _tree_integer(try args.max_depth catch nil, "max_depth", 0, 12, 3),
+        max_entries: _tree_integer(try args.max_entries catch nil, "max_entries", 1, 500, 200)
+    };
+}
+
+fn _tree_children(dir, state, root) {
+    let remaining = state.max_entries - state.count;
+    if remaining <= 0 { state.truncated = true; return []; }
+    // Ask for one extra visible candidate to make global-cap truncation
+    // explicit. Linux resolves every component through openat/O_NOFOLLOW.
+    let request = remaining + 129;
+    if request > sec.MAX_LIST_ENTRIES { request = sec.MAX_LIST_ENTRIES; }
+    let raw = nil;
+    if root { raw = sec.list_project_dir(dir, request); }
+    else { raw = try sec.list_project_dir(dir, request) catch nil; }
+    if raw == nil { return nil; }
+    let out = [];
+    for i len(raw) {
+        if not _tree_skip_name(str(raw[i])) { out[len(out)] = str(raw[i]); }
+    }
+    if len(raw) >= request { state.truncated = true; }
     return out;
+}
+
+fn _tree_kind(path) {
+    let directory = try sec.list_project_dir(path, 1) catch nil;
+    if directory != nil { return "directory"; }
+    let size = try sec.project_file_size(path) catch nil;
+    if size != nil { return "file"; }
+    return "other";
+}
+
+fn _tree_walk(lines, dir, prefix, depth, state, root) {
+    if state.count >= state.max_entries { state.truncated = true; return; }
+    let children = _tree_children(dir, state, root);
+    if children == nil { return; }
+    for i len(children) {
+        if state.count >= state.max_entries { state.truncated = true; return; }
+        let child = sec.join_path(dir, children[i]);
+        let kind = _tree_kind(child);
+        let is_dir = kind == "directory";
+        let last = i + 1 == len(children);
+        let connector = if last { "`-- " } else { "|-- " };
+        let tag = "[?] ";
+        if kind == "directory" { tag = "[D] "; }
+        elif kind == "file" { tag = "[F] "; }
+        lines[len(lines)] = prefix + connector + tag + children[i];
+        state.count = state.count + 1;
+        if is_dir and depth < state.max_depth and state.count < state.max_entries {
+            _tree_walk(lines, child, prefix + (if last { "    " } else { "|   " }), depth + 1, state, false);
+        } elif is_dir and depth < state.max_depth and state.count >= state.max_entries {
+            state.truncated = true;
+        }
+    }
+}
+
+fn project_tree(args = nil) {
+    let options = _tree_args(args);
+    let lines = [options.dir];
+    let state = map{ count: 0, max_entries: options.max_entries,
+                     max_depth: options.max_depth, truncated: false };
+    _tree_walk(lines, options.dir, "", 0, state, true);
+    if state.truncated {
+        lines[len(lines)] = "[truncated: max " + str(options.max_entries) +
+            " entries; narrow path or lower max_depth]";
+    }
+    return str_join(lines, "\n");
 }
 
 fn grep_code(pattern, dir = ".", max_matches = nil) {
@@ -141,6 +239,75 @@ fn grep_code(pattern, dir = ".", max_matches = nil) {
     return out;
 }
 
+fn _identifier(value) {
+    if type(value) != "string" or len(value) < 1 or len(value) > 256 or
+       not regex_match(value, "^[A-Za-z_][A-Za-z0-9_]*$") {
+        throw "symbol must be an ASCII identifier of at most 256 characters";
+    }
+    return value;
+}
+
+fn _definition_line(line, symbol) {
+    let escaped = symbol; // _identifier restricts this to regex-literal characters.
+    let prefixes = [
+        "^[ \\t]*(?:pub[ \\t]+|public[ \\t]+|private[ \\t]+|protected[ \\t]+|internal[ \\t]+|static[ \\t]+|export[ \\t]+)*(?:async[ \\t]+)?fn[ \\t]+" + escaped + "(?:[ \\t]*\\(|[ \\t]*<)",
+        "^[ \\t]*(?:async[ \\t]+)?def[ \\t]+" + escaped + "[ \\t]*\\(",
+        "^[ \\t]*(?:export[ \\t]+|public[ \\t]+|private[ \\t]+|protected[ \\t]+|internal[ \\t]+)*(?:class|struct|enum|interface|trait|type)[ \\t]+" + escaped + "(?:[ \\t{(<:=]|$)",
+        "^[ \\t]*(?:export[ \\t]+|public[ \\t]+|private[ \\t]+|protected[ \\t]+|static[ \\t]+)*function[ \\t]+" + escaped + "[ \\t]*\\(",
+        "^[ \\t]*(?:pub[ \\t]+|export[ \\t]+)?(?:const|let|var|static)[ \\t]+" + escaped + "(?:[ \\t]*[:=]|[ \\t]+)"
+    ];
+    for i len(prefixes) { if regex_match(line, prefixes[i]) { return true; } }
+    return false;
+}
+
+// Bounded source-symbol scan over descriptor-confined project snapshots. It is
+// deliberately lexical rather than an LSP claim, but unlike grep_code it uses
+// exact identifier boundaries and a global byte/file/match budget.
+fn symbol_search(symbol, dir = ".", max_matches = 50, definitions_only = false) {
+    symbol = _identifier(symbol);
+    let root = sec.safe_rel_path(dir, ".");
+    max_matches = sec.clamp(max_matches, 1, sec.MAX_GREP_MATCHES);
+    let max_files = 1000;
+    let max_total_bytes = 16777216;
+    let files = list_files(root, max_files, sec.MAX_DEPTH);
+    let out = [];
+    let scanned_files = 0;
+    let scanned_bytes = 0;
+    let truncated = len(files) >= max_files;
+    let token = "(^|[^A-Za-z0-9_])" + symbol + "([^A-Za-z0-9_]|$)";
+    let i = 0;
+    while i < len(files) and len(out) < max_matches and scanned_bytes < max_total_bytes {
+        let p = files[i];
+        let remaining_bytes = max_total_bytes - scanned_bytes;
+        let read_chars = num_floor(remaining_bytes / 4);
+        if read_chars < 1 { truncated = true; break; }
+        if read_chars > sec.MAX_READ_CHARS { read_chars = sec.MAX_READ_CHARS; }
+        let loaded = try sec.read_project_text_info(p, read_chars) catch nil;
+        if loaded != nil {
+            scanned_files = scanned_files + 1;
+            scanned_bytes = scanned_bytes + loaded.returned_bytes;
+            if loaded.truncated { truncated = true; }
+            let lines = str_split(loaded.text, "\n");
+            let j = 0;
+            while j < len(lines) and len(out) < max_matches {
+                let matched = if definitions_only { _definition_line(lines[j], symbol) }
+                    else { regex_match(lines[j], token) };
+                if matched { out[len(out)] = map{ path: p, line: j + 1, text: lines[j] }; }
+                j = j + 1;
+            }
+        }
+        i = i + 1;
+    }
+    if i < len(files) or len(out) >= max_matches or scanned_bytes >= max_total_bytes { truncated = true; }
+    return map{
+        ok: true, matches: out, returned: len(out), symbol: symbol,
+        definitions_only: definitions_only, scanned_files: scanned_files,
+        scanned_bytes: scanned_bytes, max_matches: max_matches,
+        max_files: max_files, max_total_bytes: max_total_bytes,
+        truncated: truncated, race_resistant: platform() == "linux"
+    };
+}
+
 fn text_stats(text) {
     let lines = str_split(text, "\n");
     let words = str_split(str_trim(text), " ");
@@ -158,39 +325,15 @@ fn text_stats(text) {
 }
 
 fn compress_ws_collapse(text, max_chars = nil) {
-    let s = str_trim(text);
-    let parts = str_split(s, " ");
-    let out = "";
-    for i len(parts) {
-        let p = str_trim(parts[i]);
-        if p != "" {
-            if out != "" { out = out + " "; }
-            out = out + p;
-        }
-    }
-    return _truncate(out, max_chars);
+    return texttools.compress_ws_collapse(text, if max_chars == nil { 4000 } else { max_chars });
 }
 
 fn compress_simplify_whitespace(text, max_chars = nil) {
-    return compress_ws_collapse(str_replace_all(text, "\n", " "), max_chars);
+    return texttools.compress_simplify_whitespace(text, if max_chars == nil { 4000 } else { max_chars });
 }
 
 fn summarize_text(text, max_chars = 1200, max_sentences = 6) {
-    let normalized = str_replace_all(text, "\n", " ");
-    let sentences = str_split(normalized, ".");
-    let out = "";
-    let used = 0;
-    for i len(sentences) {
-        if used >= max_sentences { return _truncate(out, max_chars); }
-        let s = str_trim(sentences[i]);
-        if s != "" {
-            if out != "" { out = out + ". "; }
-            out = out + s;
-            used = used + 1;
-        }
-    }
-    if out != "" { out = out + "."; }
-    return _truncate(out, max_chars);
+    return texttools.summarize_text(text, max_chars, max_sentences);
 }
 
 fn format_prefix_lines(text, prefix = "> ", max_chars = nil) {
@@ -220,8 +363,9 @@ fn call_core(tool, args = nil) {
     if tool == "read_file" { return read_file(try args.path catch ".", try args.start_line catch nil, try args.end_line catch nil, try args.max_chars catch nil); }
     if tool == "read_file_tail" { return read_file_tail(try args.path catch ".", try args.last_lines catch try args.n catch 40, try args.max_chars catch nil); }
     if tool == "list_files" { return list_files(try args.path catch try args.dir catch ".", try args.max_entries catch nil, try args.max_depth catch nil); }
-    if tool == "project_tree" { return project_tree(try args.path catch try args.dir catch ".", try args.max_depth catch 3, try args.max_entries catch 200); }
+    if tool == "project_tree" { return project_tree(args); }
     if tool == "grep_code" { return grep_code(try args.pattern catch "", try args.path catch try args.dir catch ".", try args.max_matches catch nil); }
+    if tool == "symbol_search" { return symbol_search(try args.symbol catch "", try args.path catch try args.dir catch ".", try args.max_matches catch 50, try args.definitions_only catch false); }
     if tool == "text_stats" { return text_stats(try args.text catch ""); }
     if tool == "compress_ws_collapse" { return compress_ws_collapse(try args.text catch "", try args.max_chars catch nil); }
     if tool == "compress_simplify_whitespace" { return compress_simplify_whitespace(try args.text catch "", try args.max_chars catch nil); }
@@ -239,6 +383,7 @@ fn implemented_tools() {
         "list_files",
         "project_tree",
         "grep_code",
+        "symbol_search",
         "text_stats",
         "compress_ws_collapse",
         "compress_simplify_whitespace",
@@ -251,4 +396,4 @@ fn implemented_tools() {
 export workspace_context, read_file, read_file_tail, list_files, project_tree,
        grep_code, text_stats, compress_ws_collapse, compress_simplify_whitespace,
        summarize_text, format_prefix_lines, json_validate_file, call_core,
-       implemented_tools;
+       implemented_tools, symbol_search;

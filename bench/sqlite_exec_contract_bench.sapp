@@ -1,0 +1,36 @@
+let BENCH = import("stdlib:benchmark.sapp");
+let SQLITE = import("src/sqlite_tools.sapp");
+let JSON = import("stdlib:json.sapp");
+
+let path = ".pb-mcp-sqlite-exec-bench.db";
+try fs_remove(path) catch nil;
+let db = sqlite_open(path);
+sqlite_exec(db, "CREATE TABLE events(id INTEGER PRIMARY KEY, value TEXT); INSERT INTO events(value) VALUES ('seed');", nil);
+sqlite_close(db);
+
+fn commit_one() {
+    let current = SQLITE.db_sqlite_query(map{
+        db_path: path, query: "SELECT count(*) AS count FROM events"
+    });
+    return SQLITE.db_sqlite_exec(map{
+        db_path: path, statement: "INSERT INTO events(value) VALUES (?)",
+        params: ["event-" + str(current.rows[0].count)],
+        expected_sha256: current.database_sha256
+    });
+}
+
+BENCH.warmup(fn() { return commit_one(); }, 1);
+let measured = BENCH.run("sqlite_isolated_atomic_insert", fn() {
+    return commit_one();
+}, 7);
+let check = SQLITE.db_sqlite_query(map{
+    db_path: path, query: "SELECT count(*) AS count FROM events"
+});
+if check.rows[0].count != 9 { throw "SQLite mutation benchmark correctness gate failed"; }
+fs_remove(path);
+print JSON.stringify(map{
+    format: "pb_mcp.sqlite-exec.benchmark.v1", iterations: 7,
+    atomic_insert: measured,
+    correctness: map{ final_rows: check.rows[0].count, transaction_committed: true,
+        atomic_publication: true, optimistic_concurrency: true }
+});

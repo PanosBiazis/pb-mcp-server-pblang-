@@ -1,0 +1,78 @@
+let COMPLETION = import("src/completion_tools.sapp");
+let REGISTRY = import("src/functional_registry.sapp");
+let PROTOCOL = import("src/mcp_protocol.sapp");
+
+fn expect(condition, message) { if not condition { throw message; } }
+fn fails(callable) { return try { callable(); false } catch true; }
+
+let path = "tests/fixtures/.pb-mcp-gzip-binary.bin";
+let binary = [];
+for i 1024 { binary[len(binary)] = num_mod(i * 193 + 7, 256); }
+fs_write_bytes(path, binary);
+
+let text = "alpha\nbeta\nPBLang café\n";
+let encoded = COMPLETION.call_completion("compress_gzip_base64", map{ text: text });
+expect(type(encoded) == "string" and len(encoded) > 20,
+       "text compression returns standard Base64 text");
+expect(COMPLETION.call_completion("decompress_gzip_base64", map{
+    payload_base64: encoded
+}) == text, "UTF-8 gzip/Base64 round trip is exact");
+
+let file_encoded = COMPLETION.call_completion("compress_gzip_base64", map{ input_path: path });
+let binary_json = COMPLETION.call_completion("decompress_gzip_base64", map{
+    payload_base64: file_encoded
+});
+let binary_result = json_parse(binary_json);
+expect(binary_result.binary and binary_result.bytes == len(binary) and
+       base64_decode_bytes(binary_result.data_base64) == binary,
+       "binary file round trip preserves every byte and uses Rust-compatible JSON");
+
+expect(fails(fn() { COMPLETION.call_completion("compress_gzip_base64", map{}); }),
+       "compression requires one source");
+expect(fails(fn() { COMPLETION.call_completion("compress_gzip_base64", map{
+    text: "x", input_path: path
+}); }), "compression rejects ambiguous sources");
+expect(fails(fn() { COMPLETION.call_completion("decompress_gzip_base64", map{
+    payload_base64: "not base64"
+}); }), "non-canonical Base64 fails closed");
+
+let bad_crc = base64_decode_bytes(encoded);
+bad_crc[len(bad_crc) - 5] = bit_xor(bad_crc[len(bad_crc) - 5], 1);
+expect(fails(fn() { COMPLETION.call_completion("decompress_gzip_base64", map{
+    payload_base64: base64_encode_bytes(bad_crc)
+}); }), "GZIP CRC corruption fails closed");
+let trailing = base64_decode_bytes(encoded); trailing[len(trailing)] = 0;
+expect(fails(fn() { COMPLETION.call_completion("decompress_gzip_base64", map{
+    payload_base64: base64_encode_bytes(trailing)
+}); }), "trailing GZIP bytes fail closed");
+
+// This 56-character standard-GZIP fixture expands to 4,097 'z' bytes. It
+// exercises the same bounded decoder path with a 4 KiB cap, avoiding a 2 MiB
+// allocation in every semantic run. The public wrapper fixes the cap at 2 MiB.
+let bounded_bomb = "H4sIAAAAAAACA+3BAQ0AAADCoN5Pbw8HFAAAAHBvaVJ+JQEQAAA=";
+expect(fails(fn() { COMPLETION.decode_gzip_base64_bounded(bounded_bomb, 4096); }),
+       "bounded decoder rejects output one byte above its configured cap");
+expect(len(COMPLETION.decode_gzip_base64_bounded(bounded_bomb, 4097)) == 4097,
+       "bounded decoder accepts the exact configured output boundary");
+
+let compressed_state = REGISTRY.classify("compress_gzip_base64", true);
+let decompressed_state = REGISTRY.classify("decompress_gzip_base64", true);
+expect(compressed_state.status == "complete" and compressed_state.public_mcp and
+       decompressed_state.status == "complete" and decompressed_state.public_mcp,
+       "both tools are public only with complete evidence-backed schemas");
+let public_call = PROTOCOL.handle(map{
+    jsonrpc: "2.0", id: 1, method: "tools/call",
+    params: map{ name: "decompress_gzip_base64", arguments: map{ payload_base64: encoded } }
+});
+expect(not public_call.value.result.isError and
+       public_call.value.result.structuredContent.value == text,
+       "decompression executes through validated public MCP dispatch");
+let invalid_call = PROTOCOL.handle(map{
+    jsonrpc: "2.0", id: 2, method: "tools/call",
+    params: map{ name: "compress_gzip_base64", arguments: map{ text: "x", extra: true } }
+});
+expect((try invalid_call.value.error.code catch 0) == -32602,
+       "public schema rejects unknown arguments before dispatch");
+
+fs_remove(path);
+print "pb_mcp_gzip_base64_contract_pass";

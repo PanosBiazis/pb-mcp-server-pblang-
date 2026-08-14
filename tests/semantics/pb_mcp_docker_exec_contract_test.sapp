@@ -1,0 +1,92 @@
+let SYSTEM = import("src/system_tools.sapp");
+let FUNCTIONAL = import("src/functional_registry.sapp");
+
+fn expect(value, message) { if not value { throw "FAIL docker exec: " + message; } }
+fn rejected(callable) { return try { callable(); false } catch true; }
+
+fn process_result(command_ok, stdout = "", stderr = "", exit_code = 0) {
+    return map{ ok: true, executed: true, command_ok: command_ok, stdout: stdout, stderr: stderr,
+        exit_code: exit_code, timed_out: false, output_truncated: false,
+        stdout_utf8: true, stderr_utf8: true, returned_output_bytes: len(stdout) + len(stderr),
+        process_group_terminated: true };
+}
+
+fn backend(running = true, mode = "success") {
+    let state = map{ calls: 0, inspect_calls: 0, exec_calls: 0, last: [],
+        running: running, mode: mode };
+    let runner = fn(argv, timeout_ms, max_output) {
+        state.calls = state.calls + 1; state.last = argv;
+        if argv[0] == "inspect" {
+            state.inspect_calls = state.inspect_calls + 1;
+            if state.mode == "inspect-fail" { return process_result(false, "secret", "private", 1); }
+            let running_text = "false\n";
+            if state.running { running_text = "true\n"; }
+            return process_result(true, running_text);
+        }
+        state.exec_calls = state.exec_calls + 1;
+        if state.mode == "fail" { return process_result(false, "secret stdout", "secret stderr", 7); }
+        if state.mode == "timeout" { let out = process_result(false, "", "", 124); out.timed_out = true; return out; }
+        if state.mode == "truncated" { let out = process_result(true, "large", "", 0); out.output_truncated = true; return out; }
+        return process_result(true, "hello\n", "", 0);
+    };
+    return map{ state: state, runner: runner };
+}
+
+let structured = SYSTEM._docker_exec_command(map{ argv: ["printf", "%s", "hello world"] });
+let compatible = SYSTEM._docker_exec_command(map{ command: "printf '%s' 'hello world'" });
+expect(structured.argv[0] == "printf" and compatible.argv[2] == "hello world"
+       and not structured.shell_used and not compatible.shell_used,
+    "structured and compatibility inputs produce literal argv");
+for unsafe in ["sh -c 'id'", "echo $(id)", "echo x | sh", "echo x; id", "echo x > out"] {
+    expect(rejected(fn() { SYSTEM._docker_exec_command(map{ command: unsafe }); }),
+        "shell semantics must fail: " + unsafe);
+}
+expect(rejected(fn() { SYSTEM._docker_exec_command(map{ argv: ["/bin/sh", "-c", "id"] }); })
+       and rejected(fn() { SYSTEM._docker_exec_command(map{ argv: ["-bad"] }); })
+       and rejected(fn() { SYSTEM._docker_exec_command(map{ argv: ["true"], command: "true" }); }),
+    "path programs, option programs, and ambiguous input must fail");
+expect(SYSTEM._docker_exec_program_allowed("printf", "true, printf")
+       and not SYSTEM._docker_exec_program_allowed("sh", "true,printf")
+       and not SYSTEM._docker_exec_program_allowed("true", ""),
+    "program allowlist uses exact non-empty entries");
+
+let live = backend();
+let result = SYSTEM._docker_exec_transaction("fixture", structured, 5000, false, live.runner);
+expect(result.ok and result.executed and result.verified_running and result.literal_argv
+       and result.in_container_timeout and result.host_process_group_terminated
+       and not result.shell_used and not result.output_exposed
+       and live.state.inspect_calls == 1 and live.state.exec_calls == 1
+       and live.state.last[0] == "exec" and live.state.last[2] == "timeout"
+       and live.state.last[5] == "5s" and live.state.last[6] == "printf",
+    "running container executes one doubly bounded literal command");
+
+let visible = backend();
+let visible_result = SYSTEM._docker_exec_transaction("fixture", structured, 5000, true, visible.runner);
+expect(visible_result.ok and visible_result.output_exposed and visible_result.stdout == "hello\n",
+    "bounded output is returned only after explicit opt-in");
+
+let stopped = backend(false);
+expect(not SYSTEM._docker_exec_transaction("fixture", structured, 5000, false, stopped.runner).ok
+       and stopped.state.exec_calls == 0, "stopped container fails before exec");
+for mode in ["inspect-fail", "fail", "timeout", "truncated"] {
+    let bad = backend(true, mode);
+    let denied = SYSTEM._docker_exec_transaction("fixture", structured, 5000, false, bad.runner);
+    expect(not denied.ok and not denied.output_exposed
+           and not str_contains(json_stringify(denied), "secret"),
+        "failure mode must fail closed without output: " + mode);
+}
+
+let registry = FUNCTIONAL.classify("sys_docker_exec", true);
+expect(registry.status == "complete" and not registry.public_mcp and len(registry.evidence_ids) == 5,
+    "registry publishes private completion evidence");
+expect(FUNCTIONAL.validate_arguments("sys_docker_exec", map{
+    container: "fixture", argv: ["printf", "ok"]
+}).ok and FUNCTIONAL.validate_arguments("sys_docker_exec", map{
+    container: "fixture", command: "printf ok"
+}).ok and not FUNCTIONAL.validate_arguments("sys_docker_exec", map{
+    container: "../fixture", argv: ["true"]
+}).ok and not FUNCTIONAL.validate_arguments("sys_docker_exec", map{
+    container: "fixture", argv: ["true"], command: "true"
+}).ok, "registry enforces exact mutually exclusive Docker schema");
+
+print "pb_mcp_docker_exec_contract_pass";

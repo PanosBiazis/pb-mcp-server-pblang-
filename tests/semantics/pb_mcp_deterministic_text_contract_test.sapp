@@ -1,0 +1,97 @@
+let TEXT = import("src/text_tools.sapp");
+let CORE = import("src/core_tools.sapp");
+let ROUTER = import("src/router.sapp");
+let FUNCTIONAL = import("src/functional_registry.sapp");
+
+fn expect(value, message) { if not value { throw "FAIL " + message; } }
+
+fn repeat(value, count) {
+    let out = "";
+    for _i count { out = out + value; }
+    return out;
+}
+
+expect(TEXT.compress_ws_collapse("  one   two\n three\t four ", 100) == "one two\nthree four",
+    "whitespace collapse preserves line structure");
+expect(TEXT.compress_simplify_whitespace("  one   two\n three\t four ", 100) == "one two three four",
+    "whitespace simplification flattens all whitespace");
+expect(TEXT.compress_markdown_links("A [label](https://example.test) and ![alt](x.png).", 100) == "A label and alt.",
+    "markdown links keep visible text");
+expect(TEXT.compress_double_slash_line_comments("let u = \"https://x\"; // inline\n  // full\nnext", 200, true) ==
+       "let u = \"https://x\"; // inline\nnext", "only full-line comments are removed");
+expect(TEXT.compress_markdown_frontmatter("---\ntitle: x\nbody", 100) == "---\ntitle: x\nbody",
+    "unterminated frontmatter is preserved");
+expect(TEXT.compress_markdown_frontmatter("---\ntitle: x\n---\nbody", 100) == "body",
+    "closed leading frontmatter is removed");
+expect(TEXT.compress_strip_tags("2 < 3 and <b>bold</b>", 100) == "2 < 3 and bold",
+    "tag stripping preserves non-markup less-than signs");
+
+let line_clipped = TEXT.compress_truncate_lines(repeat("x", 40) + "\nshort", 16, 40);
+expect(str_starts_with(line_clipped, repeat("x", 13) + "..."), "per-line width is exact");
+let clipped = TEXT.compress_truncate_lines(repeat("x", 40) + "\nshort", 16, 20);
+expect(len(clipped) == 20, "total output budget is exact");
+let middle = TEXT.compress_truncate_middle(repeat("a", 20) + repeat("z", 20), 15, 5);
+expect(len(middle) == 13 and middle == "aaaaa...zzzzz", "middle truncation respects margin and total limit");
+
+let diff = "--- a/z.sapp\n+++ b/z.sapp\n@@ -1 +1 @@\n-old\n+new\n--- a/a.sapp\n+++ b/a.sapp";
+let stats = TEXT.compress_unified_diff_stats(diff, 100);
+expect(stats.added == 1 and stats.removed == 1 and stats.hunks == 1, "diff stats ignore headers");
+let files = TEXT.summarize_diff_file_list(diff, 20, 100);
+expect(len(files) == 2 and files[0] == "a.sapp" and files[1] == "z.sapp",
+    "diff paths are unique and deterministically sorted");
+
+let terms = TEXT.summarize_top_terms("beta alpha beta alpha gamma", 2, 3, 100);
+expect(terms[0].term == "alpha" and terms[0].count == 2 and terms[1].term == "beta",
+    "term ties use lexical order");
+let ids = TEXT.summarize_identifier_frequency("Foo foo _x 9bad Foo", 1, 10, 100, false);
+expect(ids[0].identifier == "Foo" and ids[0].count == 2,
+    "identifier scanner honors ASCII identifier grammar and case");
+let folded = TEXT.summarize_identifier_frequency("Foo foo", 1, 10, 100, true);
+expect(folded[0].identifier == "foo" and folded[0].count == 2, "identifier folding is explicit");
+
+let duplicate = TEXT.summarize_duplicate_lines("b\na\nb\na", 2, 10, 100);
+expect(duplicate[0].line == "a" and duplicate[1].line == "b", "duplicate ties are deterministic");
+let ranked = TEXT.summarize_rank_lines_by_keywords("alpha\nbeta alpha alpha\nalphabet", ["alpha"], 3, 100);
+expect(len(ranked) == 2 and ranked[0].line == 2 and ranked[0].score == 2 and ranked[1].line == 1,
+    "keyword ranking uses whole tokens and score order");
+
+let bullets = TEXT.summarize_bullets("- first\n1. second\nplain", 10, 100);
+expect(len(bullets) == 2 and bullets[1] == "1. second", "numbered bullets are supported");
+let headings = TEXT.summarize_headings("# One\n###bad\n## Two", 10, 100);
+expect(len(headings) == 2 and headings[1].level == 2 and headings[1].heading == "Two",
+    "ATX headings require a separating space");
+
+let json_null = TEXT.summarize_json_structure("null", 4, 20, 20, 100);
+expect(json_null.ok and json_null.root_type == "nil", "valid JSON null is not classified as invalid");
+let json_shape = TEXT.summarize_json_structure("{\"b\":1,\"a\":[true]}", 4, 20, 20, 100);
+expect(json_shape.ok and json_shape.shape.a.type == "array" and json_shape.shape.a.length == 1,
+    "JSON structure is parsed before output budgeting");
+
+expect(TEXT.text_levenshtein_distance("kitten", "sitting", 100) == 3,
+    "Levenshtein distance remains exact");
+expect(TEXT.text_token_jaccard("a a b", "a a c", true, 256, 50) == 1.0 / 3.0,
+    "Jaccard intersection counts distinct tokens once");
+let lcs = TEXT.text_longest_common_substring("xabcd", "yabcz", 100);
+expect(lcs.length == 3 and lcs.text == "abc", "longest common substring uses bounded dynamic programming");
+expect(TEXT.text_djb2_hash("A") != TEXT.text_djb2_hash("a"), "DJB2 hashes actual UTF-8 bytes");
+
+let summary = TEXT.summarize_text("Common alpha here. Rare beta. Common alpha again!", 100, 1);
+expect(str_contains(summary, "alpha"), "extractive summary selects by deterministic term salience");
+let segments = TEXT.summarize_segments(["Alpha shared.", "Alpha again."], 100, 1);
+expect(str_contains(segments, "Alpha"), "segment summarization merges the canonical segments array");
+expect(CORE.compress_ws_collapse(" a   b\n c ", 100) == TEXT.compress_ws_collapse(" a   b\n c ", 100),
+    "core wrapper uses the canonical text implementation");
+let routed = ROUTER.call("compress_truncate_lines", map{ text: repeat("z", 30), max_line_chars: 16, max_chars: 18 });
+expect(routed.ok and len(routed.value) <= 18, "router accepts canonical truncate-lines arguments");
+expect(FUNCTIONAL.classify("summarize_segments", true).status == "complete",
+    "tested segment summarization is evidence-backed complete");
+expect(FUNCTIONAL.validate_arguments("summarize_segments", map{ segments: ["a", "b"] }).ok,
+    "canonical segment schema accepts a bounded array");
+expect(not FUNCTIONAL.validate_arguments("summarize_segments", map{ text: "legacy" }).ok,
+    "the former incompatible segment contract fails closed");
+expect(not FUNCTIONAL.validate_arguments("compress_truncate_lines", map{ text: "x", max_lines: 4 }).ok,
+    "the former wrong truncate-lines parameter fails closed");
+expect(not FUNCTIONAL.validate_arguments("summarize_top_terms", map{ text: "x", top_n: 2 }).ok,
+    "noncanonical ranking arguments fail at the MCP boundary");
+
+print "pb_mcp_deterministic_text_contract_pass";

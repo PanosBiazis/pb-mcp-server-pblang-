@@ -1,0 +1,187 @@
+let CONVERT = import("src/convert_tools.sapp");
+let REGISTRY = import("src/functional_registry.sapp");
+let ZIP = import("stdlib:zipfile.sapp");
+let TAR = import("stdlib:tar.sapp");
+let PROCESS = import("stdlib:linux_process.sapp");
+let DIRFS = import("stdlib:linux_dirfs.sapp");
+
+fn expect(condition, message) { if not condition { throw message; } }
+fn fails(callable) { return try { callable(); false } catch true; }
+
+let ROOT = "tests/fixtures/.pb-mcp-archive-extract";
+fn cleanup() {
+    let paths = [
+        ROOT + "/out/nested/data.bin", ROOT + "/out/hello.txt", ROOT + "/out/nested",
+        ROOT + "/out", ROOT + "/collision/sentinel", ROOT + "/collision",
+        ROOT + "/valid.zip", ROOT + "/unsafe.zip", ROOT + "/duplicate.zip",
+        ROOT + "/corrupt.zip", ROOT + "/encrypted.zip", ROOT + "/mismatch.zip",
+        ROOT + "/link.tar", ROOT + "/link.zip",
+        ROOT + "/sample.tar.bz2", ROOT + "/sample.tar.xz", ROOT + "/sample.tar.zst",
+        ROOT + "/bz-out/hello.txt", ROOT + "/bz-out/nested/data.bin", ROOT + "/bz-out/nested", ROOT + "/bz-out",
+        ROOT + "/xz-out/hello.txt", ROOT + "/xz-out/nested/data.bin", ROOT + "/xz-out/nested", ROOT + "/xz-out",
+        ROOT + "/zst-out/hello.txt", ROOT + "/zst-out/nested/data.bin", ROOT + "/zst-out/nested", ROOT + "/zst-out",
+        ROOT
+    ];
+    for i len(paths) { try fs_remove(paths[i]) catch nil; }
+}
+
+fn compressed(program, argv, bytes) {
+    let result = PROCESS.run(program, argv, map{
+        stdin_bytes: bytes, timeout_secs: 20, max_output_bytes: 4194304,
+        max_memory_bytes: 268435456, inherit_environment: false
+    });
+    expect(result.ok and result.command_ok and not result.output_truncated and
+           result.shell_used == false and len(result.stdout_bytes) > 0,
+           "fixture compressor is bounded and shell-free: " + program);
+    return result.stdout_bytes;
+}
+
+fn link_tar() {
+    let blob = TAR.create([map{ name: "link.txt", data: str_to_bytes("target") }]);
+    blob[156] = 50; // POSIX typeflag '2' (symlink)
+    let target = str_to_bytes("target.txt");
+    for i len(target) { blob[157 + i] = target[i]; }
+    for i 8 { blob[148 + i] = 32; }
+    let sum = 0;
+    for i 512 { sum = sum + blob[i]; }
+    let pos = 153;
+    while pos >= 148 { blob[pos] = 48 + num_mod(sum, 8); sum = num_floor(sum / 8); pos = pos - 1; }
+    blob[154] = 0; blob[155] = 32;
+    return blob;
+}
+
+fn zip_central_offset(blob) {
+    let i = 0;
+    while i + 3 < len(blob) {
+        if blob[i] == 80 and blob[i + 1] == 75 and blob[i + 2] == 1 and blob[i + 3] == 2 { return i; }
+        i = i + 1;
+    }
+    throw "ZIP fixture central directory not found";
+}
+
+fn zip_symlink(blob) {
+    let central = zip_central_offset(blob);
+    // Unix S_IFLNK (0120000) in the high 16 external-attribute bits.
+    blob[central + 38] = 0; blob[central + 39] = 0;
+    blob[central + 40] = 0; blob[central + 41] = 160;
+    return blob;
+}
+
+fn no_staging_dirs() {
+    let root = DIRFS.open(".", false, false);
+    expect(root.ok, "project root held for staging audit");
+    let listed = DIRFS.list(root, ".pb-mcp-private", 4096);
+    DIRFS.close(root);
+    expect(listed.ok and not listed.truncated, "private staging namespace is auditable");
+    for i len(listed.entries) {
+        expect(not str_starts_with(listed.entries[i], "archive-stage-"),
+               "archive transaction leaves no staging directory");
+    }
+}
+
+fn main() {
+    cleanup(); fs_mkdirs(ROOT);
+    let valid = ZIP.create([
+        map{ name: "hello.txt", data: str_to_bytes("hello") },
+        map{ name: "nested/data.bin", data: [0, 1, 128, 255] }
+    ]);
+    fs_write_bytes(ROOT + "/valid.zip", valid);
+    let result = CONVERT.convert_archive_extract(map{
+        path: ROOT + "/valid.zip", dest: ROOT + "/out",
+        max_entries: 10, max_file_bytes: 1024, max_total_bytes: 2048
+    });
+    expect(result.atomic_publication and result.destination_no_replace and
+           result.preflight_complete and result.all_files_verified_before_mutation and
+           result.transaction_rollback and result.files == 2,
+           "successful extraction publishes one verified atomic transaction");
+    expect(fs_read(ROOT + "/out/hello.txt") == "hello" and
+           fs_read_bytes(ROOT + "/out/nested/data.bin") == [0, 1, 128, 255],
+           "extracted text and binary bytes are exact");
+
+    fs_mkdirs(ROOT + "/collision"); fs_write(ROOT + "/collision/sentinel", "keep");
+    expect(fails(fn() { CONVERT.convert_archive_extract(map{
+        path: ROOT + "/valid.zip", dest: ROOT + "/collision"
+    }); }), "existing destination is never replaced");
+    expect(fs_read(ROOT + "/collision/sentinel") == "keep",
+           "destination collision preserves existing content");
+
+    fs_write_bytes(ROOT + "/unsafe.zip", ZIP.create([
+        map{ name: "safe.txt", data: str_to_bytes("first") },
+        map{ name: "../escape.txt", data: str_to_bytes("second") }
+    ]));
+    expect(fails(fn() { CONVERT.convert_archive_extract(map{
+        path: ROOT + "/unsafe.zip", dest: ROOT + "/unsafe-out"
+    }); }), "traversal fails during full preflight");
+    expect(not fs_exists(ROOT + "/unsafe-out") and not fs_exists(ROOT + "/escape.txt"),
+           "unsafe preflight creates no destination or escaped file");
+
+    fs_write_bytes(ROOT + "/duplicate.zip", ZIP.create([
+        map{ name: "same.txt", data: str_to_bytes("a") },
+        map{ name: "SAME.TXT", data: str_to_bytes("b") }
+    ]));
+    expect(fails(fn() { CONVERT.convert_archive_extract(map{
+        path: ROOT + "/duplicate.zip", dest: ROOT + "/duplicate-out"
+    }); }), "case-colliding entries fail before mutation");
+
+    let corrupt = valid; corrupt[40] = num_mod(corrupt[40] + 1, 256);
+    fs_write_bytes(ROOT + "/corrupt.zip", corrupt);
+    expect(fails(fn() { CONVERT.convert_archive_extract(map{
+        path: ROOT + "/corrupt.zip", dest: ROOT + "/corrupt-out"
+    }); }), "CRC corruption fails before staging");
+    expect(not fs_exists(ROOT + "/corrupt-out"), "corrupt archive leaves no destination");
+
+    let encrypted = slice(valid, 0, len(valid));
+    let encrypted_central = zip_central_offset(encrypted);
+    encrypted[6] = bit_or(encrypted[6], 1);
+    encrypted[encrypted_central + 8] = bit_or(encrypted[encrypted_central + 8], 1);
+    fs_write_bytes(ROOT + "/encrypted.zip", encrypted);
+    expect(fails(fn() { CONVERT.convert_archive_extract(map{
+        path: ROOT + "/encrypted.zip", dest: ROOT + "/encrypted-out"
+    }); }), "encrypted ZIP entries fail closed before staging");
+    expect(not fs_exists(ROOT + "/encrypted-out"), "encrypted ZIP creates no destination");
+
+    let mismatch = slice(valid, 0, len(valid)); mismatch[30] = 72;
+    fs_write_bytes(ROOT + "/mismatch.zip", mismatch);
+    expect(fails(fn() { CONVERT.convert_archive_extract(map{
+        path: ROOT + "/mismatch.zip", dest: ROOT + "/mismatch-out"
+    }); }), "local and central ZIP names must agree");
+    expect(not fs_exists(ROOT + "/mismatch-out"), "header mismatch creates no destination");
+
+    fs_write_bytes(ROOT + "/link.tar", link_tar());
+    expect(fails(fn() { CONVERT.convert_archive_extract(map{
+        path: ROOT + "/link.tar", dest: ROOT + "/link-out"
+    }); }), "TAR symlink entries fail during preflight");
+    expect(not fs_exists(ROOT + "/link-out"), "TAR link preflight creates no destination");
+
+    fs_write_bytes(ROOT + "/link.zip", zip_symlink(ZIP.create([
+        map{ name: "link.txt", data: str_to_bytes("target.txt") }
+    ])));
+    expect(fails(fn() { CONVERT.convert_archive_extract(map{
+        path: ROOT + "/link.zip", dest: ROOT + "/zip-link-out"
+    }); }), "ZIP Unix symlink entries fail during preflight");
+    expect(not fs_exists(ROOT + "/zip-link-out"), "ZIP link preflight creates no destination");
+
+    let tar_bytes = TAR.create([
+        map{ name: "hello.txt", data: str_to_bytes("hello") },
+        map{ name: "nested/data.bin", data: [0, 1, 128, 255] }
+    ]);
+    fs_write_bytes(ROOT + "/sample.tar.bz2", compressed("/usr/bin/bzip2", ["-c"], tar_bytes));
+    fs_write_bytes(ROOT + "/sample.tar.xz", compressed("/usr/bin/xz", ["-c"], tar_bytes));
+    fs_write_bytes(ROOT + "/sample.tar.zst", compressed("/usr/bin/zstd", ["-q", "-c"], tar_bytes));
+    let bz = CONVERT.convert_archive_extract(map{ path: ROOT + "/sample.tar.bz2", dest: ROOT + "/bz-out" });
+    let xz = CONVERT.convert_archive_extract(map{ path: ROOT + "/sample.tar.xz", dest: ROOT + "/xz-out" });
+    let zst = CONVERT.convert_archive_extract(map{ path: ROOT + "/sample.tar.zst", dest: ROOT + "/zst-out" });
+    expect(bz.archive_format == "tar.bz2" and xz.archive_format == "tar.xz" and
+           zst.archive_format == "tar.zstd" and
+           fs_read_bytes(ROOT + "/zst-out/nested/data.bin") == [0, 1, 128, 255],
+           "bounded compressed-TAR adapters extract byte-exact content");
+
+    no_staging_dirs();
+    let state = REGISTRY.classify("convert_archive_extract", true);
+    expect(state.status == "complete" and not state.public_mcp,
+           "effectful extraction is complete but private/default-deny");
+    cleanup();
+    print "pb_mcp_archive_extract_contract_pass";
+}
+
+main();

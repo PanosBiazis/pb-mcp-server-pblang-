@@ -1,0 +1,200 @@
+let IDENTITY = import("src/identity_tools.sapp");
+let MCP = import("src/mcp_protocol.sapp");
+let FUNCTIONAL = import("src/functional_registry.sapp");
+let DIRFS = import("stdlib:linux_dirfs.sapp");
+
+fn expect(value, message) { if not value { throw "FAIL identity: " + message; } }
+fn rejected(work) { return try { work(); false } catch true; }
+
+let suffix = str_slice(sha256(str(now_ms()) + base64_encode_bytes(random_bytes(12))), 0, 20);
+let config_root = "/tmp/pb-mcp-identity-" + suffix;
+let storage = IDENTITY.store(config_root + "/pb-mcp-server/identity");
+
+fn cleanup() {
+    let root = DIRFS.open_absolute(storage.root, false, true);
+    if root.ok {
+        DIRFS.remove_file(root, "iam.json"); DIRFS.remove_file(root, "iam.lock");
+        DIRFS.close(root);
+    }
+    try fs_remove(storage.root) catch nil;
+    try fs_remove(config_root + "/pb-mcp-server") catch nil;
+    try fs_remove(config_root) catch nil;
+}
+
+cleanup();
+
+let boot = IDENTITY.call_with_store("identity_bootstrap", map{
+    display_name: "Alice", organization_id: "acme", organization_name: "Acme"
+}, "alice", storage);
+expect(boot.ok and boot.value.role == "owner" and boot.value.system_admin and boot.revision == 3 and
+       boot.principal == "alice" and boot.identity_domain_isolation and
+       not boot.project_resource_storage_isolated_per_organization,
+    "empty private store bootstraps one owner and organization");
+expect(rejected(fn() { IDENTITY.call_with_store("identity_bootstrap", map{}, "alice", storage); }),
+    "bootstrap is single-use");
+
+let bob = IDENTITY.call_with_store("user_create", map{
+    user_id: "bob", display_name: "Bob"
+}, "alice", storage);
+expect(bob.value.id == "bob", "admin capability creates a bounded global user");
+let bob_updated = IDENTITY.call_with_store("user_update", map{
+    display_name: "Bob Builder"
+}, "bob", storage);
+expect(bob_updated.value.changed and bob_updated.value.user.display_name == "Bob Builder",
+    "authenticated user updates only its own profile");
+expect(rejected(fn() { IDENTITY.call_with_store("user_update", map{
+    user_id: "alice", display_name: "Forged Alice"
+}, "bob", storage); }), "non-admin cannot update another user");
+expect(rejected(fn() { IDENTITY.call_with_store("user_create", map{
+    user_id: "mallory", display_name: "Mallory"
+}, "bob", storage); }), "deployment capability cannot replace the persisted system-admin role");
+IDENTITY.call_with_store("organization_member_set", map{
+    organization_id: "acme", user_id: "bob", role: "viewer"
+}, "alice", storage);
+let renamed = IDENTITY.call_with_store("organization_update", map{
+    organization_id: "acme", name: "Acme Engineering"
+}, "alice", storage);
+expect(renamed.value.changed and renamed.value.organization.name == "Acme Engineering",
+    "owner updates organization profile");
+let second = IDENTITY.call_with_store("organization_create", map{
+    organization_id: "private_org", name: "Private"
+}, "alice", storage);
+expect(second.value.id == "private_org", "authenticated user creates another owned organization");
+
+let bob_self = IDENTITY.call_with_store("identity_self", map{}, "bob", storage);
+expect(len(bob_self.value.organizations) == 1 and
+       bob_self.value.organizations[0].organization.id == "acme" and
+       bob_self.value.organizations[0].role == "viewer",
+    "principal sees only organizations where it is a member");
+let bob_auth = IDENTITY.call_with_store("organization_authorize", map{
+    organization_id: "acme", permission: "tools.read"
+}, "bob", storage);
+expect(bob_auth.value.allowed and bob_auth.value.role == "viewer",
+    "viewer receives the explicit read permission");
+let bob_execute = IDENTITY.call_with_store("organization_authorize", map{
+    organization_id: "acme", permission: "tools.execute"
+}, "bob", storage);
+expect(not bob_execute.value.allowed, "viewer cannot execute tools");
+expect(rejected(fn() { IDENTITY.call_with_store("organization_update", map{
+    organization_id: "acme", name: "Viewer takeover"
+}, "bob", storage); }), "viewer cannot update organization profile");
+let global_users = IDENTITY.call_with_store("user_list", map{}, "alice", storage);
+expect(global_users.value.scope == "global" and len(global_users.value.users) == 2,
+    "system administrator receives deterministic global user list");
+expect(rejected(fn() { IDENTITY.call_with_store("user_list", map{}, "bob", storage); }),
+    "non-admin cannot enumerate the global identity domain");
+expect(rejected(fn() { IDENTITY.call_with_store("identity_status", map{}, "bob", storage); }),
+    "non-admin cannot inspect global identity counts without organization scope");
+expect(rejected(fn() { IDENTITY.call_with_store("organization_get", map{
+    organization_id: "private_org"
+}, "bob", storage); }), "cross-organization reads fail closed");
+expect(rejected(fn() { IDENTITY.call_with_store("organization_member_set", map{
+    organization_id: "acme", user_id: "bob", role: "admin"
+}, "bob", storage); }), "viewer cannot escalate its own role");
+expect(rejected(fn() { IDENTITY.call_with_store("organization_member_remove", map{
+    organization_id: "private_org", user_id: "alice"
+}, "alice", storage); }), "last owner cannot be removed");
+expect(rejected(fn() { IDENTITY.call_with_store("identity_self", map{
+    principal: "alice"
+}, "bob", storage); }), "arguments cannot inject a principal");
+
+let state = IDENTITY.read_state(storage);
+expect(state.revision == 8 and len(map_keys(state.users)) == 2 and
+       len(map_keys(state.organizations)) == 2,
+    "state survives descriptor-held atomic reload with exact revision");
+let held = DIRFS.open_absolute(storage.root, false, true);
+let metadata = DIRFS.metadata(held, "iam.json"); DIRFS.close(held);
+expect(metadata.ok and bit_and(metadata.mode, 511) == 384, "persisted identity state is mode 0600");
+
+let runtime = "../pblang/target/release/pblang";
+let denied = proc_spawn_wait("/usr/bin/env", [
+    "-u", "PB_IAM_ADMIN_ENABLE", "-u", "PB_IAM_WRITE_ENABLE",
+    "PB_NETWORK_PROFILE=local", runtime, "run",
+    "tests/fixtures/pb_mcp_identity_default_deny_fixture.sapp", "--allow-all", "--", storage.root
+]);
+expect(denied.exit_code == 0 and str_contains(denied.stdout, "pb_mcp_identity_default_deny_fixture_pass"),
+    "identity mutations default deny without explicit capabilities: " + denied.stderr);
+
+let worker = "tests/fixtures/pb_mcp_identity_mutation_worker.sapp";
+let command = "PB_NETWORK_PROFILE=local PB_IAM_ADMIN_ENABLE=1 PB_IAM_WRITE_ENABLE=1 '" + runtime +
+    "' '" + worker + "' --allow-all -- '" + storage.root + "' dave Dave >/dev/null & a=$!; " +
+    "PB_NETWORK_PROFILE=local PB_IAM_ADMIN_ENABLE=1 PB_IAM_WRITE_ENABLE=1 '" + runtime +
+    "' '" + worker + "' --allow-all -- '" + storage.root + "' erin Erin >/dev/null & b=$!; " +
+    "wait $a; ar=$?; wait $b; br=$?; test $ar -eq 0 -a $br -eq 0";
+let concurrent = proc_spawn_wait("/bin/sh", ["-c", command]);
+expect(concurrent.exit_code == 0, "both serialized identity writers complete: " + concurrent.stderr);
+state = IDENTITY.read_state(storage);
+expect(state.revision == 10 and map_has(state.users, "dave") and map_has(state.users, "erin"),
+    "lock-serialized atomic updates preserve both concurrent writers");
+
+let child = proc_spawn_wait("/usr/bin/env", [
+    "XDG_CONFIG_HOME=" + config_root,
+    "PB_NETWORK_PROFILE=local", "PB_IAM_ADMIN_ENABLE=1", "PB_IAM_WRITE_ENABLE=1",
+    runtime, "run",
+    "tests/fixtures/pb_mcp_identity_transport_fixture.sapp", "--allow-all"
+]);
+expect(child.exit_code == 0 and str_contains(child.stdout, "pb_mcp_identity_transport_fixture_pass"),
+    "router, MCP and HTTP principal propagation passes in an isolated immutable environment: " + child.stderr);
+
+let tool_names = IDENTITY.tool_list();
+for ti len(tool_names) {
+    let record = FUNCTIONAL.classify(tool_names[ti], true);
+    expect(record.status == "complete" and record.public_mcp and
+           len(record.evidence_ids) >= 2 and not record.input_schema.additionalProperties,
+        tool_names[ti] + " has strict evidence-backed public schema");
+}
+expect(not FUNCTIONAL.validate_arguments("identity_self", map{ principal: "alice" }).ok,
+    "public schema rejects caller-supplied identity fields");
+expect(not FUNCTIONAL.validate_arguments("organization_authorize", map{
+    organization_id: "acme", permission: "tools.execut"
+}).ok, "unknown permissions fail schema validation");
+
+let self_read_only = false; let users_read_only = false;
+let user_update_mutating = false; let organization_update_mutating = false;
+let remove_destructive = false;
+let cursor = "0"; let page = 0;
+while cursor != nil and page < 20 {
+    let listed = MCP.handle_as(map{ jsonrpc: "2.0", id: 8 + page,
+        method: "tools/list", params: map{ cursor: cursor } }, "bob");
+    let descriptors = listed.value.result.tools;
+    for di len(descriptors) {
+        if descriptors[di].name == "identity_self" {
+            self_read_only = descriptors[di].annotations.readOnlyHint and
+                not descriptors[di].annotations.destructiveHint;
+        }
+        if descriptors[di].name == "user_list" {
+            users_read_only = descriptors[di].annotations.readOnlyHint and
+                not descriptors[di].annotations.destructiveHint;
+        }
+        if descriptors[di].name == "user_update" {
+            user_update_mutating = not descriptors[di].annotations.readOnlyHint and
+                not descriptors[di].annotations.destructiveHint;
+        }
+        if descriptors[di].name == "organization_update" {
+            organization_update_mutating = not descriptors[di].annotations.readOnlyHint and
+                not descriptors[di].annotations.destructiveHint;
+        }
+        if descriptors[di].name == "organization_member_remove" {
+            remove_destructive = descriptors[di].annotations.destructiveHint;
+        }
+    }
+    cursor = try listed.value.result.nextCursor catch nil; page = page + 1;
+}
+expect(self_read_only and users_read_only and user_update_mutating and
+    organization_update_mutating and remove_destructive,
+    "MCP discovery publishes accurate identity read/destructive annotations");
+
+cleanup();
+let symlink_root = DIRFS.open_absolute(storage.root, true, true);
+let held_path = DIRFS.descriptor_path(symlink_root);
+expect(held_path.ok, "held identity root is available for symlink negative fixture");
+fs_write("/tmp/pb-mcp-identity-outside-" + suffix, "{}");
+let linked = proc_spawn_wait("/bin/ln", ["-s", "/tmp/pb-mcp-identity-outside-" + suffix,
+    held_path.path + "/iam.json"]);
+DIRFS.close(symlink_root);
+expect(linked.exit_code == 0 and rejected(fn() { IDENTITY.read_state(storage); }),
+    "symlink state is refused rather than treated as an empty bootstrap store");
+try fs_remove(storage.root + "/iam.json") catch nil;
+try fs_remove("/tmp/pb-mcp-identity-outside-" + suffix) catch nil;
+cleanup();
+print "pb_mcp_identity_contract_pass";

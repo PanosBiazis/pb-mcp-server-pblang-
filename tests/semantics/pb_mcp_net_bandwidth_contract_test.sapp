@@ -1,0 +1,45 @@
+let NET=import("src/net_iot_tools.sapp");
+let NETWORK=import("src/sandbox_network.sapp");
+let FUNCTIONAL=import("src/functional_registry.sapp");
+
+fn expect(value,message){if not value{throw "FAIL net bandwidth: "+message;}}
+fn rejected(work) { return try { work(); false } catch true; }
+
+let metric=NETWORK._download_metrics("200|1048576|524288.5|2.000|203.0.113.8",
+    "203.0.113.8",1048576);
+expect(metric.ok and metric.http_ok and metric.download_bytes==1048576
+    and metric.download_bytes_per_sec==524288.5 and metric.throughput_mbps==4.194308
+    and metric.elapsed_ms==2000,"verified metric parser preserves exact units");
+expect(not NETWORK._download_metrics("200|1048577|1|1|203.0.113.8",
+        "203.0.113.8",1048576).ok
+    and not NETWORK._download_metrics("200|10|1|1|203.0.113.9",
+        "203.0.113.8",1048576).ok
+    and not NETWORK._download_metrics("garbage","203.0.113.8",1048576).ok,
+    "byte overrun peer mismatch and malformed metrics fail closed");
+
+expect(rejected(fn(){NET.net_tool("net_bandwidth_test",map{url:"http://example.com/"});})
+    and rejected(fn(){NET.net_tool("net_bandwidth_test",map{url:"https://127.0.0.1/"});})
+    and rejected(fn(){NET.net_tool("net_bandwidth_test",map{url:"https://example.com/",timeout_secs:4});})
+    and rejected(fn(){NET.net_tool("net_bandwidth_test",map{url:"https://example.com/",max_download_bytes:8388609});})
+    and rejected(fn(){NET.net_tool("net_bandwidth_test",map{typo:true});}),
+    "plaintext private malformed bounds and unknown arguments fail closed");
+let denied=proc_spawn_wait("/usr/bin/env",["-u","PB_NET_BANDWIDTH_ENABLE",
+    "../pblang/target/release/pblang","run",
+    "tests/fixtures/pb_mcp_net_bandwidth_default_deny_fixture.sapp","--allow-all"]);
+expect(denied.exit_code==0 and str_contains(denied.stdout,"pb_mcp_net_bandwidth_default_deny_pass"),
+    "bandwidth capability is default deny");
+
+let failed=NET.net_tool("net_bandwidth_test",map{
+    url:"https://pb-mcp-bandwidth.invalid/",timeout_secs:5,max_download_bytes:16384});
+expect(not failed.ok and not failed.executed and failed.ssrf_blocked,
+    "complete transport route fails closed before download on invalid DNS");
+
+let record=FUNCTIONAL.classify("net_bandwidth_test",true);
+expect(record.status=="complete" and not record.public_mcp and len(record.evidence_ids)==3
+    and not record.input_schema.additionalProperties,"strict private registry contract");
+expect(FUNCTIONAL.validate_arguments("net_bandwidth_test",map{
+        url:"https://example.com/",max_download_bytes:8388608}).ok
+    and not FUNCTIONAL.validate_arguments("net_bandwidth_test",map{
+        url:"http://example.com/"}).ok,"registry matches HTTPS and byte policy");
+
+print "pb_mcp_net_bandwidth_contract_pass";

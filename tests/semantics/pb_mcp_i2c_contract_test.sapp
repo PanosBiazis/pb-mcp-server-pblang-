@@ -1,0 +1,41 @@
+let NET=import("src/net_iot_tools.sapp");
+let REGISTRY=import("src/functional_registry.sapp");
+
+fn expect(value,message){if not value{throw "FAIL MCP I2C: "+message;}}
+fn rejected(work){return try { work(); false } catch true;}
+
+let opened=[];let probed=[];let closed=0;
+let backend=map{
+    open:fn(path){array_push(opened,path);return map{ok:true,path:path};},
+    capabilities:fn(handle){return map{ok:true,value:196608};},
+    probe:fn(handle,address,mode){array_push(probed,map{address:address,mode:mode});
+        return map{ok:true,responded:address==32 or address==80,value:if address==32{165}else{nil}};},
+    close:fn(handle){closed=closed+1;return map{ok:true,closed:true};}
+};
+
+let result=NET._iot_i2c_scan_with_backend(map{bus:1,addresses:[80,32,64],confirm:true},backend);
+expect(result.ok and result.executed and result.confirmed and result.descriptor_closed,
+    "confirmed scan executes and closes its held descriptor");
+expect(opened==["/dev/i2c-1"] and result.requested_addresses==[32,64,80]
+    and result.found_addresses==[32,80] and len(probed)==3 and closed==1,
+    "scan sorts explicit addresses and reports only responding devices");
+expect(not result.implicit_full_bus_scan and not result.shell_used and result.mutation_risk_acknowledged,
+    "scan never expands to an implicit shell-based bus sweep");
+
+expect(rejected(fn(){NET._iot_i2c_scan_with_backend(map{bus:1,addresses:[32]},backend);})
+    and rejected(fn(){NET._iot_i2c_scan_with_backend(map{bus:1,addresses:[32,32],confirm:true},backend);})
+    and rejected(fn(){NET._iot_i2c_scan_with_backend(map{bus:1,addresses:[0],confirm:true},backend);})
+    and rejected(fn(){NET._iot_i2c_scan_with_backend(map{bus:1,addresses:[32],confirm:true,extra:true},backend);}),
+    "missing confirmation, duplicates, reserved addresses, and unknown fields fail closed");
+
+let record=REGISTRY.classify("iot_i2c_scan",true);
+expect(record.status=="complete" and not record.public_mcp,
+    "I2C scan is complete and private");
+expect(REGISTRY.validate_arguments("iot_i2c_scan",map{bus:1,addresses:[32,80],confirm:true}).ok
+    and not REGISTRY.validate_arguments("iot_i2c_scan",map{addresses:[32,32],confirm:true}).ok
+    and not REGISTRY.validate_arguments("iot_i2c_scan",map{addresses:[32],confirm:false}).ok,
+    "registry enforces unique addresses and confirmation");
+expect(rejected(fn(){NET.iot_tool("iot_i2c_scan",map{bus:1,addresses:[32],confirm:true});}),
+    "real tool remains default deny before device access");
+
+print "pb_mcp_i2c_contract_pass";

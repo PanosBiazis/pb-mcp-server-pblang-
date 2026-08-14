@@ -1,10 +1,20 @@
-// Native pblang web/research/notification planning tools.
-//
-// The Rust server can call curl/browser/mail helpers behind deployment gates.
-// This pblang port validates inputs and returns auditable plans without making
-// network, desktop, or mail calls.
+// Native PBLang web, research, and notification tools. Effects remain behind
+// explicit capabilities; unsupported surfaces return honest plans.
 
 let sec = import("src/security.sapp");
+let NETWORK = import("src/sandbox_network.sapp");
+let SHA256 = import("stdlib:sha256_pb.sapp");
+let FEED = import("stdlib:feed.sapp");
+let ENCODING = import("stdlib:encoding.sapp");
+let JSON = import("stdlib:json.sapp");
+let BROWSER = import("stdlib:browser.sapp");
+let WEB_SNAPSHOT = import("stdlib:web_snapshot.sapp");
+let TERMINAL = import("src/terminal_tools.sapp");
+
+fn _contains(values, value) {
+    for i len(values) { if values[i] == value { return true; } }
+    return false;
+}
 
 fn _s(args, key, fallback = "") {
     return str(try args[key] catch fallback);
@@ -59,111 +69,436 @@ fn _q(s) {
     return str_replace_all(out, "\n", "+");
 }
 
+fn _html_attr(tag, name) {
+    let double = try regex_capture(tag, "(?i)" + name + "[ \\t]*=[ \\t]*\"([^\"]*)\"") catch nil;
+    if double != nil and len(double) > 1 { return double[1]; }
+    let single = try regex_capture(tag, "(?i)" + name + "[ \\t]*=[ \\t]*'([^']*)'") catch nil;
+    if single != nil and len(single) > 1 { return single[1]; }
+    return nil;
+}
+
+fn _duckduckgo_target(raw) {
+    let href = BROWSER.strip_tags(str(raw));
+    let lower = str_lower(href);
+    let marker = str_index_of(lower, "uddg=");
+    if marker >= 0 and (str_contains(lower, "duckduckgo.com/l/") or
+       str_starts_with(lower, "//duckduckgo.com/l/")) {
+        let encoded = str_slice(href, marker + 5, len(href));
+        let amp = str_index_of(encoded, "&");
+        if amp >= 0 { encoded = str_slice(encoded, 0, amp); }
+        href = try ENCODING.url_decode(encoded) catch "";
+        lower = str_lower(href);
+    }
+    if not (str_starts_with(lower, "https://") or str_starts_with(lower, "http://")) { return ""; }
+    if len(href) > 8192 or str_contains(href, strfromcharcode(0)) { return ""; }
+    return href;
+}
+
+fn _search_snippet(segment) {
+    let lower = str_lower(segment);
+    let marker = str_index_of(lower, "result__snippet");
+    if marker < 0 { return ""; }
+    let tail = str_slice(segment, marker, len(segment));
+    let gt = str_index_of(tail, ">");
+    if gt < 0 { return ""; }
+    tail = str_slice(tail, gt + 1, len(tail));
+    let end_a = str_index_of(str_lower(tail), "</a>");
+    let end_d = str_index_of(str_lower(tail), "</div>");
+    let end = end_a;
+    if end < 0 or (end_d >= 0 and end_d < end) { end = end_d; }
+    if end >= 0 { tail = str_slice(tail, 0, end); }
+    let clean = BROWSER.strip_tags(tail);
+    if len(clean) > 2048 { clean = str_slice(clean, 0, 2048); }
+    return clean;
+}
+
+fn _search_results_from_html(html, maximum) {
+    if type(html) != "string" or len(str_to_bytes(html)) > 524288 { throw "search HTML exceeds 512 KiB"; }
+    maximum = sec.clamp(maximum, 1, 100);
+    let results = []; let seen = map{}; let rest = html;
+    while len(results) < maximum {
+        let lower = str_lower(rest);
+        let start = str_index_of(lower, "<a");
+        if start < 0 { break; }
+        let after = str_slice(rest, start, len(rest));
+        let gt = str_index_of(after, ">");
+        if gt < 0 { break; }
+        let tag = str_slice(after, 0, gt + 1);
+        let close = str_index_of(str_lower(after), "</a>");
+        if close < 0 { rest = str_slice(after, gt + 1, len(after)); continue; }
+        let body = str_slice(after, gt + 1, close);
+        let following = str_slice(after, close + 4, len(after));
+        if str_contains(str_lower(tag), "result__a") {
+            let raw = _html_attr(tag, "href");
+            let url = if raw == nil { "" } else { _duckduckgo_target(raw) };
+            if url != "" and not map_has(seen, url) {
+                seen[url] = true;
+                let title = BROWSER.strip_tags(body);
+                if len(title) > 512 { title = str_slice(title, 0, 512); }
+                let next_result = str_index_of(str_lower(following), "result__a");
+                let context = if next_result >= 0 { str_slice(following, 0, next_result) } else { following };
+                results[len(results)] = map{ url: url, title: title,
+                    snippet: _search_snippet(context) };
+            }
+        }
+        rest = following;
+    }
+    return results;
+}
+
 fn web_dns_lookup(args) {
     if args == nil { args = map{}; }
+    let allowed = ["host", "hostname", "record_types"];
+    let keys = map_keys(args);
+    for i len(keys) { if not _contains(allowed, keys[i]) { throw "web_dns_lookup received unknown argument: " + keys[i]; } }
+    if map_has(args, "host") and map_has(args, "hostname") { throw "provide host or hostname, not both"; }
     let host = str_lower(str_trim(_s(args, "host", _s(args, "hostname", ""))));
-    if host == "" { return map{ ok: false, error: "host is required" }; }
-    return map{ ok: true, executed: false, host: host, record_types: try args.record_types catch ["A", "AAAA", "MX", "TXT"], command_plan: ["dig", host], gate: _blocked_state("dns lookup", "dig/nslookup") };
+    let types = try args.record_types catch ["A", "AAAA"];
+    if type(types) != "array" or len(types) < 1 or len(types) > 9 { throw "record_types must contain 1 to 9 values"; }
+    sec.require_trusted("query public DNS records", "PB_WEB_DNS_ENABLE");
+    let public = NETWORK.resolve_public(host, "validate public DNS target", "PB_WEB_DNS_ENABLE");
+    if not public.ok { return map{ ok: false, executed: false, host: host,
+        error: public.error, ssrf_fail_closed: true }; }
+    let records = map{}; let all_queries_ok = true; let any_executed = false;
+    for i len(types) {
+        let record_type = str_upper(str(types[i]));
+        if not _contains(["A", "AAAA", "MX", "CNAME", "TXT", "NS", "SOA", "SRV", "CAA", "PTR"], record_type) {
+            throw "unsupported DNS record type: " + record_type;
+        }
+        let result = TERMINAL.web_cli_run("dig", [host, record_type, "+short", "+timeout=5", "+tries=1"]);
+        any_executed = any_executed or (try result.executed catch false);
+        if not result.ok or not result.command_ok { all_queries_ok = false; }
+        let values = [];
+        if result.ok and result.command_ok {
+            let lines = str_split(result.stdout, "\n");
+            for li len(lines) {
+                let value = str_trim(lines[li]);
+                if value != "" and len(values) < 100 { values[len(values)] = value; }
+            }
+        }
+        records[record_type] = map{ values: values, count: len(values),
+            command_ok: try result.command_ok catch false,
+            error: if result.ok { "" } else { try result.error catch "DNS query failed" } };
+    }
+    return map{ ok: all_queries_ok, executed: any_executed, format: "pb_mcp.web-dns.v1", host: host,
+        records: records, resolved_public_addresses: public.addresses,
+        all_queries_ok: all_queries_ok,
+        ssrf_fail_closed: true, shell_used: false, capability: "PB_WEB_DNS_ENABLE" };
 }
 
 fn web_tls_inspect(args) {
     if args == nil { args = map{}; }
+    let allowed = ["host", "url", "port"];
+    let keys = map_keys(args);
+    for i len(keys) { if not _contains(allowed, keys[i]) { throw "web_tls_inspect received unknown argument: " + keys[i]; } }
+    if map_has(args, "host") and map_has(args, "url") { throw "provide host or url, not both"; }
     let host = _s(args, "host", "");
     if host == "" {
         let url = _s(args, "url", "");
         if url != "" { host = _host_from_url(url); }
     }
-    if host == "" { return map{ ok: false, error: "host or url is required" }; }
-    let port = sec.clamp(try args.port catch 443, 1, 65535);
-    return map{ ok: true, executed: false, host: host, port: port, command_plan: ["openssl", "s_client", "-connect", host + ":" + str(port), "-servername", host], gate: _blocked_state("tls inspect", "openssl") };
+    host = str_lower(str_trim(host)); if host == "" { throw "host or url is required"; }
+    let port = try args.port catch 443;
+    if type(port) != "number" or port != num_floor(port) or port < 1 or port > 65535 {
+        throw "port must be an integer from 1 to 65535";
+    }
+    sec.require_trusted("inspect public TLS endpoint", "PB_WEB_TLS_ENABLE");
+    let public = NETWORK.resolve_public(host, "validate public TLS target", "PB_WEB_TLS_ENABLE");
+    if not public.ok { return map{ ok: false, executed: false, host: host,
+        error: public.error, ssrf_fail_closed: true }; }
+    let address = public.selected; let endpoint = address + ":" + str(port);
+    if str_contains(address, ":") { endpoint = "[" + address + "]:" + str(port); }
+    let result = TERMINAL.web_cli_run("openssl", ["s_client", "-connect", endpoint,
+        "-servername", host, "-verify_hostname", host, "-verify_return_error", "-brief"]);
+    return map{ ok: result.ok and result.command_ok,
+        executed: try result.executed catch false,
+        format: "pb_mcp.web-tls-inspect.v1", host: host, port: port,
+        pinned_address: address, resolved_address_count: len(public.addresses),
+        certificate_verified: result.ok and result.command_ok,
+        hostname_verified: result.ok and result.command_ok,
+        output: if result.ok { result.stdout } else { "" },
+        diagnostics: if result.ok { result.stderr } else { try result.error catch "TLS inspection failed" },
+        output_truncated: try result.output_truncated catch false,
+        process_group_terminated: try result.process_group_terminated catch false,
+        dns_pinned: true, ssrf_fail_closed: true, shell_used: false,
+        capability: "PB_WEB_TLS_ENABLE" };
 }
 
 fn web_search(args) {
     if args == nil { args = map{}; }
+    let allowed = ["query", "q", "backend", "max_results", "timeout_secs"];
+    let keys = map_keys(args);
+    for i len(keys) { if not _contains(allowed, keys[i]) { throw "web_search received unknown argument: " + keys[i]; } }
+    if map_has(args, "query") and map_has(args, "q") { throw "provide query or q, not both"; }
     let query = str_trim(_s(args, "query", _s(args, "q", "")));
-    if query == "" { return map{ ok: false, error: "query is required" }; }
+    if query == "" or len(query) > 1024 { throw "query must contain 1 to 1024 characters"; }
     let backend = str_lower(_s(args, "backend", "duckduckgo"));
-    let url = "https://duckduckgo.com/html/?q=" + _q(query);
-    return map{ ok: true, executed: false, backend: backend, query: query, url: url, results: [], gate: _blocked_state("web search", "configured search backend") };
+    if backend != "duckduckgo" { throw "backend must be duckduckgo"; }
+    let maximum = sec.clamp(try args.max_results catch 10, 1, 100);
+    let url = "https://html.duckduckgo.com/html/?q=" + ENCODING.url_encode(query);
+    let response = NETWORK.request_for(map{ url: url, method: "GET",
+        timeout_secs: try args.timeout_secs catch 30, max_response_bytes: 524288 },
+        "search web over hardened HTTPS", "PB_WEB_SEARCH_ENABLE");
+    if not response.ok { return map{ ok: false, executed: true, query: query,
+        backend: backend, error: try response.error catch "web search failed", transport: response }; }
+    if response.body_encoding != "utf-8" { throw "search response must be valid UTF-8 HTML"; }
+    let results = _search_results_from_html(response.body_text, maximum);
+    return map{ ok: true, executed: true, format: "pb_mcp.web-search.v1",
+        query: query, backend: backend, results: results, result_count: len(results),
+        truncated: len(results) == maximum, http_status: response.status,
+        tls_verification: true, dns_pinned: true, redirects_followed: false,
+        capability: "PB_WEB_SEARCH_ENABLE" };
 }
 
 fn web_api_call(args) {
     if args == nil { args = map{}; }
-    let url = _bounded_url(_s(args, "url", ""));
-    let method = str_upper(_s(args, "method", "GET"));
-    let host = _host_from_url(url);
-    return map{
-        ok: not _private_host(host),
-        executed: false,
-        method: method,
-        url: url,
-        host: host,
-        ssrf_private_host: _private_host(host),
-        headers: try args.headers catch map{},
-        body_bytes: len(_s(args, "body", "")),
-        gate: _blocked_state("web api call", "HTTP client"),
-    };
+    let request = map{ url: try args.url catch "", method: try args.method catch "GET",
+        body: try args.body catch "", timeout_secs: try args.timeout_secs catch 30,
+        max_response_bytes: try args.max_response_bytes catch 524288 };
+    if map_has(args, "headers") { request.headers = args.headers; }
+    if map_has(args, "header_map") { request.header_map = args.header_map; }
+    let allowed = ["url", "method", "headers", "header_map", "body", "timeout_secs", "max_response_bytes"];
+    let keys = map_keys(args);
+    for i len(keys) { if not _contains(allowed, keys[i]) { throw "web_api_call received unknown argument: " + keys[i]; } }
+    let result = NETWORK.request_for(request, "make hardened HTTPS API request", "PB_WEB_NETWORK_ENABLE");
+    result.tool = "web_api_call"; result.capability = "PB_WEB_NETWORK_ENABLE";
+    result.ssrf_fail_closed = true;
+    if try result.transport_ok catch false {
+        result.response_sha256 = SHA256.sha256_hex_bytes(
+            if result.body_encoding == "base64" { base64_decode_bytes(result.body_base64) } else { str_to_bytes(result.body_text) });
+    }
+    return result;
+}
+
+fn _publish_download(output_path, bytes, overwrite) {
+    let outp = sec.safe_rel_path(output_path, "download.bin");
+    if outp == "" { throw "output_path is required"; }
+    if type(bytes) != "array" or len(bytes) > 524288 { throw "download bytes exceed the publication bound"; }
+    if type(overwrite) != "bool" { throw "overwrite must be boolean"; }
+    let wrote = if overwrite { sec.write_project_bytes_atomic(outp, bytes, 524288) }
+        else { sec.write_project_bytes_new_atomic(outp, bytes, 524288) };
+    return map{ ok: true, output_path: outp, bytes: len(bytes),
+        sha256: SHA256.sha256_hex_bytes(bytes), atomic: try wrote.atomic catch true,
+        overwrite: overwrite, race_resistant: true, partial_file_possible: false };
 }
 
 fn web_download_file(args) {
     if args == nil { args = map{}; }
-    let url = _bounded_url(_s(args, "url", ""));
-    let host = _host_from_url(url);
+    let allowed = ["url", "output_path", "timeout_secs", "max_response_bytes", "overwrite", "confirm"];
+    let keys = map_keys(args);
+    for i len(keys) { if not _contains(allowed, keys[i]) { throw "web_download_file received unknown argument: " + keys[i]; } }
     let outp = sec.safe_rel_path(_s(args, "output_path", "download.bin"), "download.bin");
-    return map{ ok: not _private_host(host), executed: false, url: url, output_path: outp, ssrf_private_host: _private_host(host), gate: _blocked_state("download", "HTTP client") };
+    if outp == "" { throw "output_path is required"; }
+    if not (try args.confirm catch false) { throw "confirm=true is required to publish a download"; }
+    sec.require_trusted("publish bounded HTTPS download", "PB_WEB_DOWNLOAD_ENABLE");
+    let response = NETWORK.request_for(map{ url: try args.url catch "", method: "GET",
+        timeout_secs: try args.timeout_secs catch 30,
+        max_response_bytes: try args.max_response_bytes catch 524288 },
+        "fetch bounded HTTPS download", "PB_WEB_NETWORK_ENABLE");
+    if not response.ok { return map{ ok: false, executed: true, published: false,
+        error: try response.error catch "HTTPS download failed", transport: response }; }
+    let bytes = if response.body_encoding == "base64" { base64_decode_bytes(response.body_base64) }
+        else { str_to_bytes(response.body_text) };
+    let publication = _publish_download(outp, bytes, try args.overwrite catch false);
+    publication.executed = true; publication.published = true;
+    publication.format = "pb_mcp.web-download.v1"; publication.status = response.status;
+    publication.redirects_followed = false;
+    publication.tls_verification = response.tls_verification;
+    publication.dns_pinned = response.dns_pinned;
+    publication.response_body_exposed = false;
+    publication.partial_file_possible = false;
+    return publication;
 }
 
 fn web_rss_fetch(args) {
     if args == nil { args = map{}; }
-    let url = _bounded_url(_s(args, "url", ""));
-    return map{ ok: true, executed: false, url: url, parser: "rss/atom", items: [], gate: _blocked_state("rss fetch", "HTTP client") };
+    let allowed = ["url", "max_items", "timeout_secs", "max_response_bytes"];
+    let keys = map_keys(args);
+    for i len(keys) { if not _contains(allowed, keys[i]) { throw "web_rss_fetch received unknown argument: " + keys[i]; } }
+    let max_items = sec.clamp(try args.max_items catch 20, 1, 100);
+    let maximum = sec.clamp(try args.max_response_bytes catch 524288, 1, 524288);
+    let response = NETWORK.request_for(map{ url: try args.url catch "", method: "GET",
+        timeout_secs: try args.timeout_secs catch 30, max_response_bytes: maximum },
+        "fetch bounded RSS or Atom feed", "PB_WEB_NETWORK_ENABLE");
+    if not response.ok { return map{ ok: false, executed: true,
+        error: try response.error catch "feed HTTPS request failed", transport: response }; }
+    if response.body_encoding != "utf-8" { throw "feed response must be valid UTF-8 text"; }
+    let parsed = FEED.parse(response.body_text, max_items);
+    parsed.executed = true; parsed.url = try args.url catch "";
+    parsed.http_status = response.status; parsed.secure_transport = true;
+    parsed.tls_verification = response.tls_verification; parsed.dns_pinned = response.dns_pinned;
+    parsed.redirects_followed = false; parsed.capability = "PB_WEB_NETWORK_ENABLE";
+    return parsed;
 }
+
+fn _parse_feed_response(text, max_items) { return FEED.parse(text, max_items); }
 
 fn web_screenshot_url(args) {
     if args == nil { args = map{}; }
+    let allowed = ["url", "output_path", "width", "height", "timeout_secs",
+        "max_response_bytes", "overwrite", "confirm"];
+    let keys = map_keys(args);
+    for i len(keys) { if not _contains(allowed, keys[i]) { throw "web_screenshot_url received unknown argument: " + keys[i]; } }
     let url = _bounded_url(_s(args, "url", ""));
-    let outp = sec.safe_rel_path(_s(args, "output_path", ".mint-mcp/screenshots/url.png"), ".mint-mcp/screenshots/url.png");
-    return map{ ok: true, executed: false, url: url, output_path: outp, command_plan: ["chromium", "--headless", "--screenshot=" + outp, url], gate: _blocked_state("web screenshot", "headless browser") };
+    if not str_starts_with(str_lower(url), "https://") { throw "web screenshot requires HTTPS"; }
+    let outp = sec.safe_rel_path(_s(args, "output_path", ".mint-mcp/web-snapshot.png"), ".mint-mcp/web-snapshot.png");
+    if not str_ends_with(str_lower(outp), ".png") { throw "output_path must end in .png"; }
+    if (try args.confirm catch false) != true { throw "web screenshot requires confirm=true"; }
+    let overwrite = try args.overwrite catch false;
+    if type(overwrite) != "bool" { throw "overwrite must be boolean"; }
+    let width = try args.width catch 960; let height = try args.height catch 600;
+    if type(width) != "number" or width != num_floor(width) or width < 320 or width > 1600 or
+       type(height) != "number" or height != num_floor(height) or height < 200 or height > 1200 or
+       width * height > 1920000 { throw "snapshot dimensions exceed the bounded raster policy"; }
+    let response = NETWORK.request_for(map{ url: url, method: "GET",
+        timeout_secs: try args.timeout_secs catch 30,
+        max_response_bytes: try args.max_response_bytes catch 524288 },
+        "fetch script-free web snapshot source", "PB_WEB_SCREENSHOT_ENABLE");
+    if not response.ok { return map{ ok: false, executed: true, url: url,
+        output_path: outp, error: try response.error catch "web snapshot fetch failed",
+        transport: response, partial_file_possible: false }; }
+    if response.body_encoding != "utf-8" { throw "web snapshot source must be valid UTF-8 HTML"; }
+    let rendered = WEB_SNAPSHOT.render_html(url, response.body_text,
+        map{ width: width, height: height });
+    if str_starts_with(outp, ".mint-mcp/") { sec.ensure_project_dir(".mint-mcp"); }
+    let wrote = if overwrite { sec.write_project_bytes_atomic(outp, rendered.png, 16777216) }
+        else { sec.write_project_bytes_new_atomic(outp, rendered.png, 16777216) };
+    return map{ ok: true, executed: true, format: "pb_mcp.web-screenshot.v1",
+        url: url, output_path: outp, width: rendered.width, height: rendered.height,
+        artifact_bytes: rendered.artifact_bytes,
+        sha256: SHA256.sha256_hex_bytes(rendered.png), overwrite: overwrite,
+        atomic: try wrote.atomic catch true, race_resistant: true,
+        partial_file_possible: false, renderer: rendered.renderer,
+        rendered_boxes: rendered.rendered_boxes, source_boxes: rendered.source_boxes,
+        source_bytes: rendered.source_bytes, scripts_executed: false,
+        subresources_fetched: false, css_dom_pixel_parity: false,
+        tls_verification: true, dns_pinned: true, redirects_followed: false,
+        capability: "PB_WEB_SCREENSHOT_ENABLE" };
 }
 
 fn research_arxiv_search(args) {
     if args == nil { args = map{}; }
+    let allowed = ["query", "q", "max_results", "timeout_secs"];
+    let keys = map_keys(args);
+    for i len(keys) { if not _contains(allowed, keys[i]) { throw "research_arxiv_search received unknown argument: " + keys[i]; } }
     let query = str_trim(_s(args, "query", _s(args, "q", "")));
-    if query == "" { return map{ ok: false, error: "query is required" }; }
+    if query == "" or len(query) > 1024 { throw "query must contain 1 to 1024 characters"; }
     let max_results = sec.clamp(try args.max_results catch 10, 1, 100);
-    let url = "https://export.arxiv.org/api/query?search_query=all:" + _q(query) + "&start=0&max_results=" + str(max_results);
-    return map{ ok: true, executed: false, query: query, max_results: max_results, url: url, gate: _blocked_state("arxiv search", "arXiv API") };
+    let url = "https://export.arxiv.org/api/query?search_query=all%3A" +
+        ENCODING.url_encode(query) + "&start=0&max_results=" + str(max_results);
+    let response = NETWORK.request_for(map{ url: url, method: "GET",
+        timeout_secs: try args.timeout_secs catch 30, max_response_bytes: 524288 },
+        "search arXiv over hardened HTTPS", "PB_WEB_NETWORK_ENABLE");
+    if not response.ok { return map{ ok: false, executed: true, query: query,
+        error: try response.error catch "arXiv HTTPS request failed", transport: response }; }
+    if response.body_encoding != "utf-8" { throw "arXiv response must be valid UTF-8 Atom text"; }
+    let parsed = FEED.parse(response.body_text, max_results);
+    parsed.format = "pb_mcp.arxiv-search.v1"; parsed.query = query; parsed.url = url;
+    parsed.executed = true; parsed.http_status = response.status;
+    parsed.tls_verification = response.tls_verification; parsed.dns_pinned = response.dns_pinned;
+    parsed.redirects_followed = false; parsed.capability = "PB_WEB_NETWORK_ENABLE";
+    return parsed;
+}
+
+fn _arxiv_id(value) {
+    let id = str_trim(str(value));
+    if str_starts_with(str_lower(id), "arxiv:") { id = str_trim(str_slice(id, 6, len(id))); }
+    if len(id) < 5 or len(id) > 64 or
+       not (regex_match(id, "^[0-9]{4}[.][0-9]{4,5}(v[0-9]{1,3})?$") or
+            regex_match(id, "^[a-zA-Z-]+(/[a-zA-Z-]+)?/[0-9]{7}(v[0-9]{1,3})?$")) {
+        throw "arxiv_id must be a canonical modern or legacy arXiv identifier";
+    }
+    return id;
 }
 
 fn research_arxiv_download(args) {
     if args == nil { args = map{}; }
-    let id = str_trim(_s(args, "id", _s(args, "arxiv_id", "")));
-    if id == "" { return map{ ok: false, error: "id/arxiv_id is required" }; }
-    let clean = str_replace_all(id, "arXiv:", "");
+    let allowed = ["id", "arxiv_id", "output_path", "timeout_secs", "overwrite", "confirm"];
+    let keys = map_keys(args);
+    for i len(keys) { if not _contains(allowed, keys[i]) { throw "research_arxiv_download received unknown argument: " + keys[i]; } }
+    if map_has(args, "id") and map_has(args, "arxiv_id") { throw "provide id or arxiv_id, not both"; }
+    let clean = _arxiv_id(_s(args, "id", _s(args, "arxiv_id", "")));
     let url = "https://arxiv.org/pdf/" + clean + ".pdf";
     let outp = sec.safe_rel_path(_s(args, "output_path", "arxiv-" + clean + ".pdf"), "arxiv-" + clean + ".pdf");
-    return map{ ok: true, executed: false, arxiv_id: clean, url: url, output_path: outp, gate: _blocked_state("arxiv download", "HTTP client") };
+    let downloaded = web_download_file(map{ url: url, output_path: outp,
+        timeout_secs: try args.timeout_secs catch 60, max_response_bytes: 524288,
+        overwrite: try args.overwrite catch false, confirm: try args.confirm catch false });
+    downloaded.format = "pb_mcp.arxiv-download.v1"; downloaded.arxiv_id = clean;
+    downloaded.url = url; return downloaded;
 }
 
 fn ntfy_desktop(args) {
     if args == nil { args = map{}; }
-    let title = _s(args, "title", "pb-mcp-server");
+    let allowed = ["title", "message", "body", "urgency"];
+    let keys = map_keys(args);
+    for i len(keys) { if not _contains(allowed, keys[i]) { throw "notify_desktop received unknown argument: " + keys[i]; } }
+    if map_has(args, "message") and map_has(args, "body") { throw "provide message or body, not both"; }
+    let title = str_trim(_s(args, "title", "pb-mcp-server"));
     let message = _s(args, "message", _s(args, "body", ""));
-    return map{ ok: true, executed: false, title: title, message: message, command_plan: ["notify-send", title, message], gate: _blocked_state("desktop notification", "desktop notifier") };
+    let urgency = str_lower(_s(args, "urgency", "normal"));
+    if len(str_to_bytes(title)) < 1 or len(str_to_bytes(title)) > 256 or
+       len(str_to_bytes(message)) > 4096 or str_contains(title, strfromcharcode(0)) or
+       str_contains(message, strfromcharcode(0)) { throw "desktop notification fields exceed their bounds"; }
+    if urgency != "low" and urgency != "normal" and urgency != "critical" {
+        throw "urgency must be low, normal, or critical";
+    }
+    sec.require_trusted("show desktop notification", "PB_NOTIFY_DESKTOP_ENABLE");
+    let result = TERMINAL.notification_run("notify-send", ["--urgency", urgency, "--", title, message]);
+    result.format = "pb_mcp.notify-desktop.v1"; result.tool = "notify_desktop";
+    result.title = title; result.message_bytes = len(str_to_bytes(message));
+    result.message_exposed = false; result.capability = "PB_NOTIFY_DESKTOP_ENABLE";
+    return result;
 }
 
 fn ntfy_email(args) {
     if args == nil { args = map{}; }
-    let to = _s(args, "to", "");
-    let subject = _s(args, "subject", "pb-mcp-server");
-    return map{ ok: to != "", executed: false, to: to, subject: subject, body_bytes: len(_s(args, "body", "")), gate: _blocked_state("email", "sendmail/mailx") };
+    let allowed = ["to", "subject", "body", "from"];
+    let keys = map_keys(args);
+    for i len(keys) { if not _contains(allowed, keys[i]) { throw "notify_email received unknown argument: " + keys[i]; } }
+    let to = str_trim(_s(args, "to", "")); let from = str_trim(_s(args, "from", "noreply@localhost"));
+    let subject = str_trim(_s(args, "subject", "pb-mcp-server")); let body = _s(args, "body", "");
+    if not regex_match(to, "^[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]{1,64}@[A-Za-z0-9.-]{1,253}$") or
+       not regex_match(from, "^[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]{1,64}@[A-Za-z0-9.-]{1,253}$") {
+        throw "to and from must be bounded single mailbox addresses";
+    }
+    if len(str_to_bytes(subject)) < 1 or len(str_to_bytes(subject)) > 512 or
+       str_contains(subject, "\r") or str_contains(subject, "\n") or
+       str_contains(to, "\r") or str_contains(to, "\n") or
+       str_contains(from, "\r") or str_contains(from, "\n") or
+       len(str_to_bytes(body)) > 131072 or str_contains(body, strfromcharcode(0)) {
+        throw "email fields exceed bounds or contain header injection";
+    }
+    sec.require_trusted("send local email notification", "PB_NOTIFY_EMAIL_ENABLE");
+    let message = "From: " + from + "\r\nTo: " + to + "\r\nSubject: " + subject +
+        "\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=UTF-8\r\n\r\n" + body;
+    let result = TERMINAL.notification_run("sendmail", ["-t", "-oi"], str_to_bytes(message));
+    result.format = "pb_mcp.notify-email.v1"; result.tool = "notify_email";
+    result.to = to; result.from = from; result.subject = subject;
+    result.body_bytes = len(str_to_bytes(body)); result.body_exposed = false;
+    result.capability = "PB_NOTIFY_EMAIL_ENABLE"; return result;
 }
 
 fn ntfy_webhook(args) {
     if args == nil { args = map{}; }
-    let url = _bounded_url(_s(args, "url", ""));
-    let host = _host_from_url(url);
-    return map{ ok: not _private_host(host), executed: false, url: url, host: host, ssrf_private_host: _private_host(host), payload_keys: if type(try args.payload catch nil) == "map" { map_keys(args.payload) } else { [] }, gate: _blocked_state("webhook", "HTTP client") };
+    let allowed = ["url", "payload", "method", "timeout_secs", "max_response_bytes"];
+    let keys = map_keys(args);
+    for i len(keys) { if not _contains(allowed, keys[i]) { throw "notify_webhook received unknown argument: " + keys[i]; } }
+    let payload = try args.payload catch nil;
+    if type(payload) != "map" and type(payload) != "array" { throw "payload must be a JSON object or array"; }
+    let body = JSON.stringify(payload);
+    if len(str_to_bytes(body)) > 262144 { throw "webhook JSON payload exceeds 262144 bytes"; }
+    let method = str_upper(_s(args, "method", "POST"));
+    if method != "POST" and method != "PUT" and method != "PATCH" { throw "webhook method must be POST, PUT, or PATCH"; }
+    let response = NETWORK.request_for(map{ url: try args.url catch "", method: method,
+        header_map: map{ "Content-Type": "application/json" }, body: body,
+        timeout_secs: try args.timeout_secs catch 30,
+        max_response_bytes: try args.max_response_bytes catch 65536 },
+        "send bounded JSON webhook", "PB_NOTIFY_WEBHOOK_ENABLE");
+    response.format = "pb_mcp.notify-webhook.v1"; response.executed = true;
+    response.payload_bytes = len(str_to_bytes(body)); response.payload_exposed = false;
+    response.ssrf_fail_closed = true; response.redirects_followed = false;
+    response.capability = "PB_NOTIFY_WEBHOOK_ENABLE";
+    return response;
 }
 
 fn call_web(tool, args) {
@@ -195,4 +530,5 @@ export implemented_tools, call_web,
        web_dns_lookup, web_tls_inspect, web_search, web_api_call,
        web_download_file, web_rss_fetch, web_screenshot_url,
        research_arxiv_search, research_arxiv_download,
-       ntfy_desktop, ntfy_email, ntfy_webhook;
+       ntfy_desktop, ntfy_email, ntfy_webhook, _publish_download,
+       _parse_feed_response, _arxiv_id, _search_results_from_html, _duckduckgo_target;

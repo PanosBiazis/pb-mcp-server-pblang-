@@ -1,0 +1,56 @@
+let CONVERT = import("src/convert_tools.sapp");
+let BENCH = import("stdlib:benchmark.sapp");
+let ZIP = import("stdlib:zipfile.sapp");
+
+let path = ".pb-mcp-convert-bench.bin";
+let bytes = [];
+for i 65536 { bytes[len(bytes)] = num_mod(i * 131 + 17, 256); }
+fs_write_bytes(path, bytes);
+let archive_path = ".pb-mcp-convert-bench.zip";
+let archive_files = [];
+for i 250 {
+    archive_files[len(archive_files)] = map{
+        name: "group-" + str(num_mod(i, 10)) + "/entry-" + str(i) + ".txt",
+        data: str_to_bytes("deterministic-payload-" + str(i))
+    };
+}
+fs_write_bytes(archive_path, ZIP.create(archive_files));
+
+let transcode = fn() {
+    let result = CONVERT.convert_encoding(map{
+        text: str_repeat("PBLang café ", 128),
+        from_enc: "utf-8", to_enc: "utf-16le"
+    });
+    if result.output_bytes != 3072 or len(result.hex) != 6144 {
+        throw "transcode benchmark correctness gate failed";
+    }
+};
+let hexdump = fn() {
+    let result = CONVERT.convert_binary_hexdump(map{
+        path: path, max_bytes: 4096, width: 16
+    });
+    if result.inspected_bytes != 4096 or len(result.rows) != 256 or not result.truncated {
+        throw "hexdump benchmark correctness gate failed";
+    }
+};
+let archive_list = fn() {
+    let result = CONVERT.convert_archive_list(map{ path: archive_path, max_entries: 250 });
+    if result.archive_format != "zip" or result.entry_count != 250 or
+       result.unsafe_entries != 0 or result.extraction_performed {
+        throw "archive-list benchmark correctness gate failed";
+    }
+};
+
+transcode(); hexdump(); archive_list();
+BENCH.warmup(transcode, 1); BENCH.warmup(hexdump, 1); BENCH.warmup(archive_list, 1);
+let transcode_result = BENCH.run("utf8-to-utf16le-1408-scalars", transcode, 9);
+let hexdump_result = BENCH.run("descriptor-hexdump-4096-bytes", hexdump, 9);
+let archive_result = BENCH.run("descriptor-zip-list-250-entries", archive_list, 9);
+fs_remove(path); fs_remove(archive_path);
+
+print json_stringify(map{
+    format: "pb_mcp.convert-binary.benchmark.v1",
+    transcode: transcode_result,
+    hexdump: hexdump_result,
+    archive_list: archive_result
+});

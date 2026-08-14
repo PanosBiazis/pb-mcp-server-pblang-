@@ -1,0 +1,46 @@
+// One process-isolated HTTPS benchmark request. Input is one bounded JSON line
+// on private stdin, so the URL and query never appear in argv or process lists.
+
+let JSON=import("stdlib:json.sapp");
+let NETWORK=import("src/sandbox_network.sapp");
+
+fn execute(request) {
+    if type(request)!="map" or (try request.format catch "")
+        !="pb_mcp.net-http-benchmark-worker.request.v1" {throw "invalid worker request";}
+    let items=try request.items catch nil;let worker_slot=try request.worker_slot catch nil;
+    if type(items)!="array" or len(items)<1 or len(items)>64 or type(worker_slot)!="number"
+        or worker_slot!=num_floor(worker_slot) or worker_slot<0 or worker_slot>7 {throw "invalid worker chunk";}
+    let results=[];
+    for item_index len(items) {
+      let item=items[item_index];if type(item)!="map"{throw "malformed benchmark item";}
+      let started=now_ms();let row=nil;
+    if map_has(item,"fixture") {
+        if (try env_get("PB_PROJECT_TEST_ENABLE") catch "")!="1" {throw "fixture transport is test-only";}
+        let delay=try item.delay_ms catch 0;
+        if type(delay)!="number" or delay!=num_floor(delay) or delay<0 or delay>1000 {throw "invalid fixture delay";}
+        if delay>0 {sleep_ms(delay);}
+        let fixture=item.fixture;
+        if type(fixture)!="map" {throw "invalid fixture response";}
+        row=map{transport_ok:try fixture.transport_ok catch false,
+            http_ok:try fixture.http_ok catch false,status:try fixture.status catch 0,
+            latency_ms:now_ms()-started,response_bytes:try fixture.response_bytes catch 0,
+            error:try fixture.error catch ""};
+    } else {
+        let spec=try item.request catch nil;
+        if type(spec)!="map" {throw "missing HTTPS request";}
+        let response=NETWORK.request_for(spec,"run one bounded HTTPS benchmark request",
+            "PB_NET_HTTP_BENCHMARK_ENABLE");
+        row=map{transport_ok:try response.transport_ok catch false,
+            http_ok:try response.http_ok catch false,status:try response.status catch 0,
+            latency_ms:now_ms()-started,response_bytes:try response.body_bytes catch 0,
+            error:try response.error catch ""};
+    }
+    row.worker_slot=worker_slot;row.worker_item_index=item_index;array_push(results,row);
+    }
+    return results;
+}
+
+let line=read_line();let request=if line==nil{nil}else{try JSON.parse(line) catch nil};
+let results=try execute(request) catch nil;
+if results==nil {throw "bounded benchmark worker refused or failed";}
+print JSON.stringify(map{ok:true,format:"pb_mcp.net-http-benchmark-worker.response.v1",results:results});

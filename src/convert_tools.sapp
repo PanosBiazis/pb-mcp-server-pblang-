@@ -1,10 +1,528 @@
 // Native pblang translations for deterministic convert/data JSON tools.
 
-let FS = import("stdlib:fs.sapp");
 let JSON = import("stdlib:json.sapp");
 let ser = import("stdlib:serialization.sapp");
+let UnicodeEncoding = import("stdlib:unicode_encoding.sapp");
+let ZIP = import("stdlib:zipfile.sapp");
+let TAR = import("stdlib:tar.sapp");
+let FLATE = import("stdlib:flate.sapp");
+let PROCESS = import("stdlib:linux_process.sapp");
+let DIRFS = import("stdlib:linux_dirfs.sapp");
+let QR = import("stdlib:qrcode.sapp");
+let Browser = import("stdlib:browser.sapp");
 let sec = import("src/security.sapp");
 let core = import("src/core_tools.sapp");
+
+let MAX_ENCODING_SCALARS = 4096;
+let MAX_HEXDUMP_BYTES = 65536;
+let MAX_ARCHIVE_BYTES = 4194304;
+let MAX_EXPANDED_ARCHIVE_BYTES = 16777216;
+let MAX_ARCHIVE_ENTRIES = 5000;
+let MAX_DOCUMENT_BYTES = 4194304;
+let MAX_DOCUMENT_CHARS = 500000;
+
+fn _require_exact_args(args, allowed, required, tool) {
+    if args == nil or type(args) != "map" { throw tool + " arguments must be an object"; }
+    let keys = map_keys(args);
+    for i len(keys) {
+        let known = false;
+        for j len(allowed) { if keys[i] == allowed[j] { known = true; } }
+        if not known { throw tool + " received unknown argument: " + str(keys[i]); }
+    }
+    for i len(required) {
+        if not map_has(args, required[i]) { throw tool + " requires argument: " + required[i]; }
+    }
+}
+
+fn _byte_hex(byte) {
+    let digits = "0123456789abcdef";
+    return str_slice(digits, num_floor(byte / 16), num_floor(byte / 16) + 1) +
+           str_slice(digits, num_mod(byte, 16), num_mod(byte, 16) + 1);
+}
+
+fn _bytes_hex(bytes) {
+    let out = "";
+    for i len(bytes) { out = out + _byte_hex(bytes[i]); }
+    return out;
+}
+
+fn _bytes_base64(bytes) { return base64_encode_bytes(bytes); }
+fn _append(dst, src) { for i len(src) { dst[len(dst)] = src[i]; } return dst; }
+
+fn _magic(bytes, signature) {
+    if len(bytes) < len(signature) { return false; }
+    for i len(signature) { if bytes[i] != signature[i] { return false; } }
+    return true;
+}
+
+fn _extension(path) {
+    let name = str_lower(path_basename(path)); let dot = -1;
+    for i len(name) { if str_slice(name, i, i + 1) == "." { dot = i; } }
+    return if dot < 0 { "" } else { str_slice(name, dot + 1, len(name)) };
+}
+
+fn _xml_text(xml) {
+    if type(xml) != "string" or len(xml) > MAX_DOCUMENT_CHARS * 4 { throw "document XML exceeds its bound"; }
+    let text = regex_replace_all(xml, "(?i)<(w:p|text:p|text:h)([^>]*)>", "\n");
+    text = regex_replace_all(text, "(?i)<(w:br|text:line-break)([^>]*)/?>", "\n");
+    text = regex_replace_all(text, "(?i)<(w:tab|text:tab)([^>]*)/?>", "\t");
+    text = regex_replace_all(text, "<[^>]+>", "");
+    text = str_replace_all(text, "&lt;", "<"); text = str_replace_all(text, "&gt;", ">");
+    text = str_replace_all(text, "&quot;", "\""); text = str_replace_all(text, "&apos;", "'");
+    text = str_replace_all(text, "&amp;", "&");
+    text = regex_replace_all(text, "[ \t]+\n", "\n");
+    text = regex_replace_all(text, "\n{3,}", "\n\n"); return str_trim(text);
+}
+
+fn _zip_document_xml(bytes, wanted) {
+    let entries = ZIP.entries_bounded(bytes, 5000); let selected = nil;
+    for i len(entries) { if entries[i].name == wanted { selected = entries[i]; } }
+    if selected == nil { throw "document container is missing " + wanted; }
+    if selected.size > MAX_DOCUMENT_CHARS * 4 { throw "document XML exceeds its bound"; }
+    let payload = ZIP.read_entry(bytes, selected, MAX_DOCUMENT_CHARS * 4);
+    let decoded = try map{ ok: true, value: bytes_to_str(payload) } catch map{ ok: false };
+    if not decoded.ok { throw "document XML is not valid UTF-8"; }
+    return decoded.value;
+}
+
+fn _hex_value(ch) {
+    let lower = str_lower(ch); let pos = str_index_of("0123456789abcdef", lower);
+    return if pos < 0 { nil } else { pos };
+}
+
+fn _rtf_text(source) {
+    let out = ""; let depth = 0; let skip_depth = -1; let i = 0;
+    while i < len(source) {
+        let ch = str_slice(source, i, i + 1);
+        if ch == "{" { depth = depth + 1; i = i + 1; }
+        elif ch == "}" { if depth > 0 { depth = depth - 1; } if skip_depth > depth { skip_depth = -1; } i = i + 1; }
+        elif ch == "\\" {
+            i = i + 1; if i >= len(source) { break; }
+            let next = str_slice(source, i, i + 1);
+            if next == "\\" or next == "{" or next == "}" { if skip_depth < 0 { out = out + next; } i = i + 1; }
+            elif next == "*" { skip_depth = depth; i = i + 1; }
+            elif next == "'" and i + 2 < len(source) {
+                let hi = _hex_value(str_slice(source, i + 1, i + 2));
+                let lo = _hex_value(str_slice(source, i + 2, i + 3));
+                let byte = if hi == nil or lo == nil { nil } else { hi * 16 + lo };
+                if byte != nil and skip_depth < 0 {
+                    let decoded = UnicodeEncoding.decode([byte], "windows-1252");
+                    if not decoded.ok { throw "RTF contains an invalid Windows-1252 byte"; }
+                    out = out + decoded.text;
+                }
+                i = i + 3;
+            } else {
+                let start = i; while i < len(source) and regex_match(str_slice(source,i,i+1), "[A-Za-z]") { i = i + 1; }
+                let word = str_slice(source, start, i);
+                let sign = 1; if i < len(source) and str_slice(source,i,i+1) == "-" { sign = -1; i = i + 1; }
+                let nstart = i; while i < len(source) and regex_match(str_slice(source,i,i+1), "[0-9]") { i = i + 1; }
+                let number = if i > nstart { (try parse_number(str_slice(source,nstart,i)) catch 0) * sign } else { nil };
+                if i < len(source) and str_slice(source,i,i+1) == " " { i = i + 1; }
+                if skip_depth < 0 {
+                    if word == "par" or word == "line" { out = out + "\n"; }
+                    elif word == "tab" { out = out + "\t"; }
+                    elif word == "u" and number != nil {
+                        let cp = number; if cp < 0 { cp = cp + 65536; }
+                        out = out + strfromcharcode(cp);
+                        if i < len(source) and str_slice(source,i,i+1) != "\\" and str_slice(source,i,i+1) != "{" and str_slice(source,i,i+1) != "}" { i = i + 1; }
+                    }
+                }
+            }
+        } else { if skip_depth < 0 and ch != "\r" and ch != "\n" { out = out + ch; } i = i + 1; }
+        if len(out) > MAX_DOCUMENT_CHARS { throw "document text exceeds its character bound"; }
+    }
+    return str_trim(regex_replace_all(out, "\n{3,}", "\n\n"));
+}
+
+fn convert_document(args) {
+    _require_exact_args(args, ["path", "input", "output_format", "max_chars"], [], "convert_document");
+    let path = if map_has(args, "path") { args.path } else { try args.input catch "" };
+    if type(path) != "string" or path == "" { throw "convert_document requires path or input"; }
+    if map_has(args, "path") and map_has(args, "input") { throw "convert_document path and input are mutually exclusive"; }
+    let format = str_lower(str_trim(str(try args.output_format catch "markdown")));
+    if format == "plaintext" { format = "plain"; }
+    if format != "plain" and format != "markdown" { throw "convert_document output_format must be markdown or plain"; }
+    let max_chars = try args.max_chars catch MAX_DOCUMENT_CHARS;
+    if type(max_chars) != "number" or max_chars != num_floor(max_chars) or max_chars < 1 or max_chars > MAX_DOCUMENT_CHARS { throw "convert_document max_chars must be 1..500000"; }
+    let ext = _extension(path); let text = ""; let backend = "pblang-text";
+    if ext == "docx" or ext == "odt" {
+        let loaded = sec.read_project_bytes_info(path, MAX_DOCUMENT_BYTES);
+        if loaded.truncated { throw "document exceeds the 4194304-byte bound"; }
+        let xml = _zip_document_xml(loaded.bytes, if ext == "docx" { "word/document.xml" } else { "content.xml" });
+        text = _xml_text(xml); backend = "pblang-" + ext + "-xml";
+    } else {
+        let loaded = sec.read_project_text_info(path, max_chars + 1);
+        if loaded.truncated or len(loaded.text) > max_chars { throw "document text exceeds max_chars"; }
+        if ext == "html" or ext == "htm" { text = str_trim(Browser.strip_tags(loaded.text)); backend = "pblang-html"; }
+        elif ext == "rtf" { text = _rtf_text(loaded.text); backend = "pblang-rtf"; }
+        elif ext == "txt" or ext == "md" or ext == "markdown" { text = loaded.text; }
+        else { throw "convert_document supports docx, odt, rtf, html, txt, and markdown"; }
+    }
+    if len(text) > max_chars { text = str_slice(text, 0, max_chars); }
+    return map{ format: "pb_mcp.convert.document.v1", path: sec.safe_rel_path(path, ""),
+        source_format: ext, output_format: format, text: text, characters: len(text),
+        utf8_bytes: len(str_to_bytes(text)), backend: backend, native_pblang: true,
+        bounded_input: true, race_resistant: true, external_process: false };
+}
+
+fn _page_range(raw) {
+    if raw == nil or str_trim(str(raw)) == "" { return nil; }
+    let text = str_trim(str(raw)); if not regex_match(text, "^[1-9][0-9]{0,5}-[1-9][0-9]{0,5}$") { throw "pages must use start-end"; }
+    let parts = str_split(text, "-"); let first = parse_number(parts[0]); let last = parse_number(parts[1]);
+    if first > last or last > 100000 { throw "pages range is invalid"; }
+    return map{ first: first, last: last, text: text };
+}
+
+fn convert_pdf_extract(args) {
+    _require_exact_args(args, ["path", "pages", "max_chars"], ["path"], "convert_pdf_extract");
+    sec.require_trusted("PDF text extraction", "PB_CONVERT_READ_ENABLE");
+    if platform() != "linux" or not PROCESS.status().available {
+        throw "PDF extraction requires the bounded Linux process backend";
+    }
+    let max_chars = try args.max_chars catch 50000;
+    if type(max_chars) != "number" or max_chars != num_floor(max_chars) or max_chars < 1024 or max_chars > 500000 { throw "convert_pdf_extract max_chars must be 1024..500000"; }
+    let loaded = sec.read_project_bytes_info(args.path, MAX_DOCUMENT_BYTES);
+    if loaded.truncated or not _magic(loaded.bytes, [37,80,68,70,45]) { throw "PDF is invalid or exceeds 4194304 bytes"; }
+    let range = _page_range(try args.pages catch nil); let argv = ["-layout"];
+    if range != nil { _append(argv, ["-f", str(range.first), "-l", str(range.last)]); }
+    _append(argv, ["-", "-"]);
+    let result = PROCESS.run_fixed(["/usr/bin/pdftotext", "/bin/pdftotext"], argv, map{
+        stdin_bytes: loaded.bytes, timeout_secs: 20, max_output_bytes: max_chars * 4,
+        max_memory_bytes: 268435456, inherit_environment: false
+    });
+    if not result.ok or not result.command_ok or result.output_truncated or not result.stdout_utf8 { throw "bounded pdftotext extraction failed or exceeded its limit"; }
+    let text = str_trim(result.stdout); if len(text) > max_chars { text = str_slice(text,0,max_chars); }
+    return map{ format: "pb_mcp.convert.pdf-extract.v1", path: loaded.path,
+        pages: if range == nil { "all" } else { range.text }, text: text,
+        characters: len(text), source_size: loaded.source_size, bounded_input: true,
+        bounded_output: true, race_resistant_snapshot: true, shell_used: false,
+        process_group_terminated: result.process_group_terminated,
+        fixed_executable_descriptor: result.executable_descriptor_held };
+}
+
+fn convert_qr_generate(args) {
+    _require_exact_args(args, ["text", "output_path", "format", "size", "error_correction"], ["text"], "convert_qr_generate");
+    let qr = QR.encode(args.text, try args.error_correction catch "M");
+    if not qr.ok { throw qr.error; }
+    let requested_format = try args.format catch nil;
+    if requested_format == nil { requested_format = if map_has(args, "output_path") { "png" } else { "text" }; }
+    let format = str_lower(str_trim(str(requested_format)));
+    let scale = try args.size catch 4;
+    let content = ""; let bytes = [];
+    if format == "png" { bytes = QR.to_png(qr, scale); }
+    elif format == "svg" { content = QR.to_svg(qr, scale); bytes = str_to_bytes(content); }
+    elif format == "text" { content = QR.to_text(qr); }
+    else { throw "convert_qr_generate format must be png, svg, or text"; }
+    let output = nil;
+    if map_has(args, "output_path") {
+        sec.require_trusted("QR output write", "PB_CONVERT_WRITE_ENABLE");
+        let path = sec.safe_rel_path(args.output_path, ""); if path == "" { throw "output_path is invalid"; }
+        let expected = ".txt";
+        if format == "png" { expected = ".png"; }
+        else if format == "svg" { expected = ".svg"; }
+        if not str_ends_with(str_lower(path), expected) { throw "output_path extension must match format"; }
+        let payload = if len(bytes) > 0 { bytes } else { str_to_bytes(content) };
+        output = sec.write_project_bytes_atomic(path, payload, 4194304); output.path = path;
+    }
+    return map{ format: "pb_mcp.convert.qr-generate.v1", output_format: format,
+        output: output, content: if format == "png" { nil } else { content },
+        png_base64: if format == "png" and output == nil { base64_encode_bytes(bytes) } else { nil },
+        artifact_bytes: if len(bytes) == 0 { len(str_to_bytes(content)) } else { len(bytes) },
+        version: qr.version, modules: qr.size, mask: qr.mask, error_correction: qr.level,
+        native_pblang: true, external_process: false, deterministic: true };
+}
+
+fn _external_decompress(kind, bytes) {
+    if platform() != "linux" or not PROCESS.status().available {
+        throw "archive conversion " + kind + " decompression requires the bounded Linux process backend";
+    }
+    let candidates = []; let argv = [];
+    if kind == "bzip2" {
+        candidates = ["/usr/bin/bzip2", "/bin/bzip2"]; argv = ["-dc"];
+    } elif kind == "xz" {
+        candidates = ["/usr/bin/xz", "/bin/xz"]; argv = ["-dc"];
+    } elif kind == "zstd" {
+        candidates = ["/usr/bin/zstd", "/bin/zstd"]; argv = ["-d", "-q", "-c"];
+    } else { throw "archive conversion internal decompressor kind is invalid"; }
+    let result = PROCESS.run_fixed(candidates, argv, map{
+        stdin_bytes: bytes, timeout_secs: 20,
+        max_output_bytes: MAX_EXPANDED_ARCHIVE_BYTES,
+        max_memory_bytes: 268435456,
+        inherit_environment: false
+    });
+    if not result.ok or not result.command_ok or result.output_truncated {
+        throw "archive conversion " + kind
+            + " decompression is unavailable, failed, or exceeded its output bound";
+    }
+    return result.stdout_bytes;
+}
+
+fn _archive_entry_kind(source) {
+    let explicit = try source.type catch nil;
+    if explicit != nil { return explicit; }
+    let mode = try source.mode catch 0;
+    if type(mode) == "number" and mode > 0 {
+        let file_type = bit_and(mode, 61440);
+        if file_type == 32768 { return "file"; }
+        if file_type == 16384 { return "dir"; }
+        if file_type == 40960 { return "symlink"; }
+        return "special";
+    }
+    return if str_ends_with(source.name, "/") { "dir" } else { "file" };
+}
+
+fn _entry_name_safety(name) {
+    let issues = [];
+    if type(name) != "string" or name == "" { issues[len(issues)] = "empty-name"; return issues; }
+    if len(name) > 4096 { issues[len(issues)] = "name-too-long"; }
+    if str_starts_with(name, "/") or str_starts_with(name, "\\") or
+       regex_match(name, "^[A-Za-z]:[\\\\/]") { issues[len(issues)] = "absolute-path"; }
+    if str_contains(name, strfromcharcode(0)) { issues[len(issues)] = "nul-byte"; }
+    let normalized = str_replace_all(name, "\\", "/");
+    let parts = str_split(normalized, "/");
+    for i len(parts) { if parts[i] == ".." { issues[len(issues)] = "parent-traversal"; } }
+    return issues;
+}
+
+fn _archive_report(path, source_size, archive_format, entries, compressed_bytes) {
+    let rows = []; let seen = map{}; let unsafe_entries = 0; let duplicate_entries = 0;
+    let declared_bytes = 0; let links = 0;
+    for i len(entries) {
+        let source = entries[i];
+        let name = str(source.name);
+        let issues = _entry_name_safety(name);
+        let kind = _archive_entry_kind(source);
+        if kind == "symlink" or kind == "hardlink" {
+            issues[len(issues)] = "link-entry"; links = links + 1;
+        } elif kind != "file" and kind != "dir" { issues[len(issues)] = "special-entry"; }
+        if map_has(seen, name) { issues[len(issues)] = "duplicate-name"; duplicate_entries = duplicate_entries + 1; }
+        seen[name] = true;
+        if len(issues) > 0 { unsafe_entries = unsafe_entries + 1; }
+        let size = try source.size catch 0;
+        if type(size) == "number" and size >= 0 { declared_bytes = declared_bytes + size; }
+        rows[len(rows)] = map{
+            name: name, type: kind, size: size,
+            compressed_size: try source.csize catch nil,
+            method: try source.method catch nil,
+            mode: try source.mode catch nil,
+            linkname: try source.linkname catch "",
+            safe_for_extraction: len(issues) == 0,
+            issues: issues
+        };
+    }
+    let ratio = if compressed_bytes <= 0 { 0 } else { declared_bytes / compressed_bytes };
+    return map{
+        format: "pb_mcp.convert.archive-list.v1", path: path,
+        archive_format: archive_format, source_size: source_size,
+        inspected_archive_bytes: compressed_bytes, entries: rows,
+        entry_count: len(rows), declared_uncompressed_bytes: declared_bytes,
+        declared_expansion_ratio: ratio,
+        unsafe_entries: unsafe_entries, duplicate_entries: duplicate_entries,
+        link_entries: links,
+        possible_compression_bomb: declared_bytes > MAX_EXPANDED_ARCHIVE_BYTES or ratio > 200,
+        extraction_performed: false, shell_used: false,
+        race_resistant: true, bounded_input: true
+    };
+}
+
+fn _archive_snapshot(path, max_entries) {
+    let loaded = sec.read_project_bytes_info(path, MAX_ARCHIVE_BYTES);
+    if loaded.truncated { throw "archive exceeds the 4194304-byte input bound"; }
+    let bytes = loaded.bytes; let archive_format = ""; let payload = bytes;
+    let entries = []; let zip = false;
+    if _magic(bytes, [80, 75, 3, 4]) or _magic(bytes, [80, 75, 5, 6]) or _magic(bytes, [80, 75, 7, 8]) {
+        archive_format = "zip"; zip = true;
+        entries = ZIP.entries_bounded(bytes, max_entries);
+    } else {
+        if _magic(bytes, [31, 139]) {
+            archive_format = "tar.gz"; payload = FLATE.gzip_decode(bytes, MAX_EXPANDED_ARCHIVE_BYTES);
+        } elif _magic(bytes, [66, 90, 104]) {
+            archive_format = "tar.bz2"; payload = _external_decompress("bzip2", bytes);
+        } elif _magic(bytes, [253, 55, 122, 88, 90, 0]) {
+            archive_format = "tar.xz"; payload = _external_decompress("xz", bytes);
+        } elif _magic(bytes, [40, 181, 47, 253]) {
+            archive_format = "tar.zstd"; payload = _external_decompress("zstd", bytes);
+        } else { archive_format = "tar"; }
+        if len(payload) > MAX_EXPANDED_ARCHIVE_BYTES {
+            throw "expanded archive exceeds the 16777216-byte bound";
+        }
+        entries = TAR.entries_bounded(payload, max_entries);
+    }
+    return map{ loaded: loaded, bytes: bytes, payload: payload, entries: entries,
+        archive_format: archive_format, zip: zip };
+}
+
+fn convert_archive_list(args) {
+    _require_exact_args(args, ["path", "max_entries"], ["path"], "convert_archive_list");
+    if type(args.path) != "string" or args.path == "" { throw "convert_archive_list path is required"; }
+    let max_entries = try args.max_entries catch 1000;
+    if type(max_entries) != "number" or num_floor(max_entries) != max_entries or
+       max_entries < 1 or max_entries > MAX_ARCHIVE_ENTRIES {
+        throw "convert_archive_list max_entries must be an integer in 1..5000";
+    }
+    let snapshot = _archive_snapshot(args.path, max_entries);
+    return _archive_report(snapshot.loaded.path, snapshot.loaded.source_size,
+                           snapshot.archive_format, snapshot.entries, len(snapshot.bytes));
+}
+
+fn _strict_archive_name(raw, directory) {
+    if type(raw) != "string" or raw == "" or len(raw) > 4096 { throw "archive entry has an invalid name"; }
+    if str_contains(raw, "\\") { throw "archive entry uses an ambiguous backslash path"; }
+    let name = raw;
+    while str_ends_with(name, "/") { name = str_slice(name, 0, len(name) - 1); }
+    if name == "" or str_starts_with(name, "/") or regex_match(name, "^[A-Za-z]:") or
+       str_contains(name, strfromcharcode(0)) { throw "archive entry has an absolute, empty, or NUL path"; }
+    let parts = str_split(name, "/");
+    for i len(parts) {
+        if parts[i] == "" or parts[i] == "." or parts[i] == ".." {
+            throw "archive entry contains an ambiguous or traversal component";
+        }
+    }
+    return name;
+}
+
+fn _preflight_extract(entries, max_file_bytes, max_total_bytes) {
+    let rows = []; let names = map{}; let folded = map{}; let required_dirs = map{};
+    let total = 0;
+    for i len(entries) {
+        let source = entries[i];
+        let kind = _archive_entry_kind(source);
+        if kind != "file" and kind != "dir" { throw "archive contains a link or special entry"; }
+        let name = _strict_archive_name(source.name, kind == "dir");
+        let folded_name = str_lower(name);
+        if map_has(names, name) or map_has(folded, folded_name) {
+            throw "archive contains duplicate or case-colliding entry names";
+        }
+        names[name] = kind; folded[folded_name] = true;
+        let parts = str_split(name, "/"); let parent = "";
+        let stop = len(parts) - if kind == "dir" { 0 } else { 1 };
+        let j = 0;
+        while j < stop {
+            parent = if parent == "" { parts[j] } else { parent + "/" + parts[j] };
+            required_dirs[parent] = true; j = j + 1;
+        }
+        let size = try source.size catch 0;
+        if type(size) != "number" or num_floor(size) != size or size < 0 {
+            throw "archive entry has an invalid declared size";
+        }
+        if kind == "file" {
+            if size > max_file_bytes { throw "archive entry exceeds max_file_bytes"; }
+            total = total + size;
+            if total > max_total_bytes { throw "archive exceeds max_total_bytes"; }
+        }
+        rows[len(rows)] = map{ name: name, type: kind, size: size, source: source };
+    }
+    let required = map_keys(required_dirs);
+    for i len(required) {
+        if map_has(names, required[i]) and names[required[i]] == "file" {
+            throw "archive has a file/directory ancestor conflict";
+        }
+    }
+    let directories = array_sort(required);
+    return map{ rows: rows, directories: directories, total_bytes: total };
+}
+
+fn _rollback_extract(root, stage, files, directories) {
+    let i = len(files) - 1;
+    while i >= 0 { try DIRFS.remove_file(root, stage + "/" + files[i]) catch nil; i = i - 1; }
+    // Repeated reverse lexical passes are deterministic; parent removals fail
+    // until every child has gone and succeed in a later pass.
+    let pass = 0;
+    while pass < len(directories) + 1 {
+        i = len(directories) - 1;
+        while i >= 0 { try DIRFS.remove(root, stage + "/" + directories[i]) catch nil; i = i - 1; }
+        pass = pass + 1;
+    }
+    try DIRFS.remove(root, stage) catch nil;
+}
+
+fn convert_archive_extract(args) {
+    _require_exact_args(args, ["path", "dest", "max_entries", "max_file_bytes", "max_total_bytes"],
+                        ["path", "dest"], "convert_archive_extract");
+    sec.require_trusted("archive extraction", "PB_CONVERT_WRITE_ENABLE");
+    if platform() != "linux" or not DIRFS.available().ok {
+        throw "convert_archive_extract requires Linux directory handles";
+    }
+    let dest = sec.safe_rel_path(args.dest, "");
+    if dest == "" or dest == "." or str_starts_with(dest, ".pb-mcp-private/") {
+        throw "convert_archive_extract destination must be a non-private project subdirectory";
+    }
+    let max_entries = try args.max_entries catch 1000;
+    let max_file_bytes = try args.max_file_bytes catch 4194304;
+    let max_total_bytes = try args.max_total_bytes catch MAX_EXPANDED_ARCHIVE_BYTES;
+    if type(max_entries) != "number" or num_floor(max_entries) != max_entries or max_entries < 1 or max_entries > MAX_ARCHIVE_ENTRIES {
+        throw "convert_archive_extract max_entries must be an integer in 1..5000";
+    }
+    if type(max_file_bytes) != "number" or num_floor(max_file_bytes) != max_file_bytes or
+       max_file_bytes < 1 or max_file_bytes > MAX_EXPANDED_ARCHIVE_BYTES {
+        throw "convert_archive_extract max_file_bytes must be an integer in 1..16777216";
+    }
+    if type(max_total_bytes) != "number" or num_floor(max_total_bytes) != max_total_bytes or
+       max_total_bytes < 1 or max_total_bytes > MAX_EXPANDED_ARCHIVE_BYTES {
+        throw "convert_archive_extract max_total_bytes must be an integer in 1..16777216";
+    }
+    let snapshot = _archive_snapshot(args.path, max_entries);
+    let plan = _preflight_extract(snapshot.entries, max_file_bytes, max_total_bytes);
+
+    // Decompress and verify every regular entry before any filesystem mutation.
+    let payloads = map{};
+    for i len(plan.rows) {
+        if plan.rows[i].type == "file" {
+            let data = if snapshot.zip {
+                ZIP.read_entry(snapshot.bytes, plan.rows[i].source, max_file_bytes)
+            } else { TAR.read_entry(snapshot.payload, plan.rows[i].source, max_file_bytes) };
+            if len(data) != plan.rows[i].size { throw "archive entry verification returned an unexpected size"; }
+            payloads[plan.rows[i].name] = data;
+        }
+    }
+
+    let root = DIRFS.open(".", false, false);
+    if not root.ok { throw "convert_archive_extract cannot hold the project root"; }
+    let lock = DIRFS.acquire_lock(root,
+        ".pb-mcp-private/locks/archive-extract-" + sha256(dest) + ".lock", 5000, 10);
+    if not lock.ok { DIRFS.close(root); throw "convert_archive_extract destination remained busy"; }
+    let stage = ".pb-mcp-private/archive-stage-" +
+        str_slice(sha256(base64_encode_bytes(random_bytes(32)) + str(now_ms())), 0, 32);
+    let staged = DIRFS.mkdir_new(root, stage, true);
+    if not staged.ok {
+        DIRFS.release_lock(root, lock); DIRFS.close(root);
+        throw "convert_archive_extract cannot create exclusive staging";
+    }
+    let files = []; let written = true;
+    for i len(plan.directories) {
+        let made = DIRFS.mkdir(root, stage + "/" + plan.directories[i]);
+        if not made.ok { written = false; break; }
+    }
+    if written {
+        for i len(plan.rows) {
+            if plan.rows[i].type == "file" {
+                let name = plan.rows[i].name;
+                let wrote = DIRFS.write_new_atomic(root, stage + "/" + name, payloads[name], true);
+                if not wrote.ok { written = false; break; }
+                files[len(files)] = name;
+            }
+        }
+    }
+    let published = map{ ok: false };
+    if written { published = DIRFS.move_new_exclusive(root, stage, dest, true); }
+    if not written or not published.ok { _rollback_extract(root, stage, files, plan.directories); }
+    let unlocked = DIRFS.release_lock(root, lock);
+    DIRFS.close(root);
+    if not written { throw "convert_archive_extract staging write failed and was rolled back"; }
+    if not published.ok { throw "convert_archive_extract destination exists or atomic publication failed"; }
+    if not unlocked { throw "convert_archive_extract destination lock release failed"; }
+    return map{
+        format: "pb_mcp.convert.archive-extract.v1", path: snapshot.loaded.path,
+        dest: dest, archive_format: snapshot.archive_format,
+        entries: len(plan.rows), files: len(files), directories: len(plan.directories),
+        extracted_bytes: plan.total_bytes, atomic_publication: true,
+        destination_no_replace: true, preflight_complete: true,
+        all_files_verified_before_mutation: true, transaction_rollback: true,
+        race_resistant: true, descriptor_bound: true, shell_used: false,
+        staging_permission_private: staged.permission_private,
+        staging_permission_postcondition_verified: staged.permission_postcondition_verified
+    };
+}
 
 fn _input(args) {
     let text = try args.text catch try args.input catch nil;
@@ -17,9 +535,9 @@ fn _input(args) {
 fn _maybe_write(args, value) {
     let out = try args.output_path catch nil;
     if out == nil or out == "" { return value; }
-    sec.require_trusted("convert output write");
+    sec.require_trusted("convert output write", "PB_CONVERT_WRITE_ENABLE");
     let path = sec.safe_rel_path(out, "");
-    FS.write(path, str(value));
+    sec.write_project_text_atomic(path, str(value));
     return map{ output_path: path, chars: len(str(value)), text: value };
 }
 
@@ -214,51 +732,183 @@ fn convert_format(args) {
 }
 
 fn convert_encoding(args) {
-    return map{ encoding: try args.to_encoding catch "utf-8", text: _input(args), note: "pblang port currently returns UTF-8 text; legacy transcoding remains catalog-only" };
+    _require_exact_args(args, ["text", "from_enc", "to_enc"],
+                        ["text", "from_enc", "to_enc"], "convert_encoding");
+    if type(args.text) != "string" or len(args.text) > MAX_ENCODING_SCALARS {
+        throw "convert_encoding text must contain at most " + str(MAX_ENCODING_SCALARS) + " scalars";
+    }
+    if type(args.from_enc) != "string" or type(args.to_enc) != "string" or
+       len(args.from_enc) < 1 or len(args.from_enc) > 64 or
+       len(args.to_enc) < 1 or len(args.to_enc) > 64 {
+        throw "convert_encoding encoding names must contain 1..64 characters";
+    }
+    let from_name = UnicodeEncoding.normalize_name(args.from_enc);
+    let to_name = UnicodeEncoding.normalize_name(args.to_enc);
+    let source_bytes = [];
+    if from_name == "utf-8" {
+        source_bytes = str_to_bytes(args.text);
+    } else {
+        // JSON transports Unicode strings, so legacy input uses a lossless
+        // U+0000..U+00FF byte envelope: each scalar represents one source byte.
+        for i len(args.text) {
+            let cp = strcharcodeat(args.text, i);
+            if cp < 0 or cp > 255 {
+                throw "convert_encoding legacy source text must use the U+0000..U+00FF byte envelope";
+            }
+            source_bytes[len(source_bytes)] = cp;
+        }
+    }
+    let decoded = UnicodeEncoding.decode(source_bytes, from_name);
+    if not decoded.ok { throw "convert_encoding source decode failed: " + decoded.error; }
+    let encoded = UnicodeEncoding.encode(decoded.text, to_name);
+    if not encoded.ok { throw "convert_encoding target encode failed: " + encoded.error; }
+    return map{
+        format: "pb_mcp.convert.encoding.v1",
+        from_encoding: from_name,
+        to_encoding: to_name,
+        source_bytes: len(source_bytes),
+        output_bytes: len(encoded.bytes),
+        scalars: encoded.scalars,
+        text: if to_name == "utf-8" { decoded.text } else { nil },
+        hex: _bytes_hex(encoded.bytes),
+        base64: _bytes_base64(encoded.bytes),
+        binary_envelope: "hex/base64",
+        replacement_characters_used: false
+    };
 }
 
 fn convert_binary_hexdump(args) {
-    let input = _input(args);
-    let hex = hex_encode(input);
-    let width = sec.clamp(try args.width catch 16, 1, 64);
-    let out = [];
-    let pos = 0;
-    while pos < len(hex) {
-        let end = pos + width * 2;
-        if end > len(hex) { end = len(hex); }
-        out[len(out)] = map{ offset: pos / 2, hex: str_slice(hex, pos, end) };
-        pos = end;
+    _require_exact_args(args, ["path", "max_bytes", "width"], ["path"],
+                        "convert_binary_hexdump");
+    if type(args.path) != "string" or args.path == "" { throw "convert_binary_hexdump path is required"; }
+    let max_bytes = try args.max_bytes catch 4096;
+    let width = try args.width catch 16;
+    if type(max_bytes) != "number" or num_floor(max_bytes) != max_bytes or
+       max_bytes < 1 or max_bytes > MAX_HEXDUMP_BYTES {
+        throw "convert_binary_hexdump max_bytes must be an integer in 1..65536";
     }
-    return out;
+    if type(width) != "number" or num_floor(width) != width or width < 1 or width > 32 {
+        throw "convert_binary_hexdump width must be an integer in 1..32";
+    }
+    let loaded = sec.read_project_bytes_info(args.path, max_bytes);
+    let rows = [];
+    let dump = "";
+    let pos = 0;
+    while pos < len(loaded.bytes) {
+        let stop = pos + width;
+        if stop > len(loaded.bytes) { stop = len(loaded.bytes); }
+        let hex = ""; let ascii = ""; let i = pos;
+        while i < stop {
+            if i > pos { hex = hex + " "; }
+            hex = hex + _byte_hex(loaded.bytes[i]);
+            let byte = loaded.bytes[i];
+            ascii = ascii + if byte >= 32 and byte <= 126 { strfromcharcode(byte) } else { "." };
+            i = i + 1;
+        }
+        let offset_hex = _bytes_hex([
+            num_mod(num_floor(pos / 16777216), 256),
+            num_mod(num_floor(pos / 65536), 256),
+            num_mod(num_floor(pos / 256), 256),
+            num_mod(pos, 256)
+        ]);
+        let line = offset_hex + " | " + hex + " | " + ascii;
+        rows[len(rows)] = map{ offset: pos, offset_hex: offset_hex, hex: hex, ascii: ascii };
+        if dump != "" { dump = dump + "\n"; }
+        dump = dump + line;
+        pos = stop;
+    }
+    if len(loaded.bytes) == 0 { dump = "<empty>"; }
+    return map{
+        format: "pb_mcp.convert.hexdump.v1", path: loaded.path,
+        source_size: loaded.source_size, inspected_bytes: loaded.inspected_bytes,
+        truncated: loaded.truncated, width: width,
+        race_resistant: loaded.race_resistant, bounded_prefix: loaded.bounded_prefix,
+        dump: dump, rows: rows
+    };
 }
 
-fn _query_step(cur, part) {
-    if cur == nil { return nil; }
-    if type(cur) == "map" { return try cur[part] catch nil; }
-    if type(cur) == "array" {
-        let idx = try parse_number(part) catch -1;
-        if idx >= 0 and idx < len(cur) { return cur[idx]; }
+fn _query_step(cur, part, traversed) {
+    if type(cur) == "map" {
+        if not map_has(cur, part) { throw "JSON query key not found at " + traversed; }
+        return cur[part];
     }
-    return nil;
+    if type(cur) == "array" {
+        if not regex_match(part, "^(0|[1-9][0-9]*)$") {
+            throw "JSON query requires an unsigned array index at " + traversed;
+        }
+        let idx = try parse_number(part) catch -1;
+        if idx != num_floor(idx) or idx < 0 or idx >= len(cur) {
+            throw "JSON query array index is out of bounds at " + traversed;
+        }
+        return cur[idx];
+    }
+    throw "JSON query cannot navigate through " + type(cur) + " at " + traversed;
 }
 
 fn db_json_query(args) {
-    let v = JSON.parse(_input(args));
-    let expr = str(try args.query catch try args.path_expr catch try args.path catch "");
+    if args == nil or type(args) != "map" { throw "JSON query arguments must be an object"; }
+    let keys = map_keys(args);
+    for i len(keys) {
+        if keys[i] != "text" and keys[i] != "path" and keys[i] != "query" and
+           keys[i] != "path_expr" {
+            throw "unknown JSON query argument: " + str(keys[i]);
+        }
+    }
+    let has_text = map_has(args, "text");
+    let has_path = map_has(args, "path");
+    if has_text == has_path { throw "exactly one of text or path is required"; }
+    let input = "";
+    if has_text {
+        if type(args.text) != "string" or len(args.text) < 1 or len(args.text) > 1048576 {
+            throw "text must contain 1..1048576 characters";
+        }
+        input = args.text;
+    } else {
+        if type(args.path) != "string" or args.path == "" { throw "path must be a non-empty string"; }
+        let loaded = sec.read_project_text_info(args.path, 1048576);
+        if loaded.truncated { throw "JSON query file exceeds the 1048576-character limit"; }
+        input = loaded.text;
+    }
+    let parsed = try map{ ok: true, value: JSON.parse(input) } catch map{ ok: false };
+    if not parsed.ok { throw "JSON query input is malformed"; }
+    let v = parsed.value;
+    let has_query = map_has(args, "query");
+    let has_expr = map_has(args, "path_expr");
+    if has_query and has_expr { throw "query and path_expr are mutually exclusive"; }
+    let raw_expr = "$";
+    if has_query { raw_expr = args.query; }
+    elif has_expr { raw_expr = args.path_expr; }
+    if type(raw_expr) != "string" or len(raw_expr) > 4096 {
+        throw "query must be a string of at most 4096 characters";
+    }
+    let expr = str_trim(raw_expr);
     if str_starts_with(expr, "$.") { expr = str_slice(expr, 2, len(expr)); }
     if str_starts_with(expr, ".") { expr = str_slice(expr, 1, len(expr)); }
     if expr == "" or expr == "$" { return v; }
     let parts = str_split(expr, ".");
+    if len(parts) > 64 { throw "JSON query exceeds the 64-segment limit"; }
     let cur = v;
-    for i len(parts) { cur = _query_step(cur, parts[i]); }
+    let traversed = "$";
+    for i len(parts) {
+        if len(parts[i]) < 1 or len(parts[i]) > 256 {
+            throw "JSON query segments must contain 1..256 characters";
+        }
+        traversed = traversed + "." + parts[i];
+        cur = _query_step(cur, parts[i], traversed);
+    }
     return cur;
 }
 
 fn call_convert(tool, args) {
     if args == nil { args = map{}; }
     if tool == "convert_format" { return convert_format(args); }
+    if tool == "convert_archive_extract" { return convert_archive_extract(args); }
+    if tool == "convert_archive_list" { return convert_archive_list(args); }
     if tool == "convert_encoding" { return convert_encoding(args); }
     if tool == "convert_binary_hexdump" { return convert_binary_hexdump(args); }
+    if tool == "convert_document" { return convert_document(args); }
+    if tool == "convert_pdf_extract" { return convert_pdf_extract(args); }
+    if tool == "convert_qr_generate" { return convert_qr_generate(args); }
     if tool == "db_json_query" { return db_json_query(args); }
     return nil;
 }
@@ -266,12 +916,19 @@ fn call_convert(tool, args) {
 fn implemented_tools() {
     return [
         "convert_format",
+        "convert_archive_extract",
+        "convert_archive_list",
         "convert_encoding",
         "convert_binary_hexdump",
+        "convert_document",
+        "convert_pdf_extract",
+        "convert_qr_generate",
         "db_json_query",
     ];
 }
 
 export implemented_tools, call_convert,
-       convert_format, convert_encoding, convert_binary_hexdump,
+       convert_format, convert_archive_list, convert_archive_extract,
+       convert_encoding, convert_binary_hexdump,
+       convert_document, convert_pdf_extract, convert_qr_generate,
        db_json_query;

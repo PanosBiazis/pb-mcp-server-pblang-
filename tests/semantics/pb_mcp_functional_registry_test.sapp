@@ -10,12 +10,12 @@ expect(report.classification_coverage_percent == 100, "classification coverage i
 let counted = report.counts.complete + report.counts["plan-only"] + report.counts.blocked + report.counts.missing;
 expect(counted == report.total, "functional state counts sum to catalog total");
 expect(report.counts.complete >= 9, "verified generated deterministic tools are complete");
-expect(report.counts["plan-only"] > 0, "external-effect planners remain explicit plan-only entries");
-expect(report.counts.blocked > 0, "privileged effects remain explicitly blocked");
-expect(report.counts.missing > 0, "unverified routed tools fail closed as missing");
-expect(report.functional_completion_percent > 0 and report.functional_completion_percent < 100,
-       "completion is measured without claiming false parity");
-expect(report.production_ready == false, "incomplete registry cannot be production ready");
+expect(report.counts.complete == 556 and report.counts["plan-only"] == 0,
+       "all generated reference tools have evidence-backed complete contracts");
+expect(report.counts.blocked == 0, "all formerly blocked privileged effects now have explicit private contracts");
+expect(report.counts.missing == 0, "every generated Rust-reference tool now has an explicit PBLang implementation state");
+expect(report.functional_completion_percent == 100 and report.production_ready,
+       "generated reference parity is measured independently from product readiness");
 
 let complete = FUNCTIONAL.classify("text_stats", true);
 expect(complete.status == "complete" and len(complete.evidence_ids) >= 1,
@@ -28,17 +28,62 @@ expect(not FUNCTIONAL.validate_arguments("text_stats", map{}).ok,
        "missing required arguments fail");
 expect(not FUNCTIONAL.validate_arguments("text_stats", map{ text: "hello", typo: 1 }).ok,
        "unknown complete-tool arguments fail");
-expect(FUNCTIONAL.classify("web_search", true).status == "plan-only",
-       "web external effect remains plan-only");
-expect(FUNCTIONAL.classify("git_push", true).status == "blocked",
-       "privileged git effect remains blocked");
+expect(FUNCTIONAL.classify("web_search", true).status == "complete" and
+       not FUNCTIONAL.classify("web_search", true).public_mcp,
+       "bounded web search is complete but remains private");
+expect(FUNCTIONAL.classify("git_push", true).status == "complete",
+       "privileged git push has an evidence-backed private contract");
+let terminal = FUNCTIONAL.classify("terminal_run", true);
+expect(terminal.status == "complete" and terminal.public_mcp == false,
+       "bounded terminal execution is complete but private");
+expect(FUNCTIONAL.validate_arguments("terminal_run", map{
+    program: "printf", argv: ["%s", "literal"], timeout_ms: 1000
+}).ok, "terminal execution accepts bounded explicit argv");
+expect(not FUNCTIONAL.validate_arguments("terminal_run", map{
+    program: "printf", cmd: "printf"
+}).ok, "terminal aliases are mutually exclusive");
+expect(not FUNCTIONAL.validate_arguments("terminal_run_stdin", map{
+    program: "wc", stdin_text: "a", stdin_path: "input.bin"
+}).ok, "terminal stdin sources are mutually exclusive");
+expect(FUNCTIONAL.validate_arguments("gh_pr_view", map{ number: 7 }).ok,
+       "GitHub view requires one bounded identifier");
+expect(not FUNCTIONAL.validate_arguments("gh_pr_view", map{}).ok,
+       "GitHub view rejects a missing identifier");
+let processes = FUNCTIONAL.classify("system_process_list", true);
+expect(processes.status == "complete" and processes.public_mcp == false,
+       "bounded process metadata is complete but remains private");
+expect(FUNCTIONAL.validate_arguments("system_process_list", map{ max_entries: 10 }).ok,
+       "process metadata accepts a bounded entry limit");
+expect(not FUNCTIONAL.validate_arguments("system_process_list", map{
+    max_entries: 10, limit: 10
+}).ok, "process limit aliases are mutually exclusive");
+let environment = FUNCTIONAL.classify("system_env_get", true);
+expect(environment.status == "complete" and environment.public_mcp == false,
+       "single-variable redacted environment lookup is complete but private");
+expect(FUNCTIONAL.validate_arguments("system_env_get", map{ name: "PATH" }).ok,
+       "environment lookup accepts a strict identifier");
+expect(not FUNCTIONAL.validate_arguments("system_env_get", map{ name: "BAD-NAME" }).ok,
+       "environment lookup rejects malformed identifiers");
+let network = FUNCTIONAL.classify("system_network_interfaces", true);
+expect(network.status == "complete" and network.public_mcp == false,
+       "minimized network interface inventory is complete but private");
+let cron = FUNCTIONAL.classify("sys_cron_list", true);
+expect(cron.status == "complete" and cron.public_mcp == false,
+       "schedule-only cron inventory is complete but private");
+expect(FUNCTIONAL.classify("sys_docker_logs", true).status == "complete",
+       "container logs have secret-aware bounded filtering and private evidence");
 expect(FUNCTIONAL.classify("pb_network_node_status", true).status == "missing",
-       "unverified routed behavior remains missing");
+       "unknown non-reference routed behavior still fails closed as missing");
 
 let status = CATALOG.status();
 expect(status.functional_completion_measured == true, "product status publishes measured completion");
 expect(status.functional_classification_coverage_percent == 100, "product status publishes full classification coverage");
 expect(status.functional_counts.complete == report.counts.complete, "product status is derived from canonical registry");
-expect(status.production_ready == false, "product status stays fail closed");
+expect(status.generated_registry_ready and not status.production_ready and
+       status.filesystem_boundary.windows_handle_backend_implemented and
+       not status.filesystem_boundary.windows_handle_backend_pending and
+       status.filesystem_boundary.windows_physical_verification_pending and
+       not status.filesystem_boundary.global_handle_backend_complete,
+       "product readiness stays fail closed until the Windows handle backend has physical evidence");
 
 print "pb_mcp_functional_registry_pass";

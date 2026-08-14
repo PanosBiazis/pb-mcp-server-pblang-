@@ -1,0 +1,24 @@
+let FIREWALL = import("src/firewall_tools.sapp");
+let BENCH = import("stdlib:benchmark.sapp");
+
+let RULES = 1000;
+let fixture = "table inet filter {\nchain input { type filter hook input priority 0; policy drop; }\n";
+for i RULES { fixture = fixture + "tcp dport " + str(1000 + (i % 500)) + " accept\n"; }
+fixture = fixture + "}\n";
+
+fn parse_fixture() {
+    let parsed = FIREWALL.parse_nft(fixture, RULES);
+    if not parsed.parse_complete or parsed.allow_rule_count != RULES
+       or parsed.default_deny_chains != 1 or len(parsed.policy_allowed_ports) != 500 {
+        throw "firewall parser benchmark correctness failure";
+    }
+    return parsed.allow_rule_count;
+}
+
+BENCH.warmup(parse_fixture, 1);
+let measured = BENCH.run("nft-1000-rule-policy-parse", parse_fixture, 7);
+print json_stringify(map{
+    format: "pb_mcp.firewall.benchmark.v1", fixture_rules: RULES,
+    unique_policy_ports: 500, warm_samples: 7, live_processes: 0,
+    result: measured
+});

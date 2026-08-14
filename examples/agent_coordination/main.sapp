@@ -3,14 +3,18 @@ let coordination = import("src/agent_coordination_tools.sapp");
 fn main() {
     let suffix = str_slice(sha256(str(now_ms()) + str(random_bytes(8))), 0, 10);
     let worker = "example-worker-" + suffix;
+    let key = sha256("example-key:" + suffix);
+    let keys = map{}; keys[worker] = key;
     let sync = coordination.agent_sync_all_tool(map{
         from_agent: "example-coordinator-" + suffix,
         participants: [worker],
         state_snapshot: "{\"task\":\"index\",\"revision\":1}",
-        timeout_ms: 30000
+        timeout_ms: 30000, _identity_keys: keys
     });
     let confirmed = coordination.agent_sync_confirm_tool(map{
-        sync_id: sync.sync_id, agent: worker
+        sync_id: sync.sync_id, agent: worker, _identity_keys: keys,
+        confirmation_mac: coordination.confirmation_mac(sync.sync_id, worker,
+            sync.snapshot_sha256, sync.deadline_ms, key)
     });
     let path = ".mint-mcp/agent-sync/" + sync.sync_id + ".json";
     print json_stringify(map{

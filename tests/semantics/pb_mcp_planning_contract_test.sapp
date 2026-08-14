@@ -1,0 +1,77 @@
+let THINKING = import("src/thinking_tools.sapp");
+let ROUTER = import("src/router.sapp");
+let FUNCTIONAL = import("src/functional_registry.sapp");
+let CATALOG = import("src/catalog.sapp");
+
+fn expect(condition, message) {
+    if not condition { throw "FAIL planning contract: " + message; }
+}
+
+let checklist = THINKING.plan_execution_checklist([" design ", "", "verify"], 4000);
+expect(str_starts_with(checklist, "PLAN_EXECUTION_CHECKLIST") and
+       str_contains(checklist, "[ ] 1. design") and
+       str_contains(checklist, "[ ] 2. verify") and
+       not str_contains(checklist, "[ ] 3."),
+    "checklist must trim, skip blank milestones, and number deterministically");
+
+let handoff = ROUTER.call("plan_handoff_brief", map{
+    title: "Bounded port", scope: "One coherent tool group",
+    deliverables: ["PBLang implementation"], acceptance: ["focused test passes"],
+    blockers: []
+});
+expect(handoff.ok and str_starts_with(handoff.value, "PLAN_HANDOFF_BRIEF") and
+       str_contains(handoff.value, "## Deliverables") and
+       str_contains(handoff.value, "## Acceptance / verification") and
+       str_contains(handoff.value, "(none listed)"),
+    "canonical Rust-compatible handoff fields must produce every section");
+let legacy = ROUTER.call("plan_handoff_brief", map{
+    goal: "Legacy title", current_state: "Legacy scope", next_steps: ["keep compatibility"]
+});
+expect(legacy.ok and str_contains(legacy.value, "Legacy title") and
+       str_contains(legacy.value, "keep compatibility"),
+    "direct PBLang callers retain the previous unambiguous handoff aliases");
+
+let buckets = THINKING.plan_work_buckets(["a", "b", "c", "d", "e"], 2, 4000);
+expect(str_contains(buckets, "buckets=2 items_assigned=5") and
+       str_contains(buckets, "--- bucket_0 (3 items) ---") and
+       str_contains(buckets, "--- bucket_1 (2 items) ---"),
+    "round-robin partition must retain every nonblank item exactly once");
+
+let risk = THINKING.plan_risk_register(["credential leak"], 4000);
+let done = THINKING.plan_definition_of_done(["tests pass"], 4000);
+let strategy = THINKING.plan_test_strategy("MCP", ["parser", "auth"], 4000);
+let retro = THINKING.plan_retrospective("release-1", 4000);
+expect(str_contains(risk, "Likelihood") and str_contains(risk, "Mitigation") and
+       str_contains(done, "Sign-off") and str_contains(strategy, "## Integration") and
+       str_contains(strategy, "parser") and str_contains(retro, "## Actions (owners)"),
+    "risk, done, test, and retrospective templates must expose actionable sections");
+
+let clipped = THINKING.plan_execution_checklist([str_repeat("x", 1000)], 400);
+expect(len(clipped) == 400 and str_ends_with(clipped, "... truncated"),
+    "clipping must include its marker inside the exact effective character limit");
+
+let names = ["plan_execution_checklist", "plan_handoff_brief", "plan_work_buckets",
+    "plan_risk_register", "plan_definition_of_done", "plan_test_strategy",
+    "plan_retrospective"];
+for i len(names) {
+    let state = FUNCTIONAL.classify(names[i], true);
+    let found = CATALOG.find_tool(names[i]);
+    expect(state.status == "complete" and len(state.evidence_ids) == 2 and
+           found != nil and found.functional_status == "complete" and found.public_mcp,
+        names[i] + " must be publicly discoverable only with completion evidence");
+}
+expect(FUNCTIONAL.validate_arguments("plan_handoff_brief", map{
+           title: "x", scope: "y", deliverables: [], acceptance: [], blockers: []
+       }).ok and
+       not FUNCTIONAL.validate_arguments("plan_handoff_brief", map{
+           goal: "legacy", current_state: "legacy"
+       }).ok and
+       not FUNCTIONAL.validate_arguments("plan_work_buckets", map{
+           items: ["x"], buckets: 17
+       }).ok and
+       not FUNCTIONAL.validate_arguments("plan_test_strategy", map{
+           scope: "x", risks: ["wrong alias"]
+       }).ok,
+    "public MCP schemas must accept canonical fields and reject aliases or unsafe bounds");
+
+print "pb_mcp_planning_contract_pass";

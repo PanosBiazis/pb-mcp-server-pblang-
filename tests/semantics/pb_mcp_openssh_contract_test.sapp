@@ -1,0 +1,145 @@
+let NET=import("src/net_iot_tools.sapp");let PROCESS=import("stdlib:linux_process.sapp");
+let DIRFS=import("stdlib:linux_dirfs.sapp");let TCP=import("stdlib:native_tcp.sapp");
+let SHA=import("stdlib:sha256_pb.sapp");let F=import("src/functional_registry.sapp");
+let CATALOG=import("src/catalog.sapp");
+fn expect(value,message) { if not value { throw "FAIL MCP OpenSSH: "+message; } }
+fn rejected(work){return try { work(); false } catch true;}
+fn fixed(paths,args,seconds=10){return PROCESS.run_fixed(paths,args,map{timeout_secs:seconds,
+    startup_timeout_ms:5000,max_output_bytes:65536,max_file_bytes:1048576,
+    max_memory_bytes:268435456,inherit_environment:false,environment:map{LC_ALL:"C"}});}
+
+expect(rejected(fn(){NET.net_tool("net_ssh_exec",map{});})
+    and rejected(fn(){NET.net_tool("net_ssh_exec",map{host:"127.0.0.1",user:"tester",command:"true",
+        key_path:"key",known_hosts_path:"known",allow_private:true});})
+    and rejected(fn(){NET.net_tool("net_sftp_download",map{host:"127.0.0.1",user:"tester",
+        local_path:"out",remote_path:"bad\npath",key_path:"key",known_hosts_path:"known",
+        allow_private:true,confirm:true});}),"required values, confirmation and remote path separators");
+
+if platform()=="linux" {
+    let token=str_slice(sha256(str(now_ms())+base64_encode_bytes(random_bytes(16))),0,20);
+    let relative=".pb-mcp-private/openssh-test-"+token;
+    let server_absolute="/tmp/pb-mcp-openssh-test-"+token;
+    let root=DIRFS.open(".",false,false);expect(root.ok,"project root handle");
+    expect(DIRFS.mkdir_new(root,relative,true).ok,"exclusive private SSH test directory");
+    let server_root=DIRFS.open_absolute(server_absolute,true,true);
+    expect(server_root.ok and DIRFS.status(server_root).permission_postcondition_verified,
+        "mode-capable private server fixture");
+    let listener=TCP.listen_ipv4("127.0.0.1",0,1);expect(listener.ok,"ephemeral port reservation");
+    let port=listener.port;TCP.close(listener);
+    let client=server_absolute+"/client";let hostkey=server_absolute+"/host";
+    let generated_client=fixed(["/usr/bin/ssh-keygen"],["-q","-t","ed25519","-N","","-f",client]);
+    let generated_host=fixed(["/usr/bin/ssh-keygen"],["-q","-t","ed25519","-N","","-f",hostkey]);
+    expect(generated_client.ok and generated_client.command_ok and generated_host.ok and generated_host.command_ok,
+        "ephemeral client and host keys: client="+str(generated_client)+" host="+str(generated_host));
+    let client_secret=DIRFS.read_bytes(server_root,"client",65536);
+    let client_pub=DIRFS.read_bytes(server_root,"client.pub",4096);
+    let host_pub=DIRFS.read_bytes(server_root,"host.pub",4096);
+    expect(client_pub.ok and host_pub.ok,"generated public keys are descriptor-readable");
+    let host_words=str_split(str_trim(bytes_to_str(host_pub.bytes))," ");
+    expect(len(host_words)>=2 and host_words[0]=="ssh-ed25519","host public-key format");
+    let known="localhost,[localhost]:"+str(port)+",127.0.0.1,[127.0.0.1]:"+str(port)
+        +" "+host_words[0]+" "+host_words[1]+"\n";
+    expect(client_secret.ok and DIRFS.write_atomic(server_root,"authorized_keys",client_pub.bytes,false).ok
+        and DIRFS.write_atomic(server_root,"known_hosts",str_to_bytes(known),false).ok
+        and DIRFS.protect_file(server_root,"authorized_keys").ok
+        and DIRFS.protect_file(server_root,"known_hosts").ok
+        and DIRFS.write_atomic(root,relative+"/client",client_secret.bytes,false).ok
+        and DIRFS.write_atomic(root,relative+"/known_hosts",str_to_bytes(known),false).ok,
+        "private server material and project-confined credential snapshots");
+    let user=str_trim(try proc_spawn_wait("/usr/bin/id",["-un"]).stdout catch "");
+    expect(regex_match(user,"^[A-Za-z_][A-Za-z0-9_.-]{0,63}$"),"current user");
+    let config="Port "+str(port)+"\nListenAddress 127.0.0.1\nAddressFamily inet\n"
+        +"HostKey "+hostkey+"\nPidFile "+server_absolute+"/sshd.pid\n"
+        +"AuthorizedKeysFile "+server_absolute+"/authorized_keys\nStrictModes no\n"
+        +"PasswordAuthentication no\nKbdInteractiveAuthentication no\nChallengeResponseAuthentication no\n"
+        +"PubkeyAuthentication yes\nUsePAM no\nPermitRootLogin no\nAllowUsers "+user+"\n"
+        +"AllowAgentForwarding no\nAllowTcpForwarding no\nX11Forwarding no\nPermitTunnel no\n"
+        +"Subsystem sftp internal-sftp\nLogLevel ERROR\n";
+    expect(DIRFS.write_atomic(server_root,"sshd_config",str_to_bytes(config),false).ok,"sshd config");
+    let server=PROCESS.start("/usr/sbin/sshd",["-D","-e","-f",server_absolute+"/sshd_config"],map{
+        timeout_secs:60,startup_timeout_ms:5000,max_output_bytes:65536,max_file_bytes:1048576,
+        max_memory_bytes:268435456,inherit_environment:false,environment:map{LC_ALL:"C"}});
+    expect(server.ok,"isolated sshd starts: "+str(try server.error catch ""));
+    let ready=false;let wait=channel();let deadline=now_ms()+5000;
+    while not ready and now_ms()<deadline {
+        let probe=TCP.connect_ipv4("127.0.0.1",port,100);
+        if probe.ok { ready=true; TCP.close(probe); }
+        else { recv_timeout(wait.receiver,20); }
+    }
+    if not ready {
+        let stopped=PROCESS.cancel(server,100);let done=PROCESS.finish(server,1000);
+        throw "FAIL MCP OpenSSH: isolated sshd readiness: "+str(try done.stderr catch "")+str(stopped);
+    }
+
+    let common=map{host:"localhost",user:user,key_path:relative+"/client",
+        known_hosts_path:relative+"/known_hosts",port:port,timeout_secs:10,
+        max_output_bytes:65536,allow_private:true,confirm:true};
+    let exec_args=map{};let common_keys=map_keys(common);
+    for i len(common_keys) { exec_args[common_keys[i]]=common[common_keys[i]]; }
+    exec_args.command="printf pblang-ssh-ok";let executed=NET.net_tool("net_ssh_exec",exec_args);
+    expect(executed.ok and executed.executed and executed.stdout=="pblang-ssh-ok"
+        and executed.host_key_verification=="strict" and executed.dns_pinned
+        and executed.private_target and executed.process_group_terminated and executed.remote_shell_command
+        and executed.cleanup_verified
+        and not executed.credentials_in_argv and not executed.credentials_returned
+        and not executed.agent_authentication and not executed.password_authentication,
+        "real strict SSH command: "+str(try executed.stderr catch ""));
+
+    let payload=[0,1,2,10,13,127,128,254,255];
+    expect(DIRFS.write_atomic(root,relative+"/upload.bin",payload,false).ok,"upload source");
+    let upload=map{};for i len(common_keys) { upload[common_keys[i]]=common[common_keys[i]]; }
+    upload.local_path=relative+"/upload.bin";upload.remote_path=server_absolute+"/remote.bin";
+    let sent=NET.net_tool("net_sftp_upload",upload);
+    let remote=DIRFS.read_bytes(server_root,"remote.bin",64);
+    expect(sent.ok and sent.executed and sent.protocol=="sftp" and sent.bytes==len(payload)
+        and sent.payload_digest==SHA.sha256_hex_bytes(payload) and remote.ok and remote.bytes==payload
+        and sent.race_resistant_source and not sent.payload_returned and sent.process_group_terminated
+        and sent.cleanup_verified,
+        "real SFTP upload: "+str(try sent.stderr catch ""));
+
+    let download=map{};for i len(common_keys) { download[common_keys[i]]=common[common_keys[i]]; }
+    download.local_path=relative+"/download.bin";download.remote_path=server_absolute+"/remote.bin";
+    download.max_bytes=64;download.overwrite=false;
+    let received=NET.net_tool("net_sftp_download",download);
+    let local=DIRFS.read_bytes(root,relative+"/download.bin",64);
+    expect(received.ok and received.executed and received.protocol=="sftp" and received.bytes==len(payload)
+        and received.payload_digest==SHA.sha256_hex_bytes(payload) and local.ok and local.bytes==payload
+        and received.atomic_namespace_admission and not received.atomic_visibility
+        and received.no_replace and not received.payload_returned
+        and received.process_group_terminated and received.cleanup_verified,
+        "real bounded SFTP download: "+str(received));
+    expect(not NET.net_tool("net_sftp_download",download).ok,"default no-replace download preserves destination");
+
+    let cancelled=PROCESS.cancel(server,250);let finished=PROCESS.finish(server,1500);
+    expect(cancelled.ok and finished.ok and finished.process_group_terminated,"sshd process group cleanup");
+    let files=["download.bin","upload.bin","known_hosts","client"];
+    for i len(files) { try DIRFS.remove_file(root,relative+"/"+files[i]) catch nil; }
+    let server_files=["remote.bin","sshd.pid","sshd_config","known_hosts","authorized_keys",
+        "host.pub","host","client.pub","client"];
+    for i len(server_files) { try DIRFS.remove_file(server_root,server_files[i]) catch nil; }
+    let server_closed=DIRFS.close(server_root);let tmp_root=DIRFS.open_absolute("/tmp",false,false);
+    let server_removed=tmp_root.ok and DIRFS.remove(tmp_root,path_basename(server_absolute)).ok;
+    if tmp_root.ok { DIRFS.close(tmp_root); }
+    expect(DIRFS.remove(root,relative).ok and DIRFS.close(root)
+        and server_closed and server_removed,
+        "test material cleanup");
+}
+
+let names=["net_ssh_exec","net_sftp_upload","net_sftp_download"];
+for i len(names) { let record=F.classify(names[i],true);expect(record.status=="complete" and not record.public_mcp
+    and len(record.evidence_ids)==3,"complete private registry "+names[i]);
+    expect(CATALOG.find_tool(names[i]).functional_status=="complete","catalog "+names[i]);}
+expect(not F.validate_arguments("net_ssh_exec",map{host:"localhost",user:"u",command:"true",key_path:"k",
+    known_hosts_path:"h",confirm:false}).ok and not F.validate_arguments("net_sftp_download",map{host:"localhost",
+    user:"u",local_path:"x",remote_path:"y",key_path:"k",known_hosts_path:"h",max_bytes:67108865,confirm:true}).ok,
+    "exact schemas reject false confirmation and oversized download");
+
+let runtime=path_join(cwd(),"../pblang/target/release/pblang");
+for profile in ["local","public"] { let command=["-u","PB_NET_SSH_EXEC_ENABLE","-u","PB_NET_SFTP_UPLOAD_ENABLE",
+    "-u","PB_NET_SFTP_DOWNLOAD_ENABLE","-u","PB_NET_PRIVATE_ENABLE","PB_NETWORK_PROFILE="+profile];
+    if profile=="public" { array_push(command,"PB_NET_SSH_EXEC_ENABLE=1");array_push(command,"PB_NET_SFTP_UPLOAD_ENABLE=1");
+        array_push(command,"PB_NET_SFTP_DOWNLOAD_ENABLE=1");array_push(command,"PB_NET_PRIVATE_ENABLE=1");}
+    array_push(command,runtime);array_push(command,"run");array_push(command,"tests/fixtures/pb_mcp_openssh_default_deny_fixture.sapp");
+    array_push(command,"--allow-all");let denied=proc_spawn_wait("/usr/bin/env",command);
+    expect(denied.exit_code==0 and str_contains(denied.stdout,"pb_mcp_openssh_default_deny_pass"),profile+" admission");}
+print "pb_mcp_openssh_contract_pass";

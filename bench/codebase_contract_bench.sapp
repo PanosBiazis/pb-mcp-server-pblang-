@@ -1,0 +1,60 @@
+let CODEBASE = import("src/codebase_tools.sapp");
+let SEC = import("src/security.sapp");
+let BENCH = import("stdlib:benchmark.sapp");
+
+let ROOT = ".pb-mcp-codebase-bench";
+let PATHS = [];
+
+fn cleanup() {
+    for i len(PATHS) { try SEC.remove_project_file(PATHS[i]) catch nil; }
+    for i 6 { try SEC.remove_project_path(ROOT + "/group-" + str(i)) catch nil; }
+    try SEC.remove_project_path(ROOT) catch nil;
+}
+
+cleanup();
+for i 6 { SEC.ensure_project_dir(ROOT + "/group-" + str(i)); }
+for i 120 {
+    let path = ROOT + "/group-" + str(i % 6) + "/file-" + str(i) + ".sapp";
+    PATHS[len(PATHS)] = path;
+    SEC.write_project_text_atomic(path,
+        "fn fixture_" + str(i) + "() { return " + str(i) + "; }\n" +
+        "alpha beta gamma alpha fixture_" + str(i) + "\n");
+}
+
+fn inventory() {
+    let result = CODEBASE.inventory_report(map{ dir: ROOT, max_entries: 200, max_depth: 2 });
+    if not result.scan_complete or result.file_count != 120 { throw "inventory benchmark correctness failure"; }
+    return result.file_count;
+}
+
+fn summarize() {
+    let result = CODEBASE.codebase_index(map{
+        dir: ROOT, max_entries: 200, max_depth: 2, symbol_sketch: false
+    });
+    if not result.scan_complete or result.files != 120 or result.extensions.sapp != 120 {
+        throw "summary benchmark correctness failure";
+    }
+    return result.bytes;
+}
+
+fn fingerprint() {
+    let result = CODEBASE.codebase_shallow_hash(map{
+        dir: ROOT, max_entries: 200, max_depth: 2, max_bytes_per_file: 128
+    });
+    if not result.scan_complete or result.files != 120 or len(result.hash) != 64 {
+        throw "fingerprint benchmark correctness failure";
+    }
+    return result.files;
+}
+
+BENCH.warmup(inventory, 1); BENCH.warmup(summarize, 1); BENCH.warmup(fingerprint, 1);
+let inv = BENCH.run("descriptor-inventory-120-files", inventory, 7);
+let idx = BENCH.run("codebase-summary-120-files", summarize, 7);
+let hash = BENCH.run("binary-prefix-sha256-120-files", fingerprint, 7);
+cleanup();
+
+print json_stringify(map{
+    format: "pb_mcp.codebase.benchmark.v1", fixture_files: 120, warm_samples: 7,
+    external_processes_per_inventory: 0, descriptor_confinement: true,
+    inventory: inv, summary: idx, fingerprint: hash
+});

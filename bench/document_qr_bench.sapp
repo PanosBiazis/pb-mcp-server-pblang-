@@ -1,0 +1,29 @@
+let CONVERT = import("src/convert_tools.sapp");
+
+fn median(values) {
+    array_sort(values); let n = len(values);
+    return if num_mod(n, 2) == 1 { values[num_floor(n / 2)] }
+        else { (values[n / 2 - 1] + values[n / 2]) / 2 };
+}
+
+fn minimum(values) { let out = values[0]; for i len(values) { if values[i] < out { out = values[i]; } } return out; }
+fn maximum(values) { let out = values[0]; for i len(values) { if values[i] > out { out = values[i]; } } return out; }
+
+fn measure(name, runs, body) {
+    for i 5 { body(); }
+    let samples = [];
+    for i runs { let start = clock(); body(); samples[len(samples)] = (clock() - start) * 1000; }
+    return map{ name: name, runs: runs, median_ms: median(samples), min_ms: minimum(samples), max_ms: maximum(samples) };
+}
+
+let results = [];
+results[len(results)] = measure("convert_document_readme", 50, fn() {
+    CONVERT.convert_document(map{ path: "README.md", max_chars: 500000 });
+});
+results[len(results)] = measure("qr_encode_q", 100, fn() {
+    CONVERT.convert_qr_generate(map{ text: "PBLang benchmark QR payload", format: "text", error_correction: "Q" });
+});
+results[len(results)] = measure("qr_png_q", 50, fn() {
+    CONVERT.convert_qr_generate(map{ text: "PBLang benchmark QR payload", format: "png", error_correction: "Q", size: 4 });
+});
+print json_stringify(map{ format: "pb_mcp.document-qr-benchmark.v1", results: results });

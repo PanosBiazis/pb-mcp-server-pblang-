@@ -1,0 +1,125 @@
+let APP = import("src/app_tools.sapp");
+let REGISTRY = import("src/functional_registry.sapp");
+let PROTOCOL = import("src/mcp_protocol.sapp");
+
+fn expect(condition, message) {
+    if not condition { throw "FAIL pb_mcp_app_plugin_skill: " + message; }
+}
+
+fn rejects(work, message) {
+    if not (try { work(); false } catch true) {
+        throw "FAIL pb_mcp_app_plugin_skill: " + message;
+    }
+}
+
+fn public_call(name, args) {
+    return PROTOCOL.handle(map{ jsonrpc: "2.0", id: 17, method: "tools/call",
+        params: map{ name: name, arguments: args } });
+}
+
+let plugin = map{
+    name: "review-suite", version: "1.0.0", description: "Local review helpers",
+    tools: [map{ name: "review_focused_review" }, map{ id: "grep_code" }],
+    skills: [map{ name: "security-review" }],
+    commands: [map{ name: "/review" }],
+    hooks: [map{ event: "before-review" }],
+    permissions: map{ workspace_read: true }
+};
+let matrix = APP.app_plugin_capability_matrix(map{ plugins: [plugin] });
+expect(matrix.format == "pb-mcp-server.app.plugin_capability_matrix.v1"
+    and matrix.count == 1 and matrix.plugins[0].tools == 2
+    and matrix.plugins[0].skills == 1 and matrix.plugins[0].commands == 1
+    and matrix.plugins[0].hooks == 1 and matrix.plugins[0].has_permissions
+    and not matrix.executed and not matrix.external_control,
+    "bounded capability matrix is incomplete or effectful");
+rejects(fn() { APP.app_plugin_capability_matrix(map{ plugins: [], manifests: [] }); },
+    "plugin matrix accepted conflicting aliases");
+rejects(fn() { APP.app_plugin_capability_matrix(map{ plugins: [] }); },
+    "plugin matrix accepted an empty collection");
+
+let valid = APP.app_plugin_manifest_validate(map{ manifest: plugin });
+expect(valid.valid and valid.name == "review-suite" and valid.tool_count == 2
+    and valid.skill_count == 1 and valid.command_count == 1 and valid.hook_count == 1,
+    "valid plugin manifest was not counted correctly");
+let duplicate = APP.app_plugin_manifest_validate(map{
+    name: "duplicate", tools: [map{ name: "same" }, map{ id: "same" }]
+});
+expect(not duplicate.valid and len(duplicate.errors) == 1 and len(duplicate.warnings) == 1,
+    "duplicate plugin capability was not rejected with the version warning");
+rejects(fn() { APP.app_plugin_manifest_validate(map{ name: "x", typo: true }); },
+    "unknown plugin field was accepted");
+rejects(fn() { APP.app_plugin_manifest_validate(map{
+    manifest: plugin, name: "forged"
+}); }, "wrapped and direct plugin fields were accepted together");
+
+let route = APP.app_plugin_route_plan(map{ intent: "build a workflow", manifest: plugin });
+expect(route.route[0].name == "workflow-builder" and route.plugin == "review-suite"
+    and route.validation.valid and not route.executed,
+    "workflow intent did not produce the deterministic local route");
+rejects(fn() { APP.app_plugin_route_plan(map{ intent: "x", query: "y" }); },
+    "plugin route accepted both intent aliases");
+
+let skill = map{
+    name: "security-review", description: "Review security and bugs",
+    instructions: ["Inspect boundaries", "Report evidence"],
+    tools: ["grep_code", "review_focused_review"], triggers: ["security", "review"]
+};
+let skill_validation = APP.app_skill_manifest_validate(map{ manifest: skill });
+expect(skill_validation.valid and skill_validation.instruction_count == 2
+    and skill_validation.tool_count == 2 and skill_validation.trigger_count == 2,
+    "valid skill manifest was not normalized correctly");
+let missing = APP.app_skill_manifest_validate(map{ description: "no executable contract" });
+expect(not missing.valid and len(missing.errors) == 2,
+    "missing skill name and instructions were not both reported");
+let aliases = APP.app_skill_manifest_validate(map{
+    name: "bad", instructions: "one", body: "two"
+});
+expect(not aliases.valid and len(aliases.errors) == 1,
+    "skill instruction aliases were not rejected");
+
+let matches = APP.app_skill_route_match(map{ query: "security review", skills: [
+    skill,
+    map{ name: "review-only", description: "review changes", body: "Review" },
+    map{ name: "format", description: "format source", body: "Format" }
+] });
+expect(matches.count == 2 and matches.matches[0].name == "security-review"
+    and matches.matches[0].score == 2 and matches.matches[1].name == "review-only"
+    and matches.matches[1].score == 1 and not matches.truncated,
+    "skill ranking is not deterministic, relevant, and score ordered");
+rejects(fn() { APP.app_skill_route_match(map{ query: "x", skills: [] }); },
+    "skill matcher accepted an empty catalog");
+
+let generated = APP.app_skill_template_generate(map{ name: "secure", kind: "security" });
+expect(generated.format == "pb-mcp-server.app.skill_template_generate.v1"
+    and generated.skill.name == "secure" and generated.skill.tools[2] == "review_focused_review"
+    and len(generated.skill.instructions) == 3 and not generated.executed,
+    "security skill template is incomplete or unstable");
+rejects(fn() { APP.app_skill_template_generate(map{ kind: "a", type: "b" }); },
+    "skill template accepted both kind aliases");
+
+let tools = ["app_plugin_capability_matrix", "app_plugin_manifest_validate",
+    "app_plugin_route_plan", "app_skill_manifest_validate", "app_skill_route_match",
+    "app_skill_template_generate"];
+for i len(tools) {
+    let record = REGISTRY.classify(tools[i], true);
+    expect(record.status == "complete" and record.public_mcp and len(record.evidence_ids) == 3,
+        tools[i] + " lacks complete public evidence");
+}
+expect(not REGISTRY.validate_arguments("app_plugin_manifest_validate",
+    map{ manifest: plugin, name: "forged" }).ok,
+    "public schema accepted mixed plugin input forms");
+expect(not REGISTRY.validate_arguments("app_skill_route_match", map{
+    query: "x", skills: [map{ name: "bad", typo: true }]
+}).ok, "public schema accepted an unknown nested skill field");
+
+let public_result = public_call("app_skill_route_match", map{
+    request: "security review", skills: [skill]
+});
+expect(not public_result.value.result.isError
+    and public_result.value.result.structuredContent.matches[0].name == "security-review",
+    "skill matcher is not usable through public MCP");
+let public_invalid = public_call("app_plugin_capability_matrix", map{ plugins: [] });
+expect(public_invalid.value.error.code == -32602,
+    "public MCP accepted an empty plugin matrix");
+
+print "pb_mcp_app_plugin_skill_contract_pass";

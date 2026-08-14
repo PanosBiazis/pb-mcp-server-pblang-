@@ -1,0 +1,143 @@
+let chart = import("src/chart_tools.sapp");
+let functional = import("src/functional_registry.sapp");
+let protocol = import("src/mcp_protocol.sapp");
+
+fn expect(condition, message) {
+    if not condition { throw message; }
+}
+
+fn rejected(fn_) {
+    return try { fn_(); false } catch true;
+}
+
+fn mcp_call(id, name, arguments) {
+    return protocol.handle(map{
+        jsonrpc: "2.0", id: id, method: "tools/call",
+        params: map{ name: name, arguments: arguments }
+    });
+}
+
+fn main() {
+    let bar = chart.chart_bar(map{
+        values: [
+            map{ label: "negative<script>", value: -5 },
+            map{ label: "positive", value: 10 }
+        ], title: "Signed & safe", width: 640, height: 320
+    });
+    expect(bar.chart_type == "bar" and bar.count == 2 and bar.min == -5 and bar.max == 10,
+        "bar preserves signed range");
+    expect(bar.responsive and str_contains(bar.svg, "width=\"100%\"") and
+           str_contains(bar.svg, "preserveAspectRatio") and str_contains(bar.svg, "aria-labelledby"),
+        "SVG is responsive and accessible");
+    expect(not str_contains(bar.svg, "<script>") and str_contains(bar.svg, "&lt;script&gt;"),
+        "SVG text is escaped");
+    expect(rejected(fn() { chart.chart_bar(map{ values: [map{ label: "x", value: "1" }] }); }),
+        "bar rejects non-numeric values");
+    expect(rejected(fn() { chart.chart_bar(map{ values: [map{ label: "x", value: 1 }], mystery: true }); }),
+        "bar rejects unknown arguments");
+
+    let histogram = chart.chart_histogram(map{ values: [1, 2, 2, 3, 4], bins: 2 });
+    expect(histogram.chart_type == "histogram" and histogram.bin_counts == [3, 2] and
+           len(histogram.bin_edges) == 3 and histogram.sample_count == 5,
+        "histogram returns correct edges and counts");
+
+    let line = chart.chart_line(map{
+        series: [
+            map{ label: "A & B", values: [map{ x: -10, y: 2 }, map{ x: 20, y: -3 }] },
+            map{ label: "C", values: [map{ x: 0, y: 8 }] }
+        ], x_label: "time", y_label: "value"
+    });
+    expect(line.series_count == 2 and line.point_count == 3 and line.x_min == -10 and
+           line.x_max == 20 and line.y_min == -3 and line.y_max == 8,
+        "line uses actual x/y ranges across series");
+    expect(str_contains(line.svg, "A &amp; B"), "line legend is escaped");
+
+    let scatter = chart.chart_scatter(map{
+        points: [map{ x: -1, y: 4, label: "left" }, map{ x: 3, y: -2 }]
+    });
+    expect(scatter.count == 2 and scatter.x_min == -1 and scatter.y_min == -2 and
+           str_contains(scatter.svg, "<circle"), "scatter preserves signed coordinates and point titles");
+
+    let timeseries = chart.chart_timeseries(map{
+        values: [
+            map{ timestamp: "2026-08-10T00:00:00Z", value: 2 },
+            map{ timestamp: "2026-08-11T00:00:00Z", value: 4 },
+            map{ timestamp: "2026-08-12T00:00:00Z", value: 8 }
+        ], window: 2
+    });
+    expect(timeseries.chart_type == "timeseries" and timeseries.window == 2 and
+           timeseries.moving_average == [2, 3, 6] and len(timeseries.timestamps) == 3,
+        "time series computes linear moving average and preserves timestamps");
+
+    let pie = chart.chart_pie(map{
+        values: [map{ label: "One", value: 1 }, map{ label: "Two", value: 3 }]
+    });
+    let donut = chart.chart_pie(map{
+        values: [map{ label: "One", value: 1 }, map{ label: "Two", value: 3 }], donut: true
+    });
+    expect(pie.chart_type == "pie" and str_contains(pie.svg, "<path"),
+        "pie uses sector paths rather than proportional bars");
+    expect(donut.chart_type == "donut" and str_contains(donut.svg, "fill=\"#ffffff\""),
+        "donut renders a center cutout");
+    expect(rejected(fn() { chart.chart_pie(map{ values: [map{ label: "bad", value: -1 }] }); }),
+        "pie rejects negative values");
+
+    let gantt = chart.chart_gantt(map{
+        tasks: [
+            map{ name: "A", start: 10, end: 20, color: "#2563eb" },
+            map{ name: "B", start_time: 15, end_time: 30 }
+        ], width: 700
+    });
+    expect(gantt.chart_type == "gantt" and gantt.count == 2 and gantt.min_time == 10 and
+           gantt.max_time == 30 and gantt.preserves_start_offsets,
+        "Gantt preserves start offsets and interval range");
+    expect(rejected(fn() { chart.chart_gantt(map{
+        tasks: [map{ name: "bad", start: 5, end: 4 }]
+    }); }), "Gantt rejects reversed intervals");
+    expect(rejected(fn() { chart.chart_gantt(map{
+        tasks: [map{ name: "bad", start: 1, end: 2, color: "url(evil)" }]
+    }); }), "Gantt accepts only literal hex colors");
+
+    let graph = chart.chart_dependency_graph(map{
+        nodes: ["a\"; evil", "b"],
+        edges: [map{ from: "a\"; evil", to: "b", label: "uses\"x" }],
+        title: "Dependency \"Graph"
+    });
+    expect(graph.nodes == 2 and graph.edges == 1 and graph.escaped_untrusted_text and
+           str_contains(graph.dot, "a\\\"; evil") and str_contains(graph.dot, "uses\\\"x"),
+        "DOT quotes are escaped inside quoted identifiers and labels");
+    expect(rejected(fn() { chart.chart_dependency_graph(map{
+        nodes: ["a"], edges: [map{ from: "a", to: "undeclared" }]
+    }); }), "dependency graph rejects undeclared endpoints");
+    expect(rejected(fn() { chart.chart_dependency_graph(map{
+        nodes: ["a\nb"], edges: []
+    }); }), "dependency graph rejects control-character injection");
+
+    let names = [
+        "chart_bar", "chart_histogram", "chart_line", "chart_scatter",
+        "chart_timeseries", "chart_pie", "chart_gantt", "chart_dependency_graph"
+    ];
+    for i len(names) {
+        let record = functional.classify(names[i], true);
+        expect(record.status == "complete" and record.public_mcp and len(record.evidence_ids) >= 2,
+            names[i] + " must be public, complete, and evidenced");
+    }
+    expect(not functional.validate_arguments("chart_bar", map{
+        values: [map{ label: "x", value: 1 }], data: [map{ label: "y", value: 2 }]
+    }).ok, "schema rejects aliases used together");
+    expect(not functional.validate_arguments("chart_histogram", map{ values: [1], bins: 201 }).ok,
+        "schema rejects excessive bin count");
+    expect(not functional.validate_arguments("chart_line", map{ series: [] }).ok,
+        "schema rejects empty line series");
+
+    let called = mcp_call(51, "chart_bar", map{
+        values: [map{ label: "MCP", value: 1 }]
+    });
+    expect(called.kind == "response" and not called.value.result.isError and
+           called.value.result.structuredContent.chart_type == "bar",
+        "verified chart is callable through public MCP");
+
+    print "pb_mcp_chart_contract_pass";
+}
+
+main();

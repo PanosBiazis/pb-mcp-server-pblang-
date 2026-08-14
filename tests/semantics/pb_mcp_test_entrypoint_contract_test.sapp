@@ -1,0 +1,25 @@
+let FS = import("stdlib:fs.sapp");
+
+fn expect(condition, message) { if not condition { throw "FAIL test entrypoint: " + message; } }
+
+fn main() {
+    let files = FS.walk("tests/semantics");
+    let checked = 0;
+    for i len(files) {
+        let path = files[i];
+        if str_ends_with(path, ".sapp") {
+            let source = fs_read(path);
+            if regex_match(source, "(?m)^fn main\\(") {
+                checked = checked + 1;
+                expect(regex_match(source, "(?m)^main\\(\\);?[ \\t]*$"),
+                    path + " defines main but never invokes it");
+            }
+            expect(not regex_match(source, "(?m)^[ \\t]*print\\(\"pb_mcp_.*_pass\"\\);[ \\t]*$"),
+                path + " uses call syntax for a PBLang print pass marker");
+        }
+    }
+    expect(checked > 30, "entrypoint gate did not inspect the expected semantic contracts");
+    print "pb_mcp_test_entrypoint_contract_pass";
+}
+
+main();

@@ -1,0 +1,49 @@
+let SEC = import("src/security.sapp");
+
+let ROOT = ".pb-mcp-append-concurrency";
+let PATH = ROOT + "/records.jsonl";
+let COUNT = 20;
+
+fn expect(condition, message) { if not condition { throw message; } }
+
+fn cleanup() {
+    try fs_remove(PATH) catch nil;
+    try fs_remove(PATH + ".lock") catch nil;
+    try fs_remove(ROOT) catch nil;
+}
+
+fn main() {
+    if platform() != "linux" { print "pb_mcp_append_concurrency_skipped_non_linux"; return; }
+    cleanup();
+    let runtime = "../pblang/target/release/pblang";
+    let fixture = "tests/fixtures/pb_mcp_append_concurrent_client.sapp";
+    let command = "'" + runtime + "' '" + fixture + "' --allow-all -- a " + str(COUNT)
+        + " >/dev/null & a=$!; '" + runtime + "' '" + fixture + "' --allow-all -- b "
+        + str(COUNT) + " >/dev/null & b=$!; wait $a; ar=$?; wait $b; br=$?; "
+        + "test $ar -eq 0 -a $br -eq 0";
+    let ran = proc_spawn_wait("/bin/sh", ["-c", command]);
+    expect(ran.exit_code == 0, "both confined append writers must complete: " + ran.stderr);
+
+    let text = SEC.read_project_text(PATH, 262144);
+    let lines = str_split(text, "\n");
+    let seen = map{};
+    let records = 0;
+    for i len(lines) {
+        if str_trim(lines[i]) != "" {
+            let row = json_parse(lines[i]);
+            let key = row.writer + ":" + str(row.sequence);
+            expect(not map_has(seen, key), "concurrent append produced a duplicate record");
+            seen[key] = true;
+            records = records + 1;
+        }
+    }
+    expect(records == COUNT * 2, "concurrent append lost or corrupted a record");
+    for i COUNT {
+        expect(map_has(seen, "a:" + str(i)) and map_has(seen, "b:" + str(i)),
+            "concurrent append must retain every writer sequence");
+    }
+    cleanup();
+    print "pb_mcp_append_concurrency_pass";
+}
+
+main();

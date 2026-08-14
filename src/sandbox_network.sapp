@@ -8,6 +8,7 @@ let sec = import("src/security.sapp");
 let URL = import("stdlib:url.sapp");
 let DIRFS = import("stdlib:linux_dirfs.sapp");
 let SHA256 = import("stdlib:sha256_pb.sapp");
+let PROCESS = import("stdlib:linux_process.sapp");
 
 let RUNTIME_ROOT = "/tmp/pb-mcp-network-runtime";
 let MAX_URL_CHARS = 8192;
@@ -190,9 +191,9 @@ fn _authority_valid(url, parsed) {
     return colon > 0 and parsed.port != nil;
 }
 
-fn validate_request(args) {
+fn validate_request_for(args, action, capability) {
     if args == nil { args = map{}; }
-    sec.require_trusted("sandbox network request");
+    sec.require_trusted(action, capability);
     let url = str_trim(str(try args.url catch ""));
     if url == "" or len(url) > MAX_URL_CHARS or _control(url) { throw "url is missing or outside policy"; }
     let parsed = URL.parse(url);
@@ -239,14 +240,20 @@ fn validate_request(args) {
     };
 }
 
-fn _resolve(host) {
-    let timeout = try os_which("timeout") catch nil;
-    let getent = try os_which("getent") catch nil;
-    if timeout == nil or getent == nil { return map{ ok: false, error: "bounded DNS resolution requires getent and timeout" }; }
-    let ran = try proc_spawn_wait(timeout, ["5s", getent, "ahosts", host]) catch nil;
-    if ran == nil or ran.exit_code != 0 { return map{ ok: false, error: "DNS resolution failed" }; }
-    let output = str(try ran.stdout catch "");
-    if len(output) > 65536 { return map{ ok: false, error: "DNS response exceeded the bound" }; }
+fn validate_request(args) {
+    return validate_request_for(args, "sandbox network request", "PB_SANDBOX_NETWORK_ENABLE");
+}
+
+fn _resolve_raw(host) {
+    let ran = PROCESS.run_fixed(["/usr/bin/getent", "/bin/getent"], ["ahosts", host], map{
+        timeout_secs: 5, max_output_bytes: 65536,
+        max_memory_bytes: 67108864, inherit_environment: false,
+        environment: map{ LC_ALL: "C" }
+    });
+    if not ran.ok or not ran.command_ok or ran.output_truncated {
+        return map{ ok: false, error: "bounded DNS resolution failed" };
+    }
+    let output = str(ran.stdout);
     let addresses = [];
     let lines = str_split(output, "\n");
     for i len(lines) {
@@ -255,12 +262,59 @@ fn _resolve(host) {
         if len(addresses) > 16 { return map{ ok: false, error: "DNS returned too many addresses" }; }
     }
     if len(addresses) == 0 { return map{ ok: false, error: "DNS returned no address" }; }
-    for i len(addresses) {
-        if not public_ip(addresses[i]) {
-            return map{ ok: false, error: "DNS returned a non-public address", address: addresses[i] };
+    return map{ ok: true, addresses: addresses, selected: addresses[0] };
+}
+
+fn _resolve(host) {
+    let result = _resolve_raw(host);
+    if not result.ok { return result; }
+    for i len(result.addresses) {
+        if not public_ip(result.addresses[i]) {
+            return map{ ok: false, error: "DNS returned a non-public address", address: result.addresses[i] };
         }
     }
-    return map{ ok: true, addresses: addresses, selected: addresses[0], all_public: true };
+    result.all_public = true;
+    return result;
+}
+
+fn resolve_public(host, action, capability) {
+    sec.require_trusted(action, capability);
+    host = str_lower(str_trim(str(host)));
+    if not _host_chars(host) or host == "localhost" or str_ends_with(host, ".localhost") or
+       str_ends_with(host, ".local") { throw "DNS host is missing, local, or malformed"; }
+    let literal_v4 = _ipv4(host);
+    if literal_v4 != nil and not _public_ipv4(literal_v4) { throw "private IPv4 host is forbidden"; }
+    if str_contains(host, ":") and not _public_ipv6(host) { throw "non-public IPv6 host is forbidden"; }
+    let result = _resolve(host);
+    result.host = host; result.ssrf_fail_closed = true;
+    return result;
+}
+
+fn resolve_target(host, action, capability, allow_private = false) {
+    sec.require_trusted(action, capability);
+    if type(allow_private) != "bool" { throw "allow_private must be boolean"; }
+    host = str_lower(str_trim(str(host)));
+    if not _host_chars(host) { throw "network target host is missing or malformed"; }
+    if allow_private and not sec.bool_env("PB_NET_PRIVATE_ENABLE", false) {
+        throw "private network targets require PB_NET_PRIVATE_ENABLE=1";
+    }
+    let result = _resolve_raw(host);
+    if not result.ok { result.host = host; result.ssrf_fail_closed = true; return result; }
+    let public_count = 0;
+    for i len(result.addresses) { if public_ip(result.addresses[i]) { public_count = public_count + 1; } }
+    if public_count > 0 and public_count < len(result.addresses) {
+        return map{ ok: false, host: host, error: "DNS returned mixed public and private addresses",
+            ssrf_fail_closed: true, mixed_trust_zone: true };
+    }
+    let private_target = public_count == 0;
+    if private_target and not allow_private {
+        return map{ ok: false, host: host, error: "private network target requires explicit opt-in",
+            ssrf_fail_closed: true, private_target: true };
+    }
+    result.host = host; result.private_target = private_target;
+    result.all_public = not private_target; result.dns_pinned = true;
+    result.ssrf_fail_closed = true;
+    return result;
 }
 
 fn _quote(value) {
@@ -276,17 +330,14 @@ fn _cleanup(root, id) {
     for i len(suffixes) { try DIRFS.remove(root, id + suffixes[i]) catch nil; }
 }
 
-fn request(args) {
-    let spec = validate_request(args);
+fn request_for(args, action, capability) {
+    let spec = validate_request_for(args, action, capability);
     if platform() != "linux" or not DIRFS.available().ok {
         return map{ ok: false, error: "race-resistant network requests currently require Linux" };
     }
     let dns = _resolve(spec.host);
     if not dns.ok { return map{ ok: false, error: dns.error, ssrf_blocked: true,
         detail: try dns.address catch nil } }
-    let curl = try os_which("curl") catch nil;
-    let timeout = try os_which("timeout") catch nil;
-    if curl == nil or timeout == nil { return map{ ok: false, error: "curl and timeout are required" }; }
     let root = DIRFS.open_absolute(RUNTIME_ROOT, true, true);
     if not root.ok { return map{ ok: false, error: "private network runtime cannot be opened safely" }; }
     let id = str_slice(SHA256.sha256_hex_bytes(random_bytes(32)), 0, 32);
@@ -316,14 +367,20 @@ fn request(args) {
         return map{ ok: false, error: "private network request publication failed" };
     }
     let marker = "%{http_code}|%{size_download}|%{remote_ip}";
-    let ran = try proc_spawn_wait(timeout, [str(spec.timeout_secs + 2) + "s", curl,
-        "--disable", "--config", prefix + ".curl", "--write-out", marker]) catch nil;
+    let ran = PROCESS.run_fixed(["/usr/bin/curl", "/bin/curl"], [
+        "--disable", "--config", prefix + ".curl", "--write-out", marker
+    ], map{
+        timeout_secs: spec.timeout_secs + 2, max_output_bytes: 8192,
+        max_memory_bytes: 134217728, inherit_environment: false,
+        environment: map{ LC_ALL: "C" }
+    });
     let response = DIRFS.read_bytes(root, id + ".body", spec.max_response_bytes);
     _cleanup(root, id); DIRFS.close(root);
-    if ran == nil { return map{ ok: false, error: "HTTPS adapter could not start" }; }
-    if ran.exit_code != 0 {
-        return map{ ok: false, error: "HTTPS request failed", exit_code: ran.exit_code,
-            timed_out: ran.exit_code == 124 or ran.exit_code == 28,
+    if not ran.ok or not ran.command_ok or ran.output_truncated {
+        return map{ ok: false, error: "bounded HTTPS request failed", exit_code: try ran.exit_code catch -1,
+            timed_out: try ran.timed_out catch false,
+            output_truncated: try ran.output_truncated catch false,
+            process_group_terminated: try ran.process_group_terminated catch false,
             stderr: _clip(try ran.stderr catch "", 4096) };
     }
     if not response.ok {
@@ -346,10 +403,103 @@ fn request(args) {
         body_base64: if text == nil { base64_encode_bytes(response.bytes) } else { "" },
         body_encoding: if text == nil { "base64" } else { "utf-8" },
         exit_code: ran.exit_code, timed_out: false, secure_transport: true,
+        process_group_terminated: ran.process_group_terminated,
+        bounded_process_supervisor: true,
         tls_verification: true, redirects_followed: false, dns_pinned: true,
         resolved_address_count: len(dns.addresses), credentials_in_argv: false,
         request_body_bytes: spec.body_bytes, custom_header_count: len(spec.headers)
     };
+}
+
+fn request(args) {
+    return request_for(args, "sandbox network request", "PB_SANDBOX_NETWORK_ENABLE");
+}
+
+fn _download_metrics(text, pinned_address, maximum_bytes) {
+    let facts = str_split(str_trim(str(text)), "|");
+    if len(facts) != 5 or str_lower(str_trim(facts[4])) != str_lower(pinned_address) {
+        return map{ ok: false, error: "download metrics or pinned peer address were invalid" };
+    }
+    let status = try parse_number(facts[0]) catch 0;
+    let bytes = try parse_number(facts[1]) catch -1;
+    let speed = try parse_number(facts[2]) catch -1;
+    let elapsed_secs = try parse_number(facts[3]) catch -1;
+    if status < 100 or status > 599 or bytes < 0 or bytes > maximum_bytes
+        or bytes != num_floor(bytes) or speed < 0 or elapsed_secs < 0 {
+        return map{ ok: false, error: "download metrics exceeded policy or were malformed" };
+    }
+    let transport_ok = true; let http_ok = status >= 200 and status <= 299;
+    return map{ ok: http_ok, transport_ok: transport_ok, http_ok: http_ok,
+        status: status, download_bytes: bytes, download_bytes_per_sec: speed,
+        throughput_mbps: speed * 8 / 1000000, elapsed_ms: elapsed_secs * 1000 };
+}
+
+fn measure_download_for(args, action, capability) {
+    if type(args) != "map" { throw "download measurement arguments must be an object"; }
+    let keys = map_keys(args); let allowed = ["url", "timeout_secs", "max_download_bytes"];
+    for i len(keys) { if not _contains(allowed, keys[i]) { throw "unknown download measurement argument: " + keys[i]; } }
+    let maximum = try args.max_download_bytes catch 1048576;
+    if type(maximum) != "number" or maximum != num_floor(maximum)
+        or maximum < 16384 or maximum > 8388608 {
+        throw "max_download_bytes must be an integer from 16384 to 8388608";
+    }
+    let spec = validate_request_for(map{ url: try args.url catch "",
+        method: "GET", timeout_secs: try args.timeout_secs catch 30,
+        max_response_bytes: 1 }, action, capability);
+    if platform() != "linux" or not DIRFS.available().ok or not PROCESS.status().available {
+        return map{ ok: false, executed: false,
+            error: "bounded download measurement currently requires Linux process and directory handles" };
+    }
+    let dns = _resolve(spec.host);
+    if not dns.ok { return map{ ok: false, executed: false, error: dns.error,
+        ssrf_blocked: true, detail: try dns.address catch nil }; }
+    let root = DIRFS.open_absolute(RUNTIME_ROOT, true, true);
+    if not root.ok { return map{ ok: false, executed: false,
+        error: "private network runtime cannot be opened safely" }; }
+    let id = str_slice(SHA256.sha256_hex_bytes(random_bytes(32)), 0, 32);
+    _cleanup(root, id);
+    let held = DIRFS.descriptor_path(root);
+    if not held.ok { DIRFS.close(root); return map{ ok: false, executed: false,
+        error: "private runtime descriptor is unavailable" }; }
+    let pinned = dns.selected;
+    let configured_ip = if str_contains(pinned, ":") { "[" + pinned + "]" } else { pinned };
+    let config = "silent\nshow-error\nfail-early\ntlsv1.2\n"
+        + _config_line("proto", "=https") + _config_line("proto-redir", "=https")
+        + _config_line("noproxy", "*") + _config_line("max-time", str(spec.timeout_secs))
+        + _config_line("connect-timeout", str(if spec.timeout_secs < 10 { spec.timeout_secs } else { 10 }))
+        + _config_line("max-filesize", str(maximum))
+        + _config_line("request", "GET") + _config_line("url", spec.url)
+        + _config_line("resolve", spec.host + ":" + str(spec.port) + ":" + configured_ip)
+        + _config_line("output", "/dev/null");
+    let wrote = DIRFS.write_atomic(root, id + ".curl", str_to_bytes(config), false);
+    if not wrote.ok { _cleanup(root, id); DIRFS.close(root);
+        return map{ ok: false, executed: false, error: "private download configuration failed" }; }
+    let marker = "%{http_code}|%{size_download}|%{speed_download}|%{time_total}|%{remote_ip}";
+    let result = PROCESS.run_fixed(["/usr/bin/curl", "/bin/curl"], ["--disable", "--config",
+        held.path + "/" + id + ".curl", "--write-out", marker], map{
+        timeout_secs: spec.timeout_secs + 2, startup_timeout_ms: 5000,
+        max_output_bytes: 8192, max_memory_bytes: 134217728,
+        inherit_environment: false, environment: map{ LC_ALL: "C" }
+    });
+    _cleanup(root, id); DIRFS.close(root);
+    if not result.ok or not result.command_ok or result.output_truncated {
+        return map{ ok: false, executed: try result.completed catch false,
+            error: try result.stderr catch try result.error catch "bounded download failed",
+            exit_code: try result.exit_code catch -1,
+            timed_out: try result.timed_out catch false,
+            output_truncated: try result.output_truncated catch false };
+    }
+    let metrics = _download_metrics(result.stdout, pinned, maximum);
+    metrics.executed = true; metrics.format = "pb_mcp.sandbox-download-measurement.v1";
+    metrics.url = spec.url; metrics.host = spec.host; metrics.port = spec.port;
+    metrics.max_download_bytes = maximum; metrics.secure_transport = true;
+    metrics.tls_verification = true; metrics.redirects_followed = false;
+    metrics.dns_pinned = true; metrics.target_address = pinned;
+    metrics.resolved_address_count = len(dns.addresses);
+    metrics.payload_retained = false; metrics.output_path = "/dev/null";
+    metrics.credentials_in_argv = false; metrics.shell_used = false;
+    metrics.process_group_terminated = result.process_group_terminated;
+    return metrics;
 }
 
 fn _clip(value, maximum) {
@@ -358,4 +508,6 @@ fn _clip(value, maximum) {
     return str_slice(text, 0, maximum);
 }
 
-export request, validate_request, public_ip;
+export request, request_for, validate_request, validate_request_for,
+       measure_download_for, _download_metrics,
+       resolve_public, resolve_target, public_ip;

@@ -1,0 +1,30 @@
+let MEDIA=import("src/media_tools.sapp");
+let REGISTRY=import("src/functional_registry.sapp");
+let PCM=import("stdlib:audio_pcm.sapp");
+fn expect(value,message){if not value{throw "FAIL MCP speech translation: "+message;}}
+fn rejected(work){return try { work(); false } catch true;}
+
+let audio=map{format:PCM.FORMAT,sample_rate:16000,channels:1,samples:[0,1,0,-1]};
+let backend=map{decode:fn(value,model){return map{ok:true,executed:true,transcript:"hello world",
+    words:[map{word:"hello"},map{word:"world"}],word_count:2,probability:-5,model_language:"en"};}};
+let model=map{language:"en"};
+let result=MEDIA._speech_translate_audio(audio,model,backend,"en","el",
+    map{hello:"γεια",world:"κόσμε"},true);
+expect(result.ok and result.translation=="γεια κόσμε" and result.full_coverage
+    and not result.transcript_exposed and result.transcript_word_count==2,
+    "STT transcript is translated with full coverage without source disclosure");
+let missing=MEDIA._speech_translate_audio(audio,model,backend,"en","el",map{hello:"γεια"},true);
+expect(not missing.ok and missing.unknown_words==["world"],
+    "unknown recognized words fail closed in full-coverage mode");
+let record=REGISTRY.classify("speech_translate",true);
+expect(record.status=="complete" and not record.public_mcp,
+    "speech translation is complete and private");
+let args=map{path:"speech.wav",acoustic_model:"models/en",language_model:"models/en.lm",
+    dictionary:"models/en.dict",source_language:"en",target_language:"el",
+    glossary:map{hello:"γεια"}};
+expect(REGISTRY.validate_arguments("speech_translate",args).ok
+    and not REGISTRY.validate_arguments("speech_translate",map{path:"speech.wav"}).ok,
+    "registry requires model, languages, and bounded glossary");
+expect(rejected(fn(){MEDIA.speech_tool("speech_translate",args);}),
+    "live translation is default deny before model or audio access");
+print "pb_mcp_speech_translation_contract_pass";

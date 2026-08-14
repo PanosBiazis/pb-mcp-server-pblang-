@@ -1,0 +1,35 @@
+let NET=import("src/net_iot_tools.sapp");let PROCESS=import("stdlib:linux_process.sapp");
+let F=import("src/functional_registry.sapp");let CATALOG=import("src/catalog.sapp");
+fn expect(value,message){if not value{throw "FAIL MCP packet capture: "+message;}}
+fn rejected(work){return try { work(); false } catch true;}
+expect(rejected(fn(){NET.net_tool("net_packet_capture",map{});})
+    and rejected(fn(){NET.net_tool("net_packet_capture",map{interface:"lo",confirm:false});})
+    and rejected(fn(){NET.net_tool("net_packet_capture",map{interface:"lo",protocol:"host",confirm:true});})
+    and rejected(fn(){NET.net_tool("net_packet_capture",map{interface:"lo",timeout_s:1,timeout_secs:1,confirm:true});}),
+    "required confirmation, closed filter enum and timeout aliases");
+let runtime=path_join(cwd(),"../pblang/target/release/pblang");
+if platform()=="linux" {
+    let live=PROCESS.run_fixed(["/usr/bin/unshare"],["-Urn",runtime,"run",
+        "tests/fixtures/pb_mcp_packet_capture_namespace_fixture.sapp","--allow-all"],map{
+        timeout_secs:15,startup_timeout_ms:5000,max_output_bytes:131072,max_memory_bytes:805306368,
+        inherit_environment:false,environment:map{LC_ALL:"C",PB_NETWORK_PROFILE:"local",
+            PB_NET_PACKET_CAPTURE_ENABLE:"1",PBLANG_PCAP_ISOLATED_TEST:"1"}});
+    expect(live.ok and live.command_ok and live.process_group_terminated,
+        "bounded user/network namespace fixture: "+str(try live.stderr catch ""));
+    let result=json_parse(str_trim(live.stdout));expect(result.ok and result.packet_count==2
+        and not result.packet_payloads_returned,"live namespace result");
+}
+let record=F.classify("net_packet_capture",true);expect(record.status=="complete"
+    and not record.public_mcp and len(record.evidence_ids)==3,"complete private registry");
+expect(CATALOG.find_tool("net_packet_capture").functional_status=="complete","catalog status");
+expect(not F.validate_arguments("net_packet_capture",map{interface:"lo",confirm:false}).ok
+    and not F.validate_arguments("net_packet_capture",map{interface:"lo",count:257,confirm:true}).ok,
+    "exact schema bounds");
+for profile in ["local","public"] { let command=["-u","PB_NET_PACKET_CAPTURE_ENABLE",
+    "PB_NETWORK_PROFILE="+profile];if profile=="public"{array_push(command,"PB_NET_PACKET_CAPTURE_ENABLE=1");}
+    array_push(command,runtime);array_push(command,"run");
+    array_push(command,"tests/fixtures/pb_mcp_packet_capture_default_deny_fixture.sapp");
+    array_push(command,"--allow-all");let denied=proc_spawn_wait("/usr/bin/env",command);
+    expect(denied.exit_code==0 and str_contains(denied.stdout,"pb_mcp_packet_capture_default_deny_pass"),
+        profile+" admission"); }
+print "pb_mcp_packet_capture_contract_pass";

@@ -1,0 +1,89 @@
+let PROTECT = import("src/protect_tools.sapp");
+let SEC = import("src/security.sapp");
+let FUNCTIONAL = import("src/functional_registry.sapp");
+let PROTOCOL = import("src/mcp_protocol.sapp");
+
+let ROOT = ".pb-mcp-protect-content-contract";
+let BINARY = ROOT + "/sample.bin";
+let SECRET = ROOT + "/config.env";
+
+fn expect(condition, message) { if not condition { throw message; } }
+fn rejected(fn_) { return try { fn_(); false } catch true; }
+
+fn cleanup() {
+    try SEC.remove_project_path(BINARY) catch nil;
+    try SEC.remove_project_path(SECRET) catch nil;
+    try SEC.remove_project_path(ROOT) catch nil;
+}
+
+fn main() {
+    if platform() != "linux" { throw "protect content contract requires Linux descriptor reads"; }
+    cleanup();
+    SEC.ensure_project_dir(ROOT);
+    fs_write_bytes(BINARY, [0, 255, 1, 2, 0, 10, 200, 128]);
+    SEC.write_project_text_atomic(SECRET,
+        "SAFE=value\nAPI_KEY=abcdefghijklmnopqrstuv\n" +
+        "TOKEN=github_pat_abcdefghijklmnopqrstuvwxyz0123456789\n");
+
+    let text = PROTECT.protect_secret_scan(map{
+        text: "password = super-secret-value\nghp_abcdefghijklmnopqrstuvwxyz0123456789"
+    });
+    expect(not text.ok and text.finding_count == 2 and text.redacted and
+           not text.secret_material_returned and text.hits[0].preview == "[redacted]" and
+           not str_contains(json_stringify(text), "super-secret-value") and
+           not str_contains(json_stringify(text), "ghp_abcdefghijklmnopqrstuvwxyz"),
+        "caller-text secret scan detects multiple families without returning material");
+    let file = PROTECT.protect_secret_scan(map{ path: SECRET, max_hits: 10 });
+    expect(not file.ok and file.mode == "file" and file.scanned_files == 1 and
+           file.scan_complete and file.race_resistant and file.finding_count >= 2,
+        "confined file secret scan returns complete redacted evidence");
+    let partial = PROTECT.protect_secret_scan(map{
+        path: SECRET, max_hits: 10, max_file_chars: 8
+    });
+    expect(not partial.ok and not partial.scan_complete and
+           partial.skipped_large_or_truncated_files == 1,
+        "truncated source cannot produce a clean secret-scan verdict");
+    expect(rejected(fn() { PROTECT.protect_secret_scan(map{
+        text: "x", path: SECRET
+    }); }), "secret scan requires exactly one source");
+
+    let reputation = PROTECT.protect_file_reputation(map{ path: BINARY });
+    expect(reputation.sha256 == "097c700b08aae3a15ea86ad4eb08d56ba6cf4499f0aad4e7f59a0ebe4e227efa" and
+           reputation.file_size == 8 and reputation.binary_safe and
+           reputation.immutable_snapshot and reputation.reputation == "unknown-local-only" and
+           not reputation.global_reputation_claimed,
+        "binary file hash is exact, immutable, and honestly local-only");
+    let bad = PROTECT.protect_file_reputation(map{
+        path: BINARY,
+        known_bad_hashes: ["097C700B08AAE3A15EA86AD4EB08D56BA6CF4499F0AAD4E7F59A0EBE4E227EFA"]
+    });
+    expect(bad.known_bad_match and bad.reputation == "known-bad",
+        "caller-provided SHA-256 list matches case-insensitively");
+    expect(rejected(fn() { PROTECT.protect_file_reputation(map{
+        path: BINARY, known_bad_hashes: ["not-a-sha256"]
+    }); }), "invalid reputation hash input fails closed");
+    expect(rejected(fn() { PROTECT.protect_file_reputation(map{
+        path: BINARY, max_bytes: 4
+    }); }), "partial binary hash is refused instead of mislabeled as a file hash");
+
+    let names = ["protect_secret_scan", "protect_file_reputation"];
+    for i len(names) {
+        let state = FUNCTIONAL.classify(names[i], true);
+        expect(state.status == "complete" and not state.public_mcp and len(state.evidence_ids) >= 2,
+            names[i] + " must be complete, private, and evidenced");
+    }
+    expect(not FUNCTIONAL.validate_arguments("protect_secret_scan", map{
+        text: "x", path: SECRET
+    }).ok, "secret-scan MCP schema rejects dual sources");
+    let denied = PROTOCOL.handle(map{
+        jsonrpc: "2.0", id: 121, method: "tools/call",
+        params: map{ name: "protect_file_reputation", arguments: map{ path: BINARY } }
+    });
+    expect(denied.value.error.code == -32001,
+        "content protection tools remain fail-closed on public MCP dispatch");
+
+    cleanup();
+    print "pb_mcp_protect_content_contract_pass";
+}
+
+main();

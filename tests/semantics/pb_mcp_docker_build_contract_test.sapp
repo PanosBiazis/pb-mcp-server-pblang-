@@ -1,0 +1,94 @@
+let SYSTEM = import("src/system_tools.sapp");
+let FUNCTIONAL = import("src/functional_registry.sapp");
+let TAR = import("stdlib:tar.sapp");
+
+fn expect(value, message) { if not value { throw "FAIL docker build: " + message; } }
+fn rejected(callable) { return try { callable(); false } catch true; }
+
+fn process_result(command_ok, stdout = "", stderr = "", exit_code = 0) {
+    return map{ ok: true, executed: true, command_ok: command_ok, stdout: stdout, stderr: stderr,
+        exit_code: exit_code, timed_out: false, output_truncated: false,
+        stdout_utf8: true, stderr_utf8: true, returned_output_bytes: len(stdout) + len(stderr),
+        process_group_terminated: true };
+}
+
+fn backend(mode = "success") {
+    let state = map{ mode: mode, calls: 0, build_calls: 0, inspect_calls: 0,
+        build_argv: [], stdin: [] };
+    let runner = fn(argv, bytes, timeout_ms, max_output) {
+        state.calls = state.calls + 1;
+        if argv[0] == "build" {
+            state.build_calls = state.build_calls + 1; state.build_argv = argv; state.stdin = bytes;
+            if state.mode == "build-fail" { return process_result(false, "private build output", "secret", 1); }
+            if state.mode == "bad-id" { return process_result(true, "not-an-image-id\n"); }
+            return process_result(true, "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n");
+        }
+        state.inspect_calls = state.inspect_calls + 1;
+        if state.mode == "inspect-fail" { return process_result(false, "private", "secret", 1); }
+        if state.mode == "mismatch" {
+            return process_result(true, "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\n");
+        }
+        return process_result(true, "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n");
+    };
+    return map{ state: state, runner: runner };
+}
+
+expect(SYSTEM._docker_tag("example/app:V1") == "example/app:v1",
+    "tag normalization is deterministic");
+expect(SYSTEM._docker_tag("UPPER/Bad") == "upper/bad", "repository names normalize to lowercase");
+for bad in ["", "-bad", ".bad", "registry:5000/app:tag", "app@sha256:abc", "a b"] {
+    expect(rejected(fn() { SYSTEM._docker_tag(bad); }), "unsafe or unsupported tag must fail: " + bad);
+}
+
+let first = SYSTEM._docker_context_snapshot("tests/fixtures/docker_context", 524288, 20, 4);
+let second = SYSTEM._docker_context_snapshot("tests/fixtures/docker_context", 524288, 20, 4);
+expect(first.ok and first.complete and first.descriptor_confined and not first.symlinks_followed
+       and first.bytes == second.bytes and first.entry_count == 4
+       and len(first.excluded_paths) == 1 and first.excluded_paths[0] == ".env",
+    "context is deterministic, descriptor-confined, complete, and excludes secret paths");
+let names = []; let entries = TAR.entries(first.bytes);
+for i len(entries) { array_push(names, entries[i].name); }
+expect(str_contains(json_stringify(names), "Dockerfile")
+       and str_contains(json_stringify(names), "nested/config.txt")
+       and not str_contains(json_stringify(names), ".env")
+       and not str_contains(bytes_to_str(TAR.read(first.bytes, "app.txt")), "must-not-enter"),
+    "tar contains intended files and no excluded secret content");
+expect(rejected(fn() { SYSTEM._docker_context_snapshot("tests/fixtures/docker_context", 4, 20, 4); })
+       and rejected(fn() { SYSTEM._docker_context_snapshot("tests/fixtures/docker_context", 524288, 2, 4); })
+       and rejected(fn() { SYSTEM._docker_context_snapshot("../", 524288, 20, 4); }),
+    "byte, entry and traversal bounds fail closed");
+
+let normal = backend();
+let built = SYSTEM._docker_build_transaction("example/app:v1", first, 10000, false, normal.runner);
+expect(built.ok and built.verified and built.image_id_exposed and not built.output_exposed
+       and normal.state.build_calls == 1 and normal.state.inspect_calls == 1
+       and normal.state.stdin == first.bytes
+       and normal.state.build_argv == ["build", "--quiet", "--force-rm", "--tag",
+           "example/app:v1", "--network=none", "-"],
+    "build consumes exact tar stdin, disables network, and verifies image ID");
+let networked = backend();
+expect(SYSTEM._docker_build_transaction("example/app:v1", first, 10000, true,
+       networked.runner).ok and networked.state.build_argv[5] == "--network=default",
+    "explicit network mode is represented by one literal option");
+
+for mode in ["build-fail", "bad-id", "inspect-fail", "mismatch"] {
+    let bad = backend(mode);
+    let result = SYSTEM._docker_build_transaction("example/app:v1", first, 10000, false, bad.runner);
+    expect(not result.ok and not result.output_exposed
+           and not str_contains(json_stringify(result), "secret")
+           and not str_contains(json_stringify(result), "private"),
+        "build failure must be redacted and unverified: " + mode);
+}
+
+let registry = FUNCTIONAL.classify("sys_docker_build", true);
+expect(registry.status == "complete" and not registry.public_mcp and len(registry.evidence_ids) == 6,
+    "registry publishes exact private build evidence");
+expect(FUNCTIONAL.validate_arguments("sys_docker_build", map{
+    path: "tests/fixtures/docker_context", tag: "example/app:v1"
+}).ok and not FUNCTIONAL.validate_arguments("sys_docker_build", map{
+    path: "../escape", tag: "example/app:v1"
+}).ok and not FUNCTIONAL.validate_arguments("sys_docker_build", map{
+    path: "tests/fixtures/docker_context", tag: "bad tag"
+}).ok, "registry enforces project path and tag constraints");
+
+print "pb_mcp_docker_build_contract_pass";

@@ -1,0 +1,156 @@
+let LOG = import("src/log_tools.sapp");
+let SEC = import("src/security.sapp");
+let FUNCTIONAL = import("src/functional_registry.sapp");
+let PROTOCOL = import("src/mcp_protocol.sapp");
+
+let ROOT = ".pb-mcp-log-contract";
+let GENERAL = ROOT + "/general.log";
+let JSONL = ROOT + "/events.jsonl";
+let NGINX = ROOT + "/access.log";
+let SYSLOG = ROOT + "/syslog";
+let AUDIT = ROOT + "/audit.jsonl";
+let CSV = ".pb-mcp-private/log-exports/contract.csv";
+let MARKDOWN = ".pb-mcp-private/log-exports/contract.md";
+
+fn expect(condition, message) { if not condition { throw message; } }
+fn rejected(fn_) { return try { fn_(); false } catch true; }
+
+fn mcp_call(id, name, arguments) {
+    return PROTOCOL.handle(map{
+        jsonrpc: "2.0", id: id, method: "tools/call",
+        params: map{ name: name, arguments: arguments }
+    });
+}
+
+fn cleanup() {
+    try SEC.remove_project_file(GENERAL) catch nil;
+    try SEC.remove_project_file(JSONL) catch nil;
+    try SEC.remove_project_file(NGINX) catch nil;
+    try SEC.remove_project_file(SYSLOG) catch nil;
+    try SEC.remove_project_file(AUDIT) catch nil;
+    try SEC.remove_project_file(CSV) catch nil;
+    try SEC.remove_project_file(MARKDOWN) catch nil;
+    try SEC.remove_project_path(ROOT) catch nil;
+}
+
+fn main() {
+    if platform() != "linux" { throw "log contract requires Linux descriptor confinement"; }
+    cleanup();
+    SEC.write_project_text_atomic(GENERAL,
+        "2026-08-12T09:00:00 INFO start\n" +
+        "2026-08-12T09:01:00 ERROR failed id=123 at 0xabc\n" +
+        "2026-08-12T09:02:00 WARN retry\n" +
+        "2026-08-12T09:03:00 ERROR failed id=456 at 0xdef\n");
+    SEC.write_project_text_atomic(JSONL,
+        "{\"agent\":\"alpha\",\"ok\":true}\nnot-json\n" +
+        "{\"agent\":\"beta\",\"ok\":false}\n");
+    SEC.write_project_text_atomic(NGINX,
+        "127.0.0.1 - - [12/Aug/2026:09:00:00 +0000] \"GET /safe HTTP/1.1\" 200 42 \"-\" \"agent\"\nmalformed\n");
+    SEC.write_project_text_atomic(SYSLOG,
+        "Aug 12 09:00:00 laptop daemon[12]: ERROR service failed\ninvalid\n");
+    SEC.write_project_text_atomic(AUDIT,
+        "{\"agent_id\":\"alpha\",\"tool_name\":\"read\",\"timestamp_ms\":10}\n" +
+        "{\"agent_id\":\"beta\",\"tool_name\":\"write\",\"timestamp_ms\":20}\ninvalid\n");
+
+    let summary = LOG.log_level_summary(map{ path: GENERAL });
+    expect(summary.ERROR == 2 and summary.WARN == 1 and summary.INFO == 1 and
+           summary.total == 4 and summary.counts.UNKNOWN == 0 and summary.race_resistant,
+        "level summary counts recognized lines from one bounded snapshot");
+
+    let search = LOG.log_search(map{ path: GENERAL, pattern: "failed id=[0-9]+", max_results: 1 });
+    expect(search.total_matches == 2 and len(search.matches) == 1 and search.result_truncated and
+           search.matches[0].matched_text == "failed id=123",
+        "regex search reports full match count and bounded result truncation");
+    expect(rejected(fn() { LOG.log_search(map{ path: GENERAL, pattern: "(" }); }),
+        "invalid regex fails closed");
+
+    let tail = LOG.log_tail(map{ path: GENERAL, n: 2, filter_level: "ERROR" });
+    expect(len(tail.lines) == 2 and tail.lines[0].line_number == 2 and tail.lines[1].line_number == 4,
+        "filtered tail preserves chronological order");
+    expect(rejected(fn() { LOG.log_tail(map{ path: GENERAL, n: 2, lines: 3 }); }),
+        "tail rejects conflicting aliases");
+
+    let parsed = LOG.log_parse_json(map{ path: JSONL, filter: map{ agent: "alpha" } });
+    expect(parsed.total == 1 and parsed.entries[0].ok and parsed.invalid_lines == 1,
+        "JSONL parser filters fields and accounts for malformed records");
+
+    let nginx = LOG.log_parse_nginx(map{ path: NGINX });
+    expect(len(nginx.entries) == 1 and nginx.entries[0].ip == "127.0.0.1" and
+           nginx.entries[0].method == "GET" and nginx.entries[0].status == 200 and
+           nginx.entries[0].size == 42 and nginx.invalid_lines == 1,
+        "Nginx parser extracts the combined-log fields");
+
+    let syslog = LOG.log_parse_syslog(map{ path: SYSLOG });
+    expect(len(syslog.entries) == 1 and syslog.entries[0].host == "laptop" and
+           syslog.entries[0].facility == "daemon" and syslog.entries[0].level == "ERROR" and
+           syslog.invalid_lines == 1,
+        "syslog parser extracts host, facility, message, and level");
+
+    let clusters = LOG.log_error_cluster(map{ path: GENERAL });
+    expect(clusters.cluster_count == 1 and clusters.clusters[0].count == 2 and
+           str_contains(clusters.clusters[0].pattern, "id=#"),
+        "error clustering normalizes numeric and hexadecimal variability deterministically");
+
+    let ranged = LOG.log_time_range_filter(map{
+        path: GENERAL, since: "2026-08-12T09:01", until: "2026-08-12T09:02"
+    });
+    expect(ranged.count == 2 and ranged.entries[0].line_number == 2 and ranged.entries[1].line_number == 3,
+        "time range extracts and compares normalized ISO timestamps inclusively");
+    expect(rejected(fn() { LOG.log_time_range_filter(map{
+        path: GENERAL, since: "2026-08-12T10:00", until: "2026-08-12T09:00"
+    }); }), "reversed time range fails closed");
+
+    let csv = LOG.log_export(map{
+        entries: [map{ text: "=2+2", level: "INFO" }, map{ text: "a,b\nnext", level: "WARN" }],
+        format: "csv", output_path: CSV
+    });
+    let csv_text = SEC.read_project_text(CSV, 10000);
+    expect(csv.no_replace and csv.spreadsheet_formula_hardened and
+           str_contains(csv_text, "'=2+2") and str_contains(csv_text, "a,b\nnext"),
+        "CSV export quotes fields and hardens spreadsheet formulas");
+    expect(rejected(fn() { LOG.log_export(map{
+        entries: [], format: "csv", output_path: CSV
+    }); }), "no-replace export refuses an existing destination");
+    let markdown = LOG.log_export(map{
+        entries: [map{ text: "<script>|x", level: "INFO" }],
+        format: "markdown", output_path: MARKDOWN
+    });
+    let markdown_text = SEC.read_project_text(MARKDOWN, 10000);
+    expect(markdown.markdown_html_escaped and not str_contains(markdown_text, "<script>") and
+           str_contains(markdown_text, "&lt;script&gt;") and str_contains(markdown_text, "\\|x"),
+        "Markdown export escapes HTML and table delimiters");
+    expect(rejected(fn() { LOG.log_export(map{
+        entries: [], format: "json", output_path: "outside.json"
+    }); }), "export remains confined to its dedicated subtree");
+
+    let audit = LOG.log_audit_query(map{ agent_id: "beta", since_ms: 15 });
+    expect(audit.total == 1 and audit.entries[0].tool_name == "write" and
+           audit.invalid_lines == 1 and not audit.fixed_audit_path,
+        "audit query filters a test-only overridden fixed path and accounts for invalid records");
+
+    let names = [
+        "log_level_summary", "log_search", "log_tail", "log_parse_json",
+        "log_parse_nginx", "log_parse_syslog", "log_error_cluster",
+        "log_time_range_filter", "log_export", "log_audit_query"
+    ];
+    for i len(names) {
+        let record = FUNCTIONAL.classify(names[i], true);
+        expect(record.status == "complete" and not record.public_mcp and len(record.evidence_ids) >= 2,
+            names[i] + " must be complete, private, and evidenced");
+    }
+    expect(not FUNCTIONAL.validate_arguments("log_search", map{
+        path: GENERAL, pattern: "x", query: "y"
+    }).ok, "search schema rejects aliases used together");
+    expect(not FUNCTIONAL.validate_arguments("log_tail", map{ path: GENERAL, n: 0 }).ok,
+        "tail schema rejects invalid limits");
+
+    let public_denied = mcp_call(71, "log_level_summary", map{ path: GENERAL });
+    expect(public_denied.value.error.code == -32001 and
+           str_contains(public_denied.value.error.message, "authenticated principal"),
+        "private log tools are fail-closed on public MCP dispatch");
+
+    cleanup();
+    print "pb_mcp_log_contract_pass";
+}
+
+main();

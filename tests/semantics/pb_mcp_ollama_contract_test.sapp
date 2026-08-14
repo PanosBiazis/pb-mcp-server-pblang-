@@ -1,0 +1,66 @@
+let AI = import("src/ai_tools.sapp");
+let F = import("src/functional_registry.sapp");
+
+fn fail(message) { throw "FAIL " + message; }
+fn assert_true(value, message) { if not value { fail(message); } }
+
+fn main() {
+    if (try env_get("PB_MCP_OLLAMA_TEST_CHILD") catch "") != "1" {
+        let child = proc_spawn_wait("/usr/bin/env", [
+            "PB_MCP_OLLAMA_TEST_CHILD=1", "PB_NETWORK_PROFILE=local",
+            "PB_AI_MODEL_ENABLE=1", "../pblang/target/release/pblang", "run",
+            "tests/semantics/pb_mcp_ollama_contract_test.sapp", "--allow-all"
+        ]);
+        assert_true(child.exit_code == 0 and str_contains(child.stdout, "pb_mcp_ollama_contract_pass"),
+            "isolated Ollama contract failed: " + child.stderr);
+        print "pb_mcp_ollama_contract_pass";
+        return;
+    }
+
+    let generated = AI.ai_ollama_generate_with(map{
+        model: "llama3:latest", prompt: "hello", system_prompt: "be concise",
+        max_tokens: 12, temperature: 0.1
+    }, fn(url, body) {
+        assert_true(str_ends_with(url, "/api/generate"), "generation uses native REST endpoint");
+        assert_true(str_contains(body, "\"system\":\"be concise\""), "system prompt uses the Ollama system field");
+        return "{\"model\":\"llama3:latest\",\"response\":\"world\",\"done\":true}";
+    });
+    assert_true(generated.executed and generated.text == "world" and generated.bounded,
+        "generation returns a real bounded execution result");
+
+    let embedded = AI.ai_ollama_embed_with(map{
+        model: "nomic-embed-text", input: "alpha"
+    }, fn(url, body) {
+        assert_true(str_ends_with(url, "/api/embed"), "embedding uses current Ollama endpoint");
+        return "{\"model\":\"nomic-embed-text\",\"embeddings\":[[0.1,-0.2,0.3,0.4]]}";
+    });
+    assert_true(embedded.executed and embedded.dimensions == 4 and
+        embedded.embedding[1] == -0.2 and embedded.bounded,
+        "embedding returns the complete finite vector");
+
+    let aliases = try AI.ai_ollama_embed_with(map{
+        model: "nomic-embed-text", input: "a", text: "b"
+    }, fn(url, body) { return "{}"; }) catch "refused";
+    assert_true(aliases == "refused", "ambiguous input aliases fail closed");
+    let cloud = try AI.ai_ollama_generate_with(map{
+        model: "remote:cloud", prompt: "x"
+    }, fn(url, body) { return "{}"; }) catch "refused";
+    assert_true(cloud == "refused", "cloud model cannot bypass local-only policy");
+
+    let generation_record = F.classify("ai_ollama_generate", true);
+    let embed_record = F.classify("ai_ollama_embed", true);
+    assert_true(generation_record.status == "complete" and not generation_record.public_mcp,
+        "generation is evidence-backed and private");
+    assert_true(embed_record.status == "complete" and not embed_record.public_mcp,
+        "embedding is evidence-backed and private");
+    assert_true(F.validate_arguments("ai_ollama_generate", map{
+        model: "llama3:latest", prompt: "hello", max_tokens: 32
+    }).ok, "generation schema accepts bounded arguments");
+    assert_true(not F.validate_arguments("ai_ollama_embed", map{
+        model: "nomic-embed-text", input: "a", text: "b"
+    }).ok, "embedding schema rejects ambiguous aliases");
+
+    print "pb_mcp_ollama_contract_pass";
+}
+
+main();

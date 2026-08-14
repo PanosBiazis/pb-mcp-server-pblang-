@@ -1,0 +1,56 @@
+let NET = import("src/net_iot_tools.sapp");
+let FUNCTIONAL = import("src/functional_registry.sapp");
+let CATALOG = import("src/catalog.sapp");
+
+fn expect(value, message) { if not value { throw "FAIL TLS grade: " + message; } }
+fn rejected(work) { return try { work(); false } catch true; }
+
+let tls13 = NET._tls_grade_from_inspection(map{
+    ok: true, certificate_verified: true, hostname_verified: true,
+    diagnostics: "CONNECTION ESTABLISHED\nProtocol version: TLSv1.3\n"
+        + "Ciphersuite: TLS_AES_256_GCM_SHA384\nVerification: OK\n"
+});
+expect(tls13.grade == "A+" and tls13.score == 100 and tls13.verified
+    and tls13.forward_secrecy and not tls13.weak_cipher,
+    "verified TLS 1.3 receives the strongest policy grade");
+
+let tls12 = NET._tls_grade_from_inspection(map{
+    ok: true, certificate_verified: true, hostname_verified: true,
+    output: "Protocol version: TLSv1.2\nCipher: ECDHE-RSA-AES256-GCM-SHA384\n"
+});
+expect(tls12.grade == "A" and tls12.score == 90 and tls12.forward_secrecy,
+    "verified TLS 1.2 ECDHE is distinguished from non-forward-secret TLS 1.2");
+
+let weak = NET._tls_grade_from_inspection(map{
+    ok: true, certificate_verified: true, hostname_verified: true,
+    output: "Protocol version: TLSv1.2\nCipher: RC4-MD5\n"
+});
+expect(weak.grade == "F" and weak.score == 30 and weak.weak_cipher,
+    "weak cipher caps the grade at F");
+let unverified = NET._tls_grade_from_inspection(map{
+    ok: false, certificate_verified: false, hostname_verified: false,
+    diagnostics: "Protocol version: TLSv1.3\nCiphersuite: TLS_AES_256_GCM_SHA384\n"
+});
+expect(unverified.grade == "F" and unverified.score == 0 and not unverified.verified,
+    "unverified endpoint cannot receive a positive grade");
+
+expect(rejected(fn() { NET.net_tool("net_ssl_grade", map{ host: "example.com" }); })
+    and rejected(fn() { NET.net_tool("net_ssl_grade", map{
+        host: "example.com", port: 443.5
+    }); }) and rejected(fn() { NET.net_tool("net_ssl_grade", map{
+        host: "example.com", typo: true
+    }); }), "capability, integral port, and exact argument policy fail closed");
+
+let record = FUNCTIONAL.classify("net_ssl_grade", true);
+expect(record.status == "complete" and not record.public_mcp
+    and len(record.evidence_ids) == 3 and not record.input_schema.additionalProperties,
+    "net_ssl_grade has strict private complete evidence");
+expect(FUNCTIONAL.validate_arguments("net_ssl_grade", map{
+    host: "example.com", port: 443
+}).ok and not FUNCTIONAL.validate_arguments("net_ssl_grade", map{
+    host: "example.com", port: 0
+}).ok, "registry port bounds match runtime");
+expect(CATALOG.find_tool("net_ssl_grade").functional_status == "complete",
+    "catalog publishes complete grade status");
+
+print "pb_mcp_net_ssl_grade_contract_pass";

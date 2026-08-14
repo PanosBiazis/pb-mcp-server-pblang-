@@ -8,6 +8,17 @@ fn expect(value, message) { if not value { throw "FAIL " + message; } }
 fn blocked(args) { return (try { EXEC.validate_request(args); false } catch true); }
 
 fn main() {
+    if (try env_get("PB_SANDBOX_EXEC_TEST_CHILD") catch "") != "1" {
+        let child = proc_spawn_wait("/usr/bin/env", [
+            "PB_SANDBOX_EXEC_TEST_CHILD=1", "PB_NETWORK_PROFILE=local",
+            "PB_SANDBOX_EXEC_ENABLE=1", "../pblang/target/release/pblang", "run",
+            "tests/semantics/pb_mcp_sandbox_exec_contract_test.sapp", "--allow-all"
+        ]);
+        expect(child.exit_code == 0 and str_contains(child.stdout, "pb_mcp_sandbox_exec_contract_pass"),
+            "isolated sandbox-exec capability contract failed: " + child.stderr);
+        print "pb_mcp_sandbox_exec_contract_pass";
+        return;
+    }
     let valid = EXEC.validate_request(map{
         command: "echo", exec_args: ["hello", "κόσμε", ";touch", "must-not-run"],
         timeout_secs: 3, max_output_bytes: 4096, memory_mb: 64
@@ -70,6 +81,7 @@ fn main() {
         expect(ran.namespace_isolated and ran.network_isolated and ran.workspace_read_only
             and ran.environment_cleared and ran.capabilities_dropped
             and ran.nested_user_namespaces_disabled and ran.descriptor_bound_workspace
+            and ran.bounded_process_supervisor and ran.process_group_terminated
             and not ran.shell_used,
             "execution reports every enforced isolation postcondition");
         let failed = SANDBOX.sandbox_exec(map{ program: "false", timeout_secs: 3, memory_mb: 64 });

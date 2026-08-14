@@ -1,0 +1,73 @@
+let ML = import("src/ml_tools.sapp");
+let F = import("src/functional_registry.sapp");
+let SEC = import("src/security.sapp");
+let FIXTURE = import("tests/helpers/onnx_fixture.sapp");
+
+let MODEL = ".pb-mcp-neural-test.onnx";
+fn fail(message) { throw "FAIL " + message; }
+fn assert_true(value, message) { if not value { fail(message); } }
+fn rejects(callable, message) {
+    let rejected = false;
+    try { callable(); } catch { rejected = true; }
+    assert_true(rejected, message);
+}
+fn tokenize_transport(url, body) {
+    assert_true(str_ends_with(url, "/api/tokenize"), "tokenization uses the bounded local endpoint");
+    return "{\"model\":\"llama3.2\",\"tokens\":[7,11,13]}";
+}
+fn cleanup() { try SEC.remove_project_file(MODEL) catch nil; }
+
+fn main() {
+    if (try env_get("PB_MCP_NEURAL_CHILD") catch "") != "1" {
+        let child = proc_spawn_wait("/usr/bin/env", [
+            "PB_MCP_NEURAL_CHILD=1", "PB_NETWORK_PROFILE=local", "PB_AI_MODEL_ENABLE=1",
+            "PB_AI_CONTEXT_READ_ENABLE=1", "PB_AI_INFERENCE_ENABLE=1", "../pblang/target/release/pblang", "run",
+            "tests/semantics/pb_mcp_neural_contract_test.sapp", "--allow-all"
+        ]);
+        assert_true(child.exit_code == 0 and str_contains(child.stdout, "pb_mcp_neural_contract_pass"),
+            "isolated neural contract failed: " + child.stderr);
+        print "pb_mcp_neural_contract_pass"; return;
+    }
+
+    cleanup(); SEC.write_project_bytes_atomic(MODEL, FIXTURE.linear_relu_model());
+    let cosine = ML.neural_embed_cosine(map{ vec_a: [1, 2, 3], vec_b: [1, 2, 3] });
+    assert_true(cosine.ok and num_abs(cosine.similarity - 1) < 0.000001 and cosine.bounded,
+        "cosine computes a bounded finite result");
+    rejects(fn() { ML.neural_embed_cosine(map{ vec_a: [0, 0], vec_b: [1, 0] }); },
+        "zero-norm vectors are rejected");
+    rejects(fn() { ML.neural_embed_cosine(map{ vec_a: [1], vec_b: [1, 2] }); },
+        "dimension mismatch is rejected");
+
+    let stats = ML.neural_tensor_stats(map{ tensor_json: "[1,2,3,4,5]" });
+    assert_true(stats.elements == 5 and stats.mean == 3 and num_abs(stats.std - num_sqrt(2)) < 0.000001,
+        "Rust tensor_json input has population statistics");
+    rejects(fn() { ML.neural_tensor_stats(map{ tensor_json: "[1,\"bad\"]" }); },
+        "non-numeric tensors are rejected");
+
+    let info = ML.neural_model_info(map{ model_path: MODEL });
+    assert_true(info.format == "onnx" and info.size_bytes > 100 and info.race_resistant,
+        "model metadata is descriptor confined");
+    let tokens = ML.neural_tokenize_with(map{ text: "hello", model_name: "llama3.2" }, tokenize_transport);
+    assert_true(tokens.exact and tokens.token_count == 3 and tokens.tokens[2] == 13,
+        "tokenization returns exact bounded local-model IDs");
+
+    let names = ["neural_embed_cosine", "neural_tensor_stats", "neural_model_info", "neural_tokenize"];
+    for i len(names) {
+        let record = F.classify(names[i], true);
+        assert_true(record.status == "complete" and not record.public_mcp, names[i] + " is evidence-backed and private");
+    }
+    let inference_result = ML.neural_inference(map{ model_path: MODEL, input_json: map{ x: [3.0, 4.0] } });
+    assert_true(inference_result.executed and inference_result.backend == "pblang-cpu"
+        and inference_result.outputs.y == [9.0, 11.0] and inference_result.foreign_runtime == false,
+        "PBLang-native ONNX inference executes the real fixture without a subprocess");
+    let aliases = ML.neural_inference(map{ path: MODEL, inputs: map{ x: [3.0, 4.0] } });
+    assert_true(aliases.outputs.y == [9.0, 11.0],
+        "path and inputs aliases preserve native inference behavior");
+    rejects(fn() { ML.neural_inference(map{ model_path: MODEL, inputs: map{ x: [3.0] } }); },
+        "input shape mismatch fails closed");
+    let inference = F.classify("neural_inference", true);
+    assert_true(inference.status == "complete" and not inference.public_mcp,
+        "native ONNX inference is evidence-backed and private");
+    cleanup(); print "pb_mcp_neural_contract_pass";
+}
+main();

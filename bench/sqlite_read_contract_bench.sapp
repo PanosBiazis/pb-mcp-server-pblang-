@@ -1,0 +1,31 @@
+let BENCH = import("stdlib:benchmark.sapp");
+let SQLITE = import("src/sqlite_tools.sapp");
+let JSON = import("stdlib:json.sapp");
+
+let path = ".pb-mcp-sqlite-bench.db";
+try fs_remove(path) catch nil;
+let db = sqlite_open(path);
+sqlite_exec(db, "CREATE TABLE valueset(id INTEGER PRIMARY KEY, value TEXT);", nil);
+for i 200 { sqlite_exec(db, "INSERT INTO valueset(value) VALUES (?)", ["value-" + str(i)]); }
+sqlite_close(db);
+
+let query_args = map{ db_path: path,
+    query: "SELECT id,value FROM valueset WHERE id>? ORDER BY id", params: [50], max_rows: 100 };
+BENCH.warmup(fn() { return SQLITE.db_sqlite_query(query_args); }, 1);
+let query = BENCH.run("sqlite_isolated_read_100_rows", fn() {
+    return SQLITE.db_sqlite_query(query_args);
+}, 7);
+let schema = BENCH.run("sqlite_isolated_schema", fn() {
+    return SQLITE.db_sqlite_schema(map{ db_path: path });
+}, 7);
+let check = SQLITE.db_sqlite_query(query_args);
+if check.row_count != 100 or not check.truncated or not check.query_only_enforced {
+    throw "SQLite benchmark correctness gate failed";
+}
+fs_remove(path);
+print JSON.stringify(map{
+    format: "pb_mcp.sqlite-read.benchmark.v1", iterations: 7,
+    query_100_rows: query, schema: schema,
+    correctness: map{ rows: check.row_count, truncated: check.truncated,
+        query_only: check.query_only_enforced, process_isolated: check.process_isolated }
+});

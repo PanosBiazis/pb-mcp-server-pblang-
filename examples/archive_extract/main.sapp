@@ -1,0 +1,31 @@
+// Default-deny transactional archive extraction in PBLang.
+// Run from products/pb-mcp-server on Linux:
+//   PB_NETWORK_PROFILE=local PB_CONVERT_WRITE_ENABLE=1 \
+//     ../pblang/target/release/pblang run examples/archive_extract/main.sapp --allow-all
+
+let CONVERT = import("src/convert_tools.sapp");
+let ZIP = import("stdlib:zipfile.sapp");
+
+let archive = ".pb-mcp-archive-extract-example.zip";
+let dest = ".pb-mcp-archive-extract-example-out";
+try fs_remove(dest + "/docs/readme.txt") catch nil;
+try fs_remove(dest + "/docs") catch nil;
+try fs_remove(dest) catch nil;
+try fs_remove(archive) catch nil;
+
+fs_write_bytes(archive, ZIP.create([
+    map{ name: "docs/readme.txt", data: str_to_bytes("verified PBLang extraction\n") },
+    map{ name: "payload.bin", data: [0, 1, 128, 255] }
+]));
+let result = CONVERT.convert_archive_extract(map{
+    path: archive, dest: dest, max_entries: 10,
+    max_file_bytes: 4096, max_total_bytes: 8192
+});
+if fs_read(dest + "/docs/readme.txt") != "verified PBLang extraction\n" or
+   fs_read_bytes(dest + "/payload.bin") != [0, 1, 128, 255] {
+    throw "archive extraction example byte-exactness check failed";
+}
+print json_stringify(result);
+
+fs_remove(dest + "/docs/readme.txt"); fs_remove(dest + "/payload.bin");
+fs_remove(dest + "/docs"); fs_remove(dest); fs_remove(archive);

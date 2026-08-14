@@ -1,0 +1,29 @@
+let MEDIA=import("src/media_tools.sapp");
+let REGISTRY=import("src/functional_registry.sapp");
+let PCM=import("stdlib:audio_pcm.sapp");
+fn expect(value,message){if not value{throw "FAIL MCP speech language: "+message;}}
+fn rejected(work){return try { work(); false } catch true;}
+
+let audio=map{format:PCM.FORMAT,sample_rate:16000,channels:1,samples:[0,1,0,-1]};
+let backend=map{decode:fn(value,model){return map{ok:true,executed:true,probability:if model.language=="en"{-5}else{-20},
+    transcript:"secret",word_count:1,words:[],model_language:model.language};}};
+let candidates=[map{language:"el",acoustic_model:"a",language_model:"b",dictionary:"c"},
+    map{language:"en",acoustic_model:"d",language_model:"e",dictionary:"f"}];
+let result=MEDIA._speech_detect_language_audio(audio,candidates,backend);
+expect(result.ok and result.language=="en" and result.score_margin==15
+    and result.candidate_count==2 and not result.transcript_exposed,
+    "highest decoder score wins without transcript disclosure");
+expect(rejected(fn(){MEDIA._speech_detect_language_audio(audio,[candidates[0]],backend);})
+    and rejected(fn(){MEDIA._speech_detect_language_audio(audio,[candidates[0],candidates[0]],backend);}),
+    "single and duplicate language candidates fail closed");
+let record=REGISTRY.classify("speech_detect_language",true);
+expect(record.status=="complete" and not record.public_mcp,
+    "language detection is complete and private");
+let args=map{path:"speech.wav",candidates:[
+    map{language:"el",acoustic_model:"models/el",language_model:"models/el.lm",dictionary:"models/el.dict"},
+    map{language:"en",acoustic_model:"models/en",language_model:"models/en.lm",dictionary:"models/en.dict"}]};
+expect(REGISTRY.validate_arguments("speech_detect_language",args).ok,
+    "registry accepts exact bounded candidate models");
+expect(rejected(fn(){MEDIA.speech_tool("speech_detect_language",args);}),
+    "live detection is default deny before model or audio access");
+print "pb_mcp_speech_language_contract_pass";

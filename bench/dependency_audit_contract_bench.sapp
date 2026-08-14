@@ -1,0 +1,48 @@
+let PROTECT = import("src/protect_tools.sapp");
+let SEC = import("src/security.sapp");
+let BENCH = import("stdlib:benchmark.sapp");
+
+let ROOT = ".pb-mcp-dependency-audit-bench";
+let MANIFEST = ROOT + "/Cargo.toml";
+let LOCK = ROOT + "/Cargo.lock";
+
+try SEC.remove_project_path(MANIFEST) catch nil;
+try SEC.remove_project_path(LOCK) catch nil;
+try SEC.remove_project_path(ROOT) catch nil;
+SEC.ensure_project_dir(ROOT);
+
+let manifest = "[package]\nname = \"bench\"\nversion = \"0.1.0\"\n[dependencies]\n";
+let lock = "";
+for i 50 {
+    manifest = manifest + "package" + str(i) + " = \"1.0." + str(i) + "\"\n";
+    lock = lock + "[[package]]\nname = \"package" + str(i) + "\"\nversion = \"1.0." + str(i) + "\"\n";
+}
+SEC.write_project_text_atomic(MANIFEST, manifest);
+SEC.write_project_text_atomic(LOCK, lock);
+
+fn audit_fixture() {
+    let result = PROTECT.protect_dependency_audit(map{
+        path: ROOT, manager: "cargo", max_files: 10, max_depth: 1,
+        advisory_snapshot: "empty-benchmark-2026-08-13", advisories: []
+    });
+    if not result.ok or result.component_count != 50 or result.scanned_files != 2 {
+        throw "dependency audit benchmark correctness failure";
+    }
+    return result.component_count;
+}
+
+BENCH.warmup(audit_fixture, 1);
+let result = BENCH.run("cargo-policy-and-snapshot-audit-50-components", audit_fixture, 7);
+
+try SEC.remove_project_path(MANIFEST) catch nil;
+try SEC.remove_project_path(LOCK) catch nil;
+try SEC.remove_project_path(ROOT) catch nil;
+
+print json_stringify(map{
+    format: "pb_mcp.dependency_audit.benchmark.v1",
+    warm_samples: 7, fixture_components: 50,
+    includes_descriptor_traversal: true, includes_manifest_parse: true,
+    includes_lock_parse: true, includes_advisory_match: true,
+    external_process: false, external_network: false,
+    result: result
+});

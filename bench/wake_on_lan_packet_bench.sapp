@@ -1,0 +1,27 @@
+let WOL = import("stdlib:wake_on_lan.sapp");
+let BENCH = import("stdlib:benchmark.sapp");
+
+let PACKETS_PER_SAMPLE = 256;
+fn build_batch() {
+    let checksum = 0;
+    for _packet_index PACKETS_PER_SAMPLE {
+        let packet = WOL.magic_packet("01:23:45:67:89:AB");
+        if not packet.ok or packet.byte_count != 102 { throw "Wake-on-LAN benchmark correctness failure"; }
+        checksum = checksum + packet.bytes[6] + packet.bytes[101];
+    }
+    return checksum;
+}
+
+BENCH.warmup(build_batch, 2);
+let result = BENCH.run("pblang-wake-on-lan-256-packets", build_batch, 15);
+print json_stringify(map{
+    format: "pb_mcp.wake-on-lan-packet-benchmark.v1",
+    packets_per_sample: PACKETS_PER_SAMPLE,
+    bytes_per_packet: 102,
+    samples: 15,
+    median_ms: result.median_ms,
+    p95_ms: result.p95_ms,
+    median_us_per_packet: result.median_ms * 1000 / PACKETS_PER_SAMPLE,
+    external_process: false,
+    network_io: false
+});

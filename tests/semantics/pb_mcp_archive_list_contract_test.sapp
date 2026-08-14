@@ -1,0 +1,103 @@
+let CONVERT = import("src/convert_tools.sapp");
+let REGISTRY = import("src/functional_registry.sapp");
+let PROTOCOL = import("src/mcp_protocol.sapp");
+let ZIP = import("stdlib:zipfile.sapp");
+let TAR = import("stdlib:tar.sapp");
+let PROCESS = import("stdlib:linux_process.sapp");
+
+fn expect(condition, message) { if not condition { throw message; } }
+fn fails(callable) { return try { callable(); false } catch true; }
+
+fn compressed(program, argv, bytes) {
+    let result = PROCESS.run(program, argv, map{
+        stdin_bytes: bytes, timeout_secs: 20, max_output_bytes: 4194304,
+        max_memory_bytes: 268435456, inherit_environment: false
+    });
+    expect(result.ok and result.command_ok and not result.output_truncated and
+           not result.shell_used and len(result.stdout_bytes) > 0,
+           "fixture compressor is bounded and shell-free: " + program);
+    return result.stdout_bytes;
+}
+
+fn check(path, expected_format, expected_count) {
+    let result = CONVERT.convert_archive_list(map{ path: path, max_entries: 10 });
+    expect(result.archive_format == expected_format, expected_format + " detection");
+    expect(result.entry_count == expected_count, expected_format + " entry count");
+    expect(result.extraction_performed == false and result.shell_used == false,
+           expected_format + " listing has no extraction or shell");
+    expect(result.race_resistant and result.bounded_input, expected_format + " secure input boundary");
+    return result;
+}
+
+fn main() {
+    let root = "tests/fixtures/.pb-mcp-archive-list";
+    fs_mkdirs(root);
+    let files = [map{ name: "hello.txt", data: str_to_bytes("hello") },
+                 map{ name: "dir/item.bin", data: [0, 255, 1] }];
+    fs_write_bytes(root + "/sample.zip", ZIP.create(files));
+    let tar_bytes = TAR.create(files);
+    fs_write_bytes(root + "/sample.tar", tar_bytes);
+    fs_write_bytes(root + "/sample.tgz", TAR.to_tgz(tar_bytes));
+    fs_write_bytes(root + "/sample.tar.bz2", compressed("/usr/bin/bzip2", ["-c"], tar_bytes));
+    fs_write_bytes(root + "/sample.tar.xz", compressed("/usr/bin/xz", ["-c"], tar_bytes));
+    fs_write_bytes(root + "/sample.tar.zst", compressed("/usr/bin/zstd", ["-q", "-c"], tar_bytes));
+
+    let zip = check(root + "/sample.zip", "zip", 2);
+    expect(zip.declared_uncompressed_bytes == 8, "ZIP declared byte sum");
+    check(root + "/sample.tar", "tar", 2);
+    check(root + "/sample.tgz", "tar.gz", 2);
+    check(root + "/sample.tar.bz2", "tar.bz2", 2);
+    check(root + "/sample.tar.xz", "tar.xz", 2);
+    check(root + "/sample.tar.zst", "tar.zstd", 2);
+
+    fs_write_bytes(root + "/unsafe.zip", ZIP.create([
+        map{ name: "../escape.txt", data: str_to_bytes("x") },
+        map{ name: "/absolute.txt", data: str_to_bytes("y") },
+        map{ name: "same.txt", data: str_to_bytes("a") },
+        map{ name: "same.txt", data: str_to_bytes("b") }
+    ]));
+    let unsafe = check(root + "/unsafe.zip", "zip", 4);
+    expect(unsafe.unsafe_entries == 3 and unsafe.duplicate_entries == 1,
+           "unsafe and duplicate names remain visible and counted");
+    expect(not unsafe.entries[0].safe_for_extraction and
+           unsafe.entries[0].issues[0] == "parent-traversal", "traversal classification");
+
+    expect(fails(fn() { CONVERT.convert_archive_list(map{ path: root + "/sample.zip", max_entries: 1 }); }),
+           "entry cap rejects archive before result publication");
+    fs_write_bytes(root + "/not-archive.bin", [1, 2, 3, 4]);
+    expect(fails(fn() { CONVERT.convert_archive_list(map{ path: root + "/not-archive.bin" }); }),
+           "unknown or malformed archives fail closed");
+    expect(fails(fn() { CONVERT.convert_archive_list(map{ path: "../outside.zip" }); }),
+           "archive path traversal is refused");
+
+    let state = REGISTRY.classify("convert_archive_list", true);
+    expect(state.status == "complete" and state.public_mcp,
+           "archive list is complete and discoverable with evidence");
+    let public_call = PROTOCOL.handle(map{
+        jsonrpc: "2.0", id: 1, method: "tools/call",
+        params: map{ name: "convert_archive_list", arguments: map{
+            path: root + "/sample.zip", max_entries: 10
+        } }
+    });
+    expect(not public_call.value.result.isError and
+           public_call.value.result.structuredContent.entry_count == 2,
+           "archive list executes through the public validated MCP surface");
+    let invalid_call = PROTOCOL.handle(map{
+        jsonrpc: "2.0", id: 2, method: "tools/call",
+        params: map{ name: "convert_archive_list", arguments: map{
+            path: root + "/sample.zip", max_entries: 5001
+        } }
+    });
+    expect((try invalid_call.value.error.code catch 0) == -32602,
+           "MCP schema rejects excessive entry budgets as invalid parameters");
+
+    let cleanup = ["sample.zip", "sample.tar", "sample.tgz", "sample.tar.bz2",
+                   "sample.tar.xz", "sample.tar.zst", "unsafe.zip", "not-archive.bin"];
+    for i len(cleanup) {
+        fs_remove(root + "/" + cleanup[i]);
+    }
+    fs_remove(root);
+    print "pb_mcp_archive_list_contract_pass";
+}
+
+main();

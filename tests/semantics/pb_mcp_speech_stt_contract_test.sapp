@@ -1,0 +1,38 @@
+let MEDIA=import("src/media_tools.sapp");
+let REGISTRY=import("src/functional_registry.sapp");
+let PCM=import("stdlib:audio_pcm.sapp");
+fn expect(value,message){if not value{throw "FAIL MCP speech STT: "+message;}}
+fn rejected(work){return try { work(); false } catch true;}
+
+let audio=map{format:PCM.FORMAT,sample_rate:16000,channels:1,samples:[]};
+for i 32000{array_push(audio.samples,if num_mod(i,40)<20{1000}else{-1000});}
+let calls=0;let backend=map{decode:fn(part,model){calls=calls+1;return map{ok:true,executed:true,
+    transcript:"segment "+str(calls),words:[map{word:"segment",start_secs:0,end_secs:0.2}],
+    word_count:1,probability:0-calls,model_language:model.language};}};
+let model=map{acoustic_model:"held-hmm",language_model:"held-lm",dictionary:"held-dict",language:"en"};
+let file=MEDIA._speech_transcribe_audio("speech_transcribe_file",audio,model,backend,nil);
+expect(file.ok and file.transcript=="segment 1" and file.word_count==1,
+    "file transcription preserves structured decoder output");
+let words=MEDIA._speech_transcribe_audio("speech_extract_words",audio,model,backend,nil);
+expect(words.ok and words.word_count==1 and words.words[0].word=="segment",
+    "word extraction publishes bounded structured timestamps");
+let stream=MEDIA._speech_transcribe_audio("speech_transcribe_stream",audio,model,backend,1);
+expect(stream.ok and stream.segment_count==2 and stream.transcript=="segment 3 segment 4",
+    "stream transcription segments input deterministically and preserves order");
+let capture=MEDIA._capture_microphone(2,map{capture:fn(duration){return map{ok:true,audio:audio,
+    process_group_terminated:true};}});
+expect(capture.ok and capture.process_group_terminated,"microphone backend contract exposes lifecycle state");
+
+for name in ["speech_transcribe_file","speech_extract_words","speech_transcribe_stream",
+    "speech_transcribe_microphone"]{let record=REGISTRY.classify(name,true);
+    expect(record.status=="complete" and not record.public_mcp,name+" is complete and private");}
+let base=map{path:"speech.wav",acoustic_model:"models/en-us",language_model:"models/en.lm",
+    dictionary:"models/en.dict"};
+expect(REGISTRY.validate_arguments("speech_transcribe_file",base).ok
+    and not REGISTRY.validate_arguments("speech_transcribe_file",map{path:"speech.wav"}).ok
+    and not REGISTRY.validate_arguments("speech_transcribe_stream",map{path:"speech.wav",
+        acoustic_model:"models/a",language_model:"models/lm",dictionary:"models/d",segment_seconds:0}).ok,
+    "registry requires all model artifacts and bounded segment size");
+expect(rejected(fn(){MEDIA.speech_tool("speech_transcribe_file",base);}),
+    "live STT remains default deny before model or audio access");
+print "pb_mcp_speech_stt_contract_pass";

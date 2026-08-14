@@ -1,0 +1,157 @@
+let CONSENSUS = import("src/consensus_tools.sapp");
+let FUNCTIONAL = import("src/functional_registry.sapp");
+let PROTOCOL = import("src/mcp_protocol.sapp");
+
+let ROOT = ".pb-mcp-consensus-contract";
+let PATH = ROOT + "/state.jsonl";
+
+fn expect(condition, message) {
+    if not condition { throw "FAIL consensus contract: " + message; }
+}
+
+fn cleanup() {
+    try fs_remove(PATH) catch nil;
+    try fs_remove(PATH + ".lock") catch nil;
+    try fs_remove(ROOT) catch nil;
+}
+
+fn propose(strategy, suffix) {
+    return CONSENSUS.consensus_propose(map{
+        _path: PATH, from_agent: "owner", topic: "decision-" + suffix,
+        description: "bounded proposal", options: ["alpha", "beta", "gamma"],
+        deadline_ms: 60000, strategy: strategy
+    });
+}
+
+fn vote(id, voter, choice, extra = nil) {
+    let args = map{ _path: PATH, proposal_id: id, voter: voter,
+        choice: choice, confidence: 1.0 };
+    if extra != nil {
+        let keys = map_keys(extra); for i len(keys) { args[keys[i]] = extra[keys[i]]; }
+    }
+    return CONSENSUS.consensus_vote(args);
+}
+
+fn public_call(name) {
+    return PROTOCOL.handle(map{
+        jsonrpc: "2.0", id: 1, method: "tools/call",
+        params: map{ name: name, arguments: map{} }
+    });
+}
+
+fn main() {
+    if platform() != "linux" { print "pb_mcp_consensus_contract_skipped_non_linux"; return; }
+    cleanup(); fs_mkdirs(ROOT);
+
+    let simple = propose("simple-majority", "simple");
+    expect(simple.ok and simple.format == "pb_mcp.consensus_proposal.v2" and
+           regex_match(simple.proposal_id, "^proposal-[a-f0-9]{32}$") and
+           simple.status == "open" and simple.advisory_only and not simple.authenticated_identity,
+        "proposal must be bounded, versioned, random, and honest about caller identity");
+    vote(simple.proposal_id, "a", "alpha");
+    vote(simple.proposal_id, "b", "alpha");
+    vote(simple.proposal_id, "c", "beta");
+    let simple_tally = CONSENSUS.consensus_tally(map{ _path: PATH, proposal_id: simple.proposal_id });
+    expect(simple_tally.winning_option == "alpha" and simple_tally.consensus_reached and
+           simple_tally.votes.alpha == 2 and simple_tally.vote_count == 3,
+        "simple-majority tally must require more than half the votes");
+    expect((try vote(simple.proposal_id, "a", "beta") catch "blocked") == "blocked" and
+           (try vote(simple.proposal_id, "d", "unknown") catch "blocked") == "blocked",
+        "duplicate voters and unknown choices must fail closed");
+
+    let super = propose("super-majority", "super");
+    vote(super.proposal_id, "a", "alpha"); vote(super.proposal_id, "b", "alpha");
+    vote(super.proposal_id, "c", "beta");
+    expect(not CONSENSUS.consensus_tally(map{ _path: PATH, proposal_id: super.proposal_id }).consensus_reached,
+        "two thirds exactly is not above the super-majority threshold");
+
+    let unanimous = propose("unanimous", "unanimous");
+    vote(unanimous.proposal_id, "a", "beta"); vote(unanimous.proposal_id, "b", "beta");
+    expect(CONSENSUS.consensus_tally(map{ _path: PATH, proposal_id: unanimous.proposal_id }).winning_option == "beta",
+        "unanimous votes must reach consensus");
+
+    let weighted = propose("weighted-voting", "weighted");
+    vote(weighted.proposal_id, "a", "alpha", map{ confidence: 0.2 });
+    vote(weighted.proposal_id, "b", "beta", map{ confidence: 0.9 });
+    let weighted_tally = CONSENSUS.consensus_tally(map{ _path: PATH, proposal_id: weighted.proposal_id });
+    expect(weighted_tally.winning_option == "beta" and
+           weighted_tally.details.weighted_tally_micros.beta == 900000,
+        "weighted voting must use bounded fixed-point confidence weights");
+
+    let ranked = propose("ranked-choice", "ranked");
+    vote(ranked.proposal_id, "a", "alpha", map{ rankings: ["alpha", "beta", "gamma"] });
+    vote(ranked.proposal_id, "b", "beta", map{ rankings: ["beta", "alpha", "gamma"] });
+    vote(ranked.proposal_id, "c", "beta", map{ rankings: ["beta", "gamma", "alpha"] });
+    let ranked_tally = CONSENSUS.consensus_tally(map{ _path: PATH, proposal_id: ranked.proposal_id });
+    expect(ranked_tally.winning_option == "beta" and len(ranked_tally.details.rounds) >= 1,
+        "ranked choice must publish deterministic bounded rounds");
+
+    let delegated = propose("delegation", "delegated");
+    CONSENSUS.consensus_vote(map{ _path: PATH, proposal_id: delegated.proposal_id,
+        voter: "a", delegate_to: "b" });
+    vote(delegated.proposal_id, "b", "gamma");
+    let delegated_tally = CONSENSUS.consensus_tally(map{ _path: PATH, proposal_id: delegated.proposal_id });
+    expect(delegated_tally.winning_option == "gamma" and delegated_tally.votes.gamma == 2,
+        "delegation must resolve to a valid terminal voter");
+    let cycle = propose("delegation", "cycle");
+    CONSENSUS.consensus_vote(map{ _path: PATH, proposal_id: cycle.proposal_id,
+        voter: "a", delegate_to: "b" });
+    expect((try CONSENSUS.consensus_vote(map{ _path: PATH, proposal_id: cycle.proposal_id,
+               voter: "b", delegate_to: "a" }) catch "blocked") == "blocked",
+        "delegation cycles must be rejected before publication");
+
+    let concurrent = propose("simple-majority", "concurrent");
+    let runtime = "../pblang/target/release/pblang";
+    let worker = "tests/fixtures/pb_mcp_consensus_vote_worker.sapp";
+    let command = "PB_NETWORK_PROFILE=local PB_CONSENSUS_WRITE_ENABLE=1 '" + runtime +
+        "' '" + worker + "' --allow-all -- '" + PATH + "' '" + concurrent.proposal_id +
+        "' voter-a alpha >/dev/null & a=$!; PB_NETWORK_PROFILE=local PB_CONSENSUS_WRITE_ENABLE=1 '" +
+        runtime + "' '" + worker + "' --allow-all -- '" + PATH + "' '" + concurrent.proposal_id +
+        "' voter-b beta >/dev/null & b=$!; wait $a; ar=$?; wait $b; br=$?; test $ar -eq 0 -a $br -eq 0";
+    let raced = proc_spawn_wait("/bin/sh", ["-c", command]);
+    expect(raced.exit_code == 0, "both concurrent vote workers must complete: " + raced.stderr);
+    let concurrent_tally = CONSENSUS.consensus_tally(map{ _path: PATH, proposal_id: concurrent.proposal_id });
+    expect(concurrent_tally.vote_count == 2 and concurrent_tally.votes.alpha == 1 and
+           concurrent_tally.votes.beta == 1,
+        "locked atomic publication must preserve both concurrent votes");
+
+    let closed = CONSENSUS.consensus_close(map{
+        _path: PATH, proposal_id: simple.proposal_id, by: "owner"
+    });
+    expect(closed.status == "closed" and closed.winning_option == "alpha" and
+           (try vote(simple.proposal_id, "late", "alpha") catch "blocked") == "blocked" and
+           (try CONSENSUS.consensus_close(map{
+               _path: PATH, proposal_id: simple.proposal_id
+           }) catch "blocked") == "blocked",
+        "close must atomically freeze the final result and reject later mutation");
+    let listed = CONSENSUS.consensus_list(map{ _path: PATH, limit: 100 });
+    let closed_visible = false;
+    for i len(listed.proposals) { if listed.proposals[i].proposal_id == simple.proposal_id { closed_visible = true; } }
+    expect(not closed_visible and listed.total >= 5, "open listing must omit closed proposals");
+
+    let names = ["consensus_propose", "consensus_vote", "consensus_tally",
+        "consensus_list", "consensus_close"];
+    for i len(names) {
+        let state = FUNCTIONAL.classify(names[i], true);
+        expect(state.status == "complete" and not state.public_mcp and len(state.evidence_ids) >= 2,
+            names[i] + " must be complete but private");
+        expect(public_call(names[i]).value.error.code == -32001,
+            names[i] + " must remain unavailable on public MCP");
+    }
+    expect(FUNCTIONAL.validate_arguments("consensus_propose", map{
+               from_agent: "owner", topic: "x", options: ["yes", "no"],
+               deadline_ms: 1000, strategy: "unanimous"
+           }).ok and
+           not FUNCTIONAL.validate_arguments("consensus_vote", map{
+               proposal_id: simple.proposal_id, voter: "a"
+           }).ok and
+           not FUNCTIONAL.validate_arguments("consensus_propose", map{
+               topic: "x", title: "y", options: ["yes", "no"]
+           }).ok,
+        "registry schemas must enforce canonical required sets and alias exclusion");
+
+    cleanup();
+    print "pb_mcp_consensus_contract_pass";
+}
+
+main();

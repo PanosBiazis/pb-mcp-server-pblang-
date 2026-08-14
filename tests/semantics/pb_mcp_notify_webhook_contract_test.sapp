@@ -1,0 +1,40 @@
+let WEB = import("src/web_tools.sapp");
+let FUNCTIONAL = import("src/functional_registry.sapp");
+
+fn expect(value, message) { if not value { throw "FAIL notify webhook: " + message; } }
+fn rejected(work) { return try { work(); false } catch true; }
+
+expect(rejected(fn() { WEB.ntfy_webhook(map{
+    url: "https://example.invalid/hook", payload: map{ ok: true }, method: "DELETE"
+}); }), "webhooks reject non-mutation and broad HTTP methods");
+expect(rejected(fn() { WEB.ntfy_webhook(map{
+    url: "https://example.invalid/hook", payload: "raw secret"
+}); }), "webhooks require structured JSON rather than ambiguous raw strings");
+expect(rejected(fn() { WEB.ntfy_webhook(map{
+    url: "https://example.invalid/hook", payload: map{}, block_internal: false
+}); }), "callers cannot disable SSRF protection");
+expect(rejected(fn() { WEB.ntfy_webhook(map{
+    url: "http://example.com/hook", payload: map{}
+}); }), "plain HTTP fails closed");
+expect(rejected(fn() { WEB.ntfy_webhook(map{
+    url: "https://127.0.0.1/hook", payload: map{}
+}); }), "literal private targets fail closed");
+
+let unavailable = WEB.ntfy_webhook(map{
+    url: "https://does-not-exist.invalid/hook", payload: map{ event: "build", ok: true },
+    method: "POST", timeout_secs: 1, max_response_bytes: 1024
+});
+expect(not unavailable.ok and unavailable.executed and unavailable.payload_bytes > 0 and
+       not unavailable.payload_exposed and unavailable.ssrf_fail_closed and
+       not unavailable.redirects_followed,
+    "real transport failure is honest and never exposes the serialized payload");
+
+let record = FUNCTIONAL.classify("notify_webhook", true);
+expect(record.status == "complete" and not record.public_mcp and
+       len(record.evidence_ids) == 3 and not record.input_schema.additionalProperties,
+    "webhook is a strict evidence-backed private tool");
+expect(not FUNCTIONAL.validate_arguments("notify_webhook", map{
+    url: "https://example.com", payload: map{}, method: "DELETE"
+}).ok, "registry enforces the strict webhook method set");
+
+print "pb_mcp_notify_webhook_contract_pass";

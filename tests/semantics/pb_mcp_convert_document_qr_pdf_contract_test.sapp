@@ -1,0 +1,111 @@
+let CONVERT = import("src/convert_tools.sapp");
+let REGISTRY = import("src/functional_registry.sapp");
+let ROUTER = import("src/router.sapp");
+let ZIP = import("stdlib:zipfile.sapp");
+
+fn expect(condition, message) { if not condition { throw message; } }
+fn fails(callable) { return try { callable(); false } catch true; }
+
+fn pdf_fixture(text) {
+    let stream = "BT\n/F1 18 Tf\n72 720 Td\n(" + text + ") Tj\nET\n";
+    let objects = [
+        "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n",
+        "2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n",
+        "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>\nendobj\n",
+        "4 0 obj\n<< /Length " + str(len(str_to_bytes(stream))) + " >>\nstream\n" + stream + "endstream\nendobj\n",
+        "5 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n"
+    ];
+    let body = "%PDF-1.4\n"; let offsets = [0];
+    for i len(objects) { offsets[len(offsets)] = len(str_to_bytes(body)); body = body + objects[i]; }
+    let xref = len(str_to_bytes(body));
+    body = body + "xref\n0 6\n0000000000 65535 f \n";
+    for i 5 {
+        let raw = str(offsets[i + 1]);
+        body = body + str_repeat("0", 10 - len(raw)) + raw + " 00000 n \n";
+    }
+    body = body + "trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n" + str(xref) + "\n%%EOF\n";
+    return str_to_bytes(body);
+}
+
+fn main() {
+    let root = "tests/fixtures/.pb-mcp-convert-doc";
+    fs_mkdirs(root);
+    fs_write(root + "/plain.txt", "plain text");
+    fs_write(root + "/page.html", "<h1>Heading</h1><p>Hello &amp; world</p>");
+    fs_write(root + "/sample.rtf", "{\\rtf1\\ansi caf\\'e9\\par Greek: \\u937?}");
+    fs_write_bytes(root + "/sample.docx", ZIP.create([map{
+        name: "word/document.xml",
+        data: str_to_bytes("<w:document><w:body><w:p><w:r><w:t>DOCX one</w:t></w:r></w:p><w:p><w:r><w:t>DOCX two</w:t></w:r></w:p></w:body></w:document>")
+    }]));
+    fs_write_bytes(root + "/sample.odt", ZIP.create([map{
+        name: "content.xml",
+        data: str_to_bytes("<office:document-content><text:p>ODT one</text:p><text:p>ODT two</text:p></office:document-content>")
+    }]));
+    fs_write_bytes(root + "/sample.pdf", pdf_fixture("PBLang PDF fixture"));
+
+    let plain = CONVERT.convert_document(map{ path: root + "/plain.txt", output_format: "plain" });
+    let html = CONVERT.convert_document(map{ input: root + "/page.html" });
+    let rtf = CONVERT.convert_document(map{ path: root + "/sample.rtf" });
+    let docx = CONVERT.convert_document(map{ path: root + "/sample.docx" });
+    let odt = CONVERT.convert_document(map{ path: root + "/sample.odt" });
+    expect(plain.text == "plain text" and plain.race_resistant, "bounded plain document");
+    expect(str_contains(html.text, "Heading") and str_contains(html.text, "Hello"), "HTML text extraction");
+    expect(str_contains(rtf.text, "café") and str_contains(rtf.text, "Greek: Ω"), "RTF Windows-1252 and Unicode extraction");
+    expect(str_contains(docx.text, "DOCX one") and str_contains(docx.text, "DOCX two"), "DOCX XML extraction");
+    expect(str_contains(odt.text, "ODT one") and str_contains(odt.text, "ODT two"), "ODT XML extraction");
+    expect(fails(fn() { CONVERT.convert_document(map{ path: root + "/plain.txt", input: root + "/plain.txt" }); }),
+        "ambiguous document source fails closed");
+
+    let qr_text = CONVERT.convert_qr_generate(map{ text: "PBLang QR fixture", format: "text", error_correction: "Q" });
+    let qr_svg = CONVERT.convert_qr_generate(map{ text: "PBLang QR fixture", format: "svg", size: 2 });
+    let qr_png = CONVERT.convert_qr_generate(map{ text: "PBLang QR fixture", format: "png", size: 3 });
+    expect(str_contains(qr_text.content, "██") and qr_text.error_correction == "Q", "terminal QR output");
+    expect(str_starts_with(qr_svg.content, "<svg") and qr_svg.artifact_bytes > 100, "SVG QR output");
+    let png = base64_decode_bytes(qr_png.png_base64);
+    expect(len(png) == qr_png.artifact_bytes and png[0] == 137 and png[1] == 80, "PNG QR output");
+    expect(fails(fn() { CONVERT.convert_qr_generate(map{ text: "x", output_path: root + "/denied.png" }); }),
+        "QR filesystem publication is default-deny");
+    expect(fails(fn() { CONVERT.convert_pdf_extract(map{ path: root + "/sample.pdf" }); }),
+        "PDF process adapter is default-deny");
+
+    let executable = "../pblang/target/release/pblang";
+    if not fs_exists(executable) { executable = "/opt/app/.local/bin/pblang"; }
+    let qr_effect = proc_spawn_wait("/usr/bin/env", [
+        "PB_NETWORK_PROFILE=local", "PB_CONVERT_WRITE_ENABLE=1",
+        "PB_CONVERT_TEST_MODE=qr", "PB_CONVERT_TEST_ROOT=" + root,
+        executable, "run", "tests/fixtures/pb_mcp_convert_effects_fixture.sapp", "--allow-all"
+    ]);
+    expect(qr_effect.exit_code == 0 and str_contains(qr_effect.stdout, "convert_qr_effect_pass"),
+        "capability-gated QR publication: " + qr_effect.stderr);
+    expect(fs_exists(root + "/written.png"), "published QR exists");
+
+    let pdf_effect = proc_spawn_wait("/usr/bin/env", [
+        "PB_NETWORK_PROFILE=local", "PB_CONVERT_READ_ENABLE=1",
+        "PB_CONVERT_TEST_MODE=pdf", "PB_CONVERT_TEST_ROOT=" + root,
+        executable, "run", "tests/fixtures/pb_mcp_convert_effects_fixture.sapp", "--allow-all"
+    ]);
+    expect(pdf_effect.exit_code == 0 and str_contains(pdf_effect.stdout, "convert_pdf_effect_pass"),
+        "bounded PDF adapter: " + pdf_effect.stderr);
+
+    let document_state = REGISTRY.classify("convert_document", true);
+    let pdf_state = REGISTRY.classify("convert_pdf_extract", true);
+    let qr_state = REGISTRY.classify("convert_qr_generate", true);
+    expect(document_state.status == "complete" and document_state.public_mcp,
+        "document converter is evidence-backed and public");
+    expect(pdf_state.status == "complete" and not pdf_state.public_mcp,
+        "PDF adapter is complete but private");
+    expect(qr_state.status == "complete" and not qr_state.public_mcp,
+        "optional QR mutation remains private");
+    expect(not REGISTRY.validate_arguments("convert_document", map{ path: "x", input: "y" }).ok,
+        "document schema rejects ambiguous source");
+    let routed = ROUTER.call("convert_qr_generate", map{ text: "router", format: "text" });
+    expect(routed.ok and routed.value.native_pblang, "QR routes through the common dispatcher");
+
+    let cleanup = ["plain.txt", "page.html", "sample.rtf", "sample.docx", "sample.odt",
+        "sample.pdf", "written.png"];
+    for i len(cleanup) { if fs_exists(root + "/" + cleanup[i]) { fs_remove(root + "/" + cleanup[i]); } }
+    fs_remove(root);
+    print "pb_mcp_convert_document_qr_pdf_contract_pass";
+}
+
+main();

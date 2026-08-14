@@ -1,0 +1,96 @@
+let PROTECT = import("src/protect_tools.sapp");
+let SEC = import("src/security.sapp");
+let FUNCTIONAL = import("src/functional_registry.sapp");
+let PROTOCOL = import("src/mcp_protocol.sapp");
+
+let ROOT = ".pb-mcp-integrity-contract";
+let A = ROOT + "/a.bin";
+let B = ROOT + "/b.txt";
+let LARGE = ROOT + "/large.bin";
+let MANIFEST = ROOT + "/integrity.json";
+
+fn expect(condition, message) { if not condition { throw message; } }
+fn rejected(fn_) { return try { fn_(); false } catch true; }
+
+fn cleanup() {
+    let paths = [A, B, LARGE, MANIFEST];
+    for i len(paths) { try SEC.remove_project_path(paths[i]) catch nil; }
+    try SEC.remove_project_path(ROOT) catch nil;
+}
+
+fn has_issue(rows, issue) {
+    for i len(rows) { if rows[i].issue == issue { return true; } }
+    return false;
+}
+
+fn main() {
+    if platform() != "linux" { throw "integrity contract requires Linux descriptor reads"; }
+    cleanup(); SEC.ensure_project_dir(ROOT);
+    fs_write_bytes(A, [0, 255, 1, 2, 0, 10, 200, 128]);
+    SEC.write_project_text_atomic(B, "hello\n");
+    fs_write_bytes(LARGE, [0, 1, 2, 3, 4, 5, 6, 7]);
+
+    let generated = PROTECT.protect_integrity_check(map{ paths: [B, A] });
+    expect(generated.ok and generated.mode == "manifest-generated" and generated.checked == 2 and
+           generated.scan_complete and generated.binary_safe and generated.race_resistant and
+           generated.manifest[A] == "097c700b08aae3a15ea86ad4eb08d56ba6cf4499f0aad4e7f59a0ebe4e227efa" and
+           not generated.partial_hashes_returned,
+        "generation hashes deterministic binary snapshots without UTF-8 conversion");
+    let verified = PROTECT.protect_integrity_check(map{ manifest: generated.manifest });
+    expect(verified.ok and verified.mode == "verified" and verified.checked == 2 and
+           verified.matched == 2 and verified.exact_path_set_verified,
+        "manifest-only verification derives and verifies the exact path set");
+
+    let changed = map{}; let keys = map_keys(generated.manifest);
+    for i len(keys) { changed[keys[i]] = generated.manifest[keys[i]]; }
+    changed[A] = "0000000000000000000000000000000000000000000000000000000000000000";
+    changed[ROOT + "/missing.txt"] = "1111111111111111111111111111111111111111111111111111111111111111";
+    let mismatch = PROTECT.protect_integrity_check(map{ paths: [A, B, LARGE], manifest: changed });
+    expect(not mismatch.ok and mismatch.scan_complete and len(mismatch.mismatches) == 3 and
+           has_issue(mismatch.mismatches, "hash-mismatch") and
+           has_issue(mismatch.mismatches, "missing-or-unreadable") and
+           has_issue(mismatch.mismatches, "unexpected-path"),
+        "verification compares both key sets and reports changed, missing, and unexpected paths");
+
+    let partial = PROTECT.protect_integrity_check(map{ path: LARGE, max_file_bytes: 4 });
+    expect(not partial.ok and not partial.scan_complete and partial.checked == 0 and
+           partial.error_count == 1 and partial.errors[0].code == "file-too-large" and
+           len(map_keys(partial.manifest)) == 0,
+        "oversized files fail closed without publishing a partial hash");
+    expect(rejected(fn() { PROTECT.protect_integrity_check(map{
+        paths: [A, A]
+    }); }), "duplicate paths fail closed");
+    expect(rejected(fn() { PROTECT.protect_integrity_check(map{
+        manifest: map{ A: "bad-hash" }
+    }); }), "malformed expected hashes fail closed");
+
+    let written = PROTECT.protect_integrity_check(map{
+        path: ROOT, output_path: MANIFEST, max_files: 10
+    });
+    expect(written.ok and written.mode == "manifest-written" and written.checked == 3 and
+           written.output_path == MANIFEST and not map_has(written.manifest, MANIFEST),
+        "legacy output_path writes a complete atomic manifest and excludes itself");
+    let from_file = PROTECT.protect_integrity_check(map{
+        path: ROOT, manifest_path: MANIFEST, max_files: 10
+    });
+    expect(from_file.ok and from_file.mode == "verified" and from_file.matched == 3 and
+           from_file.exact_path_set_verified,
+        "written manifest verifies the same directory snapshot without self-inclusion");
+
+    let status = FUNCTIONAL.classify("protect_integrity_check", true);
+    expect(status.status == "complete" and not status.public_mcp and len(status.evidence_ids) >= 2,
+        "integrity tool is complete, private, and evidenced");
+    expect(not FUNCTIONAL.validate_arguments("protect_integrity_check", map{
+        path: A, paths: [A]
+    }).ok, "integrity schema rejects path/paths ambiguity");
+    let denied = PROTOCOL.handle(map{
+        jsonrpc: "2.0", id: 141, method: "tools/call",
+        params: map{ name: "protect_integrity_check", arguments: map{ path: A } }
+    });
+    expect(denied.value.error.code == -32001,
+        "integrity tool remains fail-closed on public MCP dispatch");
+
+    cleanup(); print "pb_mcp_integrity_contract_pass";
+}
+
+main();

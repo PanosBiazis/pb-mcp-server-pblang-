@@ -1,0 +1,40 @@
+let PROCESS_ANOMALY = import("src/process_anomaly_tools.sapp");
+let BENCH = import("stdlib:benchmark.sapp");
+
+let ROWS = 1000;
+let fixture = "";
+for i ROWS {
+    let stat = "S"; let cpu = "0.1"; let memory = "0.1";
+    let executable = "/usr/bin/worker " + str(i); let ppid = 1;
+    if i % 125 == 0 { stat = "Z"; }
+    if i % 250 == 0 { cpu = "95.0"; }
+    if i % 200 == 0 { memory = "60.0"; }
+    if i % 100 == 0 {
+        executable = "/tmp/worker " + str(i);
+    } elif i % 333 == 0 {
+        executable = "/opt/app " + str(i) + " (deleted)";
+    }
+    if i == 0 { ppid = 0; }
+    fixture = fixture + str(i + 1) + " " + str(ppid) +
+        " 1000 " + stat + " " + cpu + " " + memory + " 120 " + executable + "\n";
+}
+
+fn parse_fixture() {
+    let parsed = PROCESS_ANOMALY.parse_snapshot(fixture, map{
+        max_processes: ROWS, max_findings: 100,
+        cpu_percent: 90, memory_percent: 50, min_elapsed_seconds: 30
+    });
+    if not parsed.ok or parsed.processes_scanned != ROWS or parsed.malformed_rows != 0
+       or parsed.anomaly_count < 20 or parsed.command_lines_exposed
+       or parsed.executable_paths_exposed or parsed.malware_confirmed {
+        throw "process anomaly parser benchmark correctness failure";
+    }
+    return parsed.anomaly_count;
+}
+
+BENCH.warmup(parse_fixture, 1);
+let measured = BENCH.run("process-anomaly-1000-row-parse", parse_fixture, 7);
+print json_stringify(map{
+    format: "pb_mcp.process-anomaly.benchmark.v1", fixture_rows: ROWS,
+    warm_samples: 7, live_processes: 0, result: measured
+});

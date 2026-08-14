@@ -1,0 +1,57 @@
+let AGENT = import("src/agent_tools.sapp");
+let ROUTER = import("src/router.sapp");
+let CATALOG = import("src/catalog.sapp");
+let FUNCTIONAL = import("src/functional_registry.sapp");
+
+fn expect(condition, message) {
+    if not condition { throw "FAIL agent playbook: " + message; }
+}
+
+let first = AGENT.agent_coordination_playbook(map{});
+let second = AGENT.agent_coordination_playbook(map{});
+expect(first.ok and first.format == "pb_mcp.agent_coordination_playbook.v1" and
+       first.read_only and first.public_profile_safe,
+    "playbook must expose a versioned read-only contract");
+expect(json_stringify(first) == json_stringify(second),
+    "playbook must be deterministic");
+expect(len(first.workflows) == 6 and len(first.observation_tools) == 8,
+    "all supported coordination modes and observations must be represented");
+expect(first.bounds.max_body_characters == 200000 and
+       first.bounds.max_wait_ms == 45000 and
+       first.bounds.max_sync_participants == 64,
+    "published limits must match the executable contracts");
+expect(str_contains(first.safety.identity, "caller-asserted") and
+       str_contains(first.safety.failures, "partial"),
+    "identity and partial-state risks must be explicit");
+
+let referenced = [];
+for i len(first.workflows) {
+    expect(len(first.workflows[i].steps) >= 2 and first.workflows[i].rule != "",
+        "every workflow needs executable steps and a decision rule");
+    for j len(first.workflows[i].steps) { referenced[len(referenced)] = first.workflows[i].steps[j]; }
+}
+for i len(first.observation_tools) { referenced[len(referenced)] = first.observation_tools[i]; }
+for i len(referenced) {
+    expect(CATALOG.find_tool(referenced[i]) != nil,
+        "playbook references unknown tool " + referenced[i]);
+}
+
+let routed = ROUTER.call("agent_coordination_playbook", map{});
+expect(routed.ok and routed.value.format == first.format and
+       len(routed.value.workflows) == len(first.workflows),
+    "MCP route must publish the native playbook");
+let state = FUNCTIONAL.classify("agent_coordination_playbook", true);
+expect(state.status == "complete" and state.public_mcp and len(state.evidence_ids) == 3,
+    "functional registry must publish complete evidence");
+expect(FUNCTIONAL.validate_arguments("agent_coordination_playbook", map{}).ok and
+       not FUNCTIONAL.validate_arguments("agent_coordination_playbook", map{ typo: true }).ok,
+    "MCP schema must accept only an empty object");
+expect((try AGENT.agent_coordination_playbook(map{ typo: true }) catch "blocked") == "blocked" and
+       (try AGENT.agent_coordination_playbook("bad") catch "blocked") == "blocked",
+    "direct calls must reject unknown fields and non-objects");
+let discovered = CATALOG.find_tool("agent_coordination_playbook");
+expect(discovered.functional_status == "complete" and discovered.read_only and
+       str_contains(discovered.description, "versioned PBLang"),
+    "catalog must describe actual behavior and trust properties");
+
+print "pb_mcp_agent_playbook_contract_pass";

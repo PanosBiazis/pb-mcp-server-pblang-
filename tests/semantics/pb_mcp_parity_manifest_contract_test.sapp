@@ -1,0 +1,33 @@
+let PARITY = import("tools/generate_parity_manifest.sapp");
+
+fn expect(value, message) { if not value { throw "FAIL " + message; } }
+
+let report = PARITY.generate();
+expect(report.format == "pb_mcp.rust-pblang-parity.v1", "parity format is versioned");
+expect(report.generated_tool_count == 556 and report.unique_tool_count == 556,
+    "every generated Rust-reference tool appears exactly once");
+expect(len(report.records) == 556, "manifest has one detailed record per generated tool");
+let classified = report.counts.complete + report.counts["plan-only"]
+    + report.counts.blocked + report.counts.missing;
+expect(classified == 556 and report.classification_coverage_percent == 100,
+    "all tools have one fail-closed functional state");
+expect(report.remaining_count == report.counts["plan-only"]
+    + report.counts.blocked + report.counts.missing,
+    "remaining count is derived from non-complete states");
+expect(len(report.remaining_tools) == report.remaining_count,
+    "machine-readable remaining list is complete");
+expect(report.generated_parity_ready == (report.remaining_count == 0 and report.counts.complete == 556),
+    "generated parity readiness is derived only from all 556 tool records");
+expect(report.retirement_ready == false and report.production_ready == false,
+    "tool parity alone must not authorize Rust retirement or a production claim");
+for i len(report.records) {
+    let row = report.records[i];
+    expect(row.name != "" and row.category != "" and row.work_required != "",
+        "every parity record has actionable metadata");
+    if row.parity_ready {
+        expect(row.functional_status == "complete" and len(row.evidence_ids) > 0,
+            "parity requires complete status and regression evidence");
+    }
+}
+
+print "pb_mcp_parity_manifest_contract_pass";

@@ -1,0 +1,67 @@
+let CHART = import("src/chart_tools.sapp");
+let BENCH = import("stdlib:benchmark.sapp");
+
+let BARS = [];
+for i 200 { BARS[len(BARS)] = map{ label: "bar-" + str(i), value: (i % 41) - 20 }; }
+
+let POINTS = [];
+for i 1000 { POINTS[len(POINTS)] = map{ x: i, y: (i % 101) - 50 }; }
+
+let NODES = [];
+let EDGES = [];
+for i 250 {
+    NODES[len(NODES)] = "module-" + str(i);
+    if i > 0 {
+        EDGES[len(EDGES)] = map{
+            from: "module-" + str(i - 1), to: "module-" + str(i), label: "imports"
+        };
+    }
+}
+
+fn render_bars() {
+    let result = CHART.chart_bar(map{ values: BARS, width: 1200, height: 600 });
+    if result.count != 200 or not result.responsive or len(result.svg) < 1000 {
+        throw "bar benchmark correctness failure";
+    }
+    return result;
+}
+
+fn render_line() {
+    let result = CHART.chart_line(map{
+        series: [map{ label: "load", values: POINTS }], width: 1200, height: 600
+    });
+    if result.point_count != 1000 or result.x_max != 999 or len(result.svg) < 1000 {
+        throw "line benchmark correctness failure";
+    }
+    return result;
+}
+
+fn render_graph() {
+    let result = CHART.chart_dependency_graph(map{ nodes: NODES, edges: EDGES });
+    if result.nodes != 250 or result.edges != 249 or len(result.dot) < 1000 {
+        throw "dependency graph benchmark correctness failure";
+    }
+    return result;
+}
+
+BENCH.warmup(render_bars, 1);
+BENCH.warmup(render_line, 1);
+BENCH.warmup(render_graph, 1);
+
+let bars = BENCH.run("responsive-svg-200-bars", render_bars, 9);
+let line = BENCH.run("responsive-svg-1000-line-points", render_line, 9);
+let graph = BENCH.run("escaped-dot-250-nodes-249-edges", render_graph, 9);
+
+print json_stringify(map{
+    format: "pb_mcp.chart_contract.benchmark.v1",
+    warm_samples: 9,
+    external_process: false,
+    bars: bars,
+    line: line,
+    dependency_graph: graph,
+    output_chars: map{
+        bars: len(render_bars().svg),
+        line: len(render_line().svg),
+        dependency_graph: len(render_graph().dot)
+    }
+});

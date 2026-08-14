@@ -1,12 +1,28 @@
-// Native pblang media/OCR/speech/screenshot tool plans.
+// Native PBLang media tools and bounded external-effect plans.
 //
 // The Rust implementation can invoke ffmpeg, ImageMagick, Tesseract, screen
 // capture utilities, and speech engines behind deployment gates. This pblang
-// port validates paths/parameters and returns auditable command plans without
-// executing external binaries.
+// port executes bounded native metadata inspection where the standard library
+// has a verified parser. Remaining transforms validate paths/parameters and
+// return auditable plans without pretending an external effect occurred.
 
-let FS = import("stdlib:fs.sapp");
 let sec = import("src/security.sapp");
+let watch = import("stdlib:watch.sapp");
+let exif = import("stdlib:exif.sapp");
+let pipeline = import("stdlib:image_pipeline.sapp");
+let pcm = import("stdlib:audio_pcm.sapp");
+let screen = import("stdlib:screen_capture.sapp");
+let pathutil = import("stdlib:path.sapp");
+let terminal = import("src/terminal_tools.sapp");
+let speech_catalog = import("stdlib:speech_catalog.sapp");
+let speech_dsp = import("stdlib:speech_dsp.sapp");
+let speech_tts = import("stdlib:speech_tts.sapp");
+let speech_stt = import("stdlib:speech_stt.sapp");
+let speech_translation = import("stdlib:speech_translation.sapp");
+let DIRFS = import("stdlib:linux_dirfs.sapp");
+let PROCESS = import("stdlib:linux_process.sapp");
+
+let MEDIA_PREFIX_BYTES = 1048576;
 
 let AUDIO_TOOLS = [
     "audio_convert", "audio_extract_from_video", "audio_extract_segment",
@@ -74,7 +90,268 @@ fn _ext(path) {
 fn _file_meta(path) {
     let p = _safe_path(path, "");
     if p == "" { return map{ path: "", exists: false, bytes: nil, extension: "" }; }
-    return map{ path: p, exists: try FS.exists(p) catch false, bytes: try FS.size(p) catch nil, extension: _ext(p) };
+    let info = try sec.project_path_info(p) catch nil;
+    return map{ path: p, exists: try info.exists catch false, bytes: try info.size catch nil, extension: _ext(p) };
+}
+
+fn _info_path(args) {
+    if type(args) != "map" { throw "media info arguments must be an object"; }
+    let keys = map_keys(args);
+    for i len(keys) {
+        if keys[i] != "path" and keys[i] != "input_path" {
+            throw "unknown media info argument: " + str(keys[i]);
+        }
+    }
+    let has_path = map_has(args, "path");
+    let has_input = map_has(args, "input_path");
+    if has_path == has_input { throw "exactly one of path or input_path is required"; }
+    let raw = if has_path { args.path } else { args.input_path };
+    if type(raw) != "string" or raw == "" { throw "media info path must be a non-empty string"; }
+    return _safe_path(raw, "");
+}
+
+fn _native_media_info(path, expected_kind = "") {
+    let p = _safe_path(path, "");
+    if p == "" { throw "path is required"; }
+    let loaded = sec.read_project_bytes_info(p, MEDIA_PREFIX_BYTES);
+    let parsed = watch.media_bytes(loaded.bytes);
+    let kind_matches = expected_kind == "" or parsed.kind == expected_kind;
+    return map{
+        ok: kind_matches,
+        executed: true,
+        engine: "pblang-native-bounded-media-parser",
+        path: p,
+        kind: parsed.kind,
+        format: parsed.format,
+        source_bytes: loaded.source_size,
+        inspected_bytes: loaded.inspected_bytes,
+        prefix_truncated: loaded.truncated,
+        width: try parsed.width catch nil,
+        height: try parsed.height catch nil,
+        channels: try parsed.channels catch nil,
+        sample_rate: try parsed.sample_rate catch nil,
+        bits_per_sample: try parsed.bits_per_sample catch nil,
+        duration_sec: try parsed.duration_sec catch nil,
+        metadata_scope: if loaded.truncated { "bounded-prefix" } else { "complete-file" },
+        unsupported_reason: if kind_matches { nil } else {
+            "expected " + expected_kind + " media but detected " + parsed.kind
+        },
+        race_resistant: loaded.race_resistant,
+        external_process: false,
+    };
+}
+
+fn _native_exif_info(args) {
+    let p = _info_path(args);
+    let loaded = sec.read_project_bytes_info(p, 4194304);
+    let parsed = exif.parse(loaded.bytes);
+    return map{
+        ok: parsed.ok,
+        executed: true,
+        engine: "pblang-native-bounded-exif-parser",
+        path: p,
+        format: parsed.format,
+        container: try parsed.container catch nil,
+        byte_order: try parsed.byte_order catch nil,
+        tags: parsed.tags,
+        tag_count: parsed.tag_count,
+        ifd_count: try parsed.ifd_count catch 0,
+        xmp_present: try parsed.xmp_present catch false,
+        redacted_count: parsed.redacted_count,
+        redacted_tags: try parsed.redacted_tags catch [],
+        privacy_policy: try parsed.privacy_policy catch
+            "gps-timestamps-free-text-owner-artist-copyright-serial-unique-id-vendor-data-redacted",
+        parse_error: if parsed.ok { nil } else { parsed.error },
+        source_bytes: loaded.source_size,
+        inspected_bytes: loaded.inspected_bytes,
+        prefix_truncated: loaded.truncated,
+        metadata_scope: if loaded.truncated { "bounded-prefix" } else { "complete-file" },
+        race_resistant: loaded.race_resistant,
+        external_process: false,
+    };
+}
+
+fn _strict(args, allowed, tool) {
+    if type(args) != "map" { throw tool + " arguments must be an object"; }
+    let keys = map_keys(args);
+    for i len(keys) {
+        let accepted = false;
+        for j len(allowed) { if keys[i] == allowed[j] { accepted = true; break; } }
+        if not accepted { throw tool + " received unknown argument: " + str(keys[i]); }
+    }
+    return args;
+}
+
+fn _required_path(args, key = "path") {
+    if not map_has(args, key) or type(args[key]) != "string" or args[key] == "" {
+        throw key + " is required and must be a non-empty string";
+    }
+    return _safe_path(args[key], "");
+}
+
+fn _integer_arg(args, key, minimum, maximum) {
+    if not map_has(args, key) { throw key + " is required"; }
+    let value = args[key];
+    if type(value) != "number" or value != num_floor(value) or value < minimum or value > maximum {
+        throw key + " must be an integer in " + str(minimum) + ".." + str(maximum);
+    }
+    return value;
+}
+
+fn _number_arg(args, key, minimum, maximum) {
+    if not map_has(args, key) or type(args[key]) != "number"
+       or args[key] != args[key] or args[key] < minimum or args[key] > maximum {
+        throw key + " must be a finite bounded number";
+    }
+    return args[key];
+}
+
+fn _optional_output(args) {
+    if not map_has(args, "output") { return nil; }
+    if type(args.output) != "string" or args.output == "" { throw "output must be a non-empty string"; }
+    return _safe_path(args.output, "");
+}
+
+fn _supported_format(value) {
+    value = str_lower(str(value));
+    if value == "jpeg" { return "jpeg"; }
+    for format in ["png", "jpg", "webp", "bmp", "ico", "tiff"] {
+        if value == format { return format; }
+    }
+    throw "target_format must be png, jpg, jpeg, webp, bmp, ico, or tiff";
+}
+
+fn _derived_output(input, suffix, extension, explicit) {
+    if explicit != nil { return explicit; }
+    let parent = pathutil.dirname(input); let base = pathutil.stem(input);
+    if extension == "" { extension = pathutil.extension(input); }
+    extension = str_lower(extension); if extension == "" { extension = "png"; }
+    let name = base + suffix + "." + extension;
+    return if parent == "" or parent == "." { name } else { parent + "/" + name };
+}
+
+fn _decode_image(path) {
+    sec.require_trusted("read image pixels", "PB_MEDIA_READ_ENABLE");
+    let loaded = sec.read_project_bytes_info(path, pipeline.MAX_INPUT_BYTES);
+    if loaded.truncated { throw "image exceeds the 4 MiB bounded input policy"; }
+    let detected = watch.media_bytes(loaded.bytes);
+    if detected.kind != "image" { throw "input is not a recognized raster image"; }
+    let format = str_upper(str(detected.format)); let decoded_bytes = loaded.bytes;
+    let native = format == "PNG";
+    if not native {
+        let allowed = format == "JPEG" or format == "GIF" or format == "BMP"
+            or format == "TIFF" or format == "ICO" or format == "WEBP";
+        if not allowed { throw "image format is not accepted by the bounded raster policy"; }
+        sec.require_trusted("decode image through fixed codec", "PB_MEDIA_CODEC_ENABLE");
+        let converted = terminal.media_codec_run("decode", "png", loaded.bytes);
+        if not converted.ok { throw "bounded image decode failed: " + str(converted.error); }
+        decoded_bytes = converted.bytes;
+    }
+    let decoded = pipeline.decode_png(decoded_bytes);
+    return map{ image: decoded.image, width: decoded.width, height: decoded.height,
+        source_path: path, source_format: str_lower(format), source_bytes: loaded.source_size,
+        native_png_decode: native, external_codec: not native,
+        race_resistant_read: loaded.race_resistant };
+}
+
+fn _encode_format(image, format) {
+    let png = pipeline.encode_png(image);
+    if format == "png" { return map{ bytes: png, external_codec: false }; }
+    sec.require_trusted("encode image through fixed codec", "PB_MEDIA_CODEC_ENABLE");
+    let converted = terminal.media_codec_run("encode", format, png);
+    if not converted.ok { throw "bounded image encode failed: " + str(converted.error); }
+    return map{ bytes: converted.bytes, external_codec: true };
+}
+
+fn _publish_image(tool, loaded, image, output, format, details = nil) {
+    sec.require_trusted("publish image output", "PB_MEDIA_WRITE_ENABLE");
+    let encoded = _encode_format(image, format);
+    sec.write_project_bytes_atomic(output, encoded.bytes, 16777216);
+    let size = pipeline.dimensions(image);
+    return map{ ok: true, executed: true, tool: tool,
+        engine: "pblang-native-bounded-rgba-pipeline", input: loaded.source_path,
+        input_format: loaded.source_format, output_path: output, output_format: format,
+        width: size.width, height: size.height, pixels: size.pixels,
+        output_bytes: len(encoded.bytes), details: if details == nil { map{} } else { details },
+        race_resistant_read: loaded.race_resistant_read,
+        atomic_write: true, external_codec: loaded.external_codec or encoded.external_codec,
+        shell_used: false, caller_path_exposed_to_codec: false };
+}
+
+fn _output_format(path) {
+    let format = str_lower(pathutil.extension(path));
+    if format == "jpeg" { return "jpeg"; }
+    return _supported_format(format);
+}
+
+fn _audio_format(value) {
+    value = str_lower(str(value));
+    for format in ["mp3", "wav", "ogg", "flac", "aac", "m4a", "opus", "wma"] {
+        if value == format { return format; }
+    }
+    throw "audio format must be mp3, wav, ogg, flac, aac, m4a, opus, or wma";
+}
+
+fn _audio_output(input, suffix, explicit, format = nil) {
+    if explicit != nil { return explicit; }
+    let extension = if format == nil { str_lower(pathutil.extension(input)) } else { format };
+    if extension == "" { extension = "wav"; }
+    let parent = pathutil.dirname(input); let name = pathutil.stem(input) + suffix + "." + extension;
+    return if parent == "" or parent == "." { name } else { parent + "/" + name };
+}
+
+fn _index3(value) {
+    if value < 10 { return "00" + str(value); }
+    if value < 100 { return "0" + str(value); }
+    return str(value);
+}
+
+fn _decode_audio(path, allow_video = false) {
+    sec.require_trusted("read audio samples", "PB_MEDIA_READ_ENABLE");
+    let loaded = sec.read_project_bytes_info(path, pcm.MAX_INPUT_BYTES);
+    if loaded.truncated { throw "media input exceeds the 4 MiB bounded audio policy"; }
+    let detected = watch.media_bytes(loaded.bytes);
+    if (allow_video and detected.kind != "video") or (not allow_video and detected.kind != "audio") {
+        throw "input is not recognized as " + if allow_video { "audio or video" } else { "audio" };
+    }
+    let native = detected.format == "WAV"; let wav = loaded.bytes;
+    if not native {
+        sec.require_trusted("decode audio through fixed codec", "PB_MEDIA_CODEC_ENABLE");
+        let converted = terminal.audio_codec_run("decode", "wav", loaded.bytes);
+        if not converted.ok { throw "bounded audio decode failed: " + str(converted.error); }
+        wav = converted.bytes;
+    }
+    let audio = pcm.decode_wav(wav);
+    return map{ audio: audio, source_path: path, source_format: str_lower(str(detected.format)),
+        source_kind: detected.kind, source_bytes: loaded.source_size,
+        native_wav_decode: native, external_codec: not native,
+        race_resistant_read: loaded.race_resistant };
+}
+
+fn _encode_audio(audio, format) {
+    let wav = pcm.encode_wav(audio);
+    if format == "wav" { return map{ bytes: wav, external_codec: false }; }
+    sec.require_trusted("encode audio through fixed codec", "PB_MEDIA_CODEC_ENABLE");
+    let converted = terminal.audio_codec_run("encode", format, wav);
+    if not converted.ok { throw "bounded audio encode failed: " + str(converted.error); }
+    return map{ bytes: converted.bytes, external_codec: true };
+}
+
+fn _publish_audio(tool, loaded, audio, output, details = nil) {
+    sec.require_trusted("publish audio output", "PB_MEDIA_WRITE_ENABLE");
+    let format = _audio_format(pathutil.extension(output));
+    let encoded = _encode_audio(audio, format);
+    sec.write_project_bytes_atomic(output, encoded.bytes, 16777216);
+    let info = pcm.validate(audio);
+    return map{ ok: true, executed: true, tool: tool,
+        engine: "pblang-native-bounded-pcm16-pipeline", input: loaded.source_path,
+        input_format: loaded.source_format, output_path: output, output_format: format,
+        sample_rate: audio.sample_rate, channels: audio.channels, frames: info.frames,
+        duration_secs: info.duration_secs, output_bytes: len(encoded.bytes),
+        details: if details == nil { map{} } else { details },
+        race_resistant_read: loaded.race_resistant_read, atomic_write: true,
+        external_codec: loaded.external_codec or encoded.external_codec,
+        shell_used: false, caller_path_exposed_to_codec: false };
 }
 
 fn _gate(kind) {
@@ -88,6 +365,148 @@ fn _gate(kind) {
 
 fn _out(args, fallback) {
     return _safe_path(_s(args, "output_path", _s(args, "output", fallback)), fallback);
+}
+
+fn _screen_output(args, fallback) {
+    let has_output = map_has(args, "output"); let has_output_path = map_has(args, "output_path");
+    if has_output and has_output_path { throw "provide output or output_path, not both"; }
+    let value = fallback;
+    if has_output { value = args.output; }
+    elif has_output_path { value = args.output_path; }
+    if type(value) != "string" or value == "" { throw "screen output must be a non-empty path"; }
+    let output = _safe_path(value, fallback); let parent = pathutil.dirname(output);
+    if parent != "" and parent != "." {
+        sec.require_trusted("create screenshot output directory", "PB_MEDIA_WRITE_ENABLE");
+        sec.ensure_project_dir(parent);
+    }
+    return output;
+}
+
+fn _screen_capture_gate(action, capability = "PB_SCREEN_CAPTURE_ENABLE") {
+    sec.require_trusted(action, capability);
+    let status = screen.status();
+    if not status.available { throw "native screen capture backend is unavailable on this platform"; }
+    return true;
+}
+
+fn _speech_tts_with_backend(tool,args,backend){
+    let ssml=tool=="speech_text_to_speech_ssml";
+    if ssml{_strict(args,["ssml","text","output","output_path","voice","rate","pitch"],tool);
+        if map_has(args,"ssml") and map_has(args,"text"){throw "provide ssml or text, not both";}
+    } else {_strict(args,["text","output","output_path","voice","rate","pitch"],tool);}
+    if map_has(args,"output") and map_has(args,"output_path"){throw "provide output or output_path, not both";}
+    let text=if ssml{_s(args,"ssml",_s(args,"text",""))}else{_s(args,"text","")};
+    let voice=_s(args,"voice","default");let rate=try args.rate catch 175;
+    let pitch=try args.pitch catch 50;
+    let output=_out(args,"speech-output.wav");
+    if str_lower(pathutil.extension(output))!="wav"{throw "speech TTS output must use .wav";}
+    let result=speech_tts.synthesize_with_backend(text,voice,rate,pitch,ssml,backend);
+    result.tool=tool;result.output_path=output;result.public_mcp=false;return result;
+}
+
+fn _stt_model(args){
+    let acoustic=_safe_path(_s(args,"acoustic_model",""),"");
+    let language_model=_safe_path(_s(args,"language_model",""),"");
+    let dictionary=_safe_path(_s(args,"dictionary",""),"");
+    if acoustic=="" or language_model=="" or dictionary==""{
+        throw "acoustic_model, language_model, and dictionary are required";
+    }
+    let root=DIRFS.open(".",false,false);if not root.ok{return map{ok:false,error:"project root handle unavailable"};}
+    let hmm=DIRFS.open(acoustic,false,false);if not hmm.ok{DIRFS.close(root);return map{ok:false,error:"acoustic model directory unavailable"};}
+    let lm=DIRFS.child_file_descriptor(root,language_model);
+    let dict=DIRFS.child_file_descriptor(root,dictionary);
+    let base=DIRFS.descriptor_path(root);let hmm_path=DIRFS.descriptor_path(hmm);
+    if not lm.ok or not dict.ok or not base.ok or not hmm_path.ok{
+        if lm.ok{DIRFS.close_child_descriptor(root,lm);}if dict.ok{DIRFS.close_child_descriptor(root,dict);}
+        DIRFS.close(hmm);DIRFS.close(root);return map{ok:false,error:"STT model descriptors unavailable"};
+    }
+    let prefix=pathutil.dirname(base.path);
+    return map{ok:true,root:root,hmm:hmm,lm:lm,dict:dict,model:map{
+        acoustic_model:hmm_path.path,language_model:prefix+"/"+str(lm.fd),
+        dictionary:prefix+"/"+str(dict.fd),language:_s(args,"language","en")}};
+}
+fn _close_stt_model(state){if type(state)=="map" and (try state.ok catch false){
+    DIRFS.close_child_descriptor(state.root,state.lm);DIRFS.close_child_descriptor(state.root,state.dict);
+    DIRFS.close(state.hmm);DIRFS.close(state.root);}return true;}
+fn _speech_transcribe_audio(tool,audio,model,backend,segment_seconds=nil){
+    if tool=="speech_transcribe_stream"{
+        let info=pcm.validate(audio);let segments=[];let start=0;
+        while start<info.duration_secs{let duration=num_min(segment_seconds,info.duration_secs-start);
+            let part=pcm.segment(audio,start,duration);let decoded=speech_stt.transcribe_with_backend(part,model,backend);
+            if not decoded.ok{return decoded;}array_push(segments,map{start_secs:start,end_secs:start+duration,
+                transcript:decoded.transcript,words:decoded.words,probability:decoded.probability});
+            start=start+duration;}
+        let texts=[];for i len(segments){if segments[i].transcript!=""{array_push(texts,segments[i].transcript);}}
+        return map{ok:true,executed:true,format:"pb_mcp.speech-stream.v1",segments:segments,
+            segment_count:len(segments),transcript:str_join(texts," "),shell_used:false};
+    }
+    let decoded=speech_stt.transcribe_with_backend(audio,model,backend);
+    if tool=="speech_extract_words" and decoded.ok{
+        return map{ok:true,executed:true,format:"pb_mcp.speech-words.v1",words:decoded.words,
+            word_count:decoded.word_count,transcript:decoded.transcript,probability:decoded.probability,
+            model_language:decoded.model_language,shell_used:false};
+    }return decoded;
+}
+fn _speech_detect_language_audio(audio,candidates,backend){
+    if type(candidates)!="array" or len(candidates)<2 or len(candidates)>8{
+        throw "language detection requires 2..8 model candidates";}
+    let seen=map{};let scores=[];let best=nil;let second=nil;
+    for i len(candidates){let language=_s(candidates[i],"language","");
+        if not regex_match(language,"^[A-Za-z][A-Za-z0-9_-]{1,15}$") or map_has(seen,str_lower(language)){
+            throw "language candidates must have unique bounded identifiers";}
+        seen[str_lower(language)]=true;let decoded=speech_stt.transcribe_with_backend(audio,candidates[i],backend);
+        if decoded.ok{let score=decoded.probability;array_push(scores,map{language:language,score:score,
+            word_count:decoded.word_count});
+            if best==nil or score>best.score{second=best;best=map{language:language,score:score};}
+            elif second==nil or score>second.score {second=map{language:language,score:score};}}
+        else {array_push(scores,map{language:language,error:"decoder rejected candidate"});}}
+    if best==nil{return map{ok:false,executed:true,error:"no language model decoded the audio",scores:scores};}
+    let margin=if second==nil{nil}else{best.score-second.score};
+    return map{ok:true,executed:true,format:"pb_mcp.speech-language-detection.v1",
+        language:best.language,score:best.score,score_margin:margin,scores:scores,
+        candidate_count:len(candidates),transcript_exposed:false,method:"multi-model-decoder-score",
+        shell_used:false};
+}
+fn _speech_translate_audio(audio,model,backend,source_language,target_language,glossary,full_coverage){
+    let decoded=speech_stt.transcribe_with_backend(audio,model,backend);if not decoded.ok{return decoded;}
+    let translated=speech_translation.translate(decoded.transcript,source_language,target_language,
+        glossary,full_coverage);translated.transcript_word_count=decoded.word_count;
+    translated.transcript_exposed=false;translated.decoder_probability=decoded.probability;
+    translated.shell_used=false;return translated;
+}
+fn _capture_microphone(duration,backend){return backend.capture(duration);}
+fn _native_microphone_backend(){return map{capture:fn(duration){let run=PROCESS.run_fixed([
+    "/usr/bin/arecord","/usr/local/bin/arecord"],["-q","-d",str(duration),"-f","S16_LE",
+    "-r","16000","-c","1","-t","wav","-"],map{timeout_secs:duration+5,
+    startup_timeout_ms:5000,max_output_bytes:8388608,max_memory_bytes:134217728,
+    inherit_environment:false,environment:map{LC_ALL:"C",HOME:"/nonexistent"}});
+    if not run.ok or not run.command_ok{return map{ok:false,executed:try run.completed catch false,
+        error:try run.error catch "microphone capture failed"};}
+    let audio=try pcm.decode_wav(run.stdout_bytes) catch nil;
+    if audio==nil{return map{ok:false,executed:true,error:"microphone returned invalid PCM16 WAV"};}
+    return map{ok:true,executed:true,audio:audio,descriptor_bound_executable:run.executable_descriptor_held,
+        process_group_terminated:run.process_group_terminated,shell_used:false};}};}
+
+fn _publish_screen_png(tool, capture, output, details = nil) {
+    if not capture.ok { throw "screen capture failed: " + str(try capture.error catch "backend failure"); }
+    let decoded = pipeline.decode_png(capture.bytes);
+    let canonical = pipeline.encode_png(decoded.image);
+    sec.require_trusted("publish screenshot", "PB_MEDIA_WRITE_ENABLE");
+    sec.write_project_bytes_atomic(output, canonical, 16777216);
+    return map{ ok: true, executed: true, tool: tool,
+        engine: "pblang-native-bounded-screen-capture", output_path: output,
+        width: decoded.width, height: decoded.height, output_bytes: len(canonical),
+        atomic_write: true, shell_used: false, environment_inherited: false,
+        descriptor_bound_executable: capture.descriptor_bound_executable,
+        process_group_terminated: capture.process_group_terminated,
+        details: if details == nil { map{} } else { details } };
+}
+
+fn _index4(value) {
+    if value < 10 { return "000" + str(value); }
+    if value < 100 { return "00" + str(value); }
+    if value < 1000 { return "0" + str(value); }
+    return str(value);
 }
 
 fn _media_result(tool, family, input, output, program, argv, extra = nil) {
@@ -108,191 +527,702 @@ fn _media_result(tool, family, input, output, program, argv, extra = nil) {
 
 fn audio_tool(tool, args) {
     if args == nil { args = map{}; }
-    let input = _file_meta(_s(args, "path", _s(args, "input_path", _s(args, "audio_path", ""))));
-    let output = _out(args, "audio-output." + _s(args, "format", "wav"));
-    if tool == "audio_info" {
-        return _media_result(tool, "audio", input, "", "ffprobe", ["ffprobe", input.path], map{ metadata_only: true, format_hint: input.extension });
-    }
+    if tool == "audio_info" { return _native_media_info(_info_path(args), "audio"); }
     if tool == "audio_waveform" {
-        return _media_result(tool, "audio", input, "", "ffprobe", ["ffprobe", "-show_frames", input.path], map{ samples: sec.clamp(try args.samples catch 128, 1, 4096) });
+        _strict(args, ["path", "samples"], tool); let loaded = _decode_audio(_required_path(args));
+        let points = try args.samples catch 80;
+        if type(points) != "number" or points != num_floor(points) or points < 1 or points > 500 {
+            throw "samples must be an integer in 1..500";
+        }
+        let result = pcm.waveform(loaded.audio, points); result.ok = true; result.executed = true;
+        result.tool = tool; result.engine = "pblang-native-pcm16-waveform";
+        result.path = loaded.source_path; result.sample_rate = loaded.audio.sample_rate;
+        result.channels = loaded.audio.channels; result.external_codec = loaded.external_codec;
+        result.race_resistant_read = loaded.race_resistant_read; result.shell_used = false;
+        return result;
     }
     if tool == "audio_silence_detect" {
-        return _media_result(tool, "audio", input, "", "ffmpeg", ["ffmpeg", "-i", input.path, "-af", "silencedetect"], map{ threshold_db: _num(args, "threshold_db", -30, -120, 0) });
+        _strict(args, ["path", "min_duration", "noise_db"], tool);
+        let loaded = _decode_audio(_required_path(args));
+        let duration = try args.min_duration catch 0.5; let threshold = try args.noise_db catch -30.0;
+        if type(duration) != "number" or duration < 0 or duration > 3600
+           or type(threshold) != "number" or threshold < -120 or threshold > 0 {
+            throw "silence parameters exceed bounded ranges";
+        }
+        let result = pcm.silence_regions(loaded.audio, duration, threshold);
+        result.ok = true; result.executed = true; result.tool = tool;
+        result.engine = "pblang-native-pcm16-silence"; result.path = loaded.source_path;
+        result.external_codec = loaded.external_codec; result.race_resistant_read = loaded.race_resistant_read;
+        result.shell_used = false; return result;
     }
     if tool == "audio_merge" {
-        let files = try args.paths catch try args.inputs catch [];
-        let safe = [];
-        for i sec.clamp(len(files), 0, 100) { safe[len(safe)] = _safe_path(files[i], ""); }
-        return _media_result(tool, "audio", map{ paths: safe }, output, "ffmpeg", ["ffmpeg", "concat", output], map{ input_count: len(safe) });
+        _strict(args, ["paths", "output"], tool);
+        if type(try args.paths catch nil) != "array" or len(args.paths) < 2 or len(args.paths) > 32 {
+            throw "paths must contain 2..32 audio files";
+        }
+        let loaded = []; let audio = [];
+        for i len(args.paths) {
+            if type(args.paths[i]) != "string" or args.paths[i] == "" { throw "every merge path must be a string"; }
+            let item = _decode_audio(_safe_path(args.paths[i], "")); array_push(loaded, item); array_push(audio, item.audio);
+        }
+        let output = _required_path(args, "output"); let merged = pcm.merge(audio);
+        let result = _publish_audio(tool, loaded[0], merged, output, map{ input_count: len(loaded) });
+        result.inputs = args.paths; result.race_resistant_reads = true;
+        for i len(loaded) { if not loaded[i].race_resistant_read { result.race_resistant_reads = false; } }
+        return result;
     }
     if tool == "audio_mix" {
-        let a = _file_meta(_s(args, "path_a", _s(args, "path", "")));
-        let b = _file_meta(_s(args, "path_b", _s(args, "overlay_path", "")));
-        return _media_result(tool, "audio", map{ a: a, b: b }, output, "ffmpeg", ["ffmpeg", "-i", a.path, "-i", b.path, "-filter_complex", "amix", output], map{ volume_a: try args.volume_a catch 1, volume_b: try args.volume_b catch 1 });
-    }
-    if tool == "audio_extract_segment" or tool == "audio_trim" {
-        return _media_result(tool, "audio", input, output, "ffmpeg", ["ffmpeg", "-ss", str(_num(args, "start", 0, 0, 86400)), "-t", str(_num(args, "duration", 30, 0, 86400)), "-i", input.path, output], map{ start: _num(args, "start", 0, 0, 86400), duration: _num(args, "duration", 30, 0, 86400) });
+        _strict(args, ["path_a", "path_b", "output", "volume_a", "volume_b"], tool);
+        let a = _decode_audio(_required_path(args, "path_a")); let b = _decode_audio(_required_path(args, "path_b"));
+        let va = try args.volume_a catch 1.0; let vb = try args.volume_b catch 1.0;
+        if type(va) != "number" or type(vb) != "number" or va < 0 or va > 16 or vb < 0 or vb > 16 {
+            throw "volume_a and volume_b must be in 0..16";
+        }
+        let result = _publish_audio(tool, a, pcm.mix(a.audio, b.audio, va, vb),
+            _required_path(args, "output"), map{ volume_a: va, volume_b: vb });
+        result.path_b = b.source_path; result.race_resistant_reads = a.race_resistant_read and b.race_resistant_read;
+        result.external_codec = result.external_codec or b.external_codec; return result;
     }
     if tool == "audio_split" {
-        return _media_result(tool, "audio", input, output, "ffmpeg", ["ffmpeg", "-i", input.path, "-f", "segment", output], map{ segment_seconds: _num(args, "segment_seconds", 60, 1, 86400) });
-    }
-    if tool == "audio_speed" {
-        return _media_result(tool, "audio", input, output, "ffmpeg", ["ffmpeg", "-i", input.path, "-filter:a", "atempo=" + str(_num(args, "speed", 1, 0.25, 4)), output], map{ speed: _num(args, "speed", 1, 0.25, 4) });
-    }
-    if tool == "audio_volume" {
-        return _media_result(tool, "audio", input, output, "ffmpeg", ["ffmpeg", "-i", input.path, "-filter:a", "volume=" + str(_num(args, "volume", 1, 0, 10)), output], map{ volume: _num(args, "volume", 1, 0, 10) });
-    }
-    if tool == "audio_normalize" {
-        return _media_result(tool, "audio", input, output, "ffmpeg", ["ffmpeg", "-i", input.path, "-af", "loudnorm", output], map{ target_db: _num(args, "target_db", -14, -60, 0) });
-    }
-    if tool == "audio_reverse" {
-        return _media_result(tool, "audio", input, output, "ffmpeg", ["ffmpeg", "-i", input.path, "-af", "areverse", output], map{});
+        _strict(args, ["path", "segment_duration_secs", "output_dir"], tool);
+        let loaded = _decode_audio(_required_path(args));
+        let seconds = _number_arg(args, "segment_duration_secs", 0.001, 86400);
+        let output_dir = if map_has(args, "output_dir") { _required_path(args, "output_dir") }
+            else { pathutil.dirname(loaded.source_path) };
+        if output_dir != "" and output_dir != "." { sec.require_trusted("create audio segment directory", "PB_MEDIA_WRITE_ENABLE"); sec.ensure_project_dir(output_dir); }
+        let info = pcm.validate(loaded.audio); let count = num_ceil(info.duration_secs / seconds);
+        if count < 1 or count > 1000 { throw "audio split would create more than 1000 segments"; }
+        let outputs = []; let encoded = [];
+        for i count {
+            let segment = pcm.segment(loaded.audio, i * seconds, seconds);
+            let extension = str_lower(pathutil.extension(loaded.source_path)); if extension == "" { extension = "wav"; }
+            let name = pathutil.stem(loaded.source_path) + "_" + _index3(i) + "." + extension;
+            let output = if output_dir == "" or output_dir == "." { name } else { output_dir + "/" + name };
+            let item = _encode_audio(segment, _audio_format(extension));
+            array_push(outputs, output); array_push(encoded, item.bytes);
+        }
+        sec.require_trusted("publish audio segments", "PB_MEDIA_WRITE_ENABLE");
+        for i len(outputs) { sec.write_project_bytes_atomic(outputs[i], encoded[i], 16777216); }
+        return map{ ok: true, executed: true, tool: tool,
+            engine: "pblang-native-bounded-pcm16-split", input: loaded.source_path,
+            output_dir: output_dir, outputs: outputs, segment_count: len(outputs),
+            segment_duration_secs: seconds, race_resistant_read: loaded.race_resistant_read,
+            atomic_writes: true, external_codec: loaded.external_codec or _audio_format(pathutil.extension(loaded.source_path)) != "wav",
+            shell_used: false, caller_path_exposed_to_codec: false };
     }
     if tool == "audio_extract_from_video" {
-        return _media_result(tool, "audio", input, output, "ffmpeg", ["ffmpeg", "-i", input.path, "-vn", output], map{ source_kind: "video" });
+        _strict(args, ["video_path", "output"], tool);
+        let path = _required_path(args, "video_path"); let loaded = _decode_audio(path, true);
+        let explicit = _optional_output(args); let output = _audio_output(path, "_audio", explicit, "wav");
+        return _publish_audio(tool, loaded, loaded.audio, output, map{ source_kind: loaded.source_kind });
     }
-    return _media_result(tool, "audio", input, output, "ffmpeg", ["ffmpeg", "-i", input.path, output], map{ format: _s(args, "format", _ext(output)) });
+    let allowed = ["path", "output"];
+    if tool == "audio_convert" { allowed = ["path", "target_format", "output"]; }
+    elif tool == "audio_extract_segment" { allowed = ["path", "start_secs", "duration_secs", "output"]; }
+    elif tool == "audio_trim" { allowed = ["path", "start_secs", "end_secs", "output"]; }
+    elif tool == "audio_volume" { allowed = ["path", "volume", "output"]; }
+    elif tool == "audio_speed" { allowed = ["path", "speed", "output"]; }
+    elif tool == "audio_normalize" { allowed = ["path", "target_db", "output"]; }
+    _strict(args, allowed, tool); let path = _required_path(args); let loaded = _decode_audio(path);
+    let explicit = _optional_output(args); let transformed = loaded.audio; let suffix = "_converted";
+    let format = str_lower(pathutil.extension(path)); if format == "" { format = "wav"; }
+    let details = map{};
+    if tool == "audio_convert" { format = _audio_format(try args.target_format catch ""); suffix = ""; details.target_format = format; }
+    elif tool == "audio_extract_segment" {
+        let start = _number_arg(args, "start_secs", 0, 86400); let duration = _number_arg(args, "duration_secs", 0.001, 86400);
+        transformed = pcm.segment(loaded.audio, start, duration); suffix = "_segment";
+        details.start_secs = start; details.duration_secs = duration;
+    } elif tool == "audio_trim" {
+        let start = _number_arg(args, "start_secs", 0, 86400); let finish = _number_arg(args, "end_secs", 0.001, 86400);
+        if finish <= start { throw "end_secs must be greater than start_secs"; }
+        transformed = pcm.segment(loaded.audio, start, finish - start); suffix = "_trimmed";
+        details.start_secs = start; details.end_secs = finish;
+    } elif tool == "audio_volume" {
+        let value = _number_arg(args, "volume", 0, 16); transformed = pcm.volume(loaded.audio, value);
+        suffix = "_volume"; details.volume = value;
+    } elif tool == "audio_speed" {
+        let value = _number_arg(args, "speed", 0.125, 8); transformed = pcm.speed(loaded.audio, value);
+        suffix = "_speed"; details.speed = value;
+    } elif tool == "audio_normalize" {
+        let value = _number_arg(args, "target_db", -60, -0.1); transformed = pcm.normalize(loaded.audio, value);
+        suffix = "_normalized"; details.target_db = value;
+    } elif tool == "audio_reverse" { transformed = pcm.reverse(loaded.audio); suffix = "_reversed"; }
+    else { throw "unknown audio tool: " + tool; }
+    let output = _audio_output(path, suffix, explicit, format);
+    return _publish_audio(tool, loaded, transformed, output, details);
 }
 
 fn image_tool(tool, args) {
     if args == nil { args = map{}; }
-    let input = _file_meta(_s(args, "path", _s(args, "input_path", "")));
-    let output = _out(args, "image-output." + _s(args, "format", "png"));
-    if tool == "image_info" {
-        return _media_result(tool, "image", input, "", "identify", ["identify", "-verbose", input.path], map{ metadata_only: true, format_hint: input.extension });
-    }
-    if tool == "image_extract_exif" {
-        return _media_result(tool, "image", input, "", "exiftool", ["exiftool", input.path], map{ metadata_only: true });
-    }
+    if tool == "image_info" { return _native_media_info(_info_path(args), "image"); }
+    if tool == "image_extract_exif" { return _native_exif_info(args); }
     if tool == "image_compare" {
-        let other = _file_meta(_s(args, "other_path", _s(args, "path_b", "")));
-        return _media_result(tool, "image", map{ a: input, b: other }, "", "compare", ["compare", "-metric", "MAE", input.path, other.path, "null:"], map{ metric: "MAE" });
+        _strict(args, ["path_a", "path_b"], tool);
+        let a = _decode_image(_required_path(args, "path_a"));
+        let b = _decode_image(_required_path(args, "path_b"));
+        let result = pipeline.compare(a.image, b.image);
+        result.ok = true; result.executed = true; result.tool = tool;
+        result.engine = "pblang-native-rgba-compare";
+        result.path_a = a.source_path; result.path_b = b.source_path;
+        result.race_resistant_reads = a.race_resistant_read and b.race_resistant_read;
+        result.external_codec = a.external_codec or b.external_codec;
+        result.shell_used = false; return result;
     }
     if tool == "image_histogram" {
-        return _media_result(tool, "image", input, "", "convert", ["convert", input.path, "-format", "%c", "histogram:info:"], map{ buckets: sec.clamp(try args.buckets catch 256, 1, 4096) });
+        _strict(args, ["path"], tool); let loaded = _decode_image(_required_path(args));
+        let result = pipeline.histogram(loaded.image);
+        result.ok = true; result.executed = true; result.tool = tool;
+        result.engine = "pblang-native-rgba-histogram"; result.path = loaded.source_path;
+        result.race_resistant_read = loaded.race_resistant_read;
+        result.external_codec = loaded.external_codec; result.shell_used = false; return result;
     }
-    if tool == "image_crop" {
-        let geom = str(_num(args, "width", 100, 1, 100000)) + "x" + str(_num(args, "height", 100, 1, 100000)) + "+" + str(_num(args, "x", 0, 0, 100000)) + "+" + str(_num(args, "y", 0, 0, 100000));
-        return _media_result(tool, "image", input, output, "convert", ["convert", input.path, "-crop", geom, output], map{ geometry: geom });
+    let allowed = ["path", "output"];
+    if tool == "image_resize" or tool == "image_crop" { allowed = ["path", "width", "height", "output"]; }
+    if tool == "image_crop" { allowed = ["path", "x", "y", "width", "height", "output"]; }
+    if tool == "image_rotate" { allowed = ["path", "degrees", "output"]; }
+    if tool == "image_flip" { allowed = ["path", "horizontal", "output"]; }
+    if tool == "image_thumbnail" { allowed = ["path", "size", "output"]; }
+    if tool == "image_convert" { allowed = ["path", "target_format", "output"]; }
+    if tool == "image_watermark" { allowed = ["path", "text", "position", "output"]; }
+    _strict(args, allowed, tool); let path = _required_path(args); let explicit = _optional_output(args);
+    let loaded = _decode_image(path); let image = loaded.image; let suffix = "_converted";
+    let target = "";
+    if tool == "image_resize" { image = pipeline.resize(image,
+        _integer_arg(args, "width", 1, pipeline.MAX_WIDTH),
+        _integer_arg(args, "height", 1, pipeline.MAX_HEIGHT)); suffix = "_resized"; }
+    elif tool == "image_crop" {
+        let cropped = pipeline.crop(image, _integer_arg(args, "x", 0, pipeline.MAX_WIDTH),
+            _integer_arg(args, "y", 0, pipeline.MAX_HEIGHT),
+            _integer_arg(args, "width", 1, pipeline.MAX_WIDTH),
+            _integer_arg(args, "height", 1, pipeline.MAX_HEIGHT));
+        image = cropped.image; suffix = "_cropped";
     }
-    if tool == "image_resize" {
-        let geom = str(_num(args, "width", 512, 1, 100000)) + "x" + str(_num(args, "height", 512, 1, 100000));
-        return _media_result(tool, "image", input, output, "convert", ["convert", input.path, "-resize", geom, output], map{ geometry: geom });
+    elif tool == "image_rotate" { image = pipeline.rotate(image,
+        _number_arg(args, "degrees", -360000, 360000)); suffix = "_rotated"; }
+    elif tool == "image_flip" {
+        if not map_has(args, "horizontal") or type(args.horizontal) != "bool" { throw "horizontal is required and must be boolean"; }
+        image = pipeline.flip(image, args.horizontal); suffix = "_flipped";
     }
-    if tool == "image_thumbnail" {
-        let side = _num(args, "max_side", 256, 1, 100000);
-        return _media_result(tool, "image", input, output, "convert", ["convert", input.path, "-thumbnail", str(side) + "x" + str(side), output], map{ max_side: side });
+    elif tool == "image_thumbnail" { image = pipeline.thumbnail(image,
+        _integer_arg(args, "size", 1, pipeline.MAX_WIDTH)); suffix = "_thumb"; }
+    elif tool == "image_grayscale" { image = pipeline.grayscale(image); suffix = "_gray"; }
+    elif tool == "image_watermark" {
+        if not map_has(args, "text") or type(args.text) != "string" { throw "text is required"; }
+        if not map_has(args, "position") or type(args.position) != "string" { throw "position is required"; }
+        image = pipeline.watermark(image, args.text, args.position).image; suffix = "_watermarked";
     }
-    if tool == "image_rotate" {
-        return _media_result(tool, "image", input, output, "convert", ["convert", input.path, "-rotate", str(_num(args, "degrees", 90, -360, 360)), output], map{ degrees: _num(args, "degrees", 90, -360, 360) });
+    elif tool != "image_convert" { throw "unknown image tool: " + tool; }
+    if tool == "image_convert" { target = _supported_format(try args.target_format catch ""); }
+    let original_extension = str_lower(pathutil.extension(path));
+    if target == "" {
+        target = original_extension;
+        if target == "" or target == "gif" { target = "png"; }
+        target = _supported_format(target);
     }
-    if tool == "image_flip" {
-        let mode = str_lower(_s(args, "mode", _s(args, "direction", "horizontal")));
-        let op = if mode == "vertical" { "-flip" } else { "-flop" };
-        return _media_result(tool, "image", input, output, "convert", ["convert", input.path, op, output], map{ mode: mode });
+    let output = _derived_output(path, suffix, target, explicit);
+    if explicit != nil and tool != "image_convert" { target = _output_format(output); }
+    return _publish_image(tool, loaded, image, output, target);
+}
+
+fn _ocr_language(args) {
+    if map_has(args, "language") and map_has(args, "lang") {
+        throw "provide language or lang, not both";
     }
-    if tool == "image_grayscale" {
-        return _media_result(tool, "image", input, output, "convert", ["convert", input.path, "-colorspace", "Gray", output], map{});
+    return _s(args, "language", _s(args, "lang", "eng"));
+}
+
+fn _ocr_gate(action, capability = "PB_OCR_ENABLE") {
+    sec.require_trusted(action, capability);
+    if not screen.status().available { throw "bounded OCR process backend is unavailable on this platform"; }
+    return true;
+}
+
+fn _ocr_image_bytes(path) {
+    let loaded = _decode_image(path);
+    return map{ bytes: pipeline.encode_png(loaded.image), loaded: loaded };
+}
+
+fn _ocr_process(bytes, language, mode) {
+    _ocr_gate("run optical character recognition");
+    let result = screen.ocr_png(bytes, language, mode);
+    if not result.ok { throw "OCR backend failed: " + str(try result.error catch "unknown failure"); }
+    return result;
+}
+
+fn _ocr_word(fields) {
+    if len(fields) < 12 { return nil; }
+    let numeric = [];
+    for i 11 { array_push(numeric, try parse_number(str_trim(fields[i])) catch nil); }
+    for i 11 { if numeric[i] == nil { return nil; } }
+    let confidence = numeric[10];
+    let text = str_trim(str_join(slice(fields, 11, len(fields)), "\t"));
+    if text == "" { return nil; }
+    return map{ level: numeric[0], page: numeric[1], block: numeric[2],
+        paragraph: numeric[3], line: numeric[4], word: numeric[5],
+        x: numeric[6], y: numeric[7], width: numeric[8], height: numeric[9],
+        confidence: confidence, text: text };
+}
+
+fn _ocr_parse_tsv(text) {
+    let words = []; let lines = str_split(text, "\n"); let confidence_sum = 0;
+    let confidence_count = 0;
+    for i len(lines) {
+        if len(words) >= 10000 { throw "OCR TSV exceeds 10000 recognized words"; }
+        let word = _ocr_word(str_split(lines[i], "\t"));
+        if word != nil {
+            array_push(words, word);
+            if word.confidence >= 0 { confidence_sum = confidence_sum + word.confidence; confidence_count = confidence_count + 1; }
+        }
     }
-    if tool == "image_watermark" {
-        return _media_result(tool, "image", input, output, "convert", ["convert", input.path, "-gravity", _s(args, "position", "southeast"), "-annotate", "+12+12", _s(args, "text", "watermark"), output], map{ text: _s(args, "text", "watermark") });
+    let plain = []; for i len(words) { array_push(plain, words[i].text); }
+    return map{ words: words, word_count: len(words), text: str_join(plain, " "),
+        average_confidence: if confidence_count == 0 { nil } else { confidence_sum / confidence_count } };
+}
+
+fn _ocr_parse_boxes(text) {
+    let boxes = []; let lines = str_split(text, "\n");
+    for i len(lines) {
+        if len(boxes) >= 10000 { throw "OCR box output exceeds 10000 regions"; }
+        let raw = str_trim(lines[i]); if raw == "" { continue; }
+        let pieces = str_split(raw, " "); let fields = [];
+        for p len(pieces) { if pieces[p] != "" { array_push(fields, pieces[p]); } }
+        if len(fields) < 6 { continue; }
+        let left = try parse_number(fields[len(fields) - 5]) catch nil;
+        let bottom = try parse_number(fields[len(fields) - 4]) catch nil;
+        let right = try parse_number(fields[len(fields) - 3]) catch nil;
+        let top = try parse_number(fields[len(fields) - 2]) catch nil;
+        let page = try parse_number(fields[len(fields) - 1]) catch nil;
+        if left != nil and bottom != nil and right != nil and top != nil and page != nil {
+            array_push(boxes, map{ text: str_join(slice(fields, 0, len(fields) - 5), " "),
+                left: left, bottom: bottom, right: right, top: top, page: page,
+                width: num_max(0, right - left), height: num_max(0, top - bottom) });
+        }
     }
-    return _media_result(tool, "image", input, output, "convert", ["convert", input.path, output], map{ format: _s(args, "format", _ext(output)) });
+    return boxes;
+}
+
+fn _ocr_table_rows(words) {
+    let rows = []; let current_key = ""; let current_index = -1;
+    for i len(words) {
+        let word = words[i];
+        let key = str(word.page) + ":" + str(word.block) + ":" + str(word.paragraph) + ":" + str(word.line);
+        if key != current_key {
+            array_push(rows, map{ page: word.page, block: word.block, paragraph: word.paragraph,
+                line: word.line, cells: [], text: "" });
+            current_index = len(rows) - 1; current_key = key;
+        }
+        array_push(rows[current_index].cells, map{ text: word.text, x: word.x, width: word.width,
+            confidence: word.confidence });
+        rows[current_index].text = if rows[current_index].text == "" { word.text }
+            else { rows[current_index].text + " " + word.text };
+    }
+    return rows;
+}
+
+fn _ocr_response(tool, path, language, mode, result) {
+    let out = map{ ok: true, executed: true, tool: tool,
+        engine: "pblang-bounded-tesseract-adapter", path: path, language: language,
+        mode: mode, shell_used: false, environment_inherited: false,
+        descriptor_bound_executable: result.descriptor_bound_executable,
+        process_group_terminated: result.process_group_terminated };
+    if mode == "text" { out.text = str_trim(result.text); out.text_bytes = len(str_to_bytes(out.text)); }
+    elif mode == "boxes" { out.regions = _ocr_parse_boxes(result.text); out.region_count = len(out.regions); }
+    else {
+        let parsed = _ocr_parse_tsv(result.text); out.text = parsed.text;
+        out.words = parsed.words; out.word_count = parsed.word_count;
+        out.average_confidence = parsed.average_confidence;
+        if mode == "table" { out.rows = _ocr_table_rows(parsed.words); out.row_count = len(out.rows); }
+    }
+    return out;
+}
+
+fn _ocr_path(tool, path, language, mode = "text") {
+    let source = _ocr_image_bytes(path);
+    let backend_mode = "tsv";
+    if mode == "boxes" { backend_mode = "boxes"; }
+    elif mode == "text" { backend_mode = "text"; }
+    let result = _ocr_process(source.bytes, language, backend_mode);
+    let out = _ocr_response(tool, path, language, mode, result);
+    out.source_format = source.loaded.source_format; out.source_bytes = source.loaded.source_bytes;
+    out.race_resistant_read = source.loaded.race_resistant_read; return out;
+}
+
+fn _ocr_page_range(args, total) {
+    let first = 1; let last = total;
+    if map_has(args, "page_range") {
+        if type(args.page_range) != "string" or len(args.page_range) > 32 { throw "page_range must be a bounded string"; }
+        let raw = str_trim(args.page_range); let parts = str_split(raw, "-");
+        if len(parts) == 1 { first = try parse_number(parts[0]) catch 0; last = first; }
+        elif len(parts) == 2 { first = try parse_number(parts[0]) catch 0; if parts[1] != "" { last = try parse_number(parts[1]) catch 0; } }
+        else { throw "page_range must be N, N-M, or N-"; }
+    } else {
+        if map_has(args, "page_start") { first = args.page_start; }
+        if map_has(args, "page_end") { last = args.page_end; }
+    }
+    if type(first) != "number" or first != num_floor(first) or type(last) != "number"
+       or last != num_floor(last) or first < 1 or last < first or last > total {
+        throw "requested PDF page range is outside the document";
+    }
+    if last - first + 1 > 32 { last = first + 31; }
+    return map{ first: first, last: last, truncated: last < total };
 }
 
 fn ocr_tool(tool, args) {
     if args == nil { args = map{}; }
-    let input = _file_meta(_s(args, "path", _s(args, "image_path", _s(args, "pdf_path", ""))));
-    let lang = _s(args, "lang", _s(args, "language", "eng"));
     if tool == "ocr_list_languages" {
-        return _media_result(tool, "ocr", map{}, "", "tesseract", ["tesseract", "--list-langs"], map{ expected_output: "language list" });
-    }
-    if tool == "ocr_batch" {
-        let files = try args.paths catch [];
-        let safe = [];
-        for i sec.clamp(len(files), 0, 200) { safe[len(safe)] = _safe_path(files[i], ""); }
-        return _media_result(tool, "ocr", map{ paths: safe }, "", "tesseract", ["tesseract", "batch"], map{ input_count: len(safe), lang: lang });
-    }
-    if tool == "ocr_from_clipboard" {
-        return _media_result(tool, "ocr", map{ clipboard: true }, "", "xclip+tesseract", ["xclip", "-selection", "clipboard", "-t", "image/png", "-o"], map{ lang: lang });
-    }
-    if tool == "ocr_screen_region" {
-        return _media_result(tool, "ocr", map{ x: _num(args, "x", 0, 0, 100000), y: _num(args, "y", 0, 0, 100000) }, _out(args, ".mint-mcp/screenshots/ocr-region.png"), "import+tesseract", ["import", "region.png"], map{ lang: lang });
-    }
-    if tool == "ocr_pdf" {
-        return _media_result(tool, "ocr", input, "", "pdftoppm+tesseract", ["pdftoppm", input.path, "page", "&&", "tesseract"], map{ lang: lang, page_start: _num(args, "page_start", 1, 1, 100000), page_end: _num(args, "page_end", 1, 1, 100000) });
+        _strict(args, [], tool); _ocr_gate("list installed OCR languages");
+        let result = screen.ocr_languages();
+        if not result.ok { throw "OCR language listing failed: " + str(try result.error catch "backend failure"); }
+        result.tool = tool; result.engine = "pblang-bounded-tesseract-language-adapter"; return result;
     }
     if tool == "ocr_preprocess" {
-        return _media_result(tool, "ocr", input, _out(args, "ocr-preprocessed.png"), "convert", ["convert", input.path, _s(args, "operation", "grayscale"), _out(args, "ocr-preprocessed.png")], map{ operation: _s(args, "operation", "grayscale") });
+        _strict(args, ["path", "operation", "output", "output_path"], tool);
+        let path = _required_path(args); let operation = _s(args, "operation", "");
+        if map_has(args, "output") and map_has(args, "output_path") { throw "provide output or output_path, not both"; }
+        let loaded = _decode_image(path); let processed = pipeline.preprocess(loaded.image, operation);
+        let output = _safe_path(_s(args, "output", _s(args, "output_path",
+            _derived_output(path, "_" + str_lower(operation), "png", nil))), "");
+        return _publish_image(tool, loaded, processed, output, _output_format(output), map{ operation: operation });
     }
-    let mode = "plain";
+    if tool == "ocr_batch" {
+        _strict(args, ["paths", "language", "lang"], tool);
+        let paths = try args.paths catch nil;
+        if type(paths) != "array" or len(paths) < 1 or len(paths) > 32 { throw "paths must contain 1..32 image paths"; }
+        let language = _ocr_language(args); let results = [];
+        for i len(paths) { array_push(results, _ocr_path("ocr_file", _safe_path(paths[i], ""), language)); }
+        return map{ ok: true, executed: true, tool: tool, engine: "pblang-bounded-ocr-batch",
+            language: language, input_count: len(paths), results: results,
+            shell_used: false, max_inputs: 32 };
+    }
+    if tool == "ocr_from_clipboard" {
+        _strict(args, ["language", "lang"], tool); _ocr_gate("read image clipboard", "PB_OCR_CLIPBOARD_ENABLE");
+        let language = _ocr_language(args); let captured = screen.clipboard_png();
+        if not captured.ok { throw "clipboard image read failed: " + str(try captured.error catch "backend failure"); }
+        return _ocr_response(tool, "clipboard", language, "text", _ocr_process(captured.bytes, language, "text"));
+    }
+    if tool == "ocr_screen_region" {
+        _strict(args, ["x", "y", "width", "height", "language", "lang"], tool);
+        _screen_capture_gate("capture screen region for OCR", "PB_SCREEN_OCR_ENABLE");
+        let x = _integer_arg(args, "x", 0, 16384); let y = _integer_arg(args, "y", 0, 16384);
+        let width = _integer_arg(args, "width", 1, 4096); let height = _integer_arg(args, "height", 1, 4096);
+        let captured = screen.region(x, y, width, height);
+        if not captured.ok { throw "screen region capture failed: " + str(try captured.error catch "backend failure"); }
+        let language = _ocr_language(args);
+        let out = _ocr_response(tool, "screen-region", language, "text", _ocr_process(captured.bytes, language, "text"));
+        out.region = map{ x: x, y: y, width: width, height: height }; return out;
+    }
+    if tool == "ocr_pdf" {
+        _strict(args, ["path", "pdf_path", "language", "lang", "page_range", "page_start", "page_end"], tool);
+        if map_has(args, "path") and map_has(args, "pdf_path") { throw "provide path or pdf_path, not both"; }
+        let path = _safe_path(_s(args, "path", _s(args, "pdf_path", "")), ""); if path == "" { throw "path is required"; }
+        sec.require_trusted("read PDF for OCR", "PB_MEDIA_READ_ENABLE");
+        let loaded = sec.read_project_bytes_info(path, 4194304);
+        if loaded.truncated or len(loaded.bytes) < 5 or bytes_to_str(slice(loaded.bytes, 0, 5)) != "%PDF-" { throw "OCR PDF input is invalid or exceeds 4 MiB"; }
+        _ocr_gate("render and recognize PDF pages"); let info = screen.pdf_info(loaded.bytes);
+        if not info.ok { throw "PDF metadata read failed: " + str(try info.error catch "backend failure"); }
+        let range = _ocr_page_range(args, info.pages); let language = _ocr_language(args); let pages = [];
+        let page = range.first;
+        while page <= range.last {
+            let rendered = screen.pdf_page_png(loaded.bytes, page);
+            if not rendered.ok { throw "PDF page " + str(page) + " render failed: " + str(try rendered.error catch "backend failure"); }
+            let recognized = _ocr_process(rendered.bytes, language, "text");
+            array_push(pages, map{ page: page, text: str_trim(recognized.text), image_bytes: len(rendered.bytes) });
+            page = page + 1;
+        }
+        return map{ ok: true, executed: true, tool: tool, engine: "pblang-bounded-pdf-ocr",
+            path: path, language: language, total_pages: info.pages, pages: pages,
+            processed_pages: len(pages), range_first: range.first, range_last: range.last,
+            truncated_to_32_pages: range.truncated, race_resistant_read: loaded.race_resistant,
+            shell_used: false, max_pages_per_call: 32 };
+    }
+    let allowed = ["path", "image_path", "language", "lang", "max_chars"];
+    _strict(args, allowed, tool);
+    if map_has(args, "path") and map_has(args, "image_path") { throw "provide path or image_path, not both"; }
+    let path = _safe_path(_s(args, "path", _s(args, "image_path", "")), ""); if path == "" { throw "path is required"; }
+    let language = _ocr_language(args); let mode = "text";
     if tool == "ocr_detect_text_regions" { mode = "boxes"; }
-    if tool == "ocr_table" { mode = "table-tsv"; }
-    if tool == "ocr_with_confidence" { mode = "confidence-tsv"; }
-    return _media_result(tool, "ocr", input, "", "tesseract", ["tesseract", input.path, "stdout", "-l", lang], map{ mode: mode, lang: lang });
+    elif tool == "ocr_table" { mode = "table"; }
+    elif tool == "ocr_with_confidence" { mode = "confidence"; }
+    elif tool != "ocr_file" and tool != "ocr_tesseract" { throw "unknown OCR tool: " + tool; }
+    let out = _ocr_path(tool, path, language, mode);
+    if map_has(args, "max_chars") {
+        let limit = _integer_arg(args, "max_chars", 1, 1048576);
+        if map_has(out, "text") and len(out.text) > limit { out.text = str_slice(out.text, 0, limit); out.text_truncated = true; }
+    }
+    return out;
 }
 
 fn screenshot_tool(tool, args) {
     if args == nil { args = map{}; }
-    let output = _out(args, ".mint-mcp/screenshots/screenshot.png");
     if tool == "screenshot_monitor_info" {
-        return _media_result(tool, "screenshot", map{}, "", "xrandr", ["xrandr", "--query"], map{ metadata_only: true });
+        _strict(args, [], tool); _screen_capture_gate("inspect connected displays");
+        let result = screen.monitor_info();
+        if not result.ok { throw "monitor inspection failed: " + str(try result.error catch "backend failure"); }
+        result.tool = tool; result.engine = "pblang-native-bounded-monitor-adapter"; return result;
     }
     if tool == "screenshot_color_pick" {
-        return _media_result(tool, "screenshot", map{ x: _num(args, "x", 0, 0, 100000), y: _num(args, "y", 0, 0, 100000) }, "", "import", ["import", "-window", "root", "-crop", "1x1+" + str(_num(args, "x", 0, 0, 100000)) + "+" + str(_num(args, "y", 0, 0, 100000)), "txt:-"], map{ color_format: "hex/rgb" });
+        _strict(args, ["x", "y"], tool); _screen_capture_gate("sample a screen pixel");
+        let x = _integer_arg(args, "x", 0, 16384); let y = _integer_arg(args, "y", 0, 16384);
+        let captured = screen.region(x, y, 1, 1);
+        if not captured.ok { throw "screen pixel capture failed: " + str(try captured.error catch "backend failure"); }
+        let decoded = pipeline.decode_png(captured.bytes); let color = pipeline.pixel(decoded.image, 0, 0);
+        return map{ ok: true, executed: true, tool: tool,
+            engine: "pblang-native-rgba-pixel", screen_x: x, screen_y: y,
+            color: color, shell_used: false, environment_inherited: false,
+            process_group_terminated: captured.process_group_terminated };
     }
     if tool == "screenshot_compare" {
-        let a = _file_meta(_s(args, "path_a", _s(args, "path", "")));
-        let b = _file_meta(_s(args, "path_b", _s(args, "other_path", "")));
-        return _media_result(tool, "screenshot", map{ a: a, b: b }, "", "compare", ["compare", "-metric", "MAE", a.path, b.path, "null:"], map{ metric: "MAE" });
+        _strict(args, ["path_a", "path_b", "threshold"], tool);
+        let a = _decode_image(_required_path(args, "path_a")); let b = _decode_image(_required_path(args, "path_b"));
+        let threshold = try args.threshold catch 0.01;
+        if type(threshold) != "number" or threshold < 0 or threshold > 1 { throw "threshold must be in 0..1"; }
+        let result = pipeline.compare(a.image, b.image); let distance = 1.0;
+        if result.comparable { distance = 1.0 - result.similarity; }
+        result.ok = true; result.executed = true; result.tool = tool;
+        result.engine = "pblang-native-rgba-compare"; result.threshold = threshold;
+        result.verdict = if result.comparable and distance <= threshold { "match" } else { "different" };
+        result.path_a = a.source_path; result.path_b = b.source_path;
+        result.race_resistant_reads = a.race_resistant_read and b.race_resistant_read;
+        result.shell_used = false; return result;
     }
     if tool == "screenshot_region" {
-        let geom = str(_num(args, "width", 800, 1, 100000)) + "x" + str(_num(args, "height", 600, 1, 100000)) + "+" + str(_num(args, "x", 0, 0, 100000)) + "+" + str(_num(args, "y", 0, 0, 100000));
-        return _media_result(tool, "screenshot", map{ geometry: geom }, output, "import", ["import", "-window", "root", "-crop", geom, output], map{ geometry: geom });
+        _strict(args, ["x", "y", "width", "height", "output", "output_path"], tool);
+        _screen_capture_gate("capture a screen region");
+        let x = _integer_arg(args, "x", 0, 16384); let y = _integer_arg(args, "y", 0, 16384);
+        let width = _integer_arg(args, "width", 1, 16384); let height = _integer_arg(args, "height", 1, 16384);
+        if width * height > pipeline.MAX_PIXELS { throw "screen region exceeds 4194304 pixels"; }
+        let output = _screen_output(args, ".mint-mcp/screenshots/region.png");
+        return _publish_screen_png(tool, screen.region(x, y, width, height), output,
+            map{ x: x, y: y, width: width, height: height });
     }
     if tool == "screenshot_window" {
-        return _media_result(tool, "screenshot", map{ window: _s(args, "window", _s(args, "name", "")) }, output, "xdotool+import", ["xdotool", "search", "--name", _s(args, "window", ""), "import", output], map{});
+        _strict(args, ["window", "name", "output", "output_path"], tool);
+        if map_has(args, "window") and map_has(args, "name") { throw "provide window or name, not both"; }
+        let name = _s(args, "window", _s(args, "name", ""));
+        if str_trim(name) == "" { throw "window name is required"; }
+        _screen_capture_gate("capture a named window");
+        let output = _screen_output(args, ".mint-mcp/screenshots/window.png");
+        return _publish_screen_png(tool, screen.window(name), output, map{ window: name });
     }
     if tool == "screenshot_record" {
-        return _media_result(tool, "screenshot", map{}, _out(args, ".mint-mcp/screenshots/recording.mp4"), "ffmpeg", ["ffmpeg", "-f", "x11grab", "-t", str(_num(args, "duration", 10, 1, 600)), _out(args, ".mint-mcp/screenshots/recording.mp4")], map{ duration: _num(args, "duration", 10, 1, 600) });
+        _strict(args, ["duration", "duration_secs", "fps", "output", "output_path"], tool);
+        _screen_capture_gate("record the screen", "PB_SCREEN_RECORD_ENABLE");
+        if map_has(args, "duration") and map_has(args, "duration_secs") { throw "provide duration or duration_secs, not both"; }
+        let duration = try args.duration_secs catch try args.duration catch 10;
+        if type(duration) != "number" or duration != num_floor(duration) or duration < 1 or duration > 600 {
+            throw "duration_secs must be an integer in 1..600";
+        }
+        let fps = try args.fps catch 15;
+        if type(fps) != "number" or fps != num_floor(fps) or fps < 1 or fps > 60 { throw "fps must be in 1..60"; }
+        let output = _screen_output(args, ".mint-mcp/screenshots/recording.mp4");
+        if str_lower(pathutil.extension(output)) != "mp4" { throw "screen recording output must use .mp4"; }
+        let recorded = screen.record(duration, fps);
+        if not recorded.ok { throw "screen recording failed: " + str(try recorded.error catch "backend failure"); }
+        sec.require_trusted("publish screen recording", "PB_MEDIA_WRITE_ENABLE");
+        sec.write_project_bytes_atomic(output, recorded.bytes, screen.MAX_RECORD_BYTES);
+        return map{ ok: true, executed: true, tool: tool,
+            engine: "pblang-native-bounded-screen-recorder", output_path: output,
+            output_bytes: len(recorded.bytes), duration_secs: duration, fps: fps,
+            atomic_write: true, shell_used: false, environment_inherited: false,
+            descriptor_bound_executable: recorded.descriptor_bound_executable,
+            process_group_terminated: recorded.process_group_terminated };
     }
     if tool == "screenshot_timelapse" {
-        return _media_result(tool, "screenshot", map{}, output, "grim/import", ["capture", "repeated", output], map{ count: _num(args, "count", 10, 1, 10000), interval_ms: _num(args, "interval_ms", 1000, 100, 3600000) });
+        _strict(args, ["count", "interval_ms", "output_dir"], tool);
+        _screen_capture_gate("capture a screen timelapse");
+        let count = _integer_arg(args, "count", 1, 360);
+        let interval = _integer_arg(args, "interval_ms", 100, 3600000);
+        if (count - 1) * interval > 600000 { throw "timelapse elapsed schedule exceeds 600 seconds"; }
+        let output_dir = _safe_path(try args.output_dir catch ".mint-mcp/screenshots/timelapse", "");
+        sec.require_trusted("publish screenshot timelapse", "PB_MEDIA_WRITE_ENABLE");
+        sec.ensure_project_dir(output_dir);
+        let outputs = []; let waiter = channel();
+        for i count {
+            if i > 0 { recv_timeout(waiter.receiver, interval); }
+            let captured = screen.capture();
+            if not captured.ok { throw "timelapse capture failed at frame " + str(i); }
+            let decoded = pipeline.decode_png(captured.bytes); let bytes = pipeline.encode_png(decoded.image);
+            let output = output_dir + "/frame_" + _index4(i + 1) + ".png";
+            sec.write_project_bytes_atomic(output, bytes, 16777216); array_push(outputs, output);
+        }
+        return map{ ok: true, executed: true, tool: tool,
+            engine: "pblang-native-bounded-screen-timelapse", output_dir: output_dir,
+            outputs: outputs, captured: len(outputs), count: count, interval_ms: interval,
+            atomic_writes: true, shell_used: false, max_elapsed_ms: (count - 1) * interval };
     }
     if tool == "screenshot_annotate" {
-        let input = _file_meta(_s(args, "path", _s(args, "input_path", "")));
-        return _media_result(tool, "screenshot", input, output, "convert", ["convert", input.path, "-annotate", "+10+10", _s(args, "text", "label"), output], map{ annotations: try args.annotations catch [] });
+        _strict(args, ["path", "input_path", "annotations", "output", "output_path"], tool);
+        if map_has(args, "path") and map_has(args, "input_path") { throw "provide path or input_path, not both"; }
+        let path = _safe_path(_s(args, "path", _s(args, "input_path", "")), "");
+        if path == "" { throw "path or input_path is required"; }
+        let loaded = _decode_image(path); let annotated = pipeline.annotate(loaded.image,
+            try args.annotations catch nil);
+        let output = _screen_output(args, _derived_output(path, "_annotated", "png", nil));
+        return _publish_image(tool, loaded, annotated.image, output, _output_format(output),
+            map{ annotation_count: annotated.annotation_count });
     }
     if tool == "screenshot_ocr" {
-        return _media_result(tool, "screenshot", map{}, output, "grim+tesseract", ["grim", output, "&&", "tesseract", output, "stdout"], map{ ocr: true });
+        _strict(args, ["language", "lang", "output", "output_path"], tool);
+        if map_has(args, "language") and map_has(args, "lang") { throw "provide language or lang, not both"; }
+        _screen_capture_gate("capture and OCR the screen", "PB_SCREEN_OCR_ENABLE");
+        let captured = screen.capture(); if not captured.ok { throw "screen capture failed before OCR"; }
+        let language = _s(args, "language", _s(args, "lang", "eng"));
+        let recognized = screen.ocr_png(captured.bytes, language);
+        if not recognized.ok { throw "screen OCR failed: " + str(try recognized.error catch "backend failure"); }
+        let output = nil;
+        if map_has(args, "output") or map_has(args, "output_path") {
+            output = _screen_output(args, ".mint-mcp/screenshots/ocr.png");
+            _publish_screen_png(tool, captured, output, map{ language: language });
+        }
+        return map{ ok: true, executed: true, tool: tool,
+            engine: "pblang-native-bounded-screen-ocr", text: recognized.text,
+            language: language, output_path: output, screenshot_saved: output != nil,
+            shell_used: false, environment_inherited: false,
+            capture_process_terminated: captured.process_group_terminated,
+            ocr_process_terminated: recognized.process_group_terminated };
     }
-    return _media_result(tool, "screenshot", map{}, output, "grim", ["grim", output], map{});
+    if tool == "screenshot_capture" {
+        _strict(args, ["output", "output_path"], tool);
+        _screen_capture_gate("capture the screen");
+        let output = _screen_output(args, ".mint-mcp/screenshots/screenshot.png");
+        return _publish_screen_png(tool, screen.capture(), output);
+    }
+    throw "unknown screenshot tool: " + tool;
 }
 
 fn speech_tool(tool, args) {
     if args == nil { args = map{}; }
+    if tool == "speech_list_models" or tool == "speech_list_voices" {
+        _strict(args,[],tool);sec.require_trusted("inspect installed speech assets","PB_SPEECH_INSPECT_ENABLE");
+        if tool=="speech_list_models"{let result=speech_catalog.list_models();
+            result.tool=tool;result.capability="PB_SPEECH_INSPECT_ENABLE";result.public_mcp=false;
+            result.plan_only=false;return result;}
+        let voices=speech_catalog.list_voices();voices.tool=tool;
+        voices.capability="PB_SPEECH_INSPECT_ENABLE";voices.public_mcp=false;
+        voices.plan_only=false;return voices;
+    }
+    if tool=="speech_text_to_speech" or tool=="speech_text_to_speech_ssml"{
+        sec.require_trusted("synthesize speech audio","PB_SPEECH_TTS_ENABLE");
+        let result=_speech_tts_with_backend(tool,args,speech_tts.native_backend());
+        result.capability="PB_SPEECH_TTS_ENABLE";
+        if not result.ok{return result;}
+        sec.require_trusted("publish synthesized speech","PB_MEDIA_WRITE_ENABLE");
+        let parent=pathutil.dirname(result.output_path);if parent!="" and parent!="."{sec.ensure_project_dir(parent);}
+        sec.write_project_bytes_atomic(result.output_path,result.wav_bytes,speech_tts.MAX_WAV_BYTES);
+        map_remove(result,"wav_bytes");result.atomic_write=true;return result;
+    }
+    if tool=="speech_transcribe_file" or tool=="speech_extract_words"
+        or tool=="speech_transcribe_stream" or tool=="speech_transcribe_microphone"{
+        let common=["acoustic_model","language_model","dictionary","language"];
+        let allowed=[];for i len(common){array_push(allowed,common[i]);}
+        if tool=="speech_transcribe_microphone"{array_push(allowed,"duration");}
+        else {array_push(allowed,"path");array_push(allowed,"audio_path");}
+        if tool=="speech_transcribe_stream"{array_push(allowed,"segment_seconds");}
+        _strict(args,allowed,tool);
+        sec.require_trusted("transcribe speech audio","PB_SPEECH_STT_ENABLE");
+        let model_state=_stt_model(args);if not model_state.ok{return model_state;}
+        let loaded=nil;let audio=nil;let capture=nil;
+        if tool=="speech_transcribe_microphone"{
+            let duration=try args.duration catch 5;if type(duration)!="number" or duration!=num_floor(duration)
+                or duration<1 or duration>120{_close_stt_model(model_state);throw "duration must be 1..120 seconds";}
+            sec.require_trusted("capture microphone audio","PB_SPEECH_MICROPHONE_ENABLE");
+            capture=_capture_microphone(duration,_native_microphone_backend());
+            if not capture.ok{_close_stt_model(model_state);return capture;}audio=capture.audio;
+        } else {
+            if map_has(args,"path") and map_has(args,"audio_path"){_close_stt_model(model_state);throw "provide path or audio_path, not both";}
+            let path=_safe_path(_s(args,"path",_s(args,"audio_path","")),"");
+            if path==""{_close_stt_model(model_state);throw "path or audio_path is required";}
+            loaded=_decode_audio(path);audio=loaded.audio;
+        }
+        let segment=if tool=="speech_transcribe_stream"{try args.segment_seconds catch 30}else{nil};
+        if segment!=nil and (type(segment)!="number" or segment!=num_floor(segment) or segment<1 or segment>60){
+            _close_stt_model(model_state);throw "segment_seconds must be 1..60";}
+        let result=try _speech_transcribe_audio(tool,audio,model_state.model,
+            speech_stt.native_backend(),segment) catch map{ok:false,executed:false,error:"STT execution failed"};
+        _close_stt_model(model_state);result.tool=tool;result.capability="PB_SPEECH_STT_ENABLE";
+        result.public_mcp=false;result.model_paths_exposed=false;result.model_descriptors_closed=true;
+        if loaded!=nil{result.input=loaded.source_path;result.race_resistant_read=loaded.race_resistant_read;}
+        if capture!=nil{result.microphone=true;result.capture_process_terminated=capture.process_group_terminated;}
+        return result;
+    }
+    if tool == "speech_enhance" {
+        _strict(args,["path","audio_path","output","output_path","noise_gate_db","clarity","target_db"],tool);
+        if map_has(args,"path") and map_has(args,"audio_path"){throw "provide path or audio_path, not both";}
+        if map_has(args,"output") and map_has(args,"output_path"){throw "provide output or output_path, not both";}
+        let path=_safe_path(_s(args,"path",_s(args,"audio_path","")),"");
+        if path==""{throw "path or audio_path is required";}
+        sec.require_trusted("enhance speech audio","PB_SPEECH_ENHANCE_ENABLE");
+        let loaded=_decode_audio(path);let gate=try args.noise_gate_db catch 0-45;
+        let clarity=try args.clarity catch 0.35;let target=try args.target_db catch 0-3;
+        let enhanced=speech_dsp.enhance(loaded.audio,gate,clarity,target);
+        let explicit=nil;if map_has(args,"output"){explicit=_safe_path(args.output,"");}
+        elif map_has(args,"output_path"){explicit=_safe_path(args.output_path,"");}
+        let output=_audio_output(path,"_enhanced",explicit,"wav");
+        let result=_publish_audio(tool,loaded,enhanced.audio,output,map{
+            noise_gate_db:gate,clarity:clarity,target_db:target,dc_removed:true,
+            smoothed_gate:true,high_pass:true,normalized:true});
+        result.capability="PB_SPEECH_ENHANCE_ENABLE";result.public_mcp=false;
+        return result;
+    }
+    if tool=="speech_diarize"{
+        _strict(args,["path","audio_path","max_speakers","window_ms","hop_ms","silence_db","cluster_threshold"],tool);
+        if map_has(args,"path") and map_has(args,"audio_path"){throw "provide path or audio_path, not both";}
+        let path=_safe_path(_s(args,"path",_s(args,"audio_path","")),"");if path==""{throw "path or audio_path is required";}
+        sec.require_trusted("cluster speech speaker turns","PB_SPEECH_DIARIZE_ENABLE");
+        let loaded=_decode_audio(path);let max_speakers=try args.max_speakers catch 4;
+        let window_ms=try args.window_ms catch 500;let hop_ms=try args.hop_ms catch 250;
+        let silence_db=try args.silence_db catch 0-48;let threshold=try args.cluster_threshold catch 0.12;
+        let result=speech_dsp.diarize(loaded.audio,max_speakers,window_ms,hop_ms,silence_db,threshold);
+        result.tool=tool;result.input=path;result.race_resistant_read=loaded.race_resistant_read;
+        result.capability="PB_SPEECH_DIARIZE_ENABLE";result.public_mcp=false;result.shell_used=false;
+        return result;
+    }
+    if tool=="speech_detect_language"{
+        _strict(args,["path","audio_path","candidates"],tool);
+        if map_has(args,"path") and map_has(args,"audio_path"){throw "provide path or audio_path, not both";}
+        let path=_safe_path(_s(args,"path",_s(args,"audio_path","")),"");if path==""{throw "path or audio_path is required";}
+        let candidates=try args.candidates catch nil;if type(candidates)!="array" or len(candidates)<2 or len(candidates)>8{
+            throw "candidates must contain 2..8 language models";}
+        sec.require_trusted("compare speech language models","PB_SPEECH_LANGUAGE_ENABLE");
+        let loaded=_decode_audio(path);let held=[];
+        for i len(candidates){let state=_stt_model(candidates[i]);if not state.ok{
+            for j len(held){_close_stt_model(held[j]);}return state;}array_push(held,state);}
+        let models=[];for i len(held){array_push(models,held[i].model);}
+        let result=try _speech_detect_language_audio(loaded.audio,models,speech_stt.native_backend())
+            catch map{ok:false,executed:false,error:"language model comparison failed"};
+        for i len(held){_close_stt_model(held[i]);}
+        result.tool=tool;result.input=path;result.race_resistant_read=loaded.race_resistant_read;
+        result.capability="PB_SPEECH_LANGUAGE_ENABLE";result.public_mcp=false;
+        result.model_paths_exposed=false;result.model_descriptors_closed=true;return result;
+    }
+    if tool=="speech_translate"{
+        _strict(args,["path","audio_path","acoustic_model","language_model","dictionary",
+            "source_language","target_language","glossary","require_full_coverage"],tool);
+        if map_has(args,"path") and map_has(args,"audio_path"){throw "provide path or audio_path, not both";}
+        let path=_safe_path(_s(args,"path",_s(args,"audio_path","")),"");if path==""{throw "path or audio_path is required";}
+        let source=_s(args,"source_language","");let target=_s(args,"target_language","");
+        let glossary=try args.glossary catch nil;let full=try args.require_full_coverage catch true;
+        if type(full)!="bool"{throw "require_full_coverage must be boolean";}
+        sec.require_trusted("transcribe speech for translation","PB_SPEECH_STT_ENABLE");
+        sec.require_trusted("translate recognized speech","PB_SPEECH_TRANSLATE_ENABLE");
+        let model_args=map{acoustic_model:try args.acoustic_model catch "",
+            language_model:try args.language_model catch "",dictionary:try args.dictionary catch "",language:source};
+        let model_state=_stt_model(model_args);if not model_state.ok{return model_state;}
+        let loaded=_decode_audio(path);let result=try _speech_translate_audio(loaded.audio,
+            model_state.model,speech_stt.native_backend(),source,target,glossary,full)
+            catch map{ok:false,executed:false,error:"speech translation failed"};
+        _close_stt_model(model_state);result.tool=tool;result.input=path;
+        result.race_resistant_read=loaded.race_resistant_read;result.capability="PB_SPEECH_TRANSLATE_ENABLE";
+        result.public_mcp=false;result.model_paths_exposed=false;result.model_descriptors_closed=true;
+        return result;
+    }
     let input = _file_meta(_s(args, "path", _s(args, "audio_path", "")));
     let output = _out(args, "speech-output.wav");
-    if tool == "speech_list_models" {
-        return _media_result(tool, "speech", map{}, "", "speech-engine", ["speech-engine", "list-models"], map{ model_family: "stt/tts" });
-    }
-    if tool == "speech_list_voices" {
-        return _media_result(tool, "speech", map{}, "", "speech-engine", ["speech-engine", "list-voices"], map{ model_family: "tts" });
-    }
-    if tool == "speech_text_to_speech" or tool == "speech_text_to_speech_ssml" {
-        return _media_result(tool, "speech", map{ text_chars: len(_s(args, "text", _s(args, "ssml", ""))) }, output, "tts-engine", ["tts-engine", "--voice", _s(args, "voice", "default"), "--out", output], map{ voice: _s(args, "voice", "default"), ssml: tool == "speech_text_to_speech_ssml" });
-    }
     if tool == "speech_transcribe_microphone" {
         return _media_result(tool, "speech", map{ microphone: true }, "", "rec+stt-engine", ["rec", "-d", str(_num(args, "duration", 5, 1, 600)), "mic.wav"], map{ duration: _num(args, "duration", 5, 1, 600) });
     }
-    if tool == "speech_enhance" {
-        return _media_result(tool, "speech", input, output, "ffmpeg", ["ffmpeg", "-i", input.path, "-af", "afftdn", output], map{ operation: "noise-reduction" });
-    }
     if tool == "speech_transcribe_stream" {
         return _media_result(tool, "speech", input, "", "stt-engine", ["stt-engine", "--stream", input.path], map{ segment_seconds: _num(args, "segment_seconds", 30, 1, 600) });
-    }
-    if tool == "speech_translate" {
-        return _media_result(tool, "speech", input, "", "stt-engine", ["stt-engine", "--translate", _s(args, "target_language", "en"), input.path], map{ target_language: _s(args, "target_language", "en") });
     }
     let mode = "transcribe";
     if tool == "speech_detect_language" { mode = "detect-language"; }
@@ -302,6 +1232,10 @@ fn speech_tool(tool, args) {
 }
 
 fn call_media(tool, args) {
+    if tool == "media_info" {
+        if args == nil { args = map{}; }
+        return _native_media_info(_info_path(args));
+    }
     if _contains(AUDIO_TOOLS, tool) { return audio_tool(tool, args); }
     if _contains(IMAGE_TOOLS, tool) { return image_tool(tool, args); }
     if _contains(OCR_TOOLS, tool) { return ocr_tool(tool, args); }
@@ -311,7 +1245,7 @@ fn call_media(tool, args) {
 }
 
 fn implemented_tools() {
-    let out = [];
+    let out = ["media_info"];
     for i len(AUDIO_TOOLS) { out[len(out)] = AUDIO_TOOLS[i]; }
     for i len(IMAGE_TOOLS) { out[len(out)] = IMAGE_TOOLS[i]; }
     for i len(OCR_TOOLS) { out[len(out)] = OCR_TOOLS[i]; }
@@ -320,5 +1254,15 @@ fn implemented_tools() {
     return out;
 }
 
-export implemented_tools, call_media, audio_tool, image_tool, ocr_tool,
-       screenshot_tool, speech_tool;
+fn catalog_entries() {
+    return [map{
+        name: "media_info", category: "media", profile: "default",
+        read_only: true, destructive: false, open_world: false,
+        source: "src/media_tools.sapp",
+        description: "Inspect media metadata from one race-resistant bounded PBLang snapshot without external programs."
+    }];
+}
+
+export implemented_tools, catalog_entries, call_media, audio_tool, image_tool, ocr_tool,
+       screenshot_tool, speech_tool, _speech_tts_with_backend, _speech_transcribe_audio,
+       _speech_detect_language_audio, _speech_translate_audio, _capture_microphone;

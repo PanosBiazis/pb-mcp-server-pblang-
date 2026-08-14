@@ -1,0 +1,82 @@
+let SYSTEM = import("src/system_tools.sapp");
+let FUNCTIONAL = import("src/functional_registry.sapp");
+
+fn expect(value, message) { if not value { throw "FAIL k8s apply: " + message; } }
+fn rejected(callable) { return try { callable(); false } catch true; }
+
+fn process_result(command_ok, stdout = "", stderr = "", exit_code = 0) {
+    return map{ ok: true, executed: true, command_ok: command_ok, stdout: stdout, stderr: stderr,
+        exit_code: exit_code, output_truncated: false, stdout_utf8: true, stderr_utf8: true,
+        process_group_terminated: true };
+}
+
+fn backend(mode = "success") {
+    let state = map{ mode: mode, calls: 0, argv: [], payloads: [] };
+    let runner = fn(argv, bytes, timeout_ms, max_output) {
+        state.calls = state.calls + 1; array_push(state.argv, argv); array_push(state.payloads, bytes);
+        if state.mode == "dry-fail" and state.calls == 1 { return process_result(false, "private", "secret", 1); }
+        if state.mode == "apply-fail" and state.calls == 2 { return process_result(false, "private", "secret", 1); }
+        if state.mode == "changed-set" and state.calls == 2 { return process_result(true, "service/other\n"); }
+        if state.mode == "get-fail" and state.calls == 3 { return process_result(false, "private", "secret", 1); }
+        if state.mode == "get-mismatch" and state.calls == 3 { return process_result(true, "service/other\n"); }
+        return process_result(true, "configmap/pb-mcp-fixture\n");
+    };
+    return map{ state: state, runner: runner };
+}
+
+let snapshot = SYSTEM._k8s_manifest_snapshot("tests/fixtures/k8s_manifest.yaml", 4096, 4);
+expect(snapshot.ok and snapshot.descriptor_confined and snapshot.immutable_for_operation
+       and snapshot.documents == 1 and not snapshot.source_path_exposed,
+    "manifest is one immutable descriptor snapshot");
+expect(rejected(fn() { SYSTEM._k8s_manifest_snapshot("../escape.yaml", 4096, 4); })
+       and rejected(fn() { SYSTEM._k8s_manifest_snapshot("README.md", 4096, 4); })
+       and rejected(fn() { SYSTEM._k8s_manifest_snapshot("tests/fixtures/k8s_manifest.yaml", 4, 4); }),
+    "traversal, extension and byte limits fail closed");
+
+let names = SYSTEM._k8s_resources("service/b\nconfigmap/a\nservice/b\n", 10);
+expect(names.ok and names.resources == ["configmap/a", "service/b"] and names.count == 2,
+    "resource names are validated, deduplicated, and sorted");
+expect(not SYSTEM._k8s_resources("created secret value\n", 10).ok
+       and not SYSTEM._k8s_resources("", 10).ok,
+    "free-form or empty kubectl output fails closed");
+
+let normal = backend();
+let applied = SYSTEM._k8s_apply_transaction(snapshot, "pb-mcp-server", 10000, normal.runner);
+expect(applied.ok and applied.executed and applied.validated and applied.verified
+       and applied.resources == ["configmap/pb-mcp-fixture"]
+       and not applied.transactional and not applied.partial_apply_possible
+       and not applied.output_exposed and not applied.manifest_exposed
+       and normal.state.calls == 3
+       and normal.state.payloads[0] == snapshot.bytes
+       and normal.state.payloads[1] == snapshot.bytes
+       and normal.state.payloads[2] == snapshot.bytes
+       and normal.state.argv[0][0] == "apply" and normal.state.argv[0][1] == "--dry-run=client"
+       and normal.state.argv[1][0] == "apply" and normal.state.argv[2][0] == "get",
+    "dry-run, apply and get use exactly the same bytes and verify resources");
+
+for mode in ["dry-fail", "apply-fail", "changed-set", "get-fail", "get-mismatch"] {
+    let bad = backend(mode);
+    let result = SYSTEM._k8s_apply_transaction(snapshot, "pb-mcp-server", 10000, bad.runner);
+    expect(not result.ok and not result.output_exposed
+           and not str_contains(json_stringify(result), "secret")
+           and not str_contains(json_stringify(result), "private"),
+        "failure must be redacted and unverified: " + mode);
+    if mode == "apply-fail" or mode == "changed-set" or mode == "get-fail" or mode == "get-mismatch" {
+        expect(result.partial_apply_possible, "post-mutation failure discloses partial-apply possibility");
+    }
+}
+
+let registry = FUNCTIONAL.classify("sys_k8s_apply", true);
+expect(registry.status == "complete" and not registry.public_mcp and len(registry.evidence_ids) == 6,
+    "registry publishes private completion evidence");
+expect(FUNCTIONAL.validate_arguments("sys_k8s_apply", map{
+    manifest_path: "tests/fixtures/k8s_manifest.yaml"
+}).ok and FUNCTIONAL.validate_arguments("sys_k8s_apply", map{
+    path: "tests/fixtures/k8s_manifest.yaml", field_manager: "operator:v1"
+}).ok and not FUNCTIONAL.validate_arguments("sys_k8s_apply", map{
+    manifest_path: "a.yaml", path: "b.yaml"
+}).ok and not FUNCTIONAL.validate_arguments("sys_k8s_apply", map{
+    manifest_path: "../escape.yaml"
+}).ok, "registry enforces exact path alias and bounds");
+
+print "pb_mcp_k8s_apply_contract_pass";

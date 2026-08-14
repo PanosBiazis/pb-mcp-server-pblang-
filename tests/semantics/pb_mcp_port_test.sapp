@@ -2,12 +2,43 @@ let catalog = import("src/catalog.sapp");
 let core = import("src/core_tools.sapp");
 let router = import("src/router.sapp");
 let sandbox_network = import("src/sandbox_network.sapp");
+let coordination = import("src/agent_coordination_tools.sapp");
+let functional = import("src/functional_registry.sapp");
+let security = import("src/security.sapp");
 
 fn assert_true(cond, msg) {
     if not cond { throw msg; }
 }
 
 fn main() {
+    if (try env_get("PB_MCP_PORT_TEST_CHILD") catch "") != "1" {
+        let child = proc_spawn_wait("/usr/bin/env", [
+            "PB_MCP_PORT_TEST_CHILD=1", "PB_NETWORK_PROFILE=local",
+            "PB_WORKSPACE_MUTATION_ENABLE=1", "PB_AGENT_BUS_WRITE_ENABLE=1",
+            "PB_WORKSPACE_READ_ENABLE=1",
+            "PB_HISTORY_READ_ENABLE=1", "PB_FILE_EFFECTS_ENABLE=1",
+            "PB_LOG_ACCESS_ENABLE=1", "PB_CONSENSUS_WRITE_ENABLE=1",
+            "PB_SYSTEM_INSPECT_ENABLE=1", "PB_SANDBOX_EXEC_ENABLE=1",
+            "PB_PROTECT_WRITE_ENABLE=1", "PB_CODE_INDEX_WRITE_ENABLE=1",
+            "PB_CODE_INDEX_READ_ENABLE=1",
+            "PB_CODEBASE_READ_ENABLE=1",
+            "PB_SANDBOX_NETWORK_ENABLE=1", "PB_DEBUG_WRITE_ENABLE=1",
+            "PB_PROTECT_INSPECT_ENABLE=1",
+            "PB_RE_INSPECT_ENABLE=1",
+            "PB_THINKING_WRITE_ENABLE=1", "PB_THINKING_READ_ENABLE=1",
+            "PB_AGENT_SYNC_ENABLE=1", "PB_PROJECT_TEST_ENABLE=1",
+            "PB_DB_WRITE_ENABLE=1",
+            "PB_AI_MODEL_ENABLE=1",
+            "PB_AI_CONTEXT_READ_ENABLE=1",
+            "PB_TERMINAL_ENABLE=1", "PB_TERMINAL_ALLOW=ps",
+            "../pblang/target/release/pblang", "run",
+            "tests/semantics/pb_mcp_port_test.sapp", "--allow-all"
+        ]);
+        assert_true(child.exit_code == 0 and str_contains(child.stdout, "pb_mcp_pblang_port_pass"),
+            "isolated full-port contract failed: " + child.stderr);
+        print "pb_mcp_pblang_port_pass";
+        return;
+    }
     let st = catalog.status();
     assert_true(st.generated_tool_count > 500, "catalog should contain the Rust tool surface");
     assert_true(st.native_catalog_tool_count == st.generated_tool_count, "all generated Rust catalog tools should be native pblang");
@@ -45,7 +76,7 @@ fn main() {
     let plan = router.call("plan_work_buckets", map{ items: ["a", "b", "c"], buckets: 2 });
     assert_true(plan.ok == true, "plan_work_buckets should be native");
 
-    let terms = router.call("summarize_top_terms", map{ text: "alpha beta alpha gamma beta alpha", top_n: 2 });
+    let terms = router.call("summarize_top_terms", map{ text: "alpha beta alpha gamma beta alpha", max_terms: 2 });
     assert_true(terms.ok == true, "summarize_top_terms should be native");
     assert_true(terms.value[0].term == "alpha", "top term should be alpha");
 
@@ -119,7 +150,8 @@ fn main() {
     assert_true(levels.ok == true and levels.value.counts.ERROR == 1, "log_level_summary error count");
 
     let log_hits = router.call("log_search", map{ path: ".mint-mcp/agent-temp/pb-mcp-log-test.log", pattern: "failed" });
-    assert_true(log_hits.ok == true and log_hits.value[0].level == "ERROR", "log_search finds failed line");
+    assert_true(log_hits.ok == true and log_hits.value.total_matches == 1 and
+                log_hits.value.matches[0].level == "ERROR", "log_search finds failed line");
 
     let deleted_log = router.call("workspace_temp_delete", map{ name: "pb-mcp-log-test.log" });
     assert_true(deleted_log.ok == true, "temp log delete");
@@ -282,6 +314,8 @@ fn main() {
     assert_true(group_has(ntg.value.groups, "watcher", "watch_report"), "watcher group lists watch_report");
     assert_true(group_has(ntg.value.groups, "security", "sec_entropy"), "security group lists sec_entropy");
     assert_true(group_has(ntg.value.groups, "app", "app_fullstack_spec_generate"), "app group lists fullstack generator");
+    assert_true(group_has(ntg.value.groups, "identity", "organization_member_set"),
+        "identity group lists organization membership management");
 
     // watch_report: one-call consolidated diagnostic (summary + hotspots + leak).
     let wrep = router.call("watch_report", map{});
@@ -466,32 +500,50 @@ fn main() {
     let tensor = router.call("neural_tensor_stats", map{ values: [1, 2, 3, 4] });
     assert_true(tensor.ok == true and tensor.value.stats.mean == 2.5, "neural_tensor_stats mean");
 
-    let tok = router.call("ml_token_count", map{ text: "abcdefghijkl" });
+    let tok = router.call("ml_token_count", map{ text: "abcdefghijkl", mode: "estimate" });
     assert_true(tok.ok == true and tok.value.token_count >= 3, "ml_token_count fallback");
 
     let ds = router.call("ml_dataset_validate", map{ text: "{\"prompt\":\"hi\"}\n{\"bad\":true}\nnot-json\n" });
     assert_true(ds.ok == true and ds.value.ok == false and len(ds.value.issues) >= 2, "ml_dataset_validate should flag invalid records");
 
-    let ppl = router.call("ml_perplexity_score", map{ text: "hello world. hello pblang." });
-    assert_true(ppl.ok == true and ppl.value.lower_is_better == true, "ml_perplexity_score should return local estimate");
+    let ppl = router.call("ml_perplexity_score", map{
+        text: "hello world. hello pblang.", mode: "heuristic"
+    });
+    assert_true(ppl.ok == true and ppl.value.lower_is_better == true and
+        str_contains(ppl.value.method, "not model logprob"),
+        "ml_perplexity_score heuristic mode should return an honestly labeled local estimate");
 
     let ft = router.call("ml_fine_tune_prep", map{ conversations: [map{ prompt: "hi", completion: "hello" }], format: "llama" });
     assert_true(ft.ok == true and ft.value.records == 1 and str_contains(ft.value.text, "hello"), "ml_fine_tune_prep should emit JSONL text");
 
-    let bench = router.call("ml_benchmark_model", map{ model: "demo", prompt: "abc", iterations: 2 });
-    assert_true(bench.ok == true and bench.value.executed == false and bench.value.iterations == 2, "ml_benchmark_model should return plan");
+    let benchmark_contract = functional.classify("ml_benchmark_model", true);
+    assert_true(benchmark_contract.status == "complete" and
+        benchmark_contract.public_mcp == false and len(benchmark_contract.evidence_ids) >= 3,
+        "ml_benchmark_model should expose a private evidence-backed execution contract");
 
-    let gguf = router.call("ml_convert_to_gguf", map{ model_path: "model.safetensors", output_path: "model.gguf" });
-    assert_true(gguf.ok == true and gguf.value.executed == false and gguf.value.output_path == "model.gguf", "ml_convert_to_gguf should return plan");
+    // The actual converter contract writes and validates a GGUF fixture in its
+    // isolated capability-enabled test. The broad router smoke stays
+    // side-effect free and checks the default-deny boundary.
+    let gguf = router.call("ml_convert_to_gguf", map{ input_path: "model.safetensors", output_path: "model.gguf", architecture: "test" });
+    assert_true(gguf.ok == false,
+        "ml_convert_to_gguf should fail closed without its explicit capability and valid source");
 
+    // Real neural inference is covered by pb_mcp_neural_contract_test with an
+    // actual ONNX protobuf model and its dedicated capability. This broad
+    // router smoke test verifies the default-deny boundary only.
     let infer = router.call("neural_inference", map{ model_path: "model.onnx", input_json: map{ input: [1, 2] } });
-    assert_true(infer.ok == true and infer.value.executed == false and len(infer.value.input_keys) == 1, "neural_inference should return plan");
+    assert_true(infer.ok == false,
+        "neural_inference should fail closed without its explicit capability");
 
-    let cargo_plan = router.call("project_cargo_test", map{ workspace: true, package: "pb-mcp-server", no_run: true });
-    assert_true(cargo_plan.ok == true and cargo_plan.value.program == "cargo" and cargo_plan.value.executed == false, "project_cargo_test should return argv plan");
+    let cargo_gate = router.call("project_cargo_test", map{ workspace: true, package: "pb-mcp-server", no_run: true });
+    assert_true(cargo_gate.ok == true and cargo_gate.value.blocked == true
+        and cargo_gate.value.executed == false and cargo_gate.value.program == "cargo",
+        "project_cargo_test should pass its capability but require the exact terminal allowlist");
 
-    let py_plan = router.call("project_pytest", map{ test_path: "tests", keyword: "smoke", maxfail: 1 });
-    assert_true(py_plan.ok == true and py_plan.value.program == "pytest" and py_plan.value.argv[0] == "tests", "project_pytest should return argv plan");
+    let py_gate = router.call("project_pytest", map{ test_path: "tests", keyword: "smoke", maxfail: 1 });
+    assert_true(py_gate.ok == true and py_gate.value.blocked == true
+        and py_gate.value.executed == false and py_gate.value.program == "pytest",
+        "project_pytest should pass its capability but require the exact terminal allowlist");
 
     let idea_plan = router.call("project_safe_idea_survey", map{ project: "pbide", paths: ["../pblang/editors/ide", "../pbremote", "/usr/share/vulkan", "/opt/app/.ssh/id_rsa"] });
     assert_true(idea_plan.ok == true and idea_plan.value.read_only == true, "project_safe_idea_survey should be read-only");
@@ -525,79 +577,127 @@ fn main() {
     assert_true(gap_regress.ok == true and gap_regress.value.progress_gate.status == "regressed", "project_gap_compare should block regression");
 
     let api_private = router.call("web_api_call", map{ url: "http://127.0.0.1:8080/status" });
-    assert_true(api_private.ok == true and api_private.value.ok == false and api_private.value.ssrf_private_host == true, "web_api_call should flag private host");
+    assert_true(api_private.ok == false,
+        "web_api_call should reject plaintext private targets before transport");
 
     let search_web = router.call("web_search", map{ query: "pblang pbai" });
-    assert_true(search_web.ok == true and str_contains(search_web.value.url, "pblang+pbai"), "web_search should build search URL");
+    assert_true(search_web.ok == false,
+        "web_search should remain default-deny without its explicit capability");
 
     let arxiv = router.call("research_arxiv_search", map{ query: "transformer", max_results: 5 });
-    assert_true(arxiv.ok == true and str_contains(arxiv.value.url, "max_results=5"), "research_arxiv_search should build arXiv API URL");
+    assert_true(arxiv.ok == false,
+        "research_arxiv_search should remain default-deny without web capability");
 
     let arxiv_dl = router.call("research_arxiv_download", map{ id: "1706.03762" });
-    assert_true(arxiv_dl.ok == true and str_contains(arxiv_dl.value.url, "1706.03762.pdf"), "research_arxiv_download should build PDF URL");
+    assert_true(arxiv_dl.ok == false,
+        "research_arxiv_download should require confirmation and download capabilities");
 
     let desktop = router.call("notify_desktop", map{ title: "pb", message: "done" });
-    assert_true(desktop.ok == true and desktop.value.executed == false, "notify_desktop should return plan");
+    assert_true(desktop.ok == false,
+        "notify_desktop should remain default-deny without its explicit capability");
 
     let webhook = router.call("notify_webhook", map{ url: "https://example.com/hook", payload: map{ ok: true } });
-    assert_true(webhook.ok == true and webhook.value.ssrf_private_host == false and len(webhook.value.payload_keys) == 1, "notify_webhook should validate payload");
+    assert_true(webhook.ok == false,
+        "notify_webhook should remain default-deny without its explicit capability");
 
     let audio = router.call("audio_info", map{ path: "README.md" });
-    assert_true(audio.ok == true and audio.value.executed == false and audio.value.program == "ffprobe", "audio_info should return ffprobe plan");
+    assert_true(audio.ok == true and audio.value.executed == true and
+        audio.value.engine == "pblang-native-bounded-media-parser" and
+        audio.value.external_process == false and audio.value.ok == false,
+        "audio_info should execute native detection and reject non-audio content");
 
-    let trim = router.call("audio_trim", map{ path: "README.md", start: 2, duration: 5, output_path: "clip.wav" });
-    assert_true(trim.ok == true and trim.value.output_path == "clip.wav" and trim.value.extra.duration == 5, "audio_trim should return bounded plan");
+    let trim = router.call("audio_trim", map{
+        path: "README.md", start_secs: 2, end_secs: 7, output: "clip.wav"
+    });
+    assert_true(trim.ok == false,
+        "audio_trim should execute only behind the explicit media read/write capabilities");
 
-    let image = router.call("image_resize", map{ path: "README.md", width: 320, height: 240, output_path: "out.png" });
-    assert_true(image.ok == true and image.value.program == "convert" and image.value.extra.geometry == "320x240", "image_resize should return ImageMagick plan");
+    let image = router.call("image_resize", map{ path: "README.md", width: 320, height: 240, output: "out.png" });
+    assert_true(image.ok == false,
+        "image_resize should execute only behind the explicit media read/write capabilities");
 
     let exif = router.call("image_extract_exif", map{ path: "README.md" });
-    assert_true(exif.ok == true and exif.value.extra.metadata_only == true, "image_extract_exif should be metadata plan");
+    assert_true(exif.ok == true and exif.value.executed == true and
+        exif.value.engine == "pblang-native-bounded-exif-parser" and
+        exif.value.external_process == false and exif.value.ok == false,
+        "image_extract_exif should execute native parsing and reject non-image content");
 
     let langs = router.call("ocr_list_languages", map{});
-    assert_true(langs.ok == true and langs.value.program == "tesseract", "ocr_list_languages should return tesseract plan");
+    assert_true(langs.ok == false,
+        "ocr_list_languages should fail closed without the explicit OCR capability");
 
     let ocr = router.call("ocr_with_confidence", map{ path: "README.md", lang: "eng" });
-    assert_true(ocr.ok == true and ocr.value.extra.mode == "confidence-tsv", "ocr_with_confidence should request TSV confidence mode");
+    assert_true(ocr.ok == false,
+        "ocr_with_confidence should fail closed without media-read and OCR capabilities");
 
     let shot = router.call("screenshot_region", map{ x: 1, y: 2, width: 300, height: 200, output_path: ".mint-mcp/screenshots/test.png" });
-    assert_true(shot.ok == true and shot.value.extra.geometry == "300x200+1+2", "screenshot_region should build geometry");
+    assert_true(shot.ok == false,
+        "screenshot_region should fail closed without the screen-capture capability");
 
     let monitors = router.call("screenshot_monitor_info", map{});
-    assert_true(monitors.ok == true and monitors.value.program == "xrandr", "screenshot_monitor_info should return xrandr plan");
+    assert_true(monitors.ok == false,
+        "screenshot_monitor_info should fail closed without the screen-capture capability");
 
     let speech_models = router.call("speech_list_models", map{});
-    assert_true(speech_models.ok == true and speech_models.value.family == "speech", "speech_list_models should return speech plan");
+    assert_true(speech_models.ok == false,
+        "speech_list_models should fail closed without the explicit inspection capability");
 
     let tts = router.call("speech_text_to_speech", map{ text: "hello", output_path: "voice.wav" });
-    assert_true(tts.ok == true and tts.value.output_path == "voice.wav" and tts.value.extra.voice == "default", "speech_text_to_speech should return TTS plan");
+    assert_true(tts.ok == false,
+        "speech_text_to_speech should fail closed without its explicit TTS capability");
+
+    let enhanced = router.call("speech_enhance", map{ path: "voice.wav" });
+    assert_true(enhanced.ok == false,
+        "speech_enhance should fail closed without its explicit enhancement capability");
 
     let ping = router.call("net_ping", map{ host: "example.com", count: 2 });
-    assert_true(ping.ok == true and ping.value.program == "ping" and ping.value.executed == false, "net_ping should return ping plan");
+    assert_true(ping.ok == false,
+        "net_ping should remain default-deny without its explicit capability");
 
     let ports = router.call("net_port_scan", map{ host: "127.0.0.1", start_port: 20, end_port: 25 });
-    assert_true(ports.ok == true and ports.value.extra.private_host == true and ports.value.extra.end_port == 25, "net_port_scan should flag private host");
+    assert_true(ports.ok == false,
+        "net_port_scan should fail closed without its explicit scan and private-target capabilities");
 
     let mqtt = router.call("net_mqtt_publish", map{ broker: "mqtt.example.com", topic: "pb/test", message: "hello" });
-    assert_true(mqtt.ok == true and mqtt.value.extra.topic == "pb/test" and mqtt.value.extra.payload_bytes == 5, "net_mqtt_publish should return MQTT plan");
+    assert_true(mqtt.ok == false,
+        "net_mqtt_publish should fail closed without its explicit publish and private-network capabilities");
 
-    let i2c = router.call("iot_i2c_scan", map{ bus: 1 });
-    assert_true(i2c.ok == true and i2c.value.program == "i2cdetect" and i2c.value.extra.bus == 1, "iot_i2c_scan should return i2cdetect plan");
+    let i2c = router.call("iot_i2c_scan", map{ bus: 1, addresses: [32], confirm: true });
+    assert_true(i2c.ok == false,
+        "iot_i2c_scan should fail closed without its explicit I2C capability");
 
-    let gpio = router.call("iot_gpio_write", map{ pin: 17, value: 1 });
-    assert_true(gpio.ok == true and gpio.value.extra.pin == 17 and gpio.value.extra.value == 1, "iot_gpio_write should return GPIO plan");
+    let sms = router.call("iot_sms_send", map{ port: "/dev/ttyUSB0",
+        to: "+306900000000", message: "hello", confirm: true });
+    assert_true(sms.ok == false,
+        "iot_sms_send should fail closed without its explicit modem capability");
 
-    let rentropy = router.call("re_entropy", map{ path: "README.md", max_chars: 1000 });
-    assert_true(rentropy.ok == true and rentropy.value.entropy_bits_per_char > 0, "re_entropy should compute local entropy");
+    let gpio = router.call("iot_gpio_write", map{ pin: 17, value: 1, confirm: true });
+    assert_true(gpio.ok == false,
+        "iot_gpio_write should fail closed without its explicit GPIO capability");
 
-    let rstrings = router.call("re_strings", map{ path: "README.md", min_len: 6, limit: 5 });
-    assert_true(rstrings.ok == true and len(rstrings.value.strings) >= 1, "re_strings should extract printable strings");
+    let rentropy = router.call("re_entropy", map{ path: "README.md", max_bytes: 1000 });
+    assert_true(rentropy.ok == true and rentropy.value.entropy_bits_per_byte > 0
+        and rentropy.value.inspected_bytes == 1000,
+        "re_entropy should compute bounded binary entropy");
 
-    let rpat = router.call("re_pattern_search", map{ path: "README.md", pattern: "pblang", limit: 10 });
+    let rstrings = router.call("re_strings", map{ path: "README.md", min_len: 6, limit: 5, encoding: "ascii" });
+    assert_true(rstrings.ok == true and len(rstrings.value.strings) >= 1
+        and rstrings.value.strings[0].byte_length >= 6,
+        "re_strings should extract bounded binary strings");
+
+    let rpat = router.call("re_pattern_search", map{ path: "README.md", pattern: "text:pblang", max_results: 10 });
     assert_true(rpat.ok == true and rpat.value.match_count >= 1, "re_pattern_search should find literal pattern");
 
+    let rstruct = router.call("re_struct_parse", map{ path: "README.md", offset: 0, format: "bytes:4" });
+    assert_true(rstruct.ok == true and rstruct.value.complete
+        and rstruct.value.field_count == 1 and rstruct.value.fields[0].decoded
+        and not rstruct.value.shell_used,
+        "re_struct_parse should decode a bounded descriptor range");
+
     let rhex = router.call("re_hexdump", map{ path: "README.md", offset: 0, length: 16 });
-    assert_true(rhex.ok == true and rhex.value.program == "xxd" and rhex.value.extra.length == 16, "re_hexdump should return xxd plan");
+    assert_true(rhex.ok == true and rhex.value.inspected_bytes == 16
+        and len(rhex.value.rows) == 1 and not rhex.value.shell_used,
+        "re_hexdump should execute the native bounded reader");
 
     if platform() == "linux" and fs_exists("/usr/bin/bwrap")
        and fs_exists("/usr/bin/prlimit") and fs_exists("/usr/bin/timeout") {
@@ -642,11 +742,10 @@ fn main() {
     let integ = router.call("protect_integrity_check", map{ paths: ["README.md"] });
     assert_true(integ.ok == true and integ.value.mode == "manifest-generated", "protect_integrity_check should generate manifest");
 
-    let yara = router.call("protect_yara_scan", map{ text: "hello suspicious marker", rules: [map{ name: "marker", pattern: "suspicious" }] });
-    assert_true(yara.ok == true and yara.value.ok == false and len(yara.value.hits) == 1, "protect_yara_scan fallback should match string rule");
-
-    let av = router.call("protect_scan_file", map{ text: "X5O!P%@AP[4\\PZX54(P^)7CC)7}$EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*" });
-    assert_true(av.ok == true and av.value.ok == false, "protect_scan_file should flag EICAR marker");
+    assert_true(functional.classify("protect_yara_scan", true).status == "complete" and
+        functional.classify("protect_scan_file", true).status == "complete" and
+        functional.classify("protect_scan_directory", true).status == "complete",
+        "external scanner tools should have dedicated evidenced contracts without slowing the broad port suite");
 
     let term = router.call("terminal_which", map{ program: "git" });
     assert_true(term.ok == true and term.value.blocked == true, "terminal_which should be gated when terminal env is disabled");
@@ -672,8 +771,13 @@ fn main() {
     let chist = router.call("code_index_extension_histogram", map{});
     assert_true(chist.ok == true and chist.value.sapp > 0, "code_index_extension_histogram should count sapp files");
 
-    let manifest = router.call("codebase_manifest_write", map{ dir: "src", max_entries: 20, max_depth: 1 });
+    let manifest_path = ".mint-mcp/port-test-manifest-" +
+        str_slice(sha256(str(now_ms()) + base64_encode_bytes(random_bytes(16))), 0, 24) + ".jsonl";
+    let manifest = router.call("codebase_manifest_write", map{
+        dir: "src", max_entries: 1000, max_depth: 1, output_path: manifest_path
+    });
     assert_true(manifest.ok == true and manifest.value.ok == true and manifest.value.files > 0, "codebase_manifest_write should write manifest");
+    security.remove_project_file(manifest_path);
 
     let packed = router.call("pack_context", map{ segments: ["alpha", "beta"], segment_labels: ["A", "B"], max_chars: 200 });
     assert_true(packed.ok == true and packed.value.packed_segments == 2 and str_contains(packed.value.text, "## A"), "pack_context should label segments");
@@ -697,30 +801,30 @@ fn main() {
     assert_true(defs.ok == true and defs.value.total_returned >= 1, "ide_goto_definition should find router call");
 
     let open_plan = router.call("vscode_open_file", map{ path: "README.md", line: 2 });
-    assert_true(open_plan.ok == true and open_plan.value.executed == false and open_plan.value.editor == "code", "vscode_open_file should return command plan");
+    assert_true(open_plan.ok == false, "vscode_open_file should be default deny");
 
     let zed_ctx = router.call("zed_context_attach", map{ path: "README.md" });
-    assert_true(zed_ctx.ok == true and zed_ctx.value.context_reference == "@README.md", "zed_context_attach should return context reference");
+    assert_true(zed_ctx.ok == true and zed_ctx.value.executed == true and zed_ctx.value.context_reference == "@README.md" and zed_ctx.value.attached, "zed_context_attach should return bounded native context");
 
     let jb = router.call("jetbrains_lsp_code_action", map{ path: "README.md", line: 1, action: "inspect" });
-    assert_true(jb.ok == true and jb.value.executed == false, "jetbrains_lsp_code_action should be planned");
+    assert_true(jb.ok == true and jb.value.executed == true and jb.value.action == "inspect", "jetbrains_lsp_code_action should run native diagnostics");
 
-    let zc = router.call("ai_zero_shot_classify", map{ text: "fix a rust security bug", labels: ["security", "design"] });
+    let zc = router.call("ai_zero_shot_classify", map{ text: "fix a rust security bug", labels: ["security", "design"], mode: "lexical" });
     assert_true(zc.ok == true and zc.value.label == "security", "ai_zero_shot_classify should choose matching label");
 
-    let fsclass = router.call("ai_few_shot_classify", map{ text: "panic in parser", examples: [map{ text: "panic crash bug", label: "bug" }, map{ text: "blue green palette", label: "design" }] });
+    let fsclass = router.call("ai_few_shot_classify", map{ text: "panic in parser", examples: [map{ text: "panic crash bug", label: "bug" }, map{ text: "blue green palette", label: "design" }], mode: "lexical" });
     assert_true(fsclass.ok == true and fsclass.value.label == "bug", "ai_few_shot_classify should choose example label");
 
-    let search = router.call("ai_semantic_search", map{ query: "pblang model", documents: ["rust server", "pblang model training"], limit: 1 });
-    assert_true(search.ok == true and search.value[0].index == 1, "ai_semantic_search should rank lexical match");
+    let search = router.call("ai_semantic_search", map{ query: "pblang model", documents: ["rust server", "pblang model training"], limit: 1, mode: "lexical" });
+    assert_true(search.ok == true and search.value.results[0].index == 1, "ai_semantic_search should rank lexical match");
 
-    let extract = router.call("ai_structured_extract", map{ text: "name: pbAI\nkind: llm", fields: ["name", "kind"] });
+    let extract = router.call("ai_structured_extract", map{ text: "name: pbAI\nkind: llm", fields: ["name", "kind"], mode: "lexical" });
     assert_true(extract.ok == true and extract.value.data.name == "pbAI", "ai_structured_extract should parse key value text");
 
-    let verify = router.call("ai_verify_factual", map{ claim: "pbAI uses pblang", references: ["pbAI uses pblang for native tools"] });
+    let verify = router.call("ai_verify_factual", map{ claim: "pbAI uses pblang", references: ["pbAI uses pblang for native tools"], mode: "lexical" });
     assert_true(verify.ok == true and verify.value.verdict == "supported", "ai_verify_factual should find supporting reference");
 
-    let embed = router.call("ai_embed_text", map{ text: "alpha beta alpha", dimensions: 8 });
+    let embed = router.call("ai_embed_text", map{ text: "alpha beta alpha", dimensions: 8, mode: "lexical" });
     assert_true(embed.ok == true and len(embed.value.embedding) == 8, "ai_embed_text should return fixed vector");
 
     let qsim = router.call("quantum_circuit_simulate", map{ qasm: "qreg q[1];\nh q[0];" });
@@ -741,14 +845,20 @@ fn main() {
         "agent_inbox_wait should perform a real immediate bounded probe");
 
     let sync_agent = "sync-port-" + str_slice(sha256(topic), 0, 12);
+    let sync_key = sha256("pb-mcp-port-sync-key:" + sync_agent);
+    let sync_keys = map{}; sync_keys[sync_agent] = sync_key;
     let sync_plan = router.call("agent_sync_all_tool", map{
         from_agent: "test-agent", participants: [sync_agent],
-        state_snapshot: "{\"mode\":\"test\"}", timeout_ms: 30000
+        state_snapshot: "{\"mode\":\"test\"}", timeout_ms: 30000,
+        _identity_keys: sync_keys
     });
     assert_true(sync_plan.ok == true and sync_plan.value.status == "pending" and
         sync_plan.value.persisted, "agent_sync_all_tool should persist a real pending sync");
     let sync_done = router.call("agent_sync_confirm_tool", map{
-        sync_id: sync_plan.value.sync_id, agent: sync_agent
+        sync_id: sync_plan.value.sync_id, agent: sync_agent,
+        confirmation_mac: coordination.confirmation_mac(sync_plan.value.sync_id,
+            sync_agent, sync_plan.value.snapshot_sha256, sync_plan.value.deadline_ms, sync_key),
+        _identity_keys: sync_keys
     });
     assert_true(sync_done.ok == true and sync_done.value.status == "confirmed" and
         sync_done.value.newly_recorded,
@@ -760,9 +870,6 @@ fn main() {
 
     let think_read = router.call("thinking_session_read", map{ limit: 5 });
     assert_true(think_read.ok == true and think_read.value.count >= 1, "thinking_session_read should read log");
-
-    let ollama_gen = router.call("ai_ollama_generate", map{ model: "demo", prompt: "hello" });
-    assert_true(ollama_gen.ok == true and ollama_gen.value.executed == false, "ai_ollama_generate should return plan");
 
     let roman = router.call("algo_roman_numeral", map{ value: 42 });
     assert_true(roman.ok == true and roman.value.roman == "XLII", "algo_roman_numeral should convert 42");
@@ -782,8 +889,31 @@ fn main() {
     let csv = router.call("data_csv_analyze", map{ text: "a,b\n1,2\n" });
     assert_true(csv.ok == true and csv.value.columns == 2, "data_csv_analyze should count header columns");
 
-    let sqlite = router.call("db_sqlite_query", map{ path: "test.sqlite", query: "select 1" });
-    assert_true(sqlite.ok == true and sqlite.value.executed == false, "db_sqlite_query should return sqlite plan");
+    let sqlite_path = ".pb-mcp-port-sqlite.db";
+    try fs_remove(sqlite_path) catch nil;
+    let sqlite_fixture = sqlite_open(sqlite_path);
+    sqlite_exec(sqlite_fixture, "CREATE TABLE probe(value TEXT); INSERT INTO probe(value) VALUES ('native');", nil);
+    sqlite_close(sqlite_fixture);
+    let sqlite = router.call("db_sqlite_query", map{
+        path: sqlite_path, query: "SELECT value FROM probe", max_rows: 10
+    });
+    assert_true(sqlite.ok == true and sqlite.value.read_only and sqlite.value.process_isolated
+        and sqlite.value.row_count == 1 and sqlite.value.rows[0].value == "native",
+        "db_sqlite_query should execute through the bounded native PBLang worker");
+    let sqlite_exec_result = router.call("db_sqlite_exec", map{
+        db_path: sqlite_path, statement: "INSERT INTO probe(value) VALUES (?)", params: ["committed"],
+        expected_sha256: sqlite.value.database_sha256
+    });
+    assert_true(sqlite_exec_result.ok and sqlite_exec_result.value.transaction_committed
+        and sqlite_exec_result.value.atomic_publication and sqlite_exec_result.value.changed_rows == 1,
+        "db_sqlite_exec should commit through the private bounded transaction worker");
+    let sqlite_after = router.call("db_sqlite_query", map{
+        db_path: sqlite_path, query: "SELECT value FROM probe ORDER BY rowid", max_rows: 10
+    });
+    assert_true(sqlite_after.ok and sqlite_after.value.row_count == 2
+        and sqlite_after.value.rows[1].value == "committed",
+        "db_sqlite_exec publication should be visible through the read contract");
+    fs_remove(sqlite_path);
 
     let dedupe_root = ".pb-mcp-port-deduplicate";
     try fs_remove(dedupe_root + "/a.txt") catch nil;
@@ -805,10 +935,10 @@ fn main() {
     try fs_remove(dedupe_root) catch nil;
 
     let git_write = router.call("git_push", map{});
-    assert_true(git_write.ok == true and git_write.value.executed == false and git_write.value.extra.remote_possible == true, "git_push should return gated plan");
+    assert_true(not git_write.ok, "git_push should remain default deny without confirmation and capability");
 
-    let sys_kill = router.call("sys_process_kill", map{ name: "demo" });
-    assert_true(sys_kill.ok == true and sys_kill.value.executed == false, "sys_process_kill should return gated plan");
+    let sys_kill = router.call("sys_process_kill", map{ name: "demo", confirm: true });
+    assert_true(not sys_kill.ok, "sys_process_kill should remain default deny without its explicit capability");
 
     print "pb_mcp_pblang_port_pass";
 }

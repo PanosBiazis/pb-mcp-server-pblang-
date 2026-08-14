@@ -1,125 +1,401 @@
-// Native pblang translations for small deterministic quantum simulations.
-//
-// This is an educational simulator and analytic fallback, not a hardware or
-// high-performance quantum runtime.
+// Bounded, deterministic quantum simulation tools implemented in PBLang.
 
-let sec = import("src/security.sapp");
+let MAX_QASM_CHARS = 200000;
+let MAX_QUBITS = 10;
+let MAX_GATES = 4096;
+let MAX_SHOTS = 100000;
+let MAX_GROVER_SPACE = 1024;
+let MAX_FACTOR = 1000000;
+let MAX_FACTOR_STEPS = 50000;
+let PI = 3.141592653589793;
 
 fn _pow2(n) {
-    let v = 1;
-    for i n { v = v * 2; }
-    return v;
-}
-
-fn _abs(x) {
-    if x < 0 { return 0 - x; }
-    return x;
-}
-
-fn _basis_state(n, index) {
-    let out = [];
-    let size = _pow2(n);
-    for i size {
-        if i == index { out[len(out)] = 1.0; }
-        else { out[len(out)] = 0.0; }
-    }
+    let out = 1;
+    let remaining = n;
+    while remaining > 0 { out = out * 2; remaining = remaining - 1; }
     return out;
 }
 
-fn _parse_qubits(qasm) {
-    let lines = str_split(str(qasm), "\n");
-    for i len(lines) {
-        let t = str_trim(lines[i]);
-        if str_starts_with(t, "qreg ") {
-            let lb = str_index_of(t, "[");
-            let rb = str_index_of(t, "]");
-            if lb >= 0 and rb > lb { return try parse_number(str_slice(t, lb + 1, rb)) catch 1; }
+fn _bit(index, qubit) { return num_mod(num_floor(index / _pow2(qubit)), 2); }
+
+fn _zero_state(qubits) {
+    let out = [];
+    for i _pow2(qubits) { out[len(out)] = if i == 0 { [1.0, 0.0] } else { [0.0, 0.0] }; }
+    return out;
+}
+
+fn _clone_state(state) {
+    let out = [];
+    for i len(state) { out[len(out)] = [state[i][0], state[i][1]]; }
+    return out;
+}
+
+fn _h(state, target) {
+    let out = _clone_state(state);
+    let scale = 0.7071067811865476;
+    let mask = _pow2(target);
+    for i len(state) {
+        if _bit(i, target) == 0 {
+            let j = i + mask;
+            out[i] = [(state[i][0] + state[j][0]) * scale, (state[i][1] + state[j][1]) * scale];
+            out[j] = [(state[i][0] - state[j][0]) * scale, (state[i][1] - state[j][1]) * scale];
         }
     }
-    return 1;
+    return out;
 }
 
-fn _target(line) {
-    let lb = str_index_of(line, "[");
-    let rb = str_index_of(line, "]");
-    if lb >= 0 and rb > lb { return try parse_number(str_slice(line, lb + 1, rb)) catch 0; }
-    return 0;
-}
-
-fn _apply_x(state, n, target) {
-    let out = [];
+fn _x(state, target) {
+    let out = _clone_state(state);
     let mask = _pow2(target);
-    for i len(state) { out[len(out)] = 0.0; }
     for i len(state) {
-        let j = i ^ mask;
-        out[j] = state[i];
+        if _bit(i, target) == 0 { let j = i + mask; out[i] = state[j]; out[j] = state[i]; }
     }
     return out;
 }
 
-fn _apply_h_prob(state, n, target) {
-    // Probability-only Hadamard fallback: distributes probability mass between
-    // paired states. This ignores phase but is useful for small educational runs.
-    let out = [];
-    for i len(state) { out[len(out)] = 0.0; }
+fn _y(state, target) {
+    let out = _clone_state(state);
     let mask = _pow2(target);
     for i len(state) {
-        let j = i ^ mask;
-        let mass = state[i] * state[i];
-        out[i] = out[i] + mass / 2.0;
-        out[j] = out[j] + mass / 2.0;
+        if _bit(i, target) == 0 {
+            let j = i + mask; let a = state[i]; let b = state[j];
+            out[i] = [b[1], 0.0 - b[0]]; out[j] = [0.0 - a[1], a[0]];
+        }
     }
-    for i len(out) { out[i] = num_sqrt(out[i]); }
     return out;
 }
 
-fn _probabilities(state) {
-    let out = [];
-    for i len(state) { out[len(out)] = map{ state: i, probability: state[i] * state[i] }; }
+fn _phase(state, target, real, imaginary) {
+    let out = _clone_state(state);
+    for i len(state) {
+        if _bit(i, target) == 1 {
+            out[i] = [state[i][0] * real - state[i][1] * imaginary,
+                      state[i][0] * imaginary + state[i][1] * real];
+        }
+    }
     return out;
+}
+
+fn _cnot(state, control, target) {
+    let out = _clone_state(state);
+    let mask = _pow2(target);
+    for i len(state) {
+        if _bit(i, control) == 1 and _bit(i, target) == 0 {
+            let j = i + mask; out[i] = state[j]; out[j] = state[i];
+        }
+    }
+    return out;
+}
+
+fn _state_probabilities(state) {
+    let out = [];
+    for i len(state) { out[len(out)] = state[i][0] * state[i][0] + state[i][1] * state[i][1]; }
+    return out;
+}
+
+fn _sin(value) {
+    let x = num_mod(value, 2 * PI);
+    let result = x;
+    let term = x;
+    for i in 1 to 10 {
+        term = term * (0.0 - x * x) / ((2 * i) * (2 * i + 1));
+        result = result + term;
+    }
+    return result;
+}
+
+fn _cos(value) { return _sin(PI / 2.0 - value); }
+fn _asin(value) { return num_atan2(value, num_sqrt(1.0 - value * value)); }
+fn _round6(value) {
+    if value < 0 { return (0.0 - num_floor((0.0 - value) * 1000000.0 + 0.5)) / 1000000.0; }
+    return num_floor(value * 1000000.0 + 0.5) / 1000000.0;
+}
+
+fn _reject_unknown(args, allowed, tool) {
+    if args == nil { return; }
+    if type(args) != "map" { throw tool + " arguments must be an object"; }
+    let keys = map_keys(args);
+    for i len(keys) {
+        let accepted = false;
+        for j len(allowed) { if keys[i] == allowed[j] { accepted = true; break; } }
+        if not accepted { throw tool + " received unknown argument: " + str(keys[i]); }
+    }
+}
+
+fn _integer(value, minimum, maximum, name) {
+    if type(value) != "number" or value != num_floor(value) {
+        throw name + " must be an integer";
+    }
+    if value < minimum or value > maximum {
+        throw name + " must be in [" + str(minimum) + ", " + str(maximum) + "]";
+    }
+    return value;
+}
+
+fn _one_alias(args, names, required, label) {
+    let found = 0;
+    let value = nil;
+    for i len(names) {
+        if map_has(args, names[i]) { found = found + 1; value = args[names[i]]; }
+    }
+    if found > 1 { throw label + " aliases are mutually exclusive"; }
+    if required and found == 0 { throw label + " is required"; }
+    return value;
+}
+
+fn _strip_comment(line) {
+    let at = str_index_of(line, "//");
+    if at >= 0 { return str_trim(str_slice(line, 0, at)); }
+    return str_trim(line);
+}
+
+fn _bracket_index(token, label) {
+    let lb = str_index_of(token, "[");
+    let rb = str_index_of(token, "]");
+    if lb < 0 or rb <= lb or str_trim(str_slice(token, rb + 1, len(token))) != "" {
+        throw "invalid " + label + " qubit reference: " + token;
+    }
+    let raw = str_trim(str_slice(token, lb + 1, rb));
+    let value = try parse_number(raw) catch nil;
+    if value == nil { throw "invalid " + label + " qubit index: " + raw; }
+    return _integer(value, 0, MAX_QUBITS - 1, label + " qubit index");
+}
+
+fn _parse_qasm(source, explicit_qubits) {
+    if type(source) != "string" or str_trim(source) == "" { throw "circuit_qasm must not be empty"; }
+    if len(source) > MAX_QASM_CHARS { throw "circuit_qasm exceeds the 200000 character limit"; }
+
+    let declared = if explicit_qubits == nil { 0 }
+        else { _integer(explicit_qubits, 1, MAX_QUBITS, "qubits"); };
+    let inferred = 0;
+    let gates = [];
+    let statements = str_split(str_replace_all(source, ";", ";\n"), "\n");
+    for i len(statements) {
+        let line = _strip_comment(statements[i]);
+        if str_ends_with(line, ";") { line = str_trim(str_slice(line, 0, len(line) - 1)); }
+        if line == "" { continue; }
+        let lower = str_lower(line);
+        if str_starts_with(lower, "openqasm ") or str_starts_with(lower, "include ") or
+           str_starts_with(lower, "creg ") or str_starts_with(lower, "measure ") or
+           str_starts_with(lower, "barrier ") { continue; }
+        if str_starts_with(lower, "qreg ") {
+            let lb = str_index_of(line, "[");
+            let rb = str_index_of(line, "]");
+            if lb < 0 or rb <= lb { throw "invalid qreg declaration"; }
+            let count = _integer(parse_number(str_slice(line, lb + 1, rb)), 1, MAX_QUBITS, "qreg size");
+            if declared != 0 and declared != count { throw "qubits conflicts with qreg size"; }
+            declared = count;
+            continue;
+        }
+
+        let space = str_index_of(line, " ");
+        if space <= 0 { throw "unsupported or malformed QASM statement: " + line; }
+        let gate = str_lower(str_trim(str_slice(line, 0, space)));
+        let operands = str_split(str_trim(str_slice(line, space + 1, len(line))), ",");
+        if gate == "h" or gate == "x" or gate == "y" or gate == "z" or gate == "s" or gate == "t" {
+            if len(operands) != 1 { throw gate + " requires exactly one qubit"; }
+            let target = _bracket_index(str_trim(operands[0]), gate);
+            inferred = num_max(inferred, target + 1);
+            gates[len(gates)] = map{ gate: gate, target: target };
+        } elif gate == "cx" or gate == "cnot" {
+            if len(operands) != 2 { throw gate + " requires control and target qubits"; }
+            let control = _bracket_index(str_trim(operands[0]), gate + " control");
+            let target = _bracket_index(str_trim(operands[1]), gate + " target");
+            if control == target { throw gate + " control and target must differ"; }
+            inferred = num_max(inferred, num_max(control, target) + 1);
+            gates[len(gates)] = map{ gate: "cnot", control: control, target: target };
+        } else {
+            throw "unsupported QASM gate or statement: " + gate;
+        }
+        if len(gates) > MAX_GATES { throw "circuit exceeds the 4096 gate limit"; }
+    }
+    let qubits = if declared > 0 { declared } else { inferred };
+    if qubits == 0 { throw "no qubits found; add qreg q[N] or a supported gate"; }
+    for i len(gates) {
+        if gates[i].target >= qubits or (map_has(gates[i], "control") and gates[i].control >= qubits) {
+            throw "gate references a qubit outside the declared register";
+        }
+    }
+    return map{ qubits: qubits, gates: gates };
+}
+
+fn _state_label(index, qubits) {
+    let out = "";
+    let value = index;
+    let remaining = qubits;
+    while remaining > 0 {
+        out = out + str(num_mod(value, 2));
+        value = num_floor(value / 2);
+        remaining = remaining - 1;
+    }
+    return out;
+}
+
+fn _measurement_counts(probabilities, shots) {
+    let counts = [];
+    let fractions = [];
+    let assigned = 0;
+    for i len(probabilities) {
+        let exact = probabilities[i] * shots;
+        let base = num_floor(exact);
+        counts[len(counts)] = base;
+        fractions[len(fractions)] = exact - base;
+        assigned = assigned + base;
+    }
+    while assigned < shots {
+        let best = 0;
+        for i len(fractions) {
+            if fractions[i] > fractions[best] { best = i; }
+        }
+        counts[best] = counts[best] + 1;
+        fractions[best] = -1;
+        assigned = assigned + 1;
+    }
+    let results = map{};
+    for i len(counts) { if counts[i] > 0 { results[_state_label(i, num_floor(num_ln(len(counts)) / num_ln(2)))] = counts[i]; } }
+    return results;
 }
 
 fn quantum_circuit_simulate(args) {
     if args == nil { args = map{}; }
-    let qasm = str(try args.qasm catch try args.program catch "");
-    let n = sec.clamp(try args.qubits catch _parse_qubits(qasm), 1, 8);
-    let state = _basis_state(n, 0);
-    let lines = str_split(qasm, "\n");
-    for i len(lines) {
-        let t = str_trim(lines[i]);
-        if str_starts_with(t, "x ") { state = _apply_x(state, n, _target(t)); }
-        if str_starts_with(t, "h ") { state = _apply_h_prob(state, n, _target(t)); }
+    _reject_unknown(args, ["circuit_qasm", "qasm", "program", "shots", "qubits"], "quantum_circuit_simulate");
+    let source = _one_alias(args, ["circuit_qasm", "qasm", "program"], true, "circuit_qasm");
+    let shots = _integer(try args.shots catch 1024, 1, MAX_SHOTS, "shots");
+    let parsed = _parse_qasm(source, try args.qubits catch nil);
+    let state = _zero_state(parsed.qubits);
+    for i len(parsed.gates) {
+        let op = parsed.gates[i];
+        if op.gate == "h" { state = _h(state, op.target); }
+        elif op.gate == "x" { state = _x(state, op.target); }
+        elif op.gate == "y" { state = _y(state, op.target); }
+        elif op.gate == "z" { state = _phase(state, op.target, -1.0, 0.0); }
+        elif op.gate == "s" { state = _phase(state, op.target, 0.0, 1.0); }
+        elif op.gate == "t" { state = _phase(state, op.target, 0.7071067811865476, 0.7071067811865476); }
+        elif op.gate == "cnot" { state = _cnot(state, op.control, op.target); }
     }
-    return map{ qubits: n, probabilities: _probabilities(state), simulator: "pblang-probability-fallback", phase_accurate: false };
+    let raw = _state_probabilities(state);
+    let probabilities = [];
+    for i len(raw) {
+        probabilities[len(probabilities)] = map{ state: i, label: _state_label(i, parsed.qubits), probability: raw[i] };
+    }
+    return map{
+        shots: shots, n_qubits: parsed.qubits, qubits: parsed.qubits,
+        circuit_valid: true, method: "pblang_state_vector", simulator: "pblang_state_vector",
+        gate_count: len(parsed.gates), results: _measurement_counts(raw, shots),
+        probabilities: probabilities, phase_accurate: true, deterministic_counts: true
+    };
 }
 
 fn quantum_grover_search(args) {
     if args == nil { args = map{}; }
-    let items = try args.items catch [];
-    let marked = try args.marked_index catch try args.target_index catch 0;
-    let n = len(items);
-    if n == 0 { n = try args.size catch 4; }
-    marked = sec.clamp(marked, 0, n - 1);
-    let iterations = try args.iterations catch num_floor(num_sqrt(n));
-    let probabilities = [];
-    for i n {
-        let p = if i == marked { 1.0 } else { 0.0 };
-        probabilities[len(probabilities)] = map{ index: i, probability: p };
+    _reject_unknown(args, ["space_size", "size", "items", "target_value", "marked_index", "target_index"], "quantum_grover_search");
+    let raw_size = _one_alias(args, ["space_size", "size", "items"], true, "space_size");
+    let space_size = 0;
+    if type(raw_size) == "array" { space_size = len(raw_size); }
+    else { space_size = _integer(raw_size, 1, MAX_GROVER_SPACE, "space_size"); }
+    if space_size < 1 or space_size > MAX_GROVER_SPACE { throw "space_size must be in [1, 1024]"; }
+    let raw_target = _one_alias(args, ["target_value", "marked_index", "target_index"], true, "target_value");
+    let target = _integer(raw_target, 0, space_size - 1, "target_value");
+    if space_size == 1 {
+        return map{ space_size: 1, size: 1, target: target, marked_index: target,
+            iterations_used: 0, iterations: 0, found: true, probability: 1.0,
+            amplitudes: [map{ state: 0, amplitude: 1.0, probability: 1.0 }], note: "" };
     }
-    return map{ size: n, marked_index: marked, iterations: iterations, probabilities: probabilities, analytic_fallback: true };
+    let theta = _asin(1.0 / num_sqrt(space_size));
+    let iterations = num_max(1, num_floor((PI / 4.0) / theta));
+    let angle = (2 * iterations + 1) * theta;
+    let target_amplitude = _sin(angle);
+    let other_amplitude = _cos(angle) / num_sqrt(space_size - 1);
+    let probability = _round6(target_amplitude * target_amplitude);
+    let amplitudes = [];
+    let show = num_min(space_size, 8);
+    for i show {
+        let amplitude = if i == target { target_amplitude } else { other_amplitude };
+        amplitudes[len(amplitudes)] = map{ state: i, amplitude: _round6(amplitude),
+            probability: _round6(amplitude * amplitude) };
+    }
+    return map{ space_size: space_size, size: space_size, target: target, marked_index: target,
+        iterations_used: iterations, iterations: iterations, found: probability > 0.5,
+        probability: probability, amplitudes: amplitudes,
+        note: if space_size > 8 { "showing first 8 of " + str(space_size) + " states" } else { "" } };
+}
+
+fn _gcd(a, b) {
+    while b != 0 { let t = b; b = num_mod(a, b); a = t; }
+    return a;
+}
+
+fn _is_prime(n) {
+    if n < 2 { return false; }
+    if n == 2 { return true; }
+    if num_mod(n, 2) == 0 { return false; }
+    let d = 3;
+    while d * d <= n { if num_mod(n, d) == 0 { return false; } d = d + 2; }
+    return true;
+}
+
+fn _mod_pow(base, exponent, modulus) {
+    let result = 1;
+    base = num_mod(base, modulus);
+    while exponent > 0 {
+        if num_mod(exponent, 2) == 1 { result = num_mod(result * base, modulus); }
+        exponent = num_floor(exponent / 2);
+        base = num_mod(base * base, modulus);
+    }
+    return result;
+}
+
+fn _find_period(base, n, budget) {
+    let limit = num_min(n, 100000);
+    let value = num_mod(base, n);
+    let period = 1;
+    while period <= limit and budget.steps < MAX_FACTOR_STEPS {
+        budget.steps = budget.steps + 1;
+        if value == 1 { return period; }
+        value = num_mod(value * base, n);
+        period = period + 1;
+    }
+    return 0;
 }
 
 fn quantum_shor_factor(args) {
     if args == nil { args = map{}; }
-    let n = sec.clamp(try args.n catch try args.number catch 15, 2, 1000000);
-    let factor = 0;
-    let d = 2;
-    while d * d <= n and factor == 0 {
-        if n % d == 0 { factor = d; }
-        d = d + 1;
+    _reject_unknown(args, ["n", "number"], "quantum_shor_factor");
+    let n = _integer(_one_alias(args, ["n", "number"], true, "n"), 2, MAX_FACTOR, "n");
+    if _is_prime(n) { return map{ n: n, factors: [1, n], is_prime: true, prime: true,
+        method: "classical", steps_taken: 1 };
     }
-    if factor == 0 { return map{ n: n, factors: [1, n], prime: true, method: "pblang-classical-factor-fallback" }; }
-    return map{ n: n, factors: [factor, n / factor], prime: false, method: "pblang-classical-factor-fallback" };
+    if num_mod(n, 2) == 0 { return map{ n: n, factors: [2, n / 2], is_prime: false, prime: false,
+        method: "classical", steps_taken: 1 };
+    }
+    let budget = map{ steps: 0 };
+    let base = 2;
+    while base < n and budget.steps < MAX_FACTOR_STEPS {
+        budget.steps = budget.steps + 1;
+        let common = _gcd(base, n);
+        if common > 1 and common < n { return map{ n: n, factors: [common, n / common],
+            is_prime: false, prime: false, method: "shor_sim", steps_taken: budget.steps }; }
+        let period = _find_period(base, n, budget);
+        if period > 0 and num_mod(period, 2) == 0 {
+            let residue = _mod_pow(base, period / 2, n);
+            if residue != 1 and residue != n - 1 {
+                let first = _gcd(residue + 1, n);
+                if first > 1 and first < n { return map{ n: n, factors: [first, n / first],
+                    is_prime: false, prime: false, method: "shor_sim", steps_taken: budget.steps }; }
+                let second = _gcd(residue + n - 1, n);
+                if second > 1 and second < n { return map{ n: n, factors: [second, n / second],
+                    is_prime: false, prime: false, method: "shor_sim", steps_taken: budget.steps }; }
+            }
+        }
+        base = base + 1;
+    }
+    let divisor = 3;
+    while divisor * divisor <= n {
+        if num_mod(n, divisor) == 0 { return map{ n: n, factors: [divisor, n / divisor],
+            is_prime: false, prime: false, method: "classical", steps_taken: budget.steps + divisor }; }
+        divisor = divisor + 2;
+    }
+    throw "factorization did not produce a non-trivial factor within the bounded work limit";
 }
 
 fn call_quantum(tool, args) {

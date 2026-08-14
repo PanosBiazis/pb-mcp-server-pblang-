@@ -3,6 +3,7 @@
 let catalog = import("src/catalog.sapp");
 let watchertools = import("src/watcher_tools.sapp");
 let core = import("src/core_tools.sapp");
+let searchtools = import("src/search_tools.sapp");
 let thinking = import("src/thinking_tools.sapp");
 let text = import("src/text_tools.sapp");
 let runtime = import("src/runtime_tools.sapp");
@@ -34,6 +35,7 @@ let debug = import("src/debug_tools.sapp");
 let ide = import("src/ide_tools.sapp");
 let aitools = import("src/ai_tools.sapp");
 let quantum = import("src/quantum_tools.sapp");
+let sqlitetools = import("src/sqlite_tools.sapp");
 let projecttools = import("src/project_tools.sapp");
 let webtools = import("src/web_tools.sapp");
 let mediatools = import("src/media_tools.sapp");
@@ -47,6 +49,9 @@ let probability = import("src/prob_tools.sapp");
 let inferential = import("src/inferential_tools.sapp");
 let timeseries = import("src/timeseries_tools.sapp");
 let indicators = import("src/indicator_tools.sapp");
+let desktopdevice = import("src/desktop_device_tools.sapp");
+let computeruse = import("src/computer_use_tools.sapp");
+let identity = import("src/identity_tools.sapp");
 let PRODUCT_RUNTIME = import("stdlib:product_runtime.sapp");
 let CACHE = import("stdlib:cache.sapp");
 
@@ -55,7 +60,7 @@ let CACHE = import("stdlib:cache.sapp");
 // not own `tool`. Stored as first-class function values so dispatch is a loop
 // over this array instead of a 38-branch if-chain.
 let _handlers = [
-    core.call_core, thinking.call_thinking, text.call_text, runtime.call_runtime,
+    searchtools.call_search, core.call_core, thinking.call_thinking, text.call_text, runtime.call_runtime,
     algorithm.call_algorithm, codebase.call_codebase, workspace.call_workspace,
     git.call_git, convert.call_convert, data.call_data, logtools.call_log, chart.call_chart,
     agent.call_agent, agentcoord.call_agent_coordination,
@@ -63,13 +68,14 @@ let _handlers = [
     system.call_system, app.call_app, review.call_review, wait.call_wait,
     filetools.call_file, shelltools.call_shell, mltools.call_ml, protect.call_protect,
     terminal.call_terminal, codeindex.call_code_index, context.call_context,
-    debug.call_debug, ide.call_ide, aitools.call_ai, quantum.call_quantum,
+    debug.call_debug, ide.call_ide, aitools.call_ai, quantum.call_quantum, sqlitetools.call_sqlite,
     projecttools.call_project, webtools.call_web, mediatools.call_media,
     netiot.call_net_iot, retools.call_re, sandboxtools.call_sandbox,
     completion.call_completion, watchertools.call_watch, security.call_security,
     finance.call_finance, probability.call_probability,
     inferential.call_inferential, timeseries.call_timeseries,
-    indicators.call_indicators
+    indicators.call_indicators, desktopdevice.call_desktop_device,
+    computeruse.call_computer_use
 ];
 
 // tool name -> index into _handlers that served it (filled on first hit), so
@@ -85,11 +91,28 @@ fn err(tool, message) {
     return map{ ok: false, tool: tool, error: message };
 }
 
-fn _call(tool, args = nil) {
+fn _call(tool, args = nil, principal = nil, identity_store = nil, organization_scope = nil) {
     if args == nil { args = map{}; }
 
+    let identity_names = identity.tool_list();
+    for ii len(identity_names) {
+        if identity_names[ii] == tool {
+            if principal == nil { return err(tool, "authenticated principal is required"); }
+            let value = if identity_store == nil {
+                try identity.call_identity(tool, args, principal) catch "@@identity_threw@@"
+            } else {
+                try identity.call_with_store(tool, args, principal, identity_store,
+                    organization_scope) catch "@@identity_threw@@"
+            };
+            if value == "@@identity_threw@@" {
+                return err(tool, "identity operation was refused (check authorization, capabilities, and arguments)");
+            }
+            return ok(tool, value);
+        }
+    }
+
     if tool == "tools_runtime_status" or tool == "tool_status" {
-        return ok(tool, catalog.status());
+        return ok(tool, catalog.tools_runtime_status());
     }
     if tool == "tool_catalog" or tool == "tools_catalog" {
         return ok(tool, catalog.tool_catalog());
@@ -102,6 +125,9 @@ fn _call(tool, args = nil) {
     }
     if tool == "functional_registry" {
         return ok(tool, catalog.functional_registry());
+    }
+    if tool == "tool_readiness_dashboard" {
+        return ok(tool, catalog.readiness_dashboard(args));
     }
     if tool == "server_selftest" {
         return ok(tool, _selftest());
@@ -151,7 +177,7 @@ fn _call(tool, args = nil) {
 // Every public dispatch reserves one worker plus a bounded approximation of
 // request tokens. The reservation and memory lifetime are released even when
 // a native tool throws. Existing router return shapes remain unchanged.
-fn call(tool, args = nil) {
+fn call_as(tool, args = nil, principal = nil, identity_store = nil, organization_scope = nil) {
     if args == nil { args = map{}; }
     tool = str(tool);
     if len(tool) < 1 { return err(tool, "tool name must not be empty"); }
@@ -160,10 +186,12 @@ fn call(tool, args = nil) {
     let token_estimate = num_floor((len(encoded) + 3) / 4);
     let guarded = PRODUCT_RUNTIME.run(_dispatch_runtime, map{
         items: 1, workers: 1, tokens: token_estimate
-    }, fn() { return _call(tool, args); });
+    }, fn() { return _call(tool, args, principal, identity_store, organization_scope); });
     if guarded.ok { return guarded.value; }
     return err(tool, "dispatch denied or failed: " + str(try guarded.error catch "runtime guard"));
 }
+
+fn call(tool, args = nil) { return call_as(tool, args, nil); }
 
 // server_meta_tools — list the server-native meta-tools (handled directly by the
 // router, not in the generated Rust catalog), so clients can discover them.
@@ -198,7 +226,10 @@ fn _native_tool_groups() {
             map{ name: "probability", tools: probability.tool_list() },
             map{ name: "inferential", tools: inferential.tool_list() },
             map{ name: "timeseries", tools: timeseries.tool_list() },
-            map{ name: "indicators", tools: indicators.tool_list() }
+            map{ name: "indicators", tools: indicators.tool_list() },
+            map{ name: "identity", tools: identity.tool_list() },
+            map{ name: "desktop-device", tools: desktopdevice.implemented_tools() },
+            map{ name: "computer-use", tools: computeruse.implemented_tools() }
         ]
     };
 }
@@ -261,4 +292,4 @@ fn _selftest() {
     };
 }
 
-export call, ok, err;
+export call, call_as, ok, err;

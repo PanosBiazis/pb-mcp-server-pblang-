@@ -1,10 +1,28 @@
-// Native pblang network and IoT tool plans.
+// Native pblang network and IoT tools.
 //
-// These handlers validate inputs and return bounded command/protocol plans.
-// They do not open sockets, scan networks, write serial/GPIO state, or touch
-// hardware directly.
+// Read-only inventory handlers use bounded, fixed executables or held directory
+// handles. Effectful and active-probe handlers remain explicit plans until a
+// capability-scoped native implementation and contract tests exist.
 
 let sec = import("src/security.sapp");
+let WEB = import("src/web_tools.sapp");
+let NETWORK = import("src/sandbox_network.sapp");
+let TERMINAL = import("src/terminal_tools.sapp");
+let DIRFS = import("stdlib:linux_dirfs.sapp");
+let PROCESS = import("stdlib:linux_process.sapp");
+let NATIVE_TCP = import("stdlib:native_tcp.sapp");
+let MODBUS = import("stdlib:modbus_tcp.sapp");
+let WOL = import("stdlib:wake_on_lan.sapp");
+let BENCHMARK = import("stdlib:benchmark.sapp");
+let JSON = import("stdlib:json.sapp");
+let SERIAL = import("stdlib:linux_serial.sapp");
+let MQTT = import("stdlib:mqtt311.sapp");
+let OPENSSH = import("stdlib:openssh_client.sapp");
+let PCAP = import("stdlib:pcap_capture.sapp");
+let GPIO = import("stdlib:gpio.sapp");
+let CAN = import("stdlib:linux_can.sapp");
+let I2C = import("stdlib:linux_i2c.sapp");
+let SMS = import("stdlib:gsm_sms.sapp");
 
 let NET_TOOLS = [
     "net_arp_scan", "net_bandwidth_test", "net_bluetooth_scan",
@@ -90,111 +108,1595 @@ fn _result(tool, family, target, program, argv, extra = nil) {
     };
 }
 
+fn _strict(args, allowed, tool) {
+    if type(args) != "map" { throw tool + " arguments must be an object"; }
+    let keys = map_keys(args);
+    for i len(keys) {
+        if not _contains(allowed, keys[i]) { throw tool + " received unknown argument: " + keys[i]; }
+    }
+}
+
+fn _fixed(candidates, argv, timeout_secs = 10, max_output_bytes = 131072) {
+    if platform() != "linux" or not PROCESS.status().available {
+        return map{ ok: false, executed: false, error: "bounded Linux process backend is unavailable" };
+    }
+    let result = PROCESS.run_fixed(candidates, argv, map{
+        timeout_secs: timeout_secs, startup_timeout_ms: 5000,
+        max_output_bytes: max_output_bytes, max_memory_bytes: 134217728,
+        inherit_environment: false, environment: map{ LC_ALL: "C" }
+    });
+    if not result.ok or not result.command_ok or result.output_truncated {
+        return map{ ok: false, executed: try result.completed catch false,
+            tool_available: (try result.fixed_candidate catch "") != "",
+            error: try result.stderr catch try result.error catch "bounded command failed",
+            exit_code: try result.exit_code catch -1,
+            timed_out: try result.timed_out catch false,
+            output_truncated: try result.output_truncated catch false };
+    }
+    return map{ ok: true, executed: true, text: result.stdout,
+        executable: result.fixed_candidate, shell_used: false,
+        environment_inherited: false, descriptor_bound_executable: true,
+        process_group_terminated: result.process_group_terminated };
+}
+
+fn _parse_ip_neigh(text) {
+    let hosts = []; let lines = str_split(text, "\n");
+    for i len(lines) {
+        let words = _words(lines[i]); if len(words) < 3 { continue; }
+        let iface_name = ""; let mac = "";
+        for j len(words) {
+            if words[j] == "dev" and j + 1 < len(words) { iface_name = words[j + 1]; }
+            if words[j] == "lladdr" and j + 1 < len(words) { mac = words[j + 1]; }
+        }
+        let state = str_upper(words[len(words) - 1]);
+        if len(hosts) >= 4096 { throw "neighbor inventory exceeds 4096 entries"; }
+        array_push(hosts, map{ ip: words[0], mac: mac, interface: iface_name, state: state });
+    }
+    return hosts;
+}
+
+fn _net_arp_scan(args) {
+    _strict(args, [], "net_arp_scan");
+    sec.require_trusted("inspect cached network neighbors", "PB_NET_INVENTORY_ENABLE");
+    let raw = _fixed(["/usr/sbin/ip", "/usr/bin/ip", "/sbin/ip"], ["neigh", "show"]);
+    if not raw.ok { return raw; }
+    let hosts = _parse_ip_neigh(raw.text);
+    return map{ ok: true, executed: true, format: "pb_mcp.net-neighbor-inventory.v1",
+        tool: "net_arp_scan", hosts: hosts, count: len(hosts), active_scan: false,
+        cached_kernel_neighbors_only: true, shell_used: false,
+        descriptor_bound_executable: true, process_group_terminated: raw.process_group_terminated };
+}
+
+fn _parse_wifi(text) {
+    let networks = []; let current = map{}; let lines = str_split(text, "\n");
+    for i len(lines) {
+        let line = str_replace_all(lines[i], "\r", "");
+        let separator = str_index_of(line, ":");
+        if separator < 0 { continue; }
+        let key = str_upper(str_trim(str_slice(line, 0, separator)));
+        let value = str_trim(str_slice(line, separator + 1, len(line)));
+        if key == "SSID" {
+            if map_has(current, "ssid") and current.ssid != "" {
+                if len(networks) >= 2048 { throw "Wi-Fi inventory exceeds 2048 entries"; }
+                array_push(networks, current);
+            }
+            current = map{ ssid: value, signal: 0, security: "" };
+        } elif key == "SIGNAL" and map_has(current, "ssid") {
+            current.signal = try parse_number(value) catch 0;
+        } elif key == "SECURITY" and map_has(current, "ssid") {
+            current.security = value;
+        }
+    }
+    if map_has(current, "ssid") and current.ssid != "" {
+        if len(networks) >= 2048 { throw "Wi-Fi inventory exceeds 2048 entries"; }
+        array_push(networks, current);
+    }
+    return networks;
+}
+
+fn _net_wifi_scan(args) {
+    _strict(args, ["interface", "iface"], "net_wifi_scan");
+    if map_has(args, "interface") and map_has(args, "iface") { throw "provide interface or iface, not both"; }
+    sec.require_trusted("inspect cached Wi-Fi networks", "PB_NET_RADIO_INVENTORY_ENABLE");
+    let iface = _safe_word(_s(args, "interface", _s(args, "iface", "")), "");
+    let argv = ["-m", "multiline", "--escape", "no", "-f", "SSID,SIGNAL,SECURITY",
+        "device", "wifi", "list", "--rescan", "no"];
+    if iface != "" { array_push(argv, "ifname"); array_push(argv, iface); }
+    let raw = _fixed(["/usr/bin/nmcli", "/usr/local/bin/nmcli"], argv);
+    if not raw.ok { return raw; }
+    let networks = _parse_wifi(raw.text);
+    return map{ ok: true, executed: true, format: "pb_mcp.net-wifi-inventory.v1",
+        tool: "net_wifi_scan", networks: networks, count: len(networks), interface: iface,
+        active_scan: false, secrets_exposed: false, shell_used: false,
+        descriptor_bound_executable: true, process_group_terminated: raw.process_group_terminated };
+}
+
+fn _parse_bluetooth(text) {
+    let devices = []; let lines = str_split(text, "\n");
+    for i len(lines) {
+        let line = str_trim(lines[i]); if not str_starts_with(line, "Device ") { continue; }
+        let words = _words(line); if len(words) < 2 { continue; }
+        let name = if len(words) > 2 { str_join(slice(words, 2, len(words)), " ") } else { "" };
+        if len(devices) >= 2048 { throw "Bluetooth inventory exceeds 2048 entries"; }
+        array_push(devices, map{ mac: words[1], name: name });
+    }
+    return devices;
+}
+
+fn _net_bluetooth_scan(args) {
+    _strict(args, [], "net_bluetooth_scan");
+    sec.require_trusted("inspect known Bluetooth devices", "PB_NET_RADIO_INVENTORY_ENABLE");
+    let raw = _fixed(["/usr/bin/bluetoothctl", "/usr/local/bin/bluetoothctl"], ["devices"]);
+    if not raw.ok { return raw; }
+    let devices = _parse_bluetooth(raw.text);
+    return map{ ok: true, executed: true, format: "pb_mcp.net-bluetooth-inventory.v1",
+        tool: "net_bluetooth_scan", devices: devices, count: len(devices), active_scan: false,
+        pairing_attempted: false, shell_used: false, descriptor_bound_executable: true,
+        process_group_terminated: raw.process_group_terminated };
+}
+
+fn _iot_device_inventory(args) {
+    _strict(args, [], "iot_device_inventory");
+    sec.require_trusted("inspect local device buses", "PB_IOT_INVENTORY_ENABLE");
+    if platform() != "linux" or not DIRFS.available().ok {
+        return map{ ok: false, executed: false, error: "device inventory requires Linux directory handles" };
+    }
+    let groups = map{};
+    for spec in [map{ key: "serial", path: "/dev" }, map{ key: "i2c", path: "/dev" },
+                 map{ key: "input", path: "/dev/input" }, map{ key: "usb", path: "/sys/bus/usb/devices" }] {
+        let held = DIRFS.open_absolute(spec.path, false, false); let entries = [];
+        if held.ok {
+            let listed = DIRFS.list(held, "root", 4096); DIRFS.close(held);
+            if listed.ok { entries = array_sort(listed.entries); }
+        }
+        if spec.key == "serial" {
+            let filtered = []; for i len(entries) { if _serial_name(entries[i]) { array_push(filtered, entries[i]); } }
+            entries = filtered;
+        } elif spec.key == "i2c" {
+            let filtered = []; for i len(entries) { if regex_match(entries[i], "^i2c-[0-9]{1,3}$") { array_push(filtered, entries[i]); } }
+            entries = filtered;
+        }
+        groups[spec.key] = entries;
+    }
+    return map{ ok: true, executed: true, format: "pb_mcp.iot-device-inventory.v1",
+        tool: "iot_device_inventory", groups: groups,
+        serial_count: len(groups.serial), i2c_count: len(groups.i2c),
+        input_count: len(groups.input), usb_count: len(groups.usb),
+        descriptor_bound_directories: true, shell_used: false, active_probe: false };
+}
+
+fn _net_dns_lookup(args) {
+    _strict(args, ["domain", "record_type"], "net_dns_lookup");
+    let domain = str_lower(str_trim(_s(args, "domain", "")));
+    if domain == "" { throw "domain is required"; }
+    let record_type = str_upper(str_trim(_s(args, "record_type", "A")));
+    if not _contains(["A", "AAAA", "MX", "TXT", "CNAME", "NS", "SOA", "SRV", "CAA", "PTR"], record_type) {
+        throw "unsupported DNS record_type: " + record_type;
+    }
+    let result = WEB.web_dns_lookup(map{ host: domain, record_types: [record_type] });
+    result.format = "pb_mcp.net-dns-lookup.v1"; result.tool = "net_dns_lookup";
+    result.domain = domain; result.record_type = record_type;
+    result.records_list = if result.ok { result.records[record_type].values } else { [] };
+    return result;
+}
+
+fn _net_tls_inspect(args) {
+    _strict(args, ["host", "port"], "net_tls_inspect");
+    let host = str_lower(str_trim(_s(args, "host", "")));
+    if host == "" { throw "host is required"; }
+    let result = WEB.web_tls_inspect(map{ host: host, port: try args.port catch 443 });
+    result.format = "pb_mcp.net-tls-inspect.v1"; result.tool = "net_tls_inspect";
+    return result;
+}
+
+fn _tls_brief_fields(text) {
+    let fields = map{}; let lines = str_split(str(text), "\n");
+    for i len(lines) {
+        let line = str_trim(lines[i]); let colon = str_index_of(line, ":");
+        if colon <= 0 { continue; }
+        let key = str_lower(str_trim(str_slice(line, 0, colon)));
+        let value = str_trim(str_slice(line, colon + 1, len(line)));
+        if key == "protocol version" { fields.protocol = value; }
+        elif key == "ciphersuite" or key == "cipher" { fields.cipher = value; }
+        elif key == "verification" { fields.verification = value; }
+        elif key == "peer certificate" { fields.peer_certificate = value; }
+    }
+    return fields;
+}
+
+fn _tls_grade_from_inspection(inspection) {
+    if type(inspection) != "map" { throw "TLS inspection result must be an object"; }
+    let text = str(try inspection.output catch "") + "\n"
+        + str(try inspection.diagnostics catch "");
+    let fields = _tls_brief_fields(text);
+    let verified = (try inspection.ok catch false)
+        and (try inspection.certificate_verified catch false)
+        and (try inspection.hostname_verified catch false);
+    let protocol = try fields.protocol catch "unknown";
+    let cipher = try fields.cipher catch "unknown";
+    let lower_cipher = str_lower(cipher);
+    let weak_cipher = str_contains(lower_cipher, "rc4")
+        or str_contains(lower_cipher, "3des") or str_contains(lower_cipher, "des-")
+        or str_contains(lower_cipher, "null") or str_contains(lower_cipher, "export")
+        or str_contains(lower_cipher, "md5");
+    let score = 0; let grade = "F"; let forward_secrecy = false;
+    if verified {
+        if protocol == "TLSv1.3" {
+            score = 100; grade = "A+"; forward_secrecy = true;
+        } elif protocol == "TLSv1.2" {
+            score = 85; grade = "B";
+            forward_secrecy = str_contains(str_upper(cipher), "ECDHE")
+                or str_contains(str_upper(cipher), "DHE");
+            if forward_secrecy { score = 90; grade = "A"; }
+        } else {
+            score = 40; grade = "F";
+        }
+    }
+    if weak_cipher and score > 30 { score = 30; grade = "F"; }
+    return map{ grade: grade, score: score, protocol: protocol, cipher: cipher,
+        verified: verified, weak_cipher: weak_cipher,
+        forward_secrecy: forward_secrecy,
+        policy: "pb_mcp.tls-grade-policy.v1" };
+}
+
+fn _net_ssl_grade(args) {
+    _strict(args, ["host", "port"], "net_ssl_grade");
+    let host = str_lower(str_trim(_s(args, "host", "")));
+    if host == "" { throw "host is required"; }
+    let inspection = WEB.web_tls_inspect(map{ host: host,
+        port: try args.port catch 443 });
+    let grade = _tls_grade_from_inspection(inspection);
+    return map{ ok: inspection.ok and grade.verified,
+        executed: try inspection.executed catch false,
+        format: "pb_mcp.net-ssl-grade.v1", tool: "net_ssl_grade",
+        host: host, port: try inspection.port catch try args.port catch 443,
+        grade: grade.grade, score: grade.score, protocol: grade.protocol,
+        cipher: grade.cipher, weak_cipher: grade.weak_cipher,
+        forward_secrecy: grade.forward_secrecy,
+        certificate_verified: try inspection.certificate_verified catch false,
+        hostname_verified: try inspection.hostname_verified catch false,
+        dns_pinned: try inspection.dns_pinned catch false,
+        pinned_address: try inspection.pinned_address catch nil,
+        diagnostics: try inspection.diagnostics catch "",
+        policy: grade.policy, shell_used: false,
+        capability: "PB_WEB_TLS_ENABLE" };
+}
+
+fn _parse_ping_output(text, requested_count) {
+    let sent = requested_count; let received = 0; let loss = 100;
+    let rtt_min = nil; let rtt_avg = nil; let rtt_max = nil;
+    let lines = str_split(str(text), "\n");
+    for i len(lines) {
+        let stats = try regex_capture(str_lower(lines[i]),
+            "([0-9]+) packets transmitted, ([0-9]+) received, .*?([0-9.]+)% packet loss") catch nil;
+        if stats != nil and len(stats) >= 4 {
+            sent = parse_number(stats[1]); received = parse_number(stats[2]); loss = parse_number(stats[3]);
+        }
+        let timing = try regex_capture(str_lower(lines[i]),
+            "(?:rtt|round-trip) min/avg/max/(?:mdev|stddev) = ([0-9.]+)/([0-9.]+)/([0-9.]+)/") catch nil;
+        if timing != nil and len(timing) >= 4 {
+            rtt_min = parse_number(timing[1]); rtt_avg = parse_number(timing[2]); rtt_max = parse_number(timing[3]);
+        }
+    }
+    return map{ sent: sent, received: received, packet_loss_pct: loss,
+        rtt_min_ms: rtt_min, rtt_avg_ms: rtt_avg, rtt_max_ms: rtt_max };
+}
+
+fn _parse_tracepath_output(text, max_hops) {
+    let hops = []; let positions = map{}; let lines = str_split(str(text), "\n");
+    for i len(lines) {
+        let line = str_trim(lines[i]);
+        let parsed = try regex_capture(line, "^([0-9]+):[ ]+(.+)$") catch nil;
+        if parsed == nil or len(parsed) < 3 { continue; }
+        let hop_number = try parse_number(parsed[1]) catch 0;
+        if hop_number < 1 or hop_number > max_hops or hop_number != num_floor(hop_number) { continue; }
+        let detail = str_trim(parsed[2]);
+        let words = _words(detail);
+        let replied = len(words) > 0 and words[0] != "no" and words[0] != "*";
+        let address = if replied { words[0] } else { "*" };
+        if replied and (len(address) > 64 or not regex_match(address, "^[0-9A-Fa-f:.]+$")) { continue; }
+        let timing = try regex_capture(detail, "([0-9]+(?:[.][0-9]+)?)ms") catch nil;
+        let latency = if timing != nil and len(timing) >= 2 {
+            try parse_number(timing[1]) catch nil
+        } else { nil };
+        let row = map{ hop_number: hop_number, host: address, ip: address,
+            latency_ms: latency, replied: replied };
+        let key = str(hop_number);
+        if not map_has(positions, key) {
+            positions[key] = len(hops); array_push(hops, row);
+        } else {
+            let at = positions[key];
+            if not hops[at].replied and replied { hops[at] = row; }
+        }
+    }
+    return hops;
+}
+
+fn _net_traceroute(args) {
+    _strict(args, ["host", "max_hops", "allow_private"], "net_traceroute");
+    let host = str_lower(str_trim(_s(args, "host", "")));
+    if host == "" { throw "host is required"; }
+    let max_hops = try args.max_hops catch 30;
+    if type(max_hops) != "number" or max_hops != num_floor(max_hops)
+        or max_hops < 1 or max_hops > 64 {
+        throw "max_hops must be an integer from 1 to 64";
+    }
+    let allow_private = try args.allow_private catch false;
+    if type(allow_private) != "bool" { throw "allow_private must be boolean"; }
+    let target = NETWORK.resolve_target(host, "trace a bounded network path",
+        "PB_NET_TRACEROUTE_ENABLE", allow_private);
+    if not target.ok { return map{ ok: false, executed: false, host: host,
+        error: target.error, ssrf_fail_closed: true,
+        private_target: try target.private_target catch false,
+        mixed_trust_zone: try target.mixed_trust_zone catch false }; }
+    let selected = target.selected;
+    let family = if str_contains(selected, ":") { "-6" } else { "-4" };
+    let timeout_secs = sec.clamp(max_hops * 3 + 5, 8, 120);
+    let result = _fixed(["/usr/bin/tracepath", "/bin/tracepath"],
+        [family, "-n", "-m", str(max_hops), selected], timeout_secs, 131072);
+    if not result.ok { return map{ ok: false, executed: try result.executed catch false,
+        host: host, target_address: selected, error: result.error,
+        tool_available: try result.tool_available catch false,
+        timed_out: try result.timed_out catch false,
+        output_truncated: try result.output_truncated catch false }; }
+    let hops = _parse_tracepath_output(result.text, max_hops);
+    return map{ ok: true, executed: true, format: "pb_mcp.net-traceroute.v1",
+        host: host, target_address: selected, max_hops: max_hops, hops: hops,
+        hop_count: len(hops), reached: str_contains(str_lower(result.text), " reached"),
+        private_target: target.private_target,
+        resolved_address_count: len(target.addresses), dns_pinned: true,
+        reverse_dns_disabled: true, mixed_trust_zone_rejected: true,
+        timeout_secs: timeout_secs, output_ceiling_bytes: 131072,
+        executable: result.executable, shell_used: false,
+        process_group_terminated: result.process_group_terminated,
+        capability: "PB_NET_TRACEROUTE_ENABLE" };
+}
+
+fn _net_ping(args) {
+    _strict(args, ["host", "count", "allow_private"], "net_ping");
+    let host = str_lower(str_trim(_s(args, "host", "")));
+    if host == "" { throw "host is required"; }
+    let count = try args.count catch 4;
+    if type(count) != "number" or count != num_floor(count) or count < 1 or count > 100 {
+        throw "count must be an integer from 1 to 100";
+    }
+    let allow_private = try args.allow_private catch false;
+    if type(allow_private) != "bool" { throw "allow_private must be boolean"; }
+    let target = NETWORK.resolve_target(host, "send bounded ICMP echo requests",
+        "PB_NET_PING_ENABLE", allow_private);
+    if not target.ok { return map{ ok: false, executed: false, host: host,
+        error: target.error, ssrf_fail_closed: true,
+        private_target: try target.private_target catch false,
+        mixed_trust_zone: try target.mixed_trust_zone catch false }; }
+    let result = TERMINAL.network_probe_run("ping", ["-n", "-c", str(count), "-W", "2", target.selected]);
+    if not result.ok { return map{ ok: false, executed: try result.executed catch false,
+        host: host, target_address: target.selected,
+        error: try result.error catch "bounded ping failed" }; }
+    let stats = _parse_ping_output(result.stdout, count);
+    return map{ ok: result.command_ok or stats.received > 0, executed: true,
+        format: "pb_mcp.net-ping.v1", host: host, target_address: target.selected,
+        resolved_address_count: len(target.addresses), private_target: target.private_target,
+        sent: stats.sent, received: stats.received, packet_loss_pct: stats.packet_loss_pct,
+        rtt_min_ms: stats.rtt_min_ms, rtt_avg_ms: stats.rtt_avg_ms, rtt_max_ms: stats.rtt_max_ms,
+        exit_code: result.exit_code, timed_out: result.timed_out,
+        output_truncated: result.output_truncated,
+        process_group_terminated: result.process_group_terminated,
+        dns_pinned: true, mixed_trust_zone_rejected: true, shell_used: false,
+        capability: "PB_NET_PING_ENABLE" };
+}
+
+fn _port_list(value) {
+    let raw = value;
+    if raw == nil { raw = [22, 80, 443, 3000, 5432, 6379, 8080, 8443]; }
+    if type(raw) != "array" or len(raw) < 1 or len(raw) > 64 {
+        throw "ports must contain 1 to 64 TCP port numbers";
+    }
+    let ports = []; let seen = map{};
+    for i len(raw) {
+        let port = raw[i];
+        if type(port) != "number" or port != num_floor(port) or port < 1 or port > 65535 {
+            throw "each TCP port must be an integer from 1 to 65535";
+        }
+        let key = str(port);
+        if not map_has(seen, key) { seen[key] = true; array_push(ports, port); }
+    }
+    if len(ports) < 1 { throw "ports must not be empty"; }
+    return ports;
+}
+
+fn _selected_ipv4(target) {
+    for i len(target.addresses) {
+        if regex_match(target.addresses[i], "^[0-9]{1,3}(?:[.][0-9]{1,3}){3}$") {
+            return target.addresses[i];
+        }
+    }
+    return nil;
+}
+
+fn _net_port_scan(args) {
+    _strict(args, ["host", "ports", "timeout_ms", "allow_private"], "net_port_scan");
+    let host = str_lower(str_trim(_s(args, "host", "")));
+    if host == "" { throw "host is required"; }
+    let ports = _port_list(try args.ports catch nil);
+    let timeout_ms = try args.timeout_ms catch 2000;
+    if type(timeout_ms) != "number" or timeout_ms != num_floor(timeout_ms)
+        or timeout_ms < 25 or timeout_ms > 5000 {
+        throw "timeout_ms must be an integer from 25 to 5000";
+    }
+    let allow_private = try args.allow_private catch false;
+    if type(allow_private) != "bool" { throw "allow_private must be boolean"; }
+    let target = NETWORK.resolve_target(host, "perform bounded TCP port inspection",
+        "PB_NET_PORT_SCAN_ENABLE", allow_private);
+    if not target.ok { return map{ ok: false, executed: false, host: host,
+        error: target.error, ssrf_fail_closed: true,
+        private_target: try target.private_target catch false,
+        mixed_trust_zone: try target.mixed_trust_zone catch false }; }
+    let address = _selected_ipv4(target);
+    if address == nil { return map{ ok: false, executed: false, host: host,
+        error: "native TCP scanner currently requires a pinned IPv4 target",
+        dns_pinned: true, ipv6_only: true }; }
+    let rows = []; let open_count = 0; let started = now_ms();
+    for i len(ports) {
+        let connection = NATIVE_TCP.connect_ipv4(address, ports[i], timeout_ms);
+        let open = connection.ok;
+        if open { open_count = open_count + 1; NATIVE_TCP.close(connection); }
+        array_push(rows, map{ port: ports[i], open: open,
+            latency_ms: if open { connection.connect_elapsed_ms } else { nil } });
+    }
+    return map{ ok: true, executed: true, format: "pb_mcp.net-port-scan.v1",
+        tool: "net_port_scan", host: host, target_address: address, ports: rows,
+        scanned_count: len(rows), open_count: open_count, timeout_ms: timeout_ms,
+        elapsed_ms: now_ms() - started, private_target: target.private_target,
+        resolved_address_count: len(target.addresses), dns_pinned: true,
+        mixed_trust_zone_rejected: true, native_nonblocking: true,
+        per_connection_deadline: true, shell_used: false,
+        capability: "PB_NET_PORT_SCAN_ENABLE" };
+}
+
+fn _nmap_ports(value) {
+    let selected = value;
+    if selected == nil { selected = "22,80,443,3000,5432,6379,8080,8443"; }
+    let text = str_trim(str(selected));
+    if text=="" or len(text)>1024{throw "ports must be a bounded comma-separated list or range";}
+    let ports=[];let seen=map{};let tokens=str_split(text,",");
+    for i len(tokens){
+        let token=str_trim(tokens[i]);if token==""{throw "ports contains an empty item";}
+        let dash=str_index_of(token,"-");let first=0;let last=0;
+        if dash < 0 {
+            first = try parse_number(token) catch 0;
+            last = first;
+        } else {
+            if str_index_of(str_slice(token,dash+1,len(token)),"-")>=0{throw "port range is malformed";}
+            first=try parse_number(str_slice(token,0,dash)) catch 0;
+            last=try parse_number(str_slice(token,dash+1,len(token))) catch 0;
+        }
+        if first!=num_floor(first) or last!=num_floor(last) or first<1 or last>65535 or first>last{
+            throw "each port or range must stay within 1..65535";
+        }
+        if last-first+1+len(ports)>128{throw "quick service scan is limited to 128 ports";}
+        let port=first;while port<=last{let key=str(port);if not map_has(seen,key){seen[key]=true;array_push(ports,port);}port=port+1;}
+    }
+    if len(ports)<1 or len(ports)>128{throw "quick service scan requires 1 to 128 unique ports";}
+    return ports;
+}
+
+fn _service_hint(port) {
+    let known=map{"20":"ftp-data","21":"ftp","22":"ssh","23":"telnet","25":"smtp",
+        "53":"dns","80":"http","110":"pop3","143":"imap","443":"https","445":"smb",
+        "465":"smtps","587":"submission","993":"imaps","995":"pop3s","1883":"mqtt",
+        "3000":"http-alt","3306":"mysql","5432":"postgresql","5672":"amqp","6379":"redis",
+        "8080":"http-alt","8443":"https-alt","8883":"mqtts"};
+    return try known[str(port)] catch "unknown";
+}
+
+fn _banner_service(text,port) {
+    let lower=str_lower(text);let service=_service_hint(port);let confidence="well-known-port";
+    if service=="unknown"{confidence="none";}
+    if str_starts_with(lower,"ssh-"){service="ssh";confidence="banner";}
+    elif str_contains(lower,"smtp"){service="smtp";confidence="banner";}
+    elif str_contains(lower,"ftp"){service="ftp";confidence="banner";}
+    elif str_contains(lower,"http/"){service="http";confidence="banner";}
+    elif str_contains(lower,"redis"){service="redis";confidence="banner";}
+    elif str_contains(lower,"mysql"){service="mysql";confidence="banner";}
+    return map{service:service,service_confidence:confidence};
+}
+
+fn _safe_banner(bytes) {
+    let text=try bytes_to_str(bytes) catch nil;if text==nil{return map{text:"",encoding:"base64",base64:base64_encode_bytes(bytes)};}
+    let out="";for i len(text){let code=strcharcodeat(text,i);if code==9 or code==10 or code==13 or code>=32{out=out+str_slice(text,i,i+1);}}
+    return map{text:str_trim(out),encoding:"utf-8",base64:nil};
+}
+
+fn _net_nmap_quick(args) {
+    _strict(args,["host","target","ports","timeout_ms","banner_timeout_ms","allow_private","confirm"],"net_nmap_quick");
+    if map_has(args,"host") and map_has(args,"target"){throw "provide host or target, not both";}
+    let host=str_lower(str_trim(_s(args,"host",_s(args,"target",""))));if host==""{throw "host or target is required";}
+    if str_contains(host,"/"){throw "quick service scan accepts one host, not a CIDR range";}
+    if (try args.confirm catch false)!=true{throw "net_nmap_quick requires confirm=true";}
+    let ports=_nmap_ports(try args.ports catch nil);let timeout=try args.timeout_ms catch 500;
+    let banner_timeout=try args.banner_timeout_ms catch 100;
+    if type(timeout)!="number" or timeout!=num_floor(timeout) or timeout<25 or timeout>3000{throw "timeout_ms must be an integer from 25 to 3000";}
+    if type(banner_timeout)!="number" or banner_timeout!=num_floor(banner_timeout) or banner_timeout<10 or banner_timeout>1000{throw "banner_timeout_ms must be an integer from 10 to 1000";}
+    let allow_private=try args.allow_private catch false;if type(allow_private)!="bool"{throw "allow_private must be boolean";}
+    let target=NETWORK.resolve_target(host,"perform bounded TCP service discovery","PB_NET_NMAP_ENABLE",allow_private);
+    if not target.ok{return map{ok:false,executed:false,tool:"net_nmap_quick",host:host,error:target.error,ssrf_fail_closed:true};}
+    let address=_selected_ipv4(target);if address==nil{return map{ok:false,executed:false,host:host,error:"native service scanner requires a pinned IPv4 target",ipv6_only:true};}
+    let rows=[];let open_count=0;let started=now_ms();
+    for i len(ports){let connection=NATIVE_TCP.connect_ipv4(address,ports[i],timeout);
+        if connection.ok{open_count=open_count+1;let banner=NATIVE_TCP.read_available_bytes(connection,512,banner_timeout,20);
+            let safe=map{text:"",encoding:"utf-8",base64:nil};
+            if banner.ok{safe=_safe_banner(banner.bytes);}
+            let banner_count=0;if banner.ok{banner_count=banner.count;}
+            let identified=_banner_service(safe.text,ports[i]);NATIVE_TCP.close(connection);
+            array_push(rows,map{port:ports[i],protocol:"tcp",state:"open",service:identified.service,
+                service_confidence:identified.service_confidence,banner:safe.text,banner_encoding:safe.encoding,
+                banner_base64:safe.base64,banner_bytes:banner_count,banner_truncated:try banner.truncated catch false,
+                latency_ms:connection.connect_elapsed_ms});
+        } else {array_push(rows,map{port:ports[i],protocol:"tcp",state:"closed-or-filtered",service:_service_hint(ports[i]),
+            service_confidence:"well-known-port",banner:"",banner_bytes:0,latency_ms:nil});}
+    }
+    return map{ok:true,executed:true,format:"pb_mcp.net-quick-service-scan.v1",tool:"net_nmap_quick",
+        host:host,target_address:address,ports:rows,scanned_count:len(rows),open_count:open_count,
+        elapsed_ms:now_ms()-started,timeout_ms:timeout,banner_timeout_ms:banner_timeout,
+        banner_max_bytes:512,private_target:target.private_target,resolved_address_count:len(target.addresses),
+        dns_pinned:true,mixed_trust_zone_rejected:true,native_nonblocking:true,per_connection_deadline:true,
+        single_host_only:true,version_probe_active:false,shell_used:false,confirmed:true,capability:"PB_NET_NMAP_ENABLE"};
+}
+
+fn _ssh_material(path, maximum, label) {
+    path = sec.safe_rel_path(path, "");
+    if path == "" { throw label + " path is required"; }
+    let loaded = sec.read_project_bytes_info(path, maximum);
+    if loaded.truncated or loaded.source_size != len(loaded.bytes) {
+        throw label + " exceeds its byte ceiling";
+    }
+    return loaded.bytes;
+}
+
+fn _ssh_spec(args, action, capability) {
+    let host = str_lower(str_trim(_s(args, "host", "")));
+    let user = str_trim(_s(args, "user", ""));
+    if host == "" { throw "host is required"; }
+    if user == "" or len(user) > 64 or not regex_match(user, "^[A-Za-z_][A-Za-z0-9_.-]{0,63}$") {
+        throw "user must be a valid bounded SSH account name";
+    }
+    let allow_private = try args.allow_private catch false;
+    if type(allow_private) != "bool" { throw "allow_private must be boolean"; }
+    let target = NETWORK.resolve_target(host, action, capability, allow_private);
+    if not target.ok { return map{ ok: false, host: host, error: target.error,
+        ssrf_fail_closed: true, private_target: try target.private_target catch false }; }
+    let address = _selected_ipv4(target);
+    if address == nil { return map{ ok: false, host: host,
+        error: "OpenSSH adapter currently requires a pinned IPv4 target", ipv6_only: true }; }
+    let port = try args.port catch 22;
+    let timeout = try args.timeout_secs catch 15;
+    let maximum = try args.max_output_bytes catch 1048576;
+    if type(port) != "number" or port != num_floor(port) or port < 1 or port > 65535 {
+        throw "port must be an integer from 1 to 65535";
+    }
+    if type(timeout) != "number" or timeout != num_floor(timeout) or timeout < 1 or timeout > 120 {
+        throw "timeout_secs must be an integer from 1 to 120";
+    }
+    if type(maximum) != "number" or maximum != num_floor(maximum)
+       or maximum < 1 or maximum > 4194304 {
+        throw "max_output_bytes must be an integer from 1 to 4194304";
+    }
+    return map{ ok: true, host: host, user: user, pinned_address: address,
+        port: port, timeout_secs: timeout, max_output_bytes: maximum,
+        private_target: target.private_target, resolved_address_count: len(target.addresses),
+        key_bytes: _ssh_material(_s(args, "key_path", ""), OPENSSH.MAX_KEY_BYTES, "SSH key"),
+        known_hosts_bytes: _ssh_material(_s(args, "known_hosts_path", ""),
+            OPENSSH.MAX_KNOWN_HOSTS_BYTES, "SSH known-hosts") };
+}
+
+fn _ssh_public(result, spec, capability) {
+    result.capability = capability; result.private_target = spec.private_target;
+    result.resolved_address_count = spec.resolved_address_count;
+    result.credentials_returned = false; result.credentials_in_argv = false;
+    result.local_paths_returned = false; result.confirmed = true;
+    return result;
+}
+
+fn _net_ssh_exec(args) {
+    _strict(args, ["host","user","command","key_path","known_hosts_path","port",
+        "timeout_secs","max_output_bytes","allow_private","confirm"], "net_ssh_exec");
+    if (try args.confirm catch false) != true { throw "net_ssh_exec requires confirm=true"; }
+    let command = _s(args, "command", "");
+    if len(str_to_bytes(command)) < 1 or len(str_to_bytes(command)) > OPENSSH.MAX_COMMAND_BYTES {
+        throw "command must contain 1..16384 UTF-8 bytes";
+    }
+    let spec = _ssh_spec(args, "execute an authenticated remote SSH command", "PB_NET_SSH_EXEC_ENABLE");
+    if not spec.ok { spec.executed = false; return spec; }
+    spec.command = command;
+    return _ssh_public(OPENSSH.execute(spec), spec, "PB_NET_SSH_EXEC_ENABLE");
+}
+
+fn _net_sftp_upload(args) {
+    _strict(args, ["host","user","local_path","remote_path","key_path","known_hosts_path","port",
+        "timeout_secs","max_output_bytes","allow_private","confirm"], "net_sftp_upload");
+    if (try args.confirm catch false) != true { throw "net_sftp_upload requires confirm=true"; }
+    let source = sec.read_project_bytes_info(_s(args, "local_path", ""), OPENSSH.MAX_TRANSFER_BYTES);
+    if source.truncated or source.source_size != len(source.bytes) { throw "upload source exceeds 67108864 bytes"; }
+    let spec = _ssh_spec(args, "upload one project file through SFTP", "PB_NET_SFTP_UPLOAD_ENABLE");
+    if not spec.ok { spec.executed = false; return spec; }
+    spec.remote_path = _s(args, "remote_path", "");
+    let result = OPENSSH.upload(spec, source.bytes);
+    result.local_path = sec.safe_rel_path(_s(args, "local_path", ""), "");
+    result.race_resistant_source = true; result.payload_returned = false;
+    return _ssh_public(result, spec, "PB_NET_SFTP_UPLOAD_ENABLE");
+}
+
+fn _publish_sftp_download(local, payload, maximum, overwrite) {
+    if overwrite { return sec.write_project_bytes_atomic(local, payload, maximum); }
+    return sec.write_project_bytes_new_exclusive(local, payload, maximum);
+}
+
+fn _net_sftp_download(args) {
+    _strict(args, ["host","user","local_path","remote_path","key_path","known_hosts_path","port",
+        "timeout_secs","max_output_bytes","max_bytes","allow_private","overwrite","confirm"], "net_sftp_download");
+    if (try args.confirm catch false) != true { throw "net_sftp_download requires confirm=true"; }
+    let maximum = try args.max_bytes catch 16777216;
+    if type(maximum) != "number" or maximum != num_floor(maximum) or maximum < 1
+       or maximum > OPENSSH.MAX_TRANSFER_BYTES { throw "max_bytes must be an integer from 1 to 67108864"; }
+    let overwrite = try args.overwrite catch false;
+    if type(overwrite) != "bool" { throw "overwrite must be boolean"; }
+    let local = sec.safe_rel_path(_s(args, "local_path", ""), "");
+    if local == "" { throw "local_path is required"; }
+    let spec = _ssh_spec(args, "download one remote file through SFTP", "PB_NET_SFTP_DOWNLOAD_ENABLE");
+    if not spec.ok { spec.executed = false; return spec; }
+    spec.remote_path = _s(args, "remote_path", "");
+    let result = OPENSSH.download(spec, maximum);
+    if result.ok {
+        let destination_preexisting = try sec.project_path_exists(local) catch true;
+        result.destination_preexisting = destination_preexisting;
+        let published = try _publish_sftp_download(local, result.payload, maximum, overwrite) catch nil;
+        if published == nil {
+            result.ok = false; result.error = if overwrite {
+                "atomic local publication failed"
+            } else { "local destination exists or no-replace publication failed" };
+            result.publication_error = result.error;
+            result.atomic_publication = false; result.no_replace = not overwrite;
+        } else {
+            result.atomic_publication = try published.atomic catch false;
+            result.atomic_visibility = try published.atomic_visibility catch result.atomic_publication;
+            result.atomic_namespace_admission = try published.atomic_namespace_admission catch result.atomic_publication;
+            result.no_replace = not overwrite; result.local_path = local;
+        }
+    }
+    map_remove(result, "payload"); result.payload_returned = false;
+    return _ssh_public(result, spec, "PB_NET_SFTP_DOWNLOAD_ENABLE");
+}
+
+fn _dns_name(value) {
+    let host = str_lower(str_trim(str(value)));
+    if len(host) < 3 or len(host) > 253 or not str_contains(host, ".") { return ""; }
+    if regex_match(host, "^[0-9]{1,3}(?:[.][0-9]{1,3}){3}$") { return ""; }
+    let labels = str_split(host, ".");
+    for i len(labels) {
+        let label = labels[i];
+        if len(label) < 1 or len(label) > 63 or str_starts_with(label, "-")
+            or str_ends_with(label, "-") or not regex_match(label, "^[a-z0-9-]+$") {
+            return "";
+        }
+    }
+    return host;
+}
+
+fn _parse_ns_candidates(text) {
+    let out = []; let seen = map{}; let lines = str_split(str(text), "\n");
+    for i len(lines) {
+        let value = str_lower(str_trim(lines[i]));
+        if str_ends_with(value, ".") { value = str_slice(value, 0, len(value) - 1); }
+        value = _dns_name(value);
+        if value != "" and not map_has(seen, value) {
+            seen[value] = true; array_push(out, value);
+        }
+        if len(out) >= 16 { break; }
+    }
+    return array_sort(out);
+}
+
+fn _parse_axfr_output(text) {
+    let records = []; let soa_count = 0; let total_chars = 0;
+    let lines = str_split(str(text), "\n");
+    for i len(lines) {
+        let line = str_trim(lines[i]);
+        if line == "" or str_starts_with(line, ";") { continue; }
+        if len(line) > 4096 { return map{ ok: false, error: "AXFR record exceeds line bound" }; }
+        total_chars = total_chars + len(line);
+        if total_chars > 500000 or len(records) >= 500 {
+            return map{ ok: false, error: "AXFR response exceeds record bound",
+                response_truncated: true };
+        }
+        let words = _words(line);
+        let is_record = len(words) >= 5;
+        if is_record {
+            let rr_type = str_upper(words[3]);
+            if rr_type == "SOA" { soa_count = soa_count + 1; }
+            array_push(records, line);
+        }
+    }
+    let lower = str_lower(str(text));
+    let status = try regex_capture(lower, "status: ([a-z]+)") catch nil;
+    let response_status = if status != nil and len(status) >= 2 { str_upper(status[1]) } else { "UNKNOWN" };
+    let transferred = response_status == "NOERROR" and soa_count >= 2 and len(records) >= 2;
+    return map{ ok: true, records: records, record_count: len(records),
+        soa_count: soa_count, response_status: response_status,
+        transferred: transferred, refused: response_status == "REFUSED",
+        response_truncated: false };
+}
+
+fn _discover_axfr_nameserver(domain) {
+    let result = _fixed(["/usr/bin/dig", "/bin/dig"],
+        [domain, "NS", "+short", "+time=3", "+tries=1"], 5, 32768);
+    if not result.ok { return map{ ok: false,
+        error: "authoritative nameserver discovery failed: " + str(result.error) }; }
+    let candidates = _parse_ns_candidates(result.text);
+    if len(candidates) == 0 { return map{ ok: false,
+        error: "no valid authoritative nameserver was discovered" }; }
+    return map{ ok: true, nameserver: candidates[0], candidates: candidates,
+        candidate_count: len(candidates), deterministic_selection: true };
+}
+
+fn _net_dns_zone_transfer(args) {
+    _strict(args, ["domain", "nameserver", "allow_private", "confirm"],
+        "net_dns_zone_transfer");
+    let domain = _dns_name(_s(args, "domain", ""));
+    if domain == "" { throw "domain must be a valid DNS name"; }
+    let confirm = try args.confirm catch false;
+    if confirm != true { throw "net_dns_zone_transfer requires confirm=true"; }
+    let allow_private = try args.allow_private catch false;
+    if type(allow_private) != "bool" { throw "allow_private must be boolean"; }
+    sec.require_trusted("attempt an authorized DNS zone transfer",
+        "PB_NET_DNS_AXFR_ENABLE");
+    let requested = str_lower(str_trim(_s(args, "nameserver", "")));
+    let discovery = nil; let nameserver = requested;
+    if nameserver == "" {
+        discovery = _discover_axfr_nameserver(domain);
+        if not discovery.ok { return map{ ok: false, executed: false, domain: domain,
+            error: discovery.error, discovery_failed: true }; }
+        nameserver = discovery.nameserver;
+    } else if not regex_match(nameserver, "^[0-9A-Za-z][0-9A-Za-z.:-]{0,252}$") {
+        throw "nameserver is malformed";
+    }
+    let target = NETWORK.resolve_target(nameserver,
+        "connect to an authorized AXFR nameserver", "PB_NET_DNS_AXFR_ENABLE",
+        allow_private);
+    if not target.ok { return map{ ok: false, executed: false, domain: domain,
+        nameserver: nameserver, error: target.error, ssrf_fail_closed: true,
+        private_target: try target.private_target catch false,
+        mixed_trust_zone: try target.mixed_trust_zone catch false }; }
+    let result = _fixed(["/usr/bin/dig", "/bin/dig"], ["@" + target.selected,
+        domain, "AXFR", "+tcp", "+time=10", "+tries=1", "+noall", "+answer", "+comments"],
+        15, 524288);
+    if not result.ok { return map{ ok: false, executed: try result.executed catch false,
+        domain: domain, nameserver: nameserver, nameserver_address: target.selected,
+        error: result.error, timed_out: try result.timed_out catch false,
+        output_truncated: try result.output_truncated catch false }; }
+    let parsed = _parse_axfr_output(result.text);
+    if not parsed.ok { return map{ ok: false, executed: true, domain: domain,
+        nameserver: nameserver, nameserver_address: target.selected,
+        error: parsed.error, response_truncated: try parsed.response_truncated catch false }; }
+    return map{ ok: true, executed: true, format: "pb_mcp.net-dns-zone-transfer.v1",
+        domain: domain, nameserver: nameserver, nameserver_address: target.selected,
+        nameserver_discovered: requested == "", discovered_candidates:
+            if discovery == nil { [] } else { discovery.candidates },
+        transferred: parsed.transferred, records: parsed.records,
+        record_count: parsed.record_count, soa_count: parsed.soa_count,
+        response_status: parsed.response_status, refused: parsed.refused,
+        details: if parsed.transferred {
+            "AXFR zone transfer completed with verified SOA boundaries"
+        } else { "AXFR did not return a complete SOA-bounded zone" },
+        private_target: target.private_target,
+        resolved_address_count: len(target.addresses), dns_pinned: true,
+        mixed_trust_zone_rejected: true, shell_used: false,
+        max_records: 500, output_ceiling_bytes: 524288,
+        explicit_confirmation: true, capability: "PB_NET_DNS_AXFR_ENABLE" };
+}
+
+fn _whois_referral(text) {
+    let lines = str_split(str(text), "\n");
+    for i len(lines) {
+        let line = str_replace_all(lines[i], "\r", "");
+        let colon = str_index_of(line, ":");
+        if colon <= 0 { continue; }
+        let key = str_lower(str_trim(str_slice(line, 0, colon)));
+        if key == "refer" or key == "whois" {
+            let host = _dns_name(str_slice(line, colon + 1, len(line)));
+            if host != "" { return host; }
+        }
+    }
+    return "";
+}
+
+fn _whois_exchange(address, query, timeout_ms, max_response_bytes) {
+    let socket = NATIVE_TCP.connect_ipv4(address, 43, timeout_ms);
+    if not socket.ok { return map{ ok: false, error: socket.error,
+        timeout: try socket.timeout catch false }; }
+    let wrote = NATIVE_TCP.write_text(socket, query + "\r\n", timeout_ms);
+    if not wrote.ok { NATIVE_TCP.close(socket); return wrote; }
+    let response = NATIVE_TCP.read_to_eof(socket, max_response_bytes, timeout_ms);
+    NATIVE_TCP.close(socket);
+    if not response.ok { return response; }
+    return map{ ok: true, text: response.text, response_bytes: response.count,
+        eof_verified: response.eof, output_truncated: response.output_truncated,
+        shell_used: false, native_nonblocking: true };
+}
+
+fn _whois_ipv4(target) {
+    let selected = _selected_ipv4(target);
+    if selected == nil { return map{ ok: false,
+        error: "native WHOIS currently requires a pinned IPv4 endpoint" }; }
+    return map{ ok: true, address: selected };
+}
+
+fn _net_whois(args) {
+    _strict(args, ["host", "domain", "timeout_ms", "max_response_bytes"], "net_whois");
+    if map_has(args, "host") and map_has(args, "domain") {
+        throw "provide host or domain, not both";
+    }
+    let domain = _dns_name(_s(args, "host", _s(args, "domain", "")));
+    if domain == "" { throw "WHOIS domain is missing or malformed"; }
+    let timeout_ms = try args.timeout_ms catch 3000;
+    if type(timeout_ms) != "number" or timeout_ms != num_floor(timeout_ms)
+        or timeout_ms < 100 or timeout_ms > 10000 {
+        throw "timeout_ms must be an integer from 100 to 10000";
+    }
+    let maximum = try args.max_response_bytes catch 131072;
+    if type(maximum) != "number" or maximum != num_floor(maximum)
+        or maximum < 1024 or maximum > 262144 {
+        throw "max_response_bytes must be an integer from 1024 to 262144";
+    }
+    let bootstrap = NETWORK.resolve_public("whois.iana.org",
+        "query public WHOIS registry", "PB_NET_WHOIS_ENABLE");
+    if not bootstrap.ok { return map{ ok: false, executed: false, host: domain,
+        error: bootstrap.error, ssrf_fail_closed: true }; }
+    let bootstrap_ipv4 = _whois_ipv4(bootstrap);
+    if not bootstrap_ipv4.ok { return map{ ok: false, executed: false,
+        host: domain, error: bootstrap_ipv4.error, dns_pinned: true }; }
+    let first = _whois_exchange(bootstrap_ipv4.address, domain, timeout_ms, maximum);
+    if not first.ok { return map{ ok: false, executed: true, host: domain,
+        registry: "whois.iana.org", error: first.error,
+        timed_out: try first.timeout catch false, dns_pinned: true }; }
+    let referral = _whois_referral(first.text);
+    let response = first; let registry = "whois.iana.org";
+    let referral_followed = false; let referral_address = nil;
+    if referral != "" and referral != "whois.iana.org" {
+        let referred = NETWORK.resolve_public(referral,
+            "follow public WHOIS referral", "PB_NET_WHOIS_ENABLE");
+        if not referred.ok { return map{ ok: false, executed: true, host: domain,
+            registry: referral, error: referred.error,
+            referral_rejected: true, ssrf_fail_closed: true }; }
+        let endpoint = _whois_ipv4(referred);
+        if not endpoint.ok { return map{ ok: false, executed: true, host: domain,
+            registry: referral, error: endpoint.error, dns_pinned: true }; }
+        let second = _whois_exchange(endpoint.address, domain, timeout_ms, maximum);
+        if not second.ok { return map{ ok: false, executed: true, host: domain,
+            registry: referral, error: second.error,
+            timed_out: try second.timeout catch false, dns_pinned: true }; }
+        response = second; registry = referral; referral_followed = true;
+        referral_address = endpoint.address;
+    }
+    return map{ ok: true, executed: true, format: "pb_mcp.net-whois.v1",
+        tool: "net_whois", host: domain, registry: registry,
+        response: response.text, response_bytes: response.response_bytes,
+        referral_followed: referral_followed, referral_address: referral_address,
+        referral_limit: 1, output_truncated: false, eof_verified: true,
+        dns_pinned: true, ssrf_fail_closed: true, shell_used: false,
+        native_nonblocking: true, encrypted_transport: false,
+        authenticated_transport: false,
+        transport_warning: "legacy WHOIS on TCP/43 is plaintext and unauthenticated",
+        capability: "PB_NET_WHOIS_ENABLE" };
+}
+
+fn _net_modbus_read(args) {
+    _strict(args, ["host", "port", "register", "count", "unit_id", "function",
+        "timeout_secs", "allow_private"], "net_modbus_read");
+    let host = str_lower(str_trim(_s(args, "host", "")));
+    if host == "" { throw "host is required"; }
+    let port = try args.port catch 502;
+    let address = try args.register catch 0;
+    let count = try args.count catch 1;
+    let unit = try args.unit_id catch 1;
+    let function_name = str_lower(str_trim(_s(args, "function", "holding")));
+    let timeout_secs = try args.timeout_secs catch 5;
+    let allow_private = try args.allow_private catch false;
+    if type(port) != "number" or port != num_floor(port) or port < 1 or port > 65535 {
+        throw "port must be an integer from 1 to 65535";
+    }
+    if type(address) != "number" or address != num_floor(address) or address < 0 or address > 65535 {
+        throw "register must be an integer from 0 to 65535";
+    }
+    let code = MODBUS.function_code(function_name);
+    let maximum = if code <= 2 { 2000 } else { 125 };
+    if type(count) != "number" or count != num_floor(count) or count < 1 or count > maximum {
+        throw "count exceeds the selected Modbus function bound";
+    }
+    if type(unit) != "number" or unit != num_floor(unit) or unit < 1 or unit > 247 {
+        throw "unit_id must be an integer from 1 to 247";
+    }
+    if type(timeout_secs) != "number" or timeout_secs != num_floor(timeout_secs)
+        or timeout_secs < 1 or timeout_secs > 30 {
+        throw "timeout_secs must be an integer from 1 to 30";
+    }
+    if type(allow_private) != "bool" { throw "allow_private must be boolean"; }
+    let target = NETWORK.resolve_target(host, "read bounded Modbus TCP values",
+        "PB_NET_MODBUS_ENABLE", allow_private);
+    if not target.ok { return map{ ok: false, executed: false, host: host,
+        error: target.error, ssrf_fail_closed: true,
+        private_target: try target.private_target catch false,
+        mixed_trust_zone: try target.mixed_trust_zone catch false }; }
+    let selected = _selected_ipv4(target);
+    if selected == nil { return map{ ok: false, executed: false, host: host,
+        error: "native Modbus currently requires a pinned IPv4 target",
+        dns_pinned: true, ipv6_only: true }; }
+    let result = MODBUS.read_ipv4(selected, port, map{
+        unit_id: unit, function: function_name, address: address,
+        count: count, timeout_ms: timeout_secs * 1000
+    });
+    result.executed = true; result.tool = "net_modbus_read";
+    result.host = host; result.target_address = selected; result.port = port;
+    result.register = address; result.requested_count = count;
+    result.unit_id = unit; result.function = function_name;
+    result.tool_available = true; result.dns_pinned = true;
+    result.private_target = target.private_target;
+    result.resolved_address_count = len(target.addresses);
+    result.mixed_trust_zone_rejected = true;
+    result.encrypted_transport = false;
+    result.authenticated_transport = false;
+    result.transport_warning = "Modbus TCP is plaintext and unauthenticated; use a trusted isolated network or tunnel";
+    result.capability = "PB_NET_MODBUS_ENABLE";
+    return result;
+}
+
+fn _ipv4_literal(value) {
+    let parts = str_split(str(value), "."); if len(parts) != 4 { return nil; }
+    let bytes = [];
+    for i 4 {
+        if parts[i] == "" or not regex_match(parts[i], "^[0-9]{1,3}$") { return nil; }
+        let number = try parse_number(parts[i]) catch nil;
+        if number == nil or number != num_floor(number) or number < 0 or number > 255 { return nil; }
+        array_push(bytes, number);
+    }
+    return bytes;
+}
+
+fn _wol_target_allowed(value) {
+    let bytes = _ipv4_literal(value); if bytes == nil { return false; }
+    if bytes == [255,255,255,255] { return true; }
+    if bytes[0] == 10 or (bytes[0] == 192 and bytes[1] == 168)
+        or (bytes[0] == 172 and bytes[1] >= 16 and bytes[1] <= 31)
+        or (bytes[0] == 169 and bytes[1] == 254) { return true; }
+    return bytes[0] == 127 and sec.bool_env("PB_PROJECT_TEST_ENABLE", false);
+}
+
+fn _net_wake_on_lan(args) {
+    _strict(args, ["mac", "mac_address", "broadcast", "broadcast_ip", "port", "timeout_ms"],
+        "net_wake_on_lan");
+    if map_has(args, "mac") and map_has(args, "mac_address") {
+        throw "provide mac or mac_address, not both";
+    }
+    if map_has(args, "broadcast") and map_has(args, "broadcast_ip") {
+        throw "provide broadcast or broadcast_ip, not both";
+    }
+    let mac = str_trim(_s(args, "mac", _s(args, "mac_address", "")));
+    let destination = str_trim(_s(args, "broadcast", _s(args, "broadcast_ip", "255.255.255.255")));
+    let port = try args.port catch 9; let timeout_ms = try args.timeout_ms catch 500;
+    let parsed = WOL.parse_mac(mac); if not parsed.ok { throw parsed.error; }
+    if not _wol_target_allowed(destination) {
+        throw "Wake-on-LAN target must be an explicit private, link-local, or limited-broadcast IPv4 literal";
+    }
+    if type(port) != "number" or port != num_floor(port) or port < 1 or port > 65535 {
+        throw "port must be an integer from 1 to 65535";
+    }
+    if type(timeout_ms) != "number" or timeout_ms != num_floor(timeout_ms)
+        or timeout_ms < 10 or timeout_ms > 5000 { throw "timeout_ms must be an integer from 10 to 5000"; }
+    sec.require_trusted("send one Wake-on-LAN magic packet", "PB_NET_WAKE_ENABLE");
+    let broadcast = destination != "127.0.0.1";
+    let destination_class = "local-ipv4";
+    if destination == "255.255.255.255" { destination_class = "limited-broadcast"; }
+    elif str_starts_with(destination, "127.") { destination_class = "loopback-test"; }
+    let result = WOL.send_ipv4(parsed.canonical, destination, port,
+        map{ timeout_ms: timeout_ms, broadcast: broadcast });
+    result.tool = "net_wake_on_lan"; result.executed = try result.sent catch false;
+    result.target = destination; result.target_class = destination_class;
+    result.capability = "PB_NET_WAKE_ENABLE"; result.single_datagram = true;
+    result.retry_count = 0; result.fallback_attempted = false;
+    return result;
+}
+
+fn _runtime_candidates() {
+    let out = []; let configured = try env_get("PBLANG_BIN") catch nil;
+    if configured != nil and type(configured) == "string" and str_starts_with(configured, "/")
+        and path_basename(configured) == "pblang" { array_push(out, configured); }
+    let local = path_join(path_dirname(cwd()), "pblang/target/release/pblang");
+    if len(out) == 0 or out[0] != local { array_push(out, local); }
+    return out;
+}
+
+fn _held_executable(candidates) {
+    for i len(candidates) {
+        let path = candidates[i];
+        if type(path) == "string" and str_starts_with(path, "/") and path_basename(path) == "pblang" {
+            let parent = DIRFS.open_absolute(path_dirname(path), false, false);
+            if parent.ok {
+                let child = DIRFS.child_file_descriptor(parent, path_basename(path));
+                if child.ok { return map{ ok: true, parent: parent, child: child,
+                    path: "/proc/self/fd/" + str(child.fd) }; }
+                DIRFS.close(parent);
+            }
+        }
+    }
+    return map{ ok: false, error: "current PBLang runtime cannot be held safely" };
+}
+
+fn _close_held_executable(held) {
+    if held != nil and (try held.ok catch false) {
+        let child_closed = DIRFS.close_child_descriptor(held.parent, held.child);
+        let parent_closed = DIRFS.close(held.parent);
+        return child_closed and parent_closed;
+    }
+    return true;
+}
+
+fn _http_benchmark_execute(items, concurrency) {
+    if type(items) != "array" or len(items) < 1 or len(items) > 64 {
+        throw "HTTP benchmark items must contain 1 to 64 requests";
+    }
+    if type(concurrency) != "number" or concurrency != num_floor(concurrency)
+        or concurrency < 1 or concurrency > 8 or concurrency > len(items) {
+        throw "HTTP benchmark concurrency must be within 1..min(8, requests)";
+    }
+    for i len(items) {
+        if map_has(items[i], "fixture") and not sec.bool_env("PB_PROJECT_TEST_ENABLE", false) {
+            throw "fixture transport is test-only";
+        }
+    }
+    if platform() != "linux" or not PROCESS.status().available or not DIRFS.available().ok {
+        throw "concurrent HTTP benchmark currently requires Linux process and directory handles";
+    }
+    let root = DIRFS.open(".", false, false);
+    if not root.ok { throw "project root cannot be held for HTTP benchmark workers"; }
+    let worker = DIRFS.child_file_descriptor(root, "tools/net_http_benchmark_worker.sapp");
+    if not worker.ok { DIRFS.close(root); throw "HTTP benchmark worker source cannot be held safely"; }
+    let runtime = _held_executable(_runtime_candidates());
+    if not runtime.ok {
+        DIRFS.close_child_descriptor(root, worker); DIRFS.close(root); throw runtime.error;
+    }
+    let chunks = [];
+    for _slot concurrency { array_push(chunks, []); }
+    for i len(items) { array_push(chunks[num_mod(i, concurrency)], items[i]); }
+    let states = []; let failed = "";
+    for slot len(chunks) {
+        if len(chunks[slot]) > 0 {
+            let request = map{ format: "pb_mcp.net-http-benchmark-worker.request.v1",
+                worker_slot: slot, items: chunks[slot] };
+            let environment = map{ PB_NETWORK_PROFILE: "local", PB_NET_HTTP_BENCHMARK_ENABLE: "1" };
+            if map_has(chunks[slot][0], "fixture") { environment.PB_PROJECT_TEST_ENABLE = "1"; }
+            let state = PROCESS.start(runtime.path,
+                ["run", "/proc/self/fd/" + str(worker.fd), "--allow-all"], map{
+                    timeout_secs: 35, startup_timeout_ms: 5000, max_output_bytes: 16384,
+                    max_memory_bytes: 805306368,
+                    stdin_bytes: str_to_bytes(JSON.stringify(request) + "\n"),
+                    inherit_environment: false, environment: environment
+                });
+            if not state.ok { failed = str(try state.error catch "worker start failed"); break; }
+            array_push(states, state);
+        }
+    }
+    if failed != "" {
+        for si len(states) { try PROCESS.cancel(states[si], 100) catch nil; try PROCESS.finish(states[si], 1500) catch nil; }
+    }
+    let results = [];
+    if failed == "" {
+        for si len(states) {
+            let finished = PROCESS.finish(states[si], 38000);
+            if not finished.ok or not finished.command_ok or finished.output_truncated
+                or not finished.process_group_terminated or not finished.stdout_utf8 {
+                if failed == "" { failed = "bounded benchmark worker failed"; }
+            } else {
+                let row = try JSON.parse(str_trim(finished.stdout)) catch nil;
+                if type(row) != "map" or (try row.format catch "") != "pb_mcp.net-http-benchmark-worker.response.v1"
+                    or type(try row.results catch nil) != "array" {
+                    if failed == "" { failed = "benchmark worker returned malformed output"; }
+                } else { for ri len(row.results) { array_push(results, row.results[ri]); } }
+            }
+        }
+    }
+    let worker_closed = DIRFS.close_child_descriptor(root, worker);
+    let root_closed = DIRFS.close(root); let runtime_closed = _close_held_executable(runtime);
+    if failed != "" { throw "HTTP benchmark worker failed: " + failed; }
+    if not worker_closed or not root_closed or not runtime_closed {
+        throw "HTTP benchmark descriptor cleanup failed";
+    }
+    if len(results) != len(items) {
+        throw "HTTP benchmark worker pool did not return exactly one result per request";
+    }
+    return results;
+}
+
+fn _http_benchmark_summary(results, elapsed_ms, concurrency) {
+    if type(results) != "array" or len(results) < 1 or elapsed_ms < 0 { throw "invalid HTTP benchmark results"; }
+    let latencies = []; let errors = 0; let transport_failures = 0;
+    let non_2xx = 0; let response_bytes = 0; let statuses = map{};
+    for i len(results) {
+        let row = results[i]; let latency = try row.latency_ms catch nil;
+        if type(latency) != "number" or latency < 0 { throw "HTTP benchmark returned invalid latency"; }
+        array_push(latencies, latency); response_bytes = response_bytes + (try row.response_bytes catch 0);
+        let status = try row.status catch 0; let key = str(status);
+        statuses[key] = (try statuses[key] catch 0) + 1;
+        if not (try row.transport_ok catch false) { errors = errors + 1; transport_failures = transport_failures + 1; }
+        elif not (try row.http_ok catch false) { errors = errors + 1; non_2xx = non_2xx + 1; }
+    }
+    latencies = array_sort(latencies);
+    let duration = if elapsed_ms <= 0 { 0.001 } else { elapsed_ms };
+    return map{ requests: len(results), concurrency: concurrency,
+        successful_requests: len(results) - errors, errors: errors,
+        transport_failures: transport_failures, non_2xx_responses: non_2xx,
+        rps: len(results) * 1000 / duration,
+        p50_ms: BENCHMARK.percentile(latencies, 50),
+        p95_ms: BENCHMARK.percentile(latencies, 95),
+        min_ms: latencies[0], max_ms: latencies[len(latencies) - 1],
+        elapsed_ms: elapsed_ms, response_bytes: response_bytes,
+        status_counts: statuses };
+}
+
+fn _net_http_benchmark(args) {
+    _strict(args, ["url", "requests", "concurrency", "timeout_secs"], "net_http_benchmark");
+    let url = str_trim(_s(args, "url", "")); if url == "" { throw "url is required"; }
+    let requests = try args.requests catch 10; let concurrency = try args.concurrency catch 4;
+    let timeout_secs = try args.timeout_secs catch 10;
+    if type(requests) != "number" or requests != num_floor(requests) or requests < 1 or requests > 64 {
+        throw "requests must be an integer from 1 to 64";
+    }
+    if type(concurrency) != "number" or concurrency != num_floor(concurrency)
+        or concurrency < 1 or concurrency > 8 or concurrency > requests {
+        throw "concurrency must be an integer within 1..min(8, requests)";
+    }
+    if type(timeout_secs) != "number" or timeout_secs != num_floor(timeout_secs)
+        or timeout_secs < 1 or timeout_secs > 30 { throw "timeout_secs must be an integer from 1 to 30"; }
+    sec.require_trusted("run bounded HTTPS benchmark", "PB_NET_HTTP_BENCHMARK_ENABLE");
+    // Validate policy before allocating workers. Each worker repeats the same
+    // validation and performs its own DNS pin to prevent trust-boundary drift.
+    NETWORK.validate_request_for(map{ url: url, method: "GET", timeout_secs: timeout_secs,
+        max_response_bytes: 65536 }, "validate bounded HTTPS benchmark", "PB_NET_HTTP_BENCHMARK_ENABLE");
+    let items = [];
+    for i requests { array_push(items, map{ index: i, request: map{ url: url, method: "GET",
+        timeout_secs: timeout_secs, max_response_bytes: 65536 } }); }
+    let started = now_ms(); let rows = _http_benchmark_execute(items, concurrency);
+    let summary = _http_benchmark_summary(rows, now_ms() - started, concurrency);
+    summary.ok = summary.errors == 0; summary.executed = true;
+    summary.format = "pb_mcp.net-http-benchmark.v1"; summary.tool = "net_http_benchmark";
+    summary.url = url; summary.secure_transport = true; summary.tls_verification = true;
+    summary.dns_pinned_per_request = true; summary.redirects_followed = false;
+    summary.max_response_bytes_per_request = 65536; summary.shell_used = false;
+    summary.native_pblang_scheduler = true; summary.capability = "PB_NET_HTTP_BENCHMARK_ENABLE";
+    return summary;
+}
+
+fn _net_bandwidth_test(args) {
+    _strict(args, ["url", "timeout_secs", "max_download_bytes"], "net_bandwidth_test");
+    let url = str_trim(_s(args, "url", "https://speed.cloudflare.com/__down?bytes=1048576"));
+    let timeout_secs = try args.timeout_secs catch 30;
+    let maximum = try args.max_download_bytes catch 1048576;
+    if type(timeout_secs) != "number" or timeout_secs != num_floor(timeout_secs)
+        or timeout_secs < 5 or timeout_secs > 120 {
+        throw "timeout_secs must be an integer from 5 to 120";
+    }
+    if type(maximum) != "number" or maximum != num_floor(maximum)
+        or maximum < 16384 or maximum > 8388608 {
+        throw "max_download_bytes must be an integer from 16384 to 8388608";
+    }
+    let result = NETWORK.measure_download_for(map{ url: url,
+        timeout_secs: timeout_secs, max_download_bytes: maximum },
+        "measure bounded HTTPS download throughput", "PB_NET_BANDWIDTH_ENABLE");
+    result.tool = "net_bandwidth_test";
+    result.capability = "PB_NET_BANDWIDTH_ENABLE";
+    return result;
+}
+
+fn _mqtt_target(args, action, capability) {
+    let broker = str_lower(str_trim(_s(args,"broker","")));
+    if broker == "" { throw "broker is required"; }
+    let allow_private = try args.allow_private catch false;
+    if type(allow_private) != "bool" { throw "allow_private must be boolean"; }
+    let target = NETWORK.resolve_target(broker,action,capability,allow_private);
+    if not target.ok { return target; }
+    if not target.private_target {
+        return map{ok:false,error:"plaintext MQTT to a public broker is forbidden; use a trusted private tunnel",
+            broker:broker,dns_pinned:true,private_target:false,encrypted_transport:false,
+            authenticated_transport:false,fail_closed:true};
+    }
+    target.broker=broker;return target;
+}
+
+fn _net_mqtt_publish(args) {
+    _strict(args,["broker","topic","message","port","qos","retain","timeout_ms",
+        "allow_private","confirm"],"net_mqtt_publish");
+    if not map_has(args,"message") or type(args.message)!="string" { throw "message is required and must be a string"; }
+    if (try args.confirm catch false)!=true { throw "net_mqtt_publish requires confirm=true"; }
+    let topic=_s(args,"topic","");if not MQTT.valid_topic_name(topic){throw "topic must be a valid MQTT topic name without wildcards";}
+    let payload=str_to_bytes(args.message);if len(payload)>MQTT.MAX_PAYLOAD_BYTES{throw "message exceeds 65536 UTF-8 bytes";}
+    let port=try args.port catch 1883;let qos=try args.qos catch 0;
+    let retain=try args.retain catch false;let timeout=try args.timeout_ms catch 3000;
+    if type(port)!="number" or port!=num_floor(port) or port<1 or port>65535{throw "port must be an integer from 1 to 65535";}
+    if type(qos)!="number" or qos!=num_floor(qos) or qos<0 or qos>2{throw "qos must be 0, 1, or 2";}
+    if type(retain)!="bool"{throw "retain must be boolean";}
+    if type(timeout)!="number" or timeout!=num_floor(timeout) or timeout<25 or timeout>30000{throw "timeout_ms must be an integer from 25 to 30000";}
+    let target=_mqtt_target(args,"publish bounded MQTT message","PB_NET_MQTT_PUBLISH_ENABLE");
+    if not target.ok{return map{ok:false,executed:false,tool:"net_mqtt_publish",broker:try target.broker catch str(args.broker),
+        error:target.error,fail_closed:true};}
+    let result=MQTT.publish_ipv4(target.selected,port,topic,payload,map{qos:qos,retain:retain,timeout_ms:timeout});
+    result.executed=try result.published catch false;result.tool="net_mqtt_publish";
+    result.broker=target.broker;result.target_address=target.selected;result.port=port;result.topic=topic;
+    result.dns_pinned=true;result.private_target=true;result.encrypted_transport=false;
+    result.authenticated_transport=false;result.trusted_network_or_tunnel_required=true;
+    result.payload_returned=false;result.confirmed=true;result.capability="PB_NET_MQTT_PUBLISH_ENABLE";
+    return result;
+}
+
+fn _net_mqtt_subscribe(args) {
+    _strict(args,["broker","topic","port","qos","timeout_s","timeout_secs","max_messages",
+        "max_payload_bytes","allow_private"],"net_mqtt_subscribe");
+    if map_has(args,"timeout_s") and map_has(args,"timeout_secs"){throw "provide timeout_s or timeout_secs, not both";}
+    let topic=_s(args,"topic","");if not MQTT.valid_topic_filter(topic){throw "topic must be a valid MQTT topic filter";}
+    let port=try args.port catch 1883;let qos=try args.qos catch 0;
+    let seconds=try args.timeout_s catch try args.timeout_secs catch 5;
+    let maximum=try args.max_messages catch 10;let payload_max=try args.max_payload_bytes catch 65536;
+    if type(port)!="number" or port!=num_floor(port) or port<1 or port>65535{throw "port must be an integer from 1 to 65535";}
+    if type(qos)!="number" or qos!=num_floor(qos) or qos<0 or qos>2{throw "subscribe qos must be 0, 1, or 2";}
+    if type(seconds)!="number" or seconds!=num_floor(seconds) or seconds<1 or seconds>30{throw "timeout must be an integer from 1 to 30 seconds";}
+    if type(maximum)!="number" or maximum!=num_floor(maximum) or maximum<1 or maximum>64{throw "max_messages must be an integer from 1 to 64";}
+    if type(payload_max)!="number" or payload_max!=num_floor(payload_max) or payload_max<1 or payload_max>65536{throw "max_payload_bytes must be an integer from 1 to 65536";}
+    let target=_mqtt_target(args,"subscribe to bounded MQTT messages","PB_NET_MQTT_SUBSCRIBE_ENABLE");
+    if not target.ok{return map{ok:false,executed:false,tool:"net_mqtt_subscribe",broker:try target.broker catch str(args.broker),
+        error:target.error,fail_closed:true,messages:[],count:0};}
+    let result=MQTT.subscribe_ipv4(target.selected,port,topic,map{qos:qos,timeout_ms:seconds*1000,
+        max_messages:maximum,max_payload_bytes:payload_max});
+    result.executed=try result.ok catch false;result.tool="net_mqtt_subscribe";
+    result.broker=target.broker;result.target_address=target.selected;result.port=port;result.topic_filter=topic;
+    result.dns_pinned=true;result.private_target=true;result.encrypted_transport=false;
+    result.authenticated_transport=false;result.trusted_network_or_tunnel_required=true;
+    result.capability="PB_NET_MQTT_SUBSCRIBE_ENABLE";return result;
+}
+
+fn _serial_baud(args) {
+    if map_has(args,"baud") and map_has(args,"baud_rate") { throw "provide baud or baud_rate, not both"; }
+    let baud=try args.baud catch try args.baud_rate catch 9600;
+    if type(baud)!="number" or baud!=num_floor(baud) { throw "baud must be an integer"; }
+    return baud;
+}
+fn _serial_hex(bytes) {
+    let digits="0123456789ABCDEF";let out="";
+    for i len(bytes) { if i>0 {out=out+" ";} let high=num_floor(bytes[i]/16);let low=num_mod(bytes[i],16);
+        out=out+str_slice(digits,high,high+1)+str_slice(digits,low,low+1); }
+    return out;
+}
+fn _serial_read(args,tool,capability) {
+    _strict(args,["port","baud","baud_rate","timeout_ms","bytes","max_bytes"],tool);
+    if map_has(args,"bytes") and map_has(args,"max_bytes") {throw "provide bytes or max_bytes, not both";}
+    let port=_s(args,"port","");if port==""{throw "port is required";}
+    let baud=_serial_baud(args);let timeout=try args.timeout_ms catch 3000;
+    let maximum=try args.bytes catch try args.max_bytes catch 4096;
+    if type(timeout)!="number" or timeout!=num_floor(timeout) or timeout<20 or timeout>30000 {
+        throw "timeout_ms must be an integer from 20 to 30000";
+    }
+    if type(maximum)!="number" or maximum!=num_floor(maximum) or maximum<1 or maximum>65536 {
+        throw "bytes must be an integer from 1 to 65536";
+    }
+    sec.require_trusted("read bounded serial data",capability);
+    let device=SERIAL.open_port(port,baud);if not device.ok{return map{ok:false,executed:false,
+        tool:tool,port:port,baud:baud,error:device.error};}
+    let result=SERIAL.read_bytes(device,maximum,timeout);let closed=SERIAL.close(device);
+    if not closed.termios_restored{return map{ok:false,executed:true,tool:tool,port:port,
+        error:"serial termios state could not be restored"};}
+    if not result.ok{return map{ok:false,executed:true,tool:tool,port:port,baud:baud,error:result.error};}
+    let text=try bytes_to_str(result.bytes) catch nil;
+    return map{ok:true,executed:true,format:"pb_mcp.serial-read.v1",tool:tool,
+        port:port,baud:baud,data:if text==nil{_serial_hex(result.bytes)}else{text},
+        encoding:if text==nil{"hex"}else{"utf-8"},data_base64:base64_encode_bytes(result.bytes),
+        bytes_read:result.bytes_read,timed_out:result.timed_out,truncated:result.truncated,
+        elapsed_ms:result.elapsed_ms,max_bytes:maximum,descriptor_bound:true,nofollow:true,
+        nonblocking:true,termios_restored:true,shell_used:false,capability:capability};
+}
+fn _serial_write(args,tool,capability) {
+    _strict(args,["port","data","encoding","baud","baud_rate","timeout_ms","confirm"],tool);
+    let port=_s(args,"port","");if port==""{throw "port is required";}
+    if not map_has(args,"data") or type(args.data)!="string"{throw "data is required and must be a string";}
+    if (try args.confirm catch false)!=true{throw tool+" requires confirm=true";}
+    let encoding=str_lower(_s(args,"encoding","utf-8"));if encoding!="utf-8" and encoding!="base64"{
+        throw "encoding must be utf-8 or base64";
+    }
+    let bytes=if encoding=="base64"{try base64_decode_bytes(args.data) catch nil}else{str_to_bytes(args.data)};
+    if type(bytes)!="array" or len(bytes)>65536{throw "serial data exceeds 65536 bytes or is malformed";}
+    let baud=_serial_baud(args);let timeout=try args.timeout_ms catch 3000;
+    if type(timeout)!="number" or timeout!=num_floor(timeout) or timeout<20 or timeout>30000{
+        throw "timeout_ms must be an integer from 20 to 30000";
+    }
+    sec.require_trusted("write bounded serial data",capability);
+    let device=SERIAL.open_port(port,baud);if not device.ok{return map{ok:false,executed:false,
+        tool:tool,port:port,baud:baud,error:device.error};}
+    let result=SERIAL.write_bytes(device,bytes,timeout);let closed=SERIAL.close(device);
+    if not closed.termios_restored{return map{ok:false,executed:true,tool:tool,port:port,
+        error:"serial termios state could not be restored"};}
+    result.executed=true;result.tool=tool;result.port=port;result.baud=baud;
+    result.written=result.ok;result.encoding=encoding;result.termios_restored=true;
+    result.nofollow=true;result.shell_used=false;result.explicit_confirmation=true;
+    result.capability=capability;return result;
+}
+
+fn _serial_name(name) {
+    return regex_match(str(name), "^(ttyUSB|ttyACM|ttyS|ttyAMA|ttyAP|rfcomm)[0-9]{1,3}$");
+}
+
+fn _net_serial_list(args) {
+    _strict(args, [], "net_serial_list");
+    sec.require_trusted("enumerate serial device nodes", "PB_NET_SERIAL_ENABLE");
+    if platform() != "linux" or not DIRFS.available().ok {
+        return map{ ok: false, executed: false,
+            error: "native serial inventory currently requires Linux directory handles" };
+    }
+    let root = DIRFS.open_absolute("/dev", false, false);
+    if not root.ok { return map{ ok: false, executed: false, error: "cannot hold /dev safely" }; }
+    let listed = DIRFS.list(root, "root", 4096);
+    DIRFS.close(root);
+    if not listed.ok { return map{ ok: false, executed: false, error: "cannot enumerate /dev safely" }; }
+    let names = []; for i len(listed.entries) { if _serial_name(listed.entries[i]) { names[len(names)] = listed.entries[i]; } }
+    names = array_sort(names); let ports = [];
+    for i len(names) { ports[len(ports)] = map{ path: "/dev/" + names[i], backend: "linux-dev-dir-handle" }; }
+    return map{ ok: true, executed: true, format: "pb_mcp.net-serial-list.v1",
+        ports: ports, count: len(ports), returned_entries: len(ports),
+        source_entries_truncated: listed.truncated,
+        descriptor_bound_directory: true, shell_used: false,
+        platform_backend: "linux-dev-dir-handle",
+        capability: "PB_NET_SERIAL_ENABLE" };
+}
+
+fn _words(value) {
+    let normalized = str_replace_all(str_replace_all(str_replace_all(str(value), "\t", " "), "\r", " "), "\n", " ");
+    let raw = str_split(normalized, " "); let out = [];
+    for i len(raw) { let word = str_trim(raw[i]); if word != "" { array_push(out, word); } }
+    return out;
+}
+
+fn _wireguard_status(result) {
+    if not (try result.executed catch false) {
+        return map{ status: "unavailable", interfaces: [], interface_count: 0 };
+    }
+    if not result.command_ok {
+        return map{ status: "error", interfaces: [], interface_count: 0,
+            error: "WireGuard status probe failed" };
+    }
+    let words = _words(result.stdout); let interfaces = []; let seen = map{};
+    for i len(words) {
+        let name = words[i];
+        if len(name) <= 64 and regex_match(name, "^[A-Za-z0-9_.-]+$") and not (try seen[name] catch false) {
+            seen[name] = true; array_push(interfaces, name);
+        }
+    }
+    interfaces = array_sort(interfaces);
+    return map{ status: if len(interfaces) > 0 { "active" } else { "inactive" },
+        interfaces: interfaces, interface_count: len(interfaces) };
+}
+
+fn _openvpn_status(result) {
+    if not (try result.executed catch false) {
+        return map{ status: "unavailable", services: [], service_count: 0 };
+    }
+    if not result.command_ok {
+        return map{ status: "error", services: [], service_count: 0,
+            error: "OpenVPN service probe failed" };
+    }
+    let lines = str_split(str(result.stdout), "\n"); let services = []; let seen = map{};
+    for i len(lines) {
+        let words = _words(lines[i]);
+        if len(words) > 0 {
+            let unit = words[0];
+            if len(unit) <= 128 and regex_match(unit, "^openvpn(?:-client)?@?[A-Za-z0-9_.@-]*[.]service$")
+               and not (try seen[unit] catch false) {
+                seen[unit] = true; array_push(services, unit);
+            }
+        }
+    }
+    services = array_sort(services);
+    return map{ status: if len(services) > 0 { "active" } else { "inactive" },
+        services: services, service_count: len(services) };
+}
+
+fn _net_vpn_status(args) {
+    _strict(args, ["vpn_type"], "net_vpn_status");
+    let requested = str_lower(str_trim(_s(args, "vpn_type", "auto")));
+    if requested == "" { requested = "auto"; }
+    if requested == "all" { requested = "auto"; }
+    if not _contains(["auto", "wireguard", "openvpn"], requested) {
+        throw "vpn_type must be auto, wireguard, or openvpn";
+    }
+    sec.require_trusted("inspect local VPN status", "PB_NET_VPN_ENABLE");
+    if platform() != "linux" {
+        return map{ ok: false, executed: false, error: "VPN status currently requires the Linux native process backend" };
+    }
+    let wireguard = map{ status: "not_checked", interfaces: [], interface_count: 0 };
+    let openvpn = map{ status: "not_checked", services: [], service_count: 0 };
+    let probe_count = 0; let available_count = 0;
+    if requested == "auto" or requested == "wireguard" {
+        let result = TERMINAL.network_status_run("wg", ["show", "interfaces"]);
+        wireguard = _wireguard_status(result); probe_count = probe_count + 1;
+        if try result.executed catch false { available_count = available_count + 1; }
+    }
+    if requested == "auto" or requested == "openvpn" {
+        let result = TERMINAL.network_status_run("systemctl", ["list-units", "--type=service",
+            "--state=running", "--no-legend", "--no-pager", "openvpn.service",
+            "openvpn-client@*.service", "openvpn@*.service"]);
+        openvpn = _openvpn_status(result); probe_count = probe_count + 1;
+        if try result.executed catch false { available_count = available_count + 1; }
+    }
+    return map{ ok: true, executed: true, format: "pb_mcp.net-vpn-status.v1",
+        requested_type: requested, wireguard: wireguard, openvpn: openvpn,
+        tool_available: available_count > 0, checked_provider_count: probe_count,
+        available_provider_count: available_count, peer_details_exposed: false,
+        key_material_exposed: false, shell_used: false, bounded_output: true,
+        capability: "PB_NET_VPN_ENABLE" };
+}
+
+fn _net_packet_capture(args) {
+    _strict(args,["interface","count","timeout_s","timeout_secs","protocol","port","snaplen","confirm"],
+        "net_packet_capture");
+    if (try args.confirm catch false) != true { throw "net_packet_capture requires confirm=true"; }
+    let timeout = try args.timeout_secs catch try args.timeout_s catch nil;
+    if map_has(args,"timeout_s") and map_has(args,"timeout_secs") {
+        throw "net_packet_capture timeout_s and timeout_secs are mutually exclusive";
+    }
+    sec.require_trusted("capture bounded data-minimized packets", "PB_NET_PACKET_CAPTURE_ENABLE");
+    let result = PCAP.capture(map{ interface: try args.interface catch "",
+        count: try args.count catch nil, timeout_secs: timeout,
+        protocol: try args.protocol catch "all", port: try args.port catch nil,
+        snaplen: try args.snaplen catch nil });
+    result.tool = "net_packet_capture"; result.capability = "PB_NET_PACKET_CAPTURE_ENABLE";
+    result.confirmed = true; result.public_mcp = false; result.data_minimized = true;
+    result.packet_payloads_returned = false; result.raw_capture_returned = false;
+    result.addresses_returned = false; result.interface_path_returned = false;
+    return result;
+}
+
+fn _gpio_pin(args) {
+    let pin = try args.pin catch nil;
+    if type(pin) != "number" or pin != num_floor(pin) or pin < 0 or pin > 10000 {
+        throw "pin must be an integer from 0 to 10000";
+    }
+    return pin;
+}
+
+fn _gpio_read_with_backend(args, backend) {
+    _strict(args, ["pin"], "iot_gpio_read");
+    let pin = _gpio_pin(args);
+    let value = GPIO.read_pin(GPIO.new(backend), pin);
+    return map{ ok: true, executed: true, format: "pb_mcp.iot-gpio-read.v1",
+        tool: "iot_gpio_read", pin: pin, value: value, method: "linux-sysfs",
+        mutation_performed: false, shell_used: false, bounded_value: true };
+}
+
+fn _gpio_write_with_backend(args, backend) {
+    _strict(args, ["pin", "value", "confirm"], "iot_gpio_write");
+    let pin = _gpio_pin(args); let value = try args.value catch nil;
+    if value != 0 and value != 1 { throw "value must be exactly 0 or 1"; }
+    if (try args.confirm catch false) != true { throw "iot_gpio_write requires confirm=true"; }
+    let gpio = GPIO.new(backend);
+    GPIO.set_direction(gpio, pin, "out");
+    GPIO.write_pin(gpio, pin, value);
+    return map{ ok: true, executed: true, format: "pb_mcp.iot-gpio-write.v1",
+        tool: "iot_gpio_write", pin: pin, value: value, method: "linux-sysfs",
+        confirmed: true, shell_used: false, pin_exported_by_tool: false };
+}
+
+fn _iot_gpio_read(args) {
+    if platform() != "linux" { return map{ ok:false,executed:false,error:"Linux sysfs GPIO backend is unavailable" }; }
+    sec.require_trusted("read one provisioned GPIO pin", "PB_IOT_GPIO_READ_ENABLE");
+    let result = _gpio_read_with_backend(args, GPIO.sysfs_backend());
+    result.capability = "PB_IOT_GPIO_READ_ENABLE"; result.public_mcp = false;
+    return result;
+}
+
+fn _iot_gpio_write(args) {
+    if platform() != "linux" { return map{ ok:false,executed:false,error:"Linux sysfs GPIO backend is unavailable" }; }
+    sec.require_trusted("write one provisioned GPIO pin", "PB_IOT_GPIO_WRITE_ENABLE");
+    let result = _gpio_write_with_backend(args, GPIO.sysfs_backend());
+    result.capability = "PB_IOT_GPIO_WRITE_ENABLE"; result.public_mcp = false;
+    return result;
+}
+
+fn _iot_can_bus_read(args) {
+    _strict(args,["interface","count","timeout_ms"],"iot_can_bus_read");
+    let interface=_safe_word(_s(args,"interface","can0"),"can0");
+    if not regex_match(interface,"^[A-Za-z0-9_.:-]{1,15}$"){throw "invalid CAN interface name";}
+    let count=try args.count catch 20;let timeout=try args.timeout_ms catch 1000;
+    if type(count)!="number" or count!=num_floor(count) or count<1 or count>CAN.MAX_FRAMES{throw "count must be an integer from 1 to 1000";}
+    if type(timeout)!="number" or timeout!=num_floor(timeout) or timeout<20 or timeout>30000{throw "timeout_ms must be an integer from 20 to 30000";}
+    sec.require_trusted("receive bounded CAN frames","PB_IOT_CAN_READ_ENABLE");
+    let socket=CAN.open_interface(interface);
+    if not socket.ok{return map{ok:false,executed:false,tool:"iot_can_bus_read",interface:interface,error:socket.error};}
+    let result=try CAN.read_frames(socket,count,timeout) catch map{ok:false,error:"CAN receive failed"};
+    let closed=CAN.close(socket);
+    result.tool="iot_can_bus_read";result.capability="PB_IOT_CAN_READ_ENABLE";
+    result.public_mcp=false;result.descriptor_closed=closed.closed;
+    return result;
+}
+
+fn _iot_i2c_scan_with_backend(args, backend) {
+    _strict(args,["bus","addresses","probe_mode","confirm"],"iot_i2c_scan");
+    let bus=try args.bus catch 1;let addresses=try args.addresses catch nil;
+    let mode=str_lower(str(try args.probe_mode catch "receive-byte"));
+    if (try args.confirm catch false)!=true{throw "iot_i2c_scan requires confirm=true";}
+    let result=I2C.scan_with_backend(bus,addresses,mode,backend);
+    result.tool="iot_i2c_scan";result.confirmed=true;
+    result.mutation_risk_acknowledged=true;result.public_mcp=false;
+    return result;
+}
+
+fn _iot_i2c_scan(args) {
+    if platform()!="linux"{return map{ok:false,executed:false,error:"Linux I2C backend unavailable"};}
+    sec.require_trusted("probe explicit I2C addresses","PB_IOT_I2C_SCAN_ENABLE");
+    let result=_iot_i2c_scan_with_backend(args,I2C.native_backend());
+    result.capability="PB_IOT_I2C_SCAN_ENABLE";return result;
+}
+
+fn _iot_sms_send_with_backend(args,backend){
+    _strict(args,["port","baud","to","message","timeout_ms","confirm"],"iot_sms_send");
+    if (try args.confirm catch false)!=true{throw "iot_sms_send requires confirm=true";}
+    let port=_s(args,"port","");let baud=try args.baud catch 115200;
+    let recipient=_s(args,"to","");let message=_s(args,"message","");
+    let timeout=try args.timeout_ms catch 15000;
+    let result=SMS.send_with_backend(port,baud,recipient,message,timeout,backend);
+    result.tool="iot_sms_send";result.confirmed=true;result.public_mcp=false;
+    result.message_exposed=false;return result;
+}
+fn _iot_sms_send(args){
+    if platform()!="linux"{return map{ok:false,executed:false,error:"Linux serial modem backend unavailable"};}
+    sec.require_trusted("send one confirmed SMS through a local modem","PB_IOT_SMS_SEND_ENABLE");
+    let result=_iot_sms_send_with_backend(args,SMS.native_backend());
+    result.capability="PB_IOT_SMS_SEND_ENABLE";return result;
+}
+
 fn net_tool(tool, args) {
     if args == nil { args = map{}; }
-    let host = _safe_host(_s(args, "host", _s(args, "target", _s(args, "domain", ""))));
-    let iface = _safe_word(_s(args, "interface", _s(args, "iface", "")), "");
-    if tool == "net_ping" {
-        return _result(tool, "net", host, "ping", ["ping", "-c", str(sec.clamp(try args.count catch 4, 1, 20)), host], map{ private_host: _private_host(host) });
-    }
-    if tool == "net_dns_lookup" {
-        return _result(tool, "net", host, "dig", ["dig", host], map{ record_types: try args.record_types catch ["A", "AAAA"] });
-    }
-    if tool == "net_dns_zone_transfer" {
-        return _result(tool, "net", host, "dig", ["dig", "AXFR", host], map{ high_risk: true, reason: "AXFR should only be attempted against domains you control" });
-    }
-    if tool == "net_tls_inspect" or tool == "net_ssl_grade" {
-        let port = sec.clamp(try args.port catch 443, 1, 65535);
-        return _result(tool, "net", host, "openssl", ["openssl", "s_client", "-connect", host + ":" + str(port), "-servername", host], map{ port: port });
-    }
-    if tool == "net_whois" {
-        return _result(tool, "net", host, "whois", ["whois", host], map{});
-    }
-    if tool == "net_traceroute" {
-        return _result(tool, "net", host, "traceroute", ["traceroute", host], map{});
-    }
-    if tool == "net_port_scan" or tool == "net_nmap_quick" {
-        let start_port = sec.clamp(try args.start_port catch 1, 1, 65535);
-        let end_port = sec.clamp(try args.end_port catch try args.port catch 1024, 1, 65535);
-        return _result(tool, "net", host, "nmap", ["nmap", "-T3", "-p", str(start_port) + "-" + str(end_port), host], map{ start_port: start_port, end_port: end_port, private_host: _private_host(host) });
-    }
-    if tool == "net_http_benchmark" {
-        let url = _s(args, "url", "");
-        return _result(tool, "net", url, "wrk", ["wrk", "-t", "1", "-c", str(sec.clamp(try args.connections catch 10, 1, 1000)), "-d", str(sec.clamp(try args.seconds catch 10, 1, 300)) + "s", url], map{ load_test: true });
-    }
-    if tool == "net_bandwidth_test" {
-        return _result(tool, "net", host, "iperf3", ["iperf3", "-c", host], map{});
-    }
-    if tool == "net_arp_scan" {
-        return _result(tool, "net", iface, "arp-scan", ["arp-scan", if iface == "" { "--localnet" } else { "--interface=" + iface }], map{ local_network_only: true });
-    }
-    if tool == "net_wifi_scan" {
-        return _result(tool, "net", iface, "nmcli", ["nmcli", "dev", "wifi", "list"], map{});
-    }
-    if tool == "net_bluetooth_scan" {
-        return _result(tool, "net", "", "bluetoothctl", ["bluetoothctl", "scan", "on"], map{});
-    }
-    if tool == "net_packet_capture" {
-        return _result(tool, "net", iface, "tcpdump", ["tcpdump", "-i", iface, "-c", str(sec.clamp(try args.count catch 100, 1, 100000))], map{ packet_count: sec.clamp(try args.count catch 100, 1, 100000) });
-    }
-    if tool == "net_vpn_status" {
-        return _result(tool, "net", "", "ip", ["ip", "addr"], map{ heuristic: "look for tun/wg/proton/tailscale interfaces" });
-    }
-    if tool == "net_wake_on_lan" {
-        return _result(tool, "net", _s(args, "mac", ""), "wakeonlan", ["wakeonlan", _safe_word(_s(args, "mac", ""), "")], map{ broadcast: _s(args, "broadcast", "") });
-    }
-    if tool == "net_mqtt_publish" or tool == "net_mqtt_subscribe" {
-        let topic = _safe_word(_s(args, "topic", ""), "");
-        let broker = _safe_host(_s(args, "broker", host));
-        let action = if tool == "net_mqtt_publish" { "pub" } else { "sub" };
-        return _result(tool, "net", broker, "mosquitto_" + action, ["mosquitto_" + action, "-h", broker, "-t", topic], map{ topic: topic, payload_bytes: len(_s(args, "message", _s(args, "payload", ""))) });
-    }
-    if tool == "net_modbus_read" {
-        return _result(tool, "net", host, "modpoll", ["modpoll", "-m", "tcp", host], map{ register: sec.clamp(try args.register catch 0, 0, 65535), count: sec.clamp(try args.count catch 1, 1, 2000) });
-    }
-    if tool == "net_serial_list" {
-        return _result(tool, "net", "", "serial-enumeration", ["ls", "/dev/tty*"], map{ windows_hint: "COM* ports" });
-    }
-    if tool == "net_serial_read" or tool == "net_serial_send" {
-        let port = _safe_word(_s(args, "port", ""), "");
-        return _result(tool, "net", port, "serial", ["serial", port], map{ baud: sec.clamp(try args.baud catch 115200, 300, 4000000), bytes: len(_s(args, "data", "")) });
-    }
-    if tool == "net_sftp_download" or tool == "net_sftp_upload" {
-        let remote = _s(args, "remote_path", "");
-        let local = sec.safe_rel_path(_s(args, "local_path", "download.bin"), "download.bin");
-        return _result(tool, "net", host, "sftp", ["sftp", host], map{ remote_path: remote, local_path: local, transfer: tool });
-    }
-    if tool == "net_ssh_exec" {
-        return _result(tool, "net", host, "ssh", ["ssh", host, _s(args, "command", "")], map{ command_chars: len(_s(args, "command", "")), remote_execution: true });
-    }
+    if tool == "net_ping" { return _net_ping(args); }
+    if tool == "net_port_scan" { return _net_port_scan(args); }
+    if tool == "net_whois" { return _net_whois(args); }
+    if tool == "net_modbus_read" { return _net_modbus_read(args); }
+    if tool == "net_wake_on_lan" { return _net_wake_on_lan(args); }
+    if tool == "net_http_benchmark" { return _net_http_benchmark(args); }
+    if tool == "net_traceroute" { return _net_traceroute(args); }
+    if tool == "net_dns_zone_transfer" { return _net_dns_zone_transfer(args); }
+    if tool == "net_bandwidth_test" { return _net_bandwidth_test(args); }
+    if tool == "net_nmap_quick" { return _net_nmap_quick(args); }
+    if tool == "net_ssh_exec" { return _net_ssh_exec(args); }
+    if tool == "net_sftp_upload" { return _net_sftp_upload(args); }
+    if tool == "net_sftp_download" { return _net_sftp_download(args); }
+    if tool == "net_mqtt_publish" { return _net_mqtt_publish(args); }
+    if tool == "net_mqtt_subscribe" { return _net_mqtt_subscribe(args); }
+    if tool == "net_serial_read" { return _serial_read(args,tool,"PB_NET_SERIAL_READ_ENABLE"); }
+    if tool == "net_serial_send" { return _serial_write(args,tool,"PB_NET_SERIAL_WRITE_ENABLE"); }
+    if tool == "net_serial_list" { return _net_serial_list(args); }
+    if tool == "net_vpn_status" { return _net_vpn_status(args); }
+    if tool == "net_packet_capture" { return _net_packet_capture(args); }
+    if tool == "net_dns_lookup" { return _net_dns_lookup(args); }
+    if tool == "net_tls_inspect" { return _net_tls_inspect(args); }
+    if tool == "net_ssl_grade" { return _net_ssl_grade(args); }
+    if tool == "net_arp_scan" { return _net_arp_scan(args); }
+    if tool == "net_wifi_scan" { return _net_wifi_scan(args); }
+    if tool == "net_bluetooth_scan" { return _net_bluetooth_scan(args); }
     return nil;
 }
 
 fn iot_tool(tool, args) {
     if args == nil { args = map{}; }
-    if tool == "iot_device_inventory" {
-        return _result(tool, "iot", "", "inventory", ["lsusb", "&&", "ls", "/dev/tty*"], map{ buses: ["usb", "serial", "i2c", "gpio"] });
-    }
-    if tool == "iot_i2c_scan" {
-        let bus = sec.clamp(try args.bus catch 1, 0, 255);
-        return _result(tool, "iot", "i2c-" + str(bus), "i2cdetect", ["i2cdetect", "-y", str(bus)], map{ bus: bus });
-    }
-    if tool == "iot_can_bus_read" {
-        let iface = _safe_word(_s(args, "interface", "can0"), "can0");
-        return _result(tool, "iot", iface, "candump", ["candump", "-n", str(sec.clamp(try args.count catch 20, 1, 10000)), iface], map{ count: sec.clamp(try args.count catch 20, 1, 10000) });
-    }
-    if tool == "iot_gpio_read" or tool == "iot_gpio_write" {
-        let pin = sec.clamp(try args.pin catch 0, 0, 10000);
-        return _result(tool, "iot", "gpio" + str(pin), "gpio", ["gpio", if tool == "iot_gpio_read" { "read" } else { "write" }, str(pin)], map{ pin: pin, value: try args.value catch nil });
-    }
-    if tool == "iot_serial_read" or tool == "iot_serial_write" {
-        let port = _safe_word(_s(args, "port", ""), "");
-        return _result(tool, "iot", port, "serial", ["serial", port], map{ baud: sec.clamp(try args.baud catch 115200, 300, 4000000), bytes: len(_s(args, "data", "")) });
-    }
-    if tool == "iot_sms_send" {
-        let port = _safe_word(_s(args, "port", ""), "");
-        return _result(tool, "iot", port, "gammu", ["gammu", "--sendsms", "TEXT", _s(args, "to", "")], map{ to: _s(args, "to", ""), message_bytes: len(_s(args, "message", "")) });
-    }
+    if tool == "iot_device_inventory" { return _iot_device_inventory(args); }
+    if tool == "iot_serial_read" { return _serial_read(args,tool,"PB_IOT_SERIAL_READ_ENABLE"); }
+    if tool == "iot_serial_write" { return _serial_write(args,tool,"PB_IOT_SERIAL_WRITE_ENABLE"); }
+    if tool == "iot_i2c_scan" { return _iot_i2c_scan(args); }
+    if tool == "iot_can_bus_read" { return _iot_can_bus_read(args); }
+    if tool == "iot_gpio_read" { return _iot_gpio_read(args); }
+    if tool == "iot_gpio_write" { return _iot_gpio_write(args); }
+    if tool == "iot_sms_send" { return _iot_sms_send(args); }
     return nil;
 }
 
@@ -211,4 +1713,24 @@ fn implemented_tools() {
     return out;
 }
 
-export implemented_tools, call_net_iot, net_tool, iot_tool;
+export implemented_tools, call_net_iot, net_tool, iot_tool,
+       _gpio_read_with_backend, _gpio_write_with_backend,
+       _iot_i2c_scan_with_backend,
+       _iot_sms_send_with_backend,
+       _net_dns_lookup, _net_tls_inspect, _net_ping, _parse_ping_output,
+       _net_ssl_grade, _tls_brief_fields, _tls_grade_from_inspection,
+       _net_port_scan, _port_list, _net_whois, _dns_name, _whois_referral,
+       _whois_exchange, _net_modbus_read, _net_wake_on_lan, _wol_target_allowed,
+       _net_http_benchmark, _http_benchmark_execute, _http_benchmark_summary,
+       _net_traceroute, _parse_tracepath_output,
+       _net_dns_zone_transfer, _parse_axfr_output, _parse_ns_candidates,
+       _discover_axfr_nameserver,
+       _net_bandwidth_test,
+       _net_nmap_quick, _nmap_ports, _banner_service, _safe_banner,
+       _net_ssh_exec, _net_sftp_upload, _net_sftp_download,
+       _publish_sftp_download,
+       _serial_read, _serial_write, _serial_baud, _serial_hex,
+       _net_serial_list, _serial_name, _net_vpn_status,
+       _wireguard_status, _openvpn_status, _parse_ip_neigh, _parse_wifi,
+       _parse_bluetooth, _net_arp_scan, _net_wifi_scan, _net_bluetooth_scan,
+       _iot_device_inventory;

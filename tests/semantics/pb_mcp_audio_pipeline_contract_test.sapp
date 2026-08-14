@@ -1,0 +1,166 @@
+let MEDIA = import("src/media_tools.sapp");
+let ROUTER = import("src/router.sapp");
+let REGISTRY = import("src/functional_registry.sapp");
+let CATALOG = import("src/catalog.sapp");
+let PCM = import("stdlib:audio_pcm.sapp");
+
+let ROOT = ".pb-mcp-audio-pipeline-contract";
+
+fn expect(condition, message) { if not condition { throw "FAIL audio pipeline: " + message; } }
+fn fails(callable) { return try { callable(); false } catch true; }
+
+fn cleanup() {
+    for name in ["source.wav", "second.wav", "segment.wav", "trim.wav", "merged.wav",
+        "mixed.wav", "volume.wav", "speed.wav", "reverse.wav", "normalized.wav",
+        "converted.mp3", "mp3-back.wav", "video.mp4", "extracted.wav"] {
+        try fs_remove(ROOT + "/" + name) catch nil;
+    }
+    for i 8 { try fs_remove(ROOT + "/segments/source_00" + str(i) + ".wav") catch nil; }
+    try fs_remove(ROOT + "/segments") catch nil;
+    try fs_remove(ROOT) catch nil;
+}
+
+fn audio_fixture(multiplier) {
+    let samples = [];
+    for i 800 {
+        let value = if i < 200 or i >= 600 { 0 } else { (num_mod(i, 20) - 10) * 1000 * multiplier };
+        array_push(samples, value);
+    }
+    return map{ format: PCM.FORMAT, sample_rate: 8000, channels: 1, samples: samples };
+}
+
+fn child() {
+    cleanup(); fs_mkdirs(ROOT);
+    let source = ROOT + "/source.wav"; let second = ROOT + "/second.wav";
+    fs_write_bytes(source, PCM.encode_wav(audio_fixture(1)));
+    fs_write_bytes(second, PCM.encode_wav(audio_fixture(2)));
+
+    let waveform = ROUTER.call("audio_waveform", map{ path: source, samples: 20 });
+    expect(waveform.ok and waveform.value.executed and waveform.value.sample_count == 20
+        and waveform.value.external_codec == false and waveform.value.shell_used == false,
+        "waveform must execute in one native PCM pass");
+    let silence = MEDIA.audio_tool("audio_silence_detect", map{
+        path: source, min_duration: 0.02, noise_db: -60
+    });
+    expect(silence.executed and silence.region_count == 2,
+        "silence detector must report leading and trailing regions");
+
+    let segment = MEDIA.audio_tool("audio_extract_segment", map{
+        path: source, start_secs: 0.025, duration_secs: 0.05, output: ROOT + "/segment.wav"
+    });
+    expect(segment.executed and segment.frames == 400 and segment.atomic_write,
+        "segment must publish frame-exact output");
+    let trim = MEDIA.audio_tool("audio_trim", map{
+        path: source, start_secs: 0.025, end_secs: 0.075, output: ROOT + "/trim.wav"
+    });
+    expect(trim.frames == 400, "trim must use end-start duration");
+    let volume = MEDIA.audio_tool("audio_volume", map{
+        path: source, volume: 2, output: ROOT + "/volume.wav"
+    });
+    expect(volume.executed and volume.frames == 800, "volume preserves frame count");
+    let speed = MEDIA.audio_tool("audio_speed", map{
+        path: source, speed: 2, output: ROOT + "/speed.wav"
+    });
+    expect(speed.frames == 400, "double speed halves frame count");
+    let reverse = MEDIA.audio_tool("audio_reverse", map{
+        path: source, output: ROOT + "/reverse.wav"
+    });
+    expect(reverse.frames == 800, "reverse preserves frame count");
+    let normalized = MEDIA.audio_tool("audio_normalize", map{
+        path: source, target_db: -14, output: ROOT + "/normalized.wav"
+    });
+    expect(normalized.executed and normalized.frames == 800, "normalize publishes PCM output");
+    let merged = MEDIA.audio_tool("audio_merge", map{
+        paths: [source, second], output: ROOT + "/merged.wav"
+    });
+    expect(merged.frames == 1600 and merged.details.input_count == 2,
+        "merge concatenates compatible files");
+    let mixed = MEDIA.audio_tool("audio_mix", map{
+        path_a: source, path_b: second, output: ROOT + "/mixed.wav",
+        volume_a: 0.5, volume_b: 0.25
+    });
+    expect(mixed.frames == 800 and mixed.race_resistant_reads,
+        "mix combines compatible files once");
+    let split = MEDIA.audio_tool("audio_split", map{
+        path: source, segment_duration_secs: 0.025, output_dir: ROOT + "/segments"
+    });
+    expect(split.segment_count == 4 and len(split.outputs) == 4 and split.atomic_writes,
+        "split creates bounded atomic segments");
+
+    let codec_available = fs_exists("/usr/bin/ffmpeg") or fs_exists("/usr/local/bin/ffmpeg");
+    if codec_available {
+        let converted = MEDIA.audio_tool("audio_convert", map{
+            path: source, target_format: "mp3", output: ROOT + "/converted.mp3"
+        });
+        expect(converted.executed and converted.external_codec and converted.output_format == "mp3"
+            and not converted.caller_path_exposed_to_codec,
+            "compressed conversion must use the fixed byte-stream codec");
+        let mp3_back = MEDIA.audio_tool("audio_convert", map{
+            path: ROOT + "/converted.mp3", target_format: "wav", output: ROOT + "/mp3-back.wav"
+        });
+        expect(mp3_back.executed and mp3_back.external_codec and mp3_back.output_format == "wav",
+            "compressed input must decode to the native PCM pipeline");
+    } else {
+        expect(fails(fn() { MEDIA.audio_tool("audio_convert", map{
+            path: source, target_format: "mp3", output: ROOT + "/converted.mp3"
+        }); }), "missing fixed codec must fail closed");
+    }
+
+    let names = ["audio_convert", "audio_extract_from_video", "audio_extract_segment",
+        "audio_merge", "audio_mix", "audio_normalize", "audio_reverse",
+        "audio_silence_detect", "audio_speed", "audio_split", "audio_trim",
+        "audio_volume", "audio_waveform"];
+    for name in names {
+        let state = REGISTRY.classify(name, true);
+        expect(state.status == "complete" and len(state.evidence_ids) >= 2,
+            name + " registry evidence");
+        let discovered = CATALOG.find_tool(name);
+        expect(discovered != nil and discovered.functional_status == "complete",
+            name + " discovery status");
+    }
+    expect(REGISTRY.validate_arguments("audio_trim", map{
+        path: source, start_secs: 0, end_secs: 1
+    }).ok, "trim schema valid input");
+    expect(not REGISTRY.validate_arguments("audio_speed", map{
+        path: source, speed: 0
+    }).ok, "speed schema rejects zero");
+    expect(fails(fn() { MEDIA.audio_tool("audio_reverse", map{
+        path: source, typo: true
+    }); }), "direct calls reject unknown arguments");
+    expect(fails(fn() { MEDIA.audio_tool("audio_trim", map{
+        path: source, start_secs: 1, end_secs: 0.5
+    }); }), "trim rejects reversed range");
+    cleanup(); print "pb_mcp_audio_pipeline_contract_pass";
+}
+
+fn main() {
+    if platform() != "linux" { print "pb_mcp_audio_pipeline_contract_skipped_non_linux"; return; }
+    if (try env_get("PB_MCP_AUDIO_PIPELINE_CHILD") catch "") == "1" { child(); return; }
+    let runtime = "../pblang/target/release/pblang";
+    for mode in ["read", "write", "codec", "public"] {
+        let environment = ["PB_MCP_AUDIO_DENY_MODE=" + mode, "PB_NETWORK_PROFILE=local"];
+        if mode == "write" { array_push(environment, "PB_MEDIA_READ_ENABLE=1"); }
+        if mode == "codec" { array_push(environment, "PB_MEDIA_READ_ENABLE=1"); array_push(environment, "PB_MEDIA_WRITE_ENABLE=1"); }
+        if mode == "public" {
+            environment[1] = "PB_NETWORK_PROFILE=public";
+            array_push(environment, "PB_MEDIA_READ_ENABLE=1");
+            array_push(environment, "PB_MEDIA_WRITE_ENABLE=1");
+            array_push(environment, "PB_MEDIA_CODEC_ENABLE=1");
+        }
+        array_push(environment, runtime); array_push(environment, "run");
+        array_push(environment, "tests/fixtures/pb_mcp_audio_pipeline_default_deny_fixture.sapp");
+        array_push(environment, "--allow-all");
+        let denied = proc_spawn_wait("/usr/bin/env", environment);
+        expect(denied.exit_code == 0 and str_contains(denied.stdout, "default_deny_pass:" + mode),
+            "media " + mode + " policy must fail closed: " + denied.stderr);
+    }
+    let run = proc_spawn_wait("/usr/bin/env", ["PB_MCP_AUDIO_PIPELINE_CHILD=1",
+        "PB_NETWORK_PROFILE=local", "PB_MEDIA_READ_ENABLE=1", "PB_MEDIA_WRITE_ENABLE=1",
+        "PB_MEDIA_CODEC_ENABLE=1", runtime, "run",
+        "tests/semantics/pb_mcp_audio_pipeline_contract_test.sapp", "--allow-all"]);
+    expect(run.exit_code == 0 and str_contains(run.stdout, "pb_mcp_audio_pipeline_contract_pass"),
+        "isolated audio pipeline contract failed: " + run.stderr);
+    print "pb_mcp_audio_pipeline_contract_pass";
+}
+
+main();

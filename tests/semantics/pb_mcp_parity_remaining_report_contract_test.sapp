@@ -1,0 +1,19 @@
+fn expect(condition, message) { if not condition { throw message; } }
+
+let executable = "../pblang/target/release/pblang";
+if not fs_exists(executable) { executable = "/opt/app/.local/bin/pblang"; }
+let result = proc_spawn_wait(executable, ["run", "tools/parity_remaining_report.sapp", "--allow-all"]);
+expect(result.exit_code == 0, "reporter executes: " + result.stderr);
+let report = json_parse(str_trim(result.stdout));
+expect(report.format == "pb_mcp.parity-remaining-summary.v1", "versioned report");
+expect(report.total == report.complete + report.remaining, "complete and remaining partition total");
+expect(type(report.categories) == "array", "category details use an array");
+if report.remaining == 0 {
+    expect(len(report.categories) == 0, "a complete parity report has no invented remaining categories");
+} else {
+    expect(len(report.categories) > 0, "incomplete parity reports include category details");
+}
+let counted = 0;
+for i len(report.categories) { counted = counted + report.categories[i].total; }
+expect(counted == report.remaining, "category groups cover every remaining tool exactly once");
+print "pb_mcp_parity_remaining_report_contract_pass";

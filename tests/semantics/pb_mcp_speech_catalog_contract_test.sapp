@@ -1,0 +1,18 @@
+let M=import("src/media_tools.sapp");let F=import("src/functional_registry.sapp");
+let C=import("src/catalog.sapp");
+fn expect(v,m){if not v{throw "FAIL MCP speech catalog: "+m;}}
+let models=M.speech_tool("speech_list_models",map{});let voices=M.speech_tool("speech_list_voices",map{});
+expect(models.ok and models.executed and models.known_count==5 and not models.model_contents_exposed
+    and not models.absolute_paths_exposed and not models.plan_only,"real model inventory");
+expect(voices.ok and voices.executed and voices.count<=512 and not voices.file_contents_exposed
+    and not voices.absolute_paths_exposed and not voices.plan_only,"real voice inventory");
+for name in ["speech_list_models","speech_list_voices"]{let r=F.classify(name,true);
+    expect(r.status=="complete" and not r.public_mcp and len(r.evidence_ids)==3,"registry "+name);
+    expect(C.find_tool(name).functional_status=="complete","catalog "+name);}
+expect(not F.validate_arguments("speech_list_models",map{x:1}).ok,"exact empty schema");
+let runtime=path_join(cwd(),"../pblang/target/release/pblang");for profile in ["local","public"]{
+    let command=["-u","PB_SPEECH_INSPECT_ENABLE","PB_NETWORK_PROFILE="+profile];
+    if profile=="public"{array_push(command,"PB_SPEECH_INSPECT_ENABLE=1");}
+    array_push(command,runtime);array_push(command,"run");array_push(command,"tests/fixtures/pb_mcp_speech_catalog_default_deny_fixture.sapp");array_push(command,"--allow-all");
+    let denied=proc_spawn_wait("/usr/bin/env",command);expect(denied.exit_code==0 and str_contains(denied.stdout,"pb_mcp_speech_catalog_default_deny_pass"),profile+" admission");}
+print "pb_mcp_speech_catalog_contract_pass";

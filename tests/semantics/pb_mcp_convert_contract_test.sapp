@@ -59,25 +59,35 @@ fn main() {
     });
     expect(not oversized.ok, "conversion input is bounded");
 
-    let output_bomb = convert.convert_format(map{
+    let output_bomb = try convert.convert_format(map{
         operation: "html_escape", text: str_repeat("&", 100001)
-    });
-    expect(type(output_bomb) == "map" and str_contains(output_bomb.error, "output exceeds"),
+    }) catch "output-limit";
+    expect(output_bomb == "output-limit",
         "direct conversion rejects worst-case output expansion");
 
     let called = mcp_call(4, "html_escape", "<script>&🙂");
     expect(not called.value.result.isError, "verified text conversion is public through MCP");
     expect(called.value.result.structuredContent.value == "&lt;script&gt;&amp;🙂", "MCP conversion result");
 
-    let listed = protocol.handle(map{ jsonrpc: "2.0", id: 5, method: "tools/list", params: map{} });
     let found = false;
-    let tools = listed.value.result.tools;
-    for i len(tools) {
-        if tools[i].name == "convert_format" {
-            found = true;
-            expect(tools[i].annotations.readOnlyHint, "public text-only conversion is annotated read-only");
+    let cursor = "0"; let pages = 0;
+    while pages < 20 and not found {
+        let listed = protocol.handle(map{
+            jsonrpc: "2.0", id: 5 + pages, method: "tools/list", params: map{ cursor: cursor }
+        });
+        let tools = listed.value.result.tools;
+        for i len(tools) {
+            if tools[i].name == "convert_format" {
+                found = true;
+                expect(tools[i].annotations.readOnlyHint,
+                    "public text-only conversion is annotated read-only");
+            }
         }
+        let next = try listed.value.result.nextCursor catch nil;
+        if next == nil { pages = 20; } else { cursor = next; pages = pages + 1; }
     }
     expect(found, "convert_format is discoverable after verification");
-    print("pb_mcp_convert_contract_pass");
+    print "pb_mcp_convert_contract_pass";
 }
+
+main();

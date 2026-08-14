@@ -1,11 +1,23 @@
 // Native pblang translations for deterministic protect/security tools.
 //
-// External antivirus, YARA, firewall, and rootkit engines are not invoked here.
-// These handlers provide bounded local heuristics and honest fallback metadata.
+// Protection tools use native PBLang logic or bounded, held system adapters.
 
-let FS = import("stdlib:fs.sapp");
 let sec = import("src/security.sapp");
 let core = import("src/core_tools.sapp");
+let SHA256 = import("stdlib:sha256_pb.sapp");
+let DEP_AUDIT = import("src/dependency_audit.sapp");
+let INTEGRITY = import("src/integrity_tools.sapp");
+let MALWARE = import("src/malware_scan_tools.sapp");
+let QUARANTINE = import("src/quarantine_tools.sapp");
+let FIREWALL = import("src/firewall_tools.sapp");
+let PROCESS_ANOMALY = import("src/process_anomaly_tools.sapp");
+let CRON_AUDIT = import("src/cron_audit_tools.sapp");
+let SSH_AUDIT = import("src/ssh_key_audit_tools.sapp");
+let NETWORK_ANOMALY = import("src/network_anomaly_tools.sapp");
+let ROOTKIT = import("src/rootkit_check_tools.sapp");
+
+let MAX_SECRET_FILE_CHARS = 1000000;
+let MAX_REPUTATION_BYTES = 4194304;
 
 fn _lower(v) { return str_lower(str(v)); }
 
@@ -21,196 +33,328 @@ fn _read_path_or_text(args) {
     if text != nil { return str(text); }
     let path = sec.safe_rel_path(try args.path catch "", "");
     if path == "" { return ""; }
-    return try FS.read(path) catch "";
+    return try sec.read_project_text(path, sec.MAX_READ_CHARS) catch "";
 }
 
 fn _secret_patterns() {
     return [
-        map{ name: "openai-style-key", needle: "sk-" },
-        map{ name: "github-token", needle: "ghp_" },
-        map{ name: "private-key", needle: "BEGIN PRIVATE KEY" },
-        map{ name: "password-field", needle: "password" },
-        map{ name: "secret-field", needle: "secret" },
-        map{ name: "token-field", needle: "token" },
-        map{ name: "aws-access-key-label", needle: "aws_access_key_id" },
+        map{ name: "aws-access-key-id", pattern: "AKIA[0-9A-Z]{16}" },
+        map{ name: "github-token", pattern: "gh[psor]_[A-Za-z0-9_]{20,}" },
+        map{ name: "github-fine-grained-token", pattern: "github_pat_[A-Za-z0-9_]{20,}" },
+        map{ name: "private-key", pattern: "-----BEGIN[ ]+(?:RSA[ ]+|EC[ ]+|OPENSSH[ ]+)?PRIVATE[ ]+KEY-----" },
+        map{ name: "jwt", pattern: "eyJ[A-Za-z0-9_-]+\\.eyJ[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+" },
+        map{ name: "slack-token", pattern: "xox[baprs]-[A-Za-z0-9-]{10,}" },
+        map{ name: "google-api-key", pattern: "AIza[A-Za-z0-9_-]{35}" },
+        map{ name: "stripe-live-key", pattern: "[sr]k_live_[A-Za-z0-9]{20,}" },
+        map{ name: "credential-assignment", pattern: "(?i:(?:password|passwd|pwd|api[_-]?key|api[_-]?secret|access[_-]?token)[ \\t]*[=:][ \\t]*[^ \\t#]{8,})" }
     ];
 }
 
-fn _scan_text_for_secrets(text, path, max_hits) {
+fn _scan_text_for_secrets(text, path, max_hits, seen) {
     let pats = _secret_patterns();
     let lines = str_split(str(text), "\n");
     let hits = [];
     for i len(lines) {
-        if len(hits) >= max_hits { return hits; }
+        if len(hits) >= max_hits { return map{ hits: hits, truncated: true }; }
         let line = lines[i];
         for p len(pats) {
-            if _contains(line, pats[p].needle) {
-                hits[len(hits)] = map{ path: path, line: i + 1, kind: pats[p].name,
-                    preview: "[redacted]", line_chars: len(line) };
+            if regex_match(line, pats[p].pattern) {
+                let key = path + ":" + str(i + 1) + ":" + pats[p].name;
+                if not map_has(seen, key) {
+                    seen[key] = true;
+                    hits[len(hits)] = map{
+                        path: path, file: path, line: i + 1, kind: pats[p].name,
+                        type: pats[p].name, preview: "[redacted]", line_chars: len(line),
+                        secret_material_returned: false
+                    };
+                }
             }
         }
     }
-    return hits;
+    return map{ hits: hits, truncated: false };
 }
 
 fn protect_secret_scan(args) {
-    if args == nil { args = map{}; }
-    let max_hits = sec.clamp(try args.max_hits catch 100, 1, 1000);
-    let path = sec.safe_rel_path(try args.path catch "", "");
-    if path == "" {
-        let hits = _scan_text_for_secrets(try args.text catch "", "[input]", max_hits);
-        return map{ ok: len(hits) == 0, hits: hits, scanned_files: 0, mode: "text" };
-    }
-    let kind = try FS.listdir(path) catch nil;
-    if type(kind) == "array" {
-        let files = core.list_files(path, sec.clamp(try args.max_files catch 200, 1, 2000), sec.clamp(try args.max_depth catch 6, 0, sec.MAX_DEPTH));
-        let hits = [];
-        let scanned = 0;
+    args = _strict(args, ["path", "text", "max_hits", "max_files", "max_depth", "max_file_chars"]);
+    let sources = (if map_has(args, "path") { 1 } else { 0 }) + (if map_has(args, "text") { 1 } else { 0 });
+    if sources != 1 { throw "exactly one of path or text is required"; }
+    let max_hits = _integer(try args.max_hits catch nil, "max_hits", 1, 1000, 100);
+    let max_files = _integer(try args.max_files catch nil, "max_files", 1, 2000, 200);
+    let max_depth = _integer(try args.max_depth catch nil, "max_depth", 0, 12, 6);
+    let max_file_chars = _integer(try args.max_file_chars catch nil, "max_file_chars", 1, MAX_SECRET_FILE_CHARS, 200000);
+    let seen = map{}; let hits = []; let scanned = 0; let errors = []; let skipped_large = 0;
+    let truncated = false; let mode = "text"; let path = "[input]";
+    if map_has(args, "text") {
+        if type(args.text) != "string" or len(args.text) > MAX_SECRET_FILE_CHARS {
+            throw "text must be a string of at most 1000000 characters";
+        }
+        let one = _scan_text_for_secrets(args.text, path, max_hits, seen);
+        hits = one.hits; truncated = one.truncated;
+    } else {
+        sec.require_trusted("secret scan project read", "PB_PROTECT_INSPECT_ENABLE");
+        path = sec.safe_rel_path(args.path, "");
+        if path == "" { throw "path must not be empty"; }
+        let directory = try sec.list_project_dir(path, 1) catch nil;
+        let files = [path]; mode = "file";
+        if type(directory) == "array" {
+            mode = "directory"; files = core.list_files(path, max_files, max_depth);
+            if len(files) >= max_files { truncated = true; }
+        }
         for i len(files) {
-            if len(hits) >= max_hits { break; }
-            let raw = try FS.read(files[i]) catch nil;
-            if type(raw) == "string" {
+            if len(hits) >= max_hits { truncated = true; break; }
+            let info = try sec.read_project_text_info(files[i], max_file_chars) catch nil;
+            if info == nil {
+                // Directories and non-text/symlink entries are not secret input.
+                let maybe_dir = try sec.list_project_dir(files[i], 1) catch nil;
+                if maybe_dir == nil and len(errors) < 50 {
+                    errors[len(errors)] = map{ path: files[i], error: "confined text read refused" };
+                }
+            } else {
                 scanned = scanned + 1;
-                let one = _scan_text_for_secrets(raw, files[i], max_hits - len(hits));
-                for j len(one) { hits[len(hits)] = one[j]; }
+                if info.truncated { skipped_large = skipped_large + 1; }
+                let one = _scan_text_for_secrets(info.text, files[i], max_hits - len(hits), seen);
+                for j len(one.hits) { hits[len(hits)] = one.hits[j]; }
+                if one.truncated { truncated = true; }
             }
         }
-        return map{ ok: len(hits) == 0, hits: hits, scanned_files: scanned, mode: "directory" };
     }
-    let raw = try FS.read(path) catch "";
-    let hits = _scan_text_for_secrets(raw, path, max_hits);
-    return map{ ok: len(hits) == 0, hits: hits, scanned_files: 1, mode: "file" };
+    return map{
+        format: "pb_mcp.protect_secret_scan.v2",
+        ok: len(hits) == 0 and len(errors) == 0 and skipped_large == 0 and not truncated,
+        path: path, hits: hits, findings: hits, finding_count: len(hits),
+        scanned_files: scanned, mode: mode, truncated: truncated,
+        skipped_large_or_truncated_files: skipped_large, read_errors: len(errors), errors: errors,
+        redacted: true, secret_material_returned: false, race_resistant: mode != "text",
+        bounded_pattern_analysis: true, dependency_history_scanned: false,
+        scan_complete: len(errors) == 0 and skipped_large == 0 and not truncated
+    };
 }
 
 fn protect_file_reputation(args) {
-    if args == nil { args = map{}; }
-    let path = sec.safe_rel_path(try args.path catch "", "");
-    if path == "" { return map{ ok: false, error: "path is required" }; }
-    let raw = FS.read(path);
-    let hash = sha256(raw);
+    args = _strict(args, ["path", "known_bad_hashes", "max_bytes"]);
+    let raw_path = try args.path catch nil;
+    if type(raw_path) != "string" or len(raw_path) < 1 or len(raw_path) > 4096 { throw "path is required"; }
+    sec.require_trusted("file reputation hash", "PB_PROTECT_INSPECT_ENABLE");
+    let path = sec.safe_rel_path(raw_path, "");
+    if path == "" { throw "path is required"; }
+    let max_bytes = _integer(try args.max_bytes catch nil, "max_bytes", 1, MAX_REPUTATION_BYTES, MAX_REPUTATION_BYTES);
+    let loaded = sec.read_project_bytes_info(path, max_bytes);
+    if loaded.truncated { throw "file exceeds the bounded reputation hash limit"; }
+    let hash = SHA256.sha256_hex_bytes(loaded.bytes);
     let known = try args.known_bad_hashes catch [];
+    if type(known) != "array" or len(known) > 10000 { throw "known_bad_hashes must contain at most 10000 SHA-256 values"; }
     let bad = false;
     for i len(known) {
-        if str(known[i]) == hash { bad = true; }
-    }
-    return map{ ok: true, path: path, sha256: hash, reputation: if bad { "known-bad" } else { "unknown-local-only" }, external_lookup: false };
-}
-
-fn protect_dependency_audit(args) {
-    if args == nil { args = map{}; }
-    let path = sec.safe_rel_path(try args.path catch ".", ".");
-    let files = core.list_files(path, sec.clamp(try args.max_files catch 500, 1, 2000), sec.clamp(try args.max_depth catch 4, 0, sec.MAX_DEPTH));
-    let findings = [];
-    let scanned = 0;
-    for i len(files) {
-        let f = files[i];
-        let lf = str_lower(f);
-        if str_ends_with(lf, "cargo.toml") or str_ends_with(lf, "package.json") or str_ends_with(lf, "requirements.txt") or str_ends_with(lf, "pyproject.toml") {
-            scanned = scanned + 1;
-            let raw = try FS.read(f) catch "";
-            if _contains(raw, "git =") { findings[len(findings)] = map{ path: f, issue: "git dependency requires source review" }; }
-            if _contains(raw, "path =") { findings[len(findings)] = map{ path: f, issue: "local path dependency reduces reproducibility" }; }
-            if _contains(raw, "\"*\"") or _contains(raw, "'*'") { findings[len(findings)] = map{ path: f, issue: "wildcard dependency version" }; }
-            if _contains(raw, "postinstall") or _contains(raw, "preinstall") { findings[len(findings)] = map{ path: f, issue: "npm install script present" }; }
+        if type(known[i]) != "string" or not regex_match(known[i], "^[0-9A-Fa-f]{64}$") {
+            throw "known_bad_hashes must contain only 64-digit hexadecimal SHA-256 values";
         }
+        if str_lower(known[i]) == hash { bad = true; }
     }
-    return map{ ok: len(findings) == 0, scanned_manifests: scanned, findings: findings, external_vulnerability_db: false };
+    return map{
+        format: "pb_mcp.protect_file_reputation.v2", ok: true, path: path,
+        sha256: hash, hash: hash, file_size: loaded.source_size, bytes: loaded.source_size,
+        reputation: if bad { "known-bad" } else { "unknown-local-only" },
+        known_bad_match: bad, known_hash_count: len(known), external_lookup: false,
+        binary_safe: true, race_resistant: true, immutable_snapshot: true,
+        lookup_complete: true, global_reputation_claimed: false
+    };
 }
 
-fn _manifest_for_paths(paths) {
-    let rows = map{};
-    for i len(paths) {
-        let p = sec.safe_rel_path(paths[i], "");
-        let raw = try FS.read(p) catch nil;
-        if type(raw) == "string" { rows[p] = sha256(raw); }
-    }
-    return rows;
-}
+fn protect_dependency_audit(args) { return DEP_AUDIT.audit(args); }
 
-fn protect_integrity_check(args) {
+fn protect_integrity_check(args) { return INTEGRITY.check(args); }
+
+fn protect_yara_scan(args) { return MALWARE.yara_scan(args); }
+fn protect_scan_file(args) { return MALWARE.clam_file(args); }
+fn protect_scan_directory(args) { return MALWARE.clam_directory(args); }
+fn protect_quarantine_file(args) { return QUARANTINE.quarantine_file(args); }
+fn protect_quarantine_list(args) { return QUARANTINE.list(args); }
+fn protect_quarantine_restore(args) { return QUARANTINE.restore(args); }
+fn protect_quarantine_delete(args) { return QUARANTINE.delete_permanently(args); }
+fn protect_firewall_status(args) { return FIREWALL.status(args); }
+fn protect_process_anomaly(args) { return PROCESS_ANOMALY.inspect(args); }
+fn protect_cron_audit(args) { return CRON_AUDIT.audit(args); }
+fn protect_ssh_key_audit(args) { return SSH_AUDIT.audit(args); }
+fn protect_network_anomaly(args) { return NETWORK_ANOMALY.inspect(args); }
+fn protect_rootkit_check(args) { return ROOTKIT.check(args); }
+
+fn _strict(args, allowed) {
     if args == nil { args = map{}; }
-    let paths = try args.paths catch nil;
-    if paths == nil {
-        let p = sec.safe_rel_path(try args.path catch "", "");
-        if p == "" { return map{ ok: false, error: "path or paths is required" }; }
-        paths = [p];
-    }
-    let actual = _manifest_for_paths(paths);
-    let expected = try args.manifest catch nil;
-    if expected == nil {
-        let mp = try args.manifest_path catch "";
-        if mp != "" { expected = try json_parse(FS.read(sec.safe_rel_path(mp, ""))) catch nil; }
-    }
-    if expected == nil {
-        let outp = try args.output_path catch "";
-        if outp != "" {
-            sec.require_trusted("protect_integrity_check write manifest");
-            FS.write(sec.safe_rel_path(outp, ""), json_stringify(actual));
-            return map{ ok: true, mode: "manifest-written", manifest: actual, output_path: outp };
-        }
-        return map{ ok: true, mode: "manifest-generated", manifest: actual };
-    }
-    let mismatches = [];
-    let keys = map_keys(actual);
+    if type(args) != "map" { throw "protection arguments must be an object"; }
+    let keys = map_keys(args);
     for i len(keys) {
-        let k = keys[i];
-        let want = try expected[k] catch nil;
-        if want == nil { mismatches[len(mismatches)] = map{ path: k, issue: "missing from expected manifest", actual: actual[k] }; }
-        else if str(want) != str(actual[k]) { mismatches[len(mismatches)] = map{ path: k, issue: "hash mismatch", expected: want, actual: actual[k] }; }
+        let found = false;
+        for j len(allowed) { if keys[i] == allowed[j] { found = true; break; } }
+        if not found { throw "unknown protection argument: " + str(keys[i]); }
     }
-    return map{ ok: len(mismatches) == 0, mode: "verified", mismatches: mismatches, checked: len(keys) };
+    return args;
 }
 
-fn _pattern_scan(args, engine) {
-    let raw = _read_path_or_text(args);
-    let rules = try args.rules catch try args.patterns catch [];
-    if type(rules) == "string" { rules = [rules]; }
-    let hits = [];
-    for i len(rules) {
-        let r = rules[i];
-        let name = if type(r) == "map" { str(try r.name catch "rule-" + str(i + 1)) } else { str(r) };
-        let needle = if type(r) == "map" { str(try r.pattern catch try r.needle catch "") } else { str(r) };
-        if needle != "" and _contains(raw, needle) { hits[len(hits)] = map{ rule: name, pattern: needle }; }
+fn _integer(value, label, low, high, fallback) {
+    if value == nil { return fallback; }
+    if type(value) != "number" or value != num_floor(value) or value < low or value > high {
+        throw label + " must be an integer between " + str(low) + " and " + str(high);
     }
-    return map{ ok: len(hits) == 0, engine: engine, native_fallback: true, hits: hits };
+    return value;
 }
 
-fn protect_yara_scan(args) { return _pattern_scan(args, "pblang-string-rules-not-yara-engine"); }
-
-fn protect_scan_file(args) {
-    let raw = _read_path_or_text(args);
-    let rules = [
-        map{ name: "eicar-test-string", pattern: "EICAR-STANDARD-ANTIVIRUS-TEST-FILE" },
-        map{ name: "encoded-powershell", pattern: "EncodedCommand" },
-        map{ name: "curl-pipe-shell", pattern: "curl " },
-        map{ name: "wget-pipe-shell", pattern: "wget " },
-    ];
-    return _pattern_scan(map{ text: raw, rules: rules }, "pblang-malware-heuristics");
+fn _octal(value) {
+    value = num_floor(value);
+    if value == 0 { return "0"; }
+    let out = "";
+    while value > 0 { out = str(value % 8) + out; value = num_floor(value / 8); }
+    return out;
 }
 
-fn protect_scan_directory(args) {
-    if args == nil { args = map{}; }
-    let path = sec.safe_rel_path(try args.path catch ".", ".");
-    let files = core.list_files(path, sec.clamp(try args.max_files catch 200, 1, 2000), sec.clamp(try args.max_depth catch 6, 0, sec.MAX_DEPTH));
-    let hits = [];
-    let scanned = 0;
-    for i len(files) {
-        let raw = try FS.read(files[i]) catch nil;
-        if type(raw) == "string" {
-            scanned = scanned + 1;
-            let r = protect_scan_file(map{ text: raw });
-            if len(r.hits) > 0 { hits[len(hits)] = map{ path: files[i], hits: r.hits }; }
+fn permission_mode_risks(mode, kind) {
+    if type(mode) != "number" or mode != num_floor(mode) or mode < 0 or mode > 65535 {
+        throw "mode must be an integer in 0..65535";
+    }
+    if kind != "file" and kind != "directory" and kind != "other" {
+        throw "kind must be file, directory, or other";
+    }
+    let permissions = bit_and(mode, 4095);
+    let world_writable = bit_and(permissions, 2) != 0;
+    let sticky = bit_and(permissions, 512) != 0;
+    let suid = kind == "file" and bit_and(permissions, 2048) != 0;
+    let sgid = kind == "file" and bit_and(permissions, 1024) != 0;
+    return map{
+        mode: mode, mode_octal: _octal(permissions), kind: kind,
+        world_writable: world_writable, sticky: sticky,
+        suid: suid, sgid: sgid,
+        executable: kind == "file" and bit_and(permissions, 73) != 0
+    };
+}
+
+fn _permission_options(args) {
+    args = _strict(args, ["path", "max_depth", "max_entries", "max_findings", "include_dirs"]);
+    let include_dirs = try args.include_dirs catch true;
+    if type(include_dirs) != "bool" { throw "include_dirs must be boolean"; }
+    return map{
+        path: sec.safe_rel_path(try args.path catch ".", "."),
+        max_depth: _integer(try args.max_depth catch nil, "max_depth", 0, 12, 6),
+        max_entries: _integer(try args.max_entries catch nil, "max_entries", 1, 2000, 100),
+        max_findings: _integer(try args.max_findings catch nil, "max_findings", 1, 500, 100),
+        include_dirs: include_dirs
+    };
+}
+
+fn _add_permission_findings(state, path, info) {
+    let risks = permission_mode_risks(info.mode, info.kind);
+    if risks.world_writable {
+        state.world_writable = state.world_writable + 1;
+        if len(state.findings) < state.max_findings and (info.kind != "directory" or state.include_dirs) {
+            let severity = "high";
+            let issue = "world_writable";
+            if info.kind == "directory" and risks.sticky {
+                severity = "medium"; issue = "world_writable_sticky_directory";
+            }
+            state.findings[len(state.findings)] = map{
+                path: path, kind: info.kind, mode: risks.mode_octal,
+                issue: issue, severity: severity
+            };
         }
     }
-    return map{ ok: len(hits) == 0, scanned_files: scanned, hits: hits, engine: "pblang-malware-heuristics" };
+    if risks.suid {
+        state.suid = state.suid + 1;
+        if len(state.suid_files) < state.max_findings {
+            state.suid_files[len(state.suid_files)] = map{ path: path, mode: risks.mode_octal };
+        }
+        if len(state.findings) < state.max_findings {
+            state.findings[len(state.findings)] = map{
+                path: path, kind: info.kind, mode: risks.mode_octal,
+                issue: "setuid_file", severity: "high"
+            };
+        }
+    }
+    if risks.sgid {
+        state.sgid = state.sgid + 1;
+        if len(state.sgid_files) < state.max_findings {
+            state.sgid_files[len(state.sgid_files)] = map{ path: path, mode: risks.mode_octal };
+        }
+        if len(state.findings) < state.max_findings {
+            state.findings[len(state.findings)] = map{
+                path: path, kind: info.kind, mode: risks.mode_octal,
+                issue: "setgid_file", severity: "medium"
+            };
+        }
+    }
 }
 
-fn protect_permissions_scan(args) {
-    return map{ ok: true, findings: [], supported: false, reason: "pblang has no portable file-mode stat builtin yet; use Rust server for permission bits" };
+fn _permission_walk(path, depth, state, root) {
+    if state.scanned_entries >= state.max_entries { state.truncated = true; return; }
+    let remaining = state.max_entries - state.scanned_entries;
+    let request = remaining + 1;
+    if request > sec.MAX_LIST_ENTRIES { request = sec.MAX_LIST_ENTRIES; }
+    let entries = nil;
+    if root { entries = sec.list_project_dir(path, request); }
+    else { entries = try sec.list_project_dir(path, request) catch nil; }
+    if entries == nil { return; }
+    if len(entries) >= request { state.truncated = true; }
+    for i len(entries) {
+        if state.scanned_entries >= state.max_entries { state.truncated = true; return; }
+        let child = sec.join_path(path, str(entries[i]));
+        let info = sec.project_path_info(child);
+        if not info.ok {
+            state.metadata_errors = state.metadata_errors + 1;
+            if len(state.errors) < 50 { state.errors[len(state.errors)] = map{ path: child, error: info.error }; }
+        } else {
+            state.scanned_entries = state.scanned_entries + 1;
+            _add_permission_findings(state, child, info);
+            if info.kind == "directory" and depth < state.max_depth {
+                _permission_walk(child, depth + 1, state, false);
+            }
+        }
+    }
 }
 
-fn protect_world_writable_find(args) { return protect_permissions_scan(args); }
-fn protect_suid_find(args) { return protect_permissions_scan(args); }
+fn _permission_scan(args) {
+    sec.require_trusted("filesystem permission inspection", "PB_PROTECT_INSPECT_ENABLE");
+    if platform() != "linux" { throw "native permission scanning currently requires Linux openat metadata"; }
+    let options = _permission_options(args);
+    let state = map{
+        scanned_entries: 0, max_entries: options.max_entries, max_depth: options.max_depth,
+        max_findings: options.max_findings, include_dirs: options.include_dirs,
+        world_writable: 0, suid: 0, sgid: 0, metadata_errors: 0,
+        findings: [], suid_files: [], sgid_files: [], errors: [], truncated: false
+    };
+    _permission_walk(options.path, 0, state, true);
+    return map{
+        format: "pb_mcp.protect_permissions.v1", path: options.path,
+        ok: state.world_writable == 0 and state.suid == 0 and state.sgid == 0 and state.metadata_errors == 0,
+        supported: true, platform: "linux", scanned_entries: state.scanned_entries,
+        world_writable: state.world_writable, suid_binaries: state.suid,
+        sgid_binaries: state.sgid, findings: state.findings,
+        suid_files: state.suid_files, sgid_files: state.sgid_files,
+        metadata_errors: state.metadata_errors, errors: state.errors,
+        truncated: state.truncated, max_entries: options.max_entries,
+        max_findings: options.max_findings, max_depth: options.max_depth,
+        race_resistant: true, descriptor_bound_metadata: true,
+        symlink_targets_followed: false
+    };
+}
+
+fn protect_permissions_scan(args) { return _permission_scan(args); }
+
+fn protect_world_writable_find(args) {
+    let result = _permission_scan(args);
+    let files = [];
+    for i len(result.findings) {
+        if str_starts_with(result.findings[i].issue, "world_writable") {
+            files[len(files)] = result.findings[i];
+        }
+    }
+    result.format = "pb_mcp.protect_world_writable.v1";
+    result.files = files; result.count = result.world_writable;
+    return result;
+}
+
+fn protect_suid_find(args) {
+    let result = _permission_scan(args);
+    result.format = "pb_mcp.protect_suid_sgid.v1";
+    result.suid_count = result.suid_binaries; result.sgid_count = result.sgid_binaries;
+    return result;
+}
 
 fn call_protect(tool, args) {
     if tool == "protect_secret_scan" { return protect_secret_scan(args); }
@@ -223,6 +367,16 @@ fn call_protect(tool, args) {
     if tool == "protect_permissions_scan" { return protect_permissions_scan(args); }
     if tool == "protect_world_writable_find" { return protect_world_writable_find(args); }
     if tool == "protect_suid_find" { return protect_suid_find(args); }
+    if tool == "protect_quarantine_file" { return protect_quarantine_file(args); }
+    if tool == "protect_quarantine_list" { return protect_quarantine_list(args); }
+    if tool == "protect_quarantine_restore" { return protect_quarantine_restore(args); }
+    if tool == "protect_quarantine_delete" { return protect_quarantine_delete(args); }
+    if tool == "protect_firewall_status" { return protect_firewall_status(args); }
+    if tool == "protect_process_anomaly" { return protect_process_anomaly(args); }
+    if tool == "protect_cron_audit" { return protect_cron_audit(args); }
+    if tool == "protect_ssh_key_audit" { return protect_ssh_key_audit(args); }
+    if tool == "protect_network_anomaly" { return protect_network_anomaly(args); }
+    if tool == "protect_rootkit_check" { return protect_rootkit_check(args); }
     return nil;
 }
 
@@ -238,11 +392,32 @@ fn implemented_tools() {
         "protect_permissions_scan",
         "protect_world_writable_find",
         "protect_suid_find",
+        "protect_quarantine_file",
+        "protect_quarantine_list",
+        "protect_quarantine_restore",
+        "protect_quarantine_delete",
+        "protect_firewall_status",
+        "protect_process_anomaly",
+        "protect_cron_audit",
+        "protect_ssh_key_audit",
+        "protect_network_anomaly",
+        "protect_rootkit_check",
     ];
 }
 
-export implemented_tools, call_protect,
+fn catalog_entries() { return QUARANTINE.catalog_entries(); }
+
+export implemented_tools, catalog_entries, call_protect,
        protect_secret_scan, protect_file_reputation, protect_dependency_audit,
        protect_integrity_check, protect_yara_scan, protect_scan_file,
        protect_scan_directory, protect_permissions_scan,
-       protect_world_writable_find, protect_suid_find;
+       protect_world_writable_find, protect_suid_find,
+       protect_quarantine_file, protect_quarantine_list,
+       protect_quarantine_restore, protect_quarantine_delete,
+       protect_firewall_status,
+       protect_process_anomaly,
+       protect_cron_audit,
+       protect_ssh_key_audit,
+       protect_network_anomaly,
+       protect_rootkit_check,
+       permission_mode_risks;

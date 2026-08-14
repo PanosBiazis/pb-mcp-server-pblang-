@@ -1,0 +1,39 @@
+let IAM = import("stdlib:iam.sapp");
+
+let state = IAM.new_state();
+IAM.create_user(state, "alice", "Alice", 1);
+IAM.bootstrap_system_admin(state, "alice");
+IAM.create_user(state, "bob", "Bob", 2);
+IAM.create_organization(state, "alice", "acme", "Acme Tools", 3);
+IAM.set_member(state, "alice", "acme", "bob", "member", 4);
+IAM.update_user(state, "bob", "bob", "Bob Builder", 5);
+IAM.update_organization(state, "alice", "acme", "Acme Engineering", 6);
+let secret = "example-one-time-secret";
+let credential = IAM.issue_credential(state, "bob", "acme",
+    "key_0123456789abcdef01234567", "Bob laptop", sha256(secret), 7);
+let authenticated = IAM.authenticate_credential(state, credential.id, sha256(secret));
+let disabled = IAM.set_user_status(state, "alice", "bob", "disabled", 8);
+let revoked_authentication = IAM.authenticate_credential(state, credential.id, sha256(secret));
+
+print json_stringify(map{
+    format: "pb_mcp.identity-example.v1",
+    alice: map{
+        role: IAM.role_for(state, "alice", "acme"),
+        can_manage_members: IAM.can(state, "alice", "acme", "members.manage")
+    },
+    bob: map{
+        role: IAM.role_for(state, "bob", "acme"),
+        can_execute_tools: IAM.can(state, "bob", "acme", "tools.execute"),
+        can_delete_organization: IAM.can(state, "bob", "acme", "organization.delete")
+    },
+    credential: credential,
+    authenticated_context: authenticated,
+    lifecycle: map{
+        disabled_user: disabled.user,
+        credentials_revoked: disabled.credentials_revoked,
+        revoked_authentication: revoked_authentication
+    },
+    plaintext_secret_persisted: false,
+    members: IAM.list_members(state, "alice", "acme"),
+    status: IAM.status(state)
+});

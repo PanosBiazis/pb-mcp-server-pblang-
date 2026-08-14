@@ -1,7 +1,10 @@
 // Native pblang reverse-engineering helpers and command plans.
 
-let FS = import("stdlib:fs.sapp");
 let sec = import("src/security.sapp");
+let SHA256 = import("stdlib:sha256_pb.sapp");
+let FLOATN = import("stdlib:floatn.sapp");
+let LINUX_DIRFS = import("stdlib:linux_dirfs.sapp");
+let LINUX_PROCESS = import("stdlib:linux_process.sapp");
 
 let RE_TOOLS = [
     "re_binary_info", "re_binwalk_scan", "re_carve", "re_dependencies",
@@ -9,6 +12,11 @@ let RE_TOOLS = [
     "re_pattern_search", "re_sections", "re_strace", "re_strings",
     "re_struct_parse", "re_symbols",
 ];
+
+let MAX_RE_BYTES = 4194304;
+let MAX_HEXDUMP_BYTES = 65536;
+let MAX_ENTROPY_BLOCKS = 4096;
+let HEX = "0123456789abcdef";
 
 fn _contains(arr, value) {
     for i len(arr) {
@@ -21,9 +29,34 @@ fn _path(args) {
     return sec.safe_rel_path(try args.path catch try args.file catch "", "");
 }
 
+fn _strict(args, allowed) {
+    if args == nil { args = map{}; }
+    if type(args) != "map" { throw "reverse-engineering arguments must be an object"; }
+    let keys = map_keys(args);
+    for i len(keys) {
+        let found = false;
+        for j len(allowed) { if keys[i] == allowed[j] { found = true; break; } }
+        if not found { throw "unknown reverse-engineering argument: " + str(keys[i]); }
+    }
+    return args;
+}
+
+fn _integer(value, label, low, high, fallback) {
+    if value == nil { return fallback; }
+    if type(value) != "number" or value != num_floor(value) or value < low or value > high {
+        throw label + " must be an integer between " + str(low) + " and " + str(high);
+    }
+    return value;
+}
+
+fn _inspect_gate(action) {
+    sec.require_trusted(action, "PB_RE_INSPECT_ENABLE");
+}
+
 fn _meta(path) {
     if path == "" { return map{ path: "", exists: false, bytes: nil }; }
-    return map{ path: path, exists: try FS.exists(path) catch false, bytes: try FS.size(path) catch nil };
+    let info = try sec.project_path_info(path) catch nil;
+    return map{ path: path, exists: try info.exists catch false, bytes: try info.size catch nil };
 }
 
 fn _gate(program) {
@@ -35,21 +68,1494 @@ fn _plan(tool, path, program, argv, extra = nil) {
     return map{ ok: true, tool: tool, executed: false, input: _meta(path), program: program, argv: argv, gate: _gate(program), extra: extra };
 }
 
-fn _entropy_text(raw) {
-    if raw == "" { return 0; }
-    let counts = map{};
-    for i len(raw) {
-        let c = str_slice(raw, i, i + 1);
-        let old = try counts[c] catch 0;
-        counts[c] = old + 1;
+fn _shannon(values, first, nbytes) {
+    if nbytes <= 0 { return 0.0; }
+    let counts = [];
+    for i 256 { counts[i] = 0; }
+    let stop = first + nbytes;
+    let cursor = first;
+    while cursor < stop {
+        counts[values[cursor]] = counts[values[cursor]] + 1;
+        cursor = cursor + 1;
     }
-    let keys = map_keys(counts);
     let h = 0.0;
-    for i len(keys) {
-        let p = counts[keys[i]] / len(raw);
+    for i 256 {
+        let p = counts[i] / nbytes;
         if p > 0 { h = h - p * (num_ln(p) / num_ln(2)); }
     }
     return h;
+}
+
+fn _hex_byte(value) {
+    return str_slice(HEX, num_floor(value / 16), num_floor(value / 16) + 1)
+        + str_slice(HEX, value % 16, value % 16 + 1);
+}
+
+fn _hex_number(value, digits = 8) {
+    let out = ""; let n = value;
+    let remaining_digits = digits;
+    while remaining_digits > 0 {
+        let digit = n % 16;
+        out = str_slice(HEX, digit, digit + 1) + out;
+        n = num_floor(n / 16);
+        remaining_digits = remaining_digits - 1;
+    }
+    return out;
+}
+
+fn _u16(bytes, offset, little) {
+    if offset < 0 or offset + 2 > len(bytes) { return nil; }
+    if little { return bytes[offset] + bytes[offset + 1] * 256; }
+    return bytes[offset] * 256 + bytes[offset + 1];
+}
+
+fn _u32(bytes, offset, little) {
+    if offset < 0 or offset + 4 > len(bytes) { return nil; }
+    if little {
+        return bytes[offset] + bytes[offset + 1] * 256 + bytes[offset + 2] * 65536
+            + bytes[offset + 3] * 16777216;
+    }
+    return bytes[offset] * 16777216 + bytes[offset + 1] * 65536
+        + bytes[offset + 2] * 256 + bytes[offset + 3];
+}
+
+fn _u64_safe(bytes, offset, little) {
+    if offset < 0 or offset + 8 > len(bytes) { return nil; }
+    let value = 0; let multiplier = 1;
+    if little {
+        for i 8 { value = value + bytes[offset + i] * multiplier; multiplier = multiplier * 256; }
+    } else {
+        for i 8 { value = value * 256 + bytes[offset + i]; }
+    }
+    if value > 9007199254740991 { return nil; }
+    return value;
+}
+
+fn _fixed_ascii(bytes, offset, maximum) {
+    if offset < 0 or offset >= len(bytes) { return ""; }
+    let out = ""; let i = 0;
+    while i < maximum and offset + i < len(bytes) and bytes[offset + i] != 0 {
+        let value = bytes[offset + i];
+        if value < 32 or value > 126 { return ""; }
+        out = out + strfromcharcode(value); i = i + 1;
+    }
+    return out;
+}
+
+fn _cstring(bytes, offset, maximum = 256) {
+    if offset < 0 or offset >= len(bytes) { return ""; }
+    let out = ""; let i = 0;
+    while i < maximum and offset + i < len(bytes) and bytes[offset + i] != 0 {
+        let value = bytes[offset + i];
+        if value < 32 or value > 126 { return ""; }
+        out = out + strfromcharcode(value); i = i + 1;
+    }
+    return out;
+}
+
+fn _field_hex(bytes, offset, size, little) {
+    if offset < 0 or size < 1 or offset + size > len(bytes) { return nil; }
+    let out = "0x";
+    if little {
+        let i = size - 1;
+        while i >= 0 { out = out + _hex_byte(bytes[offset + i]); i = i - 1; }
+    } else {
+        for i size { out = out + _hex_byte(bytes[offset + i]); }
+    }
+    return out;
+}
+
+fn _elf_machine(value) {
+    let names = map{ "2": "sparc", "3": "x86", "8": "mips", "20": "powerpc",
+        "21": "powerpc64", "40": "arm", "62": "x86_64", "183": "aarch64",
+        "243": "riscv" };
+    return try names[str(value)] catch "unknown-" + str(value);
+}
+
+fn _elf_type(value) {
+    let names = map{ "0": "none", "1": "relocatable", "2": "executable",
+        "3": "shared", "4": "core" };
+    return try names[str(value)] catch "os-or-processor-specific-" + str(value);
+}
+
+fn _pe_machine(value) {
+    let names = map{ "332": "x86", "448": "arm", "452": "arm-thumb",
+        "42561": "arm64ec", "34404": "x86_64", "43620": "arm64",
+        "512": "ia64", "20530": "riscv64" };
+    return try names[str(value)] catch "unknown-0x" + _hex_number(value, 4);
+}
+
+fn _macho_cpu(value) {
+    let base = value % 16777216;
+    let names = map{ "7": "x86", "12": "arm", "18": "powerpc" };
+    let name = try names[str(base)] catch "unknown-" + str(base);
+    if value >= 16777216 {
+        if name == "x86" { return "x86_64"; }
+        if name == "arm" { return "aarch64"; }
+        return name + "64";
+    }
+    return name;
+}
+
+fn _binary_info_elf(bytes) {
+    if len(bytes) < 20 { throw "truncated ELF identification/header"; }
+    let class_id = bytes[4]; let endian_id = bytes[5];
+    if class_id != 1 and class_id != 2 { throw "unsupported ELF class"; }
+    if endian_id != 1 and endian_id != 2 { throw "unsupported ELF byte order"; }
+    let little = endian_id == 1; let header_size = 52; if class_id == 2 { header_size = 64; }
+    if len(bytes) < header_size { throw "truncated ELF header"; }
+    let kind_id = _u16(bytes, 16, little); let machine_id = _u16(bytes, 18, little);
+    let word = 4; if class_id == 2 { word = 8; }
+    return map{
+        format: "elf", class: if class_id == 1 { "ELF32" } else { "ELF64" },
+        endian: if little { "little" } else { "big" }, abi: bytes[7], abi_version: bytes[8],
+        binary_type: _elf_type(kind_id), binary_type_id: kind_id,
+        architecture: _elf_machine(machine_id), machine_id: machine_id,
+        entry_point_hex: _field_hex(bytes, 24, word, little),
+        program_header_offset_hex: _field_hex(bytes, if class_id == 1 { 28 } else { 32 }, word, little),
+        section_header_offset_hex: _field_hex(bytes, if class_id == 1 { 32 } else { 40 }, word, little),
+        header_size: _u16(bytes, if class_id == 1 { 40 } else { 52 }, little),
+        program_header_count: _u16(bytes, if class_id == 1 { 44 } else { 56 }, little),
+        section_header_count: _u16(bytes, if class_id == 1 { 48 } else { 60 }, little)
+    };
+}
+
+fn _binary_info_pe(bytes) {
+    if len(bytes) < 64 { throw "truncated DOS/PE header"; }
+    let pe_offset = _u32(bytes, 60, true);
+    if pe_offset < 64 { throw "invalid PE header offset"; }
+    if pe_offset + 24 > len(bytes) {
+        return map{ format: "pe", dos_header: true, pe_header_offset: pe_offset,
+            header_available: false, reason: "PE header is outside the bounded inspection prefix" };
+    }
+    if bytes[pe_offset] != 80 or bytes[pe_offset + 1] != 69
+       or bytes[pe_offset + 2] != 0 or bytes[pe_offset + 3] != 0 {
+        throw "invalid PE signature";
+    }
+    let machine = _u16(bytes, pe_offset + 4, true);
+    let sections = _u16(bytes, pe_offset + 6, true);
+    let optional_size = _u16(bytes, pe_offset + 20, true);
+    let optional = pe_offset + 24;
+    if optional + optional_size > len(bytes) or optional_size < 2 { throw "truncated PE optional header"; }
+    let magic = _u16(bytes, optional, true);
+    if magic != 267 and magic != 523 { throw "unsupported PE optional-header magic"; }
+    let image_base_offset = optional + 28; let image_base_size = 4;
+    if magic == 523 { image_base_offset = optional + 24; image_base_size = 8; }
+    let subsystem_offset = optional + 68;
+    return map{
+        format: "pe", dos_header: true, header_available: true,
+        class: if magic == 523 { "PE32+" } else { "PE32" },
+        architecture: _pe_machine(machine), machine_id: machine,
+        section_count: sections, timestamp_unix: _u32(bytes, pe_offset + 8, true),
+        entry_point_rva_hex: _field_hex(bytes, optional + 16, 4, true),
+        image_base_hex: _field_hex(bytes, image_base_offset, image_base_size, true),
+        subsystem: _u16(bytes, subsystem_offset, true),
+        characteristics_hex: _field_hex(bytes, pe_offset + 22, 2, true),
+        pe_header_offset: pe_offset
+    };
+}
+
+fn _binary_info_macho(bytes) {
+    if len(bytes) < 8 { throw "truncated Mach-O header"; }
+    let magic_be = _u32(bytes, 0, false);
+    if magic_be == 3405691582 or magic_be == 3199925962 {
+        return map{ format: "mach-o-fat", endian: if magic_be == 3405691582 { "big" } else { "little" },
+            architecture_count: _u32(bytes, 4, magic_be == 3199925962), header_available: true };
+    }
+    let little = magic_be == 3472551422 or magic_be == 3489328638;
+    let is64 = magic_be == 4277009103 or magic_be == 3489328638;
+    if not little and magic_be != 4277009102 and magic_be != 4277009103 { return nil; }
+    let header_size = if is64 { 32 } else { 28 };
+    if len(bytes) < header_size { throw "truncated Mach-O header"; }
+    let cpu = _u32(bytes, 4, little); let command_count = _u32(bytes, 16, little);
+    let command_bytes = _u32(bytes, 20, little); let entry = nil;
+    let position = header_size; let walked = 0;
+    while walked < command_count and position + 8 <= len(bytes) {
+        let command = _u32(bytes, position, little); let size = _u32(bytes, position + 4, little);
+        if size < 8 or position + size > len(bytes) { walked = command_count; }
+        else {
+            if command == 2147483688 and size >= 24 { entry = _field_hex(bytes, position + 8, 8, little); }
+            position = position + size; walked = walked + 1;
+        }
+    }
+    return map{
+        format: "mach-o", class: if is64 { "Mach-O 64" } else { "Mach-O 32" },
+        endian: if little { "little" } else { "big" }, architecture: _macho_cpu(cpu),
+        cpu_type: cpu, cpu_subtype: _u32(bytes, 8, little), file_type: _u32(bytes, 12, little),
+        load_command_count: command_count, load_command_bytes: command_bytes,
+        flags_hex: _field_hex(bytes, 24, 4, little), entry_file_offset_hex: entry,
+        commands_fully_inspected: walked == command_count
+    };
+}
+
+fn _hex_value(code) {
+    if code >= 48 and code <= 57 { return code - 48; }
+    if code >= 65 and code <= 70 { return code - 55; }
+    if code >= 97 and code <= 102 { return code - 87; }
+    return -1;
+}
+
+fn _parse_pattern(value) {
+    if type(value) != "string" { throw "pattern must be a string"; }
+    let source = str_trim(value); let mode = "hex"; let bytes = [];
+    if str_starts_with(source, "text:") or str_starts_with(source, "txt:") {
+        mode = "text";
+        let prefix = if str_starts_with(source, "text:") { 5 } else { 4 };
+        bytes = str_to_bytes(str_slice(source, prefix, len(source)));
+    } else {
+        if str_starts_with(source, "0x") { source = str_slice(source, 2, len(source)); }
+        source = str_replace_all(source, " ", "");
+        if source == "" or len(source) % 2 != 0 { throw "hex pattern must contain complete byte pairs"; }
+        let i = 0;
+        while i < len(source) {
+            let hi = _hex_value(strcharcodeat(source, i)); let lo = _hex_value(strcharcodeat(source, i + 1));
+            if hi < 0 or lo < 0 { throw "hex pattern contains a non-hexadecimal byte"; }
+            bytes[len(bytes)] = hi * 16 + lo; i = i + 2;
+        }
+    }
+    if len(bytes) < 1 or len(bytes) > 256 { throw "pattern must encode between 1 and 256 bytes"; }
+    return map{ mode: mode, bytes: bytes };
+}
+
+fn _signature_table() {
+    return [
+        map{ id: "elf", bytes: [127,69,76,70], description: "ELF executable" },
+        map{ id: "pe-mz", bytes: [77,90], description: "PE/DOS executable (MZ header)" },
+        map{ id: "mach-o-32le", bytes: [206,250,237,254], description: "Mach-O executable (32-bit little-endian)" },
+        map{ id: "mach-o-64le", bytes: [207,250,237,254], description: "Mach-O executable (64-bit little-endian)" },
+        map{ id: "fat-or-java", bytes: [202,254,186,190], description: "Mach-O universal or Java class" },
+        map{ id: "gzip", bytes: [31,139], description: "gzip compressed data" },
+        map{ id: "zip", bytes: [80,75,3,4], description: "ZIP archive" },
+        map{ id: "7zip", bytes: [55,122,188,175,39,28], description: "7-zip archive" },
+        map{ id: "xz", bytes: [253,55,122,88,90,0], description: "XZ compressed data" },
+        map{ id: "bzip2", bytes: [66,90,104], description: "bzip2 compressed data" },
+        map{ id: "zstd", bytes: [40,181,47,253], description: "Zstandard compressed data" },
+        map{ id: "rar4", bytes: [82,97,114,33,26,7,0], description: "RAR archive v4" },
+        map{ id: "rar5", bytes: [82,97,114,33,26,7,1,0], description: "RAR archive v5" },
+        map{ id: "jpeg", bytes: [255,216,255], description: "JPEG image" },
+        map{ id: "png", bytes: [137,80,78,71,13,10,26,10], description: "PNG image" },
+        map{ id: "gif", bytes: [71,73,70,56], description: "GIF image" },
+        map{ id: "bmp", bytes: [66,77], description: "BMP image" },
+        map{ id: "riff", bytes: [82,73,70,70], description: "RIFF container" },
+        map{ id: "id3", bytes: [73,68,51], description: "MP3 audio with ID3 tag" },
+        map{ id: "matroska", bytes: [26,69,223,163], description: "Matroska or WebM container" },
+        map{ id: "pdf", bytes: [37,80,68,70,45], description: "PDF document" },
+        map{ id: "android-dex", bytes: [100,101,120,10,48], description: "Android DEX executable" },
+        map{ id: "arm-linux-image", bytes: [39,5,25,86], description: "ARM Linux kernel image" },
+        map{ id: "uboot", bytes: [39,5,25,113], description: "U-Boot legacy image" },
+        map{ id: "sqlite3", bytes: [83,81,76,105,116,101,32,102,111,114,109,97,116,32,51,0], description: "SQLite 3 database" },
+        map{ id: "wasm", bytes: [0,97,115,109], description: "WebAssembly module" }
+    ];
+}
+
+fn _matches_signature(bytes, offset, signature) {
+    if offset + len(signature) > len(bytes) { return false; }
+    for i len(signature) { if bytes[offset + i] != signature[i] { return false; } }
+    return true;
+}
+
+fn re_binwalk_scan(args) {
+    args = _strict(args, ["path", "file", "max_bytes", "max_results"]);
+    _inspect_gate("firmware signature inspection");
+    let path = _path(args); if path == "" { throw "path is required"; }
+    let max_bytes = _integer(try args.max_bytes catch nil, "max_bytes", 1, MAX_RE_BYTES, MAX_RE_BYTES);
+    let max_results = _integer(try args.max_results catch nil, "max_results", 1, 2000, 500);
+    let loaded = sec.read_project_bytes_info(path, max_bytes);
+    let signatures = _signature_table(); let findings = [];
+    let total = 0; let offset = 0;
+    while offset < len(loaded.bytes) {
+        for signature_index len(signatures) {
+            let signature = signatures[signature_index];
+            if loaded.bytes[offset] == signature.bytes[0] and
+               _matches_signature(loaded.bytes, offset, signature.bytes) {
+                total = total + 1;
+                if len(findings) < max_results {
+                    findings[len(findings)] = map{
+                        offset: offset, offset_hex: "0x" + _hex_number(offset, 16),
+                        signature: signature.id, description: signature.description,
+                        signature_bytes: len(signature.bytes)
+                    };
+                }
+            }
+        }
+        // POSIX tar identifies the containing archive through `ustar` at +257.
+        if offset >= 257 and _matches_signature(loaded.bytes, offset, [117,115,116,97,114]) {
+            total = total + 1;
+            if len(findings) < max_results {
+                findings[len(findings)] = map{ offset: offset - 257,
+                    offset_hex: "0x" + _hex_number(offset - 257, 16),
+                    signature: "tar", description: "POSIX tar archive", signature_bytes: 5 };
+            }
+        }
+        offset = offset + 1;
+    }
+    return map{
+        ok: true, tool: "re_binwalk_scan", format: "pb_mcp.re.signature-scan.v1",
+        path: path, source_size: loaded.source_size, inspected_bytes: len(loaded.bytes),
+        signature_types: len(signatures) + 1, finding_count: total, findings: findings,
+        results_truncated: total > len(findings), input_truncated: loaded.truncated,
+        complete_scan: not loaded.truncated, descriptor_bound: true,
+        race_resistant: true, shell_used: false, external_binwalk_used: false
+    };
+}
+
+fn _elf_section_type(value) {
+    let names = map{ "0": "null", "1": "progbits", "2": "symtab", "3": "strtab",
+        "4": "rela", "5": "hash", "6": "dynamic", "7": "note", "8": "nobits",
+        "9": "rel", "10": "shlib", "11": "dynsym", "14": "init_array",
+        "15": "fini_array", "16": "preinit_array", "17": "group", "18": "symtab_shndx" };
+    return try names[str(value)] catch "other-" + str(value);
+}
+
+fn _elf_section_header(bytes, base, is64, little) {
+    if is64 {
+        return map{ name_offset: _u32(bytes, base, little), type_id: _u32(bytes, base + 4, little),
+            flags_hex: _field_hex(bytes, base + 8, 8, little), address_hex: _field_hex(bytes, base + 16, 8, little),
+            file_offset: _u64_safe(bytes, base + 24, little), size: _u64_safe(bytes, base + 32, little),
+            link: _u32(bytes, base + 40, little), info: _u32(bytes, base + 44, little),
+            alignment: _u64_safe(bytes, base + 48, little), entry_size: _u64_safe(bytes, base + 56, little) };
+    }
+    return map{ name_offset: _u32(bytes, base, little), type_id: _u32(bytes, base + 4, little),
+        flags_hex: _field_hex(bytes, base + 8, 4, little), address_hex: _field_hex(bytes, base + 12, 4, little),
+        file_offset: _u32(bytes, base + 16, little), size: _u32(bytes, base + 20, little),
+        link: _u32(bytes, base + 24, little), info: _u32(bytes, base + 28, little),
+        alignment: _u32(bytes, base + 32, little), entry_size: _u32(bytes, base + 36, little) };
+}
+
+fn _sections_elf(bytes, maximum) {
+    if len(bytes) < 52 { throw "truncated ELF header"; }
+    let is64 = bytes[4] == 2; if not is64 and bytes[4] != 1 { throw "unsupported ELF class"; }
+    let little = bytes[5] == 1; if not little and bytes[5] != 2 { throw "unsupported ELF byte order"; }
+    let table = if is64 { _u64_safe(bytes, 40, little) } else { _u32(bytes, 32, little) };
+    let entry_size = _u16(bytes, if is64 { 58 } else { 46 }, little);
+    let count = _u16(bytes, if is64 { 60 } else { 48 }, little);
+    let names_index = _u16(bytes, if is64 { 62 } else { 50 }, little);
+    let required = if is64 { 64 } else { 40 };
+    if table == nil or entry_size < required or count > 4096 or names_index >= count {
+        throw "invalid or unsupported ELF section table";
+    }
+    if table + count * entry_size > len(bytes) { throw "ELF section table exceeds the bounded file snapshot"; }
+    let names_header = _elf_section_header(bytes, table + names_index * entry_size, is64, little);
+    if names_header.file_offset == nil or names_header.size == nil or
+       names_header.file_offset + names_header.size > len(bytes) {
+        throw "ELF section-name table exceeds the bounded file snapshot";
+    }
+    let out = []; let publish = count; if publish > maximum { publish = maximum; }
+    for i publish {
+        let row = _elf_section_header(bytes, table + i * entry_size, is64, little);
+        row.index = i; row.name = _cstring(bytes, names_header.file_offset + row.name_offset, 256);
+        row.type = _elf_section_type(row.type_id); out[len(out)] = row;
+    }
+    return map{ binary_format: "elf", class: if is64 { "ELF64" } else { "ELF32" },
+        endian: if little { "little" } else { "big" }, section_count: count,
+        sections: out, results_truncated: count > len(out) };
+}
+
+fn _sections_pe(bytes, maximum) {
+    if len(bytes) < 64 { throw "truncated PE header"; }
+    let pe = _u32(bytes, 60, true);
+    if pe == nil or pe + 24 > len(bytes) or bytes[pe] != 80 or bytes[pe + 1] != 69 or
+       bytes[pe + 2] != 0 or bytes[pe + 3] != 0 { throw "invalid PE signature"; }
+    let count = _u16(bytes, pe + 6, true); let optional_size = _u16(bytes, pe + 20, true);
+    if count > 4096 { throw "PE section count exceeds the supported bound"; }
+    let table = pe + 24 + optional_size;
+    if table + count * 40 > len(bytes) { throw "PE section table exceeds the bounded file snapshot"; }
+    let out = []; let publish = count; if publish > maximum { publish = maximum; }
+    for i publish {
+        let base = table + i * 40;
+        out[len(out)] = map{ index: i, name: _fixed_ascii(bytes, base, 8),
+            virtual_size: _u32(bytes, base + 8, true), virtual_address: _u32(bytes, base + 12, true),
+            file_size: _u32(bytes, base + 16, true), file_offset: _u32(bytes, base + 20, true),
+            characteristics_hex: _field_hex(bytes, base + 36, 4, true) };
+    }
+    return map{ binary_format: "pe", section_count: count, sections: out,
+        results_truncated: count > len(out) };
+}
+
+fn _sections_macho(bytes, maximum) {
+    let magic = _u32(bytes, 0, false); let little = magic == 3472551422 or magic == 3489328638;
+    let is64 = magic == 4277009103 or magic == 3489328638;
+    if not little and magic != 4277009102 and magic != 4277009103 { throw "unsupported Mach-O image"; }
+    let header_size = if is64 { 32 } else { 28 };
+    if len(bytes) < header_size { throw "truncated Mach-O header"; }
+    let commands = _u32(bytes, 16, little); if commands > 4096 { throw "Mach-O load-command count exceeds the bound"; }
+    let position = header_size; let walked = 0; let total = 0; let out = [];
+    while walked < commands {
+        if position + 8 > len(bytes) { throw "truncated Mach-O load command"; }
+        let command = _u32(bytes, position, little); let size = _u32(bytes, position + 4, little);
+        if size < 8 or position + size > len(bytes) { throw "invalid Mach-O load command size"; }
+        let segment = command == 1 or command == 25;
+        if segment {
+            let nsects_at = if command == 25 { 64 } else { 48 };
+            let section_at = if command == 25 { 72 } else { 56 };
+            let section_size = if command == 25 { 80 } else { 68 };
+            if position + section_at > position + size { throw "truncated Mach-O segment command"; }
+            let count = _u32(bytes, position + nsects_at, little);
+            if count > 4096 or position + section_at + count * section_size > position + size {
+                throw "invalid Mach-O section records";
+            }
+            for i count {
+                let base = position + section_at + i * section_size;
+                total = total + 1;
+                if len(out) < maximum {
+                    out[len(out)] = map{ index: total - 1, name: _fixed_ascii(bytes, base, 16),
+                        segment: _fixed_ascii(bytes, base + 16, 16),
+                        address_hex: _field_hex(bytes, base + 32, if command == 25 { 8 } else { 4 }, little),
+                        size: if command == 25 { _u64_safe(bytes, base + 40, little) } else { _u32(bytes, base + 36, little) },
+                        file_offset: _u32(bytes, base + if command == 25 { 48 } else { 40 }, little),
+                        flags_hex: _field_hex(bytes, base + if command == 25 { 64 } else { 56 }, 4, little) };
+                }
+            }
+        }
+        position = position + size; walked = walked + 1;
+    }
+    return map{ binary_format: "mach-o", class: if is64 { "Mach-O 64" } else { "Mach-O 32" },
+        section_count: total, sections: out, results_truncated: total > len(out) };
+}
+
+fn re_sections(args) {
+    args = _strict(args, ["path", "file", "max_sections", "max_bytes"]);
+    _inspect_gate("binary section inspection");
+    let path = _path(args); if path == "" { throw "path is required"; }
+    let maximum = _integer(try args.max_sections catch nil, "max_sections", 1, 4096, 1024);
+    let max_bytes = _integer(try args.max_bytes catch nil, "max_bytes", 64, MAX_RE_BYTES, MAX_RE_BYTES);
+    let loaded = sec.read_project_bytes_info(path, max_bytes); let bytes = loaded.bytes; let parsed = nil;
+    if len(bytes) >= 4 and bytes[0] == 127 and bytes[1] == 69 and bytes[2] == 76 and bytes[3] == 70 {
+        parsed = _sections_elf(bytes, maximum);
+    } elif len(bytes) >= 2 and bytes[0] == 77 and bytes[1] == 90 {
+        parsed = _sections_pe(bytes, maximum);
+    } else { parsed = _sections_macho(bytes, maximum); }
+    parsed.ok = true; parsed.tool = "re_sections"; parsed.format = "pb_mcp.re.sections.v1";
+    parsed.path = path; parsed.source_size = loaded.source_size; parsed.inspected_bytes = len(bytes);
+    parsed.input_truncated = loaded.truncated; parsed.complete_parse = not loaded.truncated;
+    parsed.descriptor_bound = true; parsed.race_resistant = true; parsed.shell_used = false;
+    return parsed;
+}
+
+fn _dependencies_elf(bytes, maximum) {
+    let is64 = bytes[4] == 2; if not is64 and bytes[4] != 1 { throw "unsupported ELF class"; }
+    let little = bytes[5] == 1; if not little and bytes[5] != 2 { throw "unsupported ELF byte order"; }
+    let table = if is64 { _u64_safe(bytes, 40, little) } else { _u32(bytes, 32, little) };
+    let entry_size = _u16(bytes, if is64 { 58 } else { 46 }, little);
+    let count = _u16(bytes, if is64 { 60 } else { 48 }, little);
+    let required = if is64 { 64 } else { 40 };
+    if table == nil or entry_size < required or count > 4096 or table + count * entry_size > len(bytes) {
+        throw "invalid ELF section table";
+    }
+    let found = []; let total = 0;
+    for section_index count {
+        let dynamic = _elf_section_header(bytes, table + section_index * entry_size, is64, little);
+        if dynamic.type_id == 6 {
+            if dynamic.link >= count or dynamic.file_offset == nil or dynamic.size == nil or
+               dynamic.file_offset + dynamic.size > len(bytes) { throw "invalid ELF dynamic section"; }
+            let strings = _elf_section_header(bytes, table + dynamic.link * entry_size, is64, little);
+            if strings.file_offset == nil or strings.size == nil or strings.file_offset + strings.size > len(bytes) {
+                throw "invalid ELF dynamic string table";
+            }
+            let stride = 8;
+            if is64 { stride = 16; }
+            if dynamic.entry_size != nil and dynamic.entry_size > 0 { stride = dynamic.entry_size; }
+            let minimum_stride = 8; if is64 { minimum_stride = 16; }
+            if stride < minimum_stride { throw "invalid ELF dynamic entry size"; }
+            let cursor = 0;
+            while cursor + stride <= dynamic.size {
+                let base = dynamic.file_offset + cursor;
+                let tag = if is64 { _u64_safe(bytes, base, little) } else { _u32(bytes, base, little) };
+                let value = if is64 { _u64_safe(bytes, base + 8, little) } else { _u32(bytes, base + 4, little) };
+                if tag == nil or value == nil { throw "ELF dynamic value exceeds safe parser range"; }
+                if tag == 0 { cursor = dynamic.size; }
+                else {
+                    if tag == 1 {
+                        if value >= strings.size { throw "ELF DT_NEEDED string offset is outside the string table"; }
+                        let name = _cstring(bytes, strings.file_offset + value, 4096);
+                        if name == "" { throw "ELF DT_NEEDED contains an invalid library name"; }
+                        total = total + 1;
+                        if len(found) < maximum { found[len(found)] = map{ name: name, kind: "needed", source: "DT_NEEDED" }; }
+                    }
+                    cursor = cursor + stride;
+                }
+            }
+        }
+    }
+    return map{ binary_format: "elf", dependency_count: total, dependencies: found,
+        results_truncated: total > len(found) };
+}
+
+fn _pe_rva_offset(bytes, table, count, rva) {
+    for i count {
+        let base = table + i * 40;
+        let virtual_size = _u32(bytes, base + 8, true); let virtual_address = _u32(bytes, base + 12, true);
+        let raw_size = _u32(bytes, base + 16, true); let raw_offset = _u32(bytes, base + 20, true);
+        let span = virtual_size; if raw_size > span { span = raw_size; }
+        if rva >= virtual_address and rva < virtual_address + span {
+            let offset = raw_offset + (rva - virtual_address);
+            if offset >= len(bytes) { return nil; }
+            return offset;
+        }
+    }
+    return nil;
+}
+
+fn _dependencies_pe(bytes, maximum) {
+    let pe = _u32(bytes, 60, true);
+    if pe == nil or pe + 24 > len(bytes) or bytes[pe] != 80 or bytes[pe + 1] != 69 { throw "invalid PE header"; }
+    let count = _u16(bytes, pe + 6, true); let optional_size = _u16(bytes, pe + 20, true);
+    let optional = pe + 24; if optional + optional_size > len(bytes) { throw "truncated PE optional header"; }
+    let magic = _u16(bytes, optional, true); if magic != 267 and magic != 523 { throw "unsupported PE class"; }
+    let directory_offset = 96; if magic == 523 { directory_offset = 112; }
+    let directories = optional + directory_offset;
+    if directories + 16 > optional + optional_size { throw "PE import directory is unavailable"; }
+    let import_rva = _u32(bytes, directories + 8, true); let import_size = _u32(bytes, directories + 12, true);
+    let table = optional + optional_size;
+    if table + count * 40 > len(bytes) { throw "truncated PE section table"; }
+    if import_rva == 0 or import_size == 0 { return map{ binary_format: "pe", dependency_count: 0, dependencies: [], results_truncated: false }; }
+    let imports = _pe_rva_offset(bytes, table, count, import_rva);
+    if imports == nil { throw "PE import directory RVA cannot be mapped"; }
+    let out = []; let total = 0; let cursor = 0;
+    while cursor + 20 <= import_size and imports + cursor + 20 <= len(bytes) {
+        let base = imports + cursor; let name_rva = _u32(bytes, base + 12, true);
+        let all_zero = _u32(bytes, base, true) == 0 and _u32(bytes, base + 4, true) == 0 and
+            _u32(bytes, base + 8, true) == 0 and name_rva == 0 and _u32(bytes, base + 16, true) == 0;
+        if all_zero { cursor = import_size; }
+        else {
+            let name_offset = _pe_rva_offset(bytes, table, count, name_rva);
+            if name_offset == nil { throw "PE import name RVA cannot be mapped"; }
+            let name = _cstring(bytes, name_offset, 4096); if name == "" { throw "invalid PE import library name"; }
+            total = total + 1;
+            if len(out) < maximum { out[len(out)] = map{ name: name, kind: "import", source: "IMAGE_IMPORT_DESCRIPTOR" }; }
+            cursor = cursor + 20;
+        }
+    }
+    return map{ binary_format: "pe", dependency_count: total, dependencies: out,
+        results_truncated: total > len(out) };
+}
+
+fn _dependencies_macho(bytes, maximum) {
+    let magic = _u32(bytes, 0, false); let little = magic == 3472551422 or magic == 3489328638;
+    let is64 = magic == 4277009103 or magic == 3489328638;
+    if not little and magic != 4277009102 and magic != 4277009103 { throw "unsupported Mach-O image"; }
+    let header = if is64 { 32 } else { 28 }; let commands = _u32(bytes, 16, little);
+    if commands > 4096 { throw "Mach-O load-command count exceeds the bound"; }
+    let load_kinds = map{ "12": "load", "24": "weak", "31": "reexport", "32": "lazy", "35": "upward" };
+    let position = header; let walked = 0; let total = 0; let out = [];
+    while walked < commands {
+        if position + 8 > len(bytes) { throw "truncated Mach-O load command"; }
+        let command = _u32(bytes, position, little); let command_base = command % 2147483648;
+        let size = _u32(bytes, position + 4, little);
+        if size < 8 or position + size > len(bytes) { throw "invalid Mach-O load command"; }
+        if map_has(load_kinds, str(command_base)) {
+            if size < 24 { throw "truncated Mach-O dylib command"; }
+            let name_relative = _u32(bytes, position + 8, little);
+            if name_relative < 24 or name_relative >= size { throw "invalid Mach-O dylib name offset"; }
+            let name = _cstring(bytes, position + name_relative, 4096);
+            if name == "" { throw "invalid Mach-O dylib name"; }
+            total = total + 1;
+            if len(out) < maximum { out[len(out)] = map{ name: name, kind: load_kinds[str(command_base)], source: "LC_LOAD_DYLIB" }; }
+        }
+        position = position + size; walked = walked + 1;
+    }
+    return map{ binary_format: "mach-o", dependency_count: total, dependencies: out,
+        results_truncated: total > len(out) };
+}
+
+fn re_dependencies(args) {
+    args = _strict(args, ["path", "file", "max_dependencies", "max_bytes"]);
+    _inspect_gate("binary dependency inspection");
+    let path = _path(args); if path == "" { throw "path is required"; }
+    let maximum = _integer(try args.max_dependencies catch nil, "max_dependencies", 1, 4096, 1024);
+    let max_bytes = _integer(try args.max_bytes catch nil, "max_bytes", 64, MAX_RE_BYTES, MAX_RE_BYTES);
+    let loaded = sec.read_project_bytes_info(path, max_bytes); let bytes = loaded.bytes; let parsed = nil;
+    if len(bytes) >= 4 and bytes[0] == 127 and bytes[1] == 69 and bytes[2] == 76 and bytes[3] == 70 {
+        parsed = _dependencies_elf(bytes, maximum);
+    } elif len(bytes) >= 2 and bytes[0] == 77 and bytes[1] == 90 { parsed = _dependencies_pe(bytes, maximum); }
+    else { parsed = _dependencies_macho(bytes, maximum); }
+    parsed.ok = true; parsed.tool = "re_dependencies"; parsed.format = "pb_mcp.re.dependencies.v1";
+    parsed.path = path; parsed.source_size = loaded.source_size; parsed.inspected_bytes = len(bytes);
+    parsed.input_truncated = loaded.truncated; parsed.complete_parse = not loaded.truncated;
+    parsed.descriptor_bound = true; parsed.race_resistant = true; parsed.target_executed = false; parsed.shell_used = false;
+    return parsed;
+}
+
+fn _symbol_filter(value) {
+    if value == nil { value = "all"; }
+    if type(value) != "string" { throw "symbol_type must be a string"; }
+    let filter = str_lower(str(value));
+    if filter == "functions" { filter = "function"; }
+    if filter == "variables" { filter = "object"; }
+    if filter == "imports" { filter = "undefined"; }
+    if filter == "exports" { filter = "export"; }
+    if filter != "all" and filter != "function" and filter != "object" and
+       filter != "undefined" and filter != "export" { throw "unsupported symbol_type"; }
+    return filter;
+}
+
+fn _symbol_selected(row, filter) {
+    if filter == "all" { return true; }
+    if filter == "undefined" { return row.undefined; }
+    if filter == "export" { return row.exported; }
+    return row.kind == filter;
+}
+
+fn _elf_symbol_kind(value) {
+    let names = map{ "0": "notype", "1": "object", "2": "function", "3": "section",
+        "4": "file", "5": "common", "6": "tls", "10": "ifunc" };
+    return try names[str(value)] catch "other-" + str(value);
+}
+
+fn _symbols_elf(bytes, filter, maximum) {
+    let is64 = bytes[4] == 2; if not is64 and bytes[4] != 1 { throw "unsupported ELF class"; }
+    let little = bytes[5] == 1; if not little and bytes[5] != 2 { throw "unsupported ELF byte order"; }
+    let table = if is64 { _u64_safe(bytes, 40, little) } else { _u32(bytes, 32, little) };
+    let section_stride = _u16(bytes, if is64 { 58 } else { 46 }, little);
+    let section_count = _u16(bytes, if is64 { 60 } else { 48 }, little);
+    let required = if is64 { 64 } else { 40 };
+    if table == nil or section_stride < required or section_count > 4096 or
+       table + section_count * section_stride > len(bytes) { throw "invalid ELF section table"; }
+    let out = []; let total = 0; let scanned = 0;
+    for section_index section_count {
+        let section = _elf_section_header(bytes, table + section_index * section_stride, is64, little);
+        if section.type_id == 2 or section.type_id == 11 {
+            if section.link >= section_count or section.file_offset == nil or section.size == nil or
+               section.file_offset + section.size > len(bytes) { throw "invalid ELF symbol section"; }
+            let strings = _elf_section_header(bytes, table + section.link * section_stride, is64, little);
+            if strings.file_offset == nil or strings.size == nil or strings.file_offset + strings.size > len(bytes) {
+                throw "invalid ELF symbol string table";
+            }
+            let stride = 16; if is64 { stride = 24; }
+            if section.entry_size != nil and section.entry_size > 0 { stride = section.entry_size; }
+            let minimum_stride = 16; if is64 { minimum_stride = 24; }
+            if stride < minimum_stride { throw "invalid ELF symbol entry size"; }
+            let cursor = 0;
+            while cursor + stride <= section.size {
+                let base = section.file_offset + cursor;
+                let name_offset = _u32(bytes, base, little);
+                let info_offset = 12; let index_offset = 14; let value_offset = 4; let value_size = 4;
+                if is64 { info_offset = 4; index_offset = 6; value_offset = 8; value_size = 8; }
+                let info = bytes[base + info_offset];
+                let index = _u16(bytes, base + index_offset, little);
+                let value_hex = _field_hex(bytes, base + value_offset, value_size, little);
+                let size = if is64 { _u64_safe(bytes, base + 16, little) } else { _u32(bytes, base + 8, little) };
+                if name_offset >= strings.size { throw "ELF symbol name offset is outside the string table"; }
+                let name = _cstring(bytes, strings.file_offset + name_offset, 4096);
+                let kind = _elf_symbol_kind(info % 16); let binding = num_floor(info / 16);
+                let row = map{ name: name, kind: kind, binding: binding,
+                    undefined: index == 0, exported: index != 0 and (binding == 1 or binding == 2),
+                    section_index: index, value_hex: value_hex, size: size,
+                    source: if section.type_id == 11 { "DYNSYM" } else { "SYMTAB" } };
+                scanned = scanned + 1;
+                if name != "" and _symbol_selected(row, filter) {
+                    total = total + 1; if len(out) < maximum { out[len(out)] = row; }
+                }
+                cursor = cursor + stride;
+            }
+        }
+    }
+    return map{ binary_format: "elf", scanned_symbols: scanned, symbol_count: total,
+        symbols: out, results_truncated: total > len(out) };
+}
+
+fn _coff_symbol_name(bytes, base, strings, strings_size) {
+    if _u32(bytes, base, true) == 0 {
+        let offset = _u32(bytes, base + 4, true);
+        if offset < 4 or offset >= strings_size { throw "COFF symbol string offset is invalid"; }
+        return _cstring(bytes, strings + offset, 4096);
+    }
+    return _fixed_ascii(bytes, base, 8);
+}
+
+fn _symbols_pe(bytes, filter, maximum) {
+    let pe = _u32(bytes, 60, true);
+    if pe == nil or pe + 24 > len(bytes) or bytes[pe] != 80 or bytes[pe + 1] != 69 { throw "invalid PE header"; }
+    let table = _u32(bytes, pe + 12, true); let count = _u32(bytes, pe + 16, true);
+    if count > 100000 or table + count * 18 + 4 > len(bytes) { throw "invalid PE COFF symbol table"; }
+    let strings = table + count * 18; let strings_size = _u32(bytes, strings, true);
+    if strings_size < 4 or strings + strings_size > len(bytes) { throw "invalid PE COFF string table"; }
+    let out = []; let total = 0; let scanned = 0; let index = 0;
+    while index < count {
+        let base = table + index * 18; let name = _coff_symbol_name(bytes, base, strings, strings_size);
+        let section = _u16(bytes, base + 12, true); let type_id = _u16(bytes, base + 14, true);
+        let storage = bytes[base + 16]; let auxiliary = bytes[base + 17];
+        let kind = if type_id % 32 == 32 { "function" } else { "object" };
+        let row = map{ name: name, kind: kind, storage_class: storage,
+            undefined: section == 0, exported: section != 0 and storage == 2,
+            section_index: section, value_hex: _field_hex(bytes, base + 8, 4, true),
+            source: "COFF" };
+        scanned = scanned + 1;
+        if name != "" and _symbol_selected(row, filter) {
+            total = total + 1; if len(out) < maximum { out[len(out)] = row; }
+        }
+        index = index + 1 + auxiliary;
+    }
+    return map{ binary_format: "pe", scanned_symbols: scanned, symbol_count: total,
+        symbols: out, results_truncated: total > len(out) };
+}
+
+fn _symbols_macho(bytes, filter, maximum) {
+    let magic = _u32(bytes, 0, false); let little = magic == 3472551422 or magic == 3489328638;
+    let is64 = magic == 4277009103 or magic == 3489328638;
+    if not little and magic != 4277009102 and magic != 4277009103 { throw "unsupported Mach-O image"; }
+    let header = if is64 { 32 } else { 28 }; let commands = _u32(bytes, 16, little);
+    let position = header; let walked = 0; let symoff = nil; let count = 0; let stroff = nil; let strsize = 0;
+    while walked < commands {
+        if position + 8 > len(bytes) { throw "truncated Mach-O load command"; }
+        let command = _u32(bytes, position, little); let size = _u32(bytes, position + 4, little);
+        if size < 8 or position + size > len(bytes) { throw "invalid Mach-O load command"; }
+        if command == 2 {
+            if size < 24 { throw "truncated LC_SYMTAB"; }
+            symoff = _u32(bytes, position + 8, little); count = _u32(bytes, position + 12, little);
+            stroff = _u32(bytes, position + 16, little); strsize = _u32(bytes, position + 20, little);
+        }
+        position = position + size; walked = walked + 1;
+    }
+    if symoff == nil { return map{ binary_format: "mach-o", scanned_symbols: 0, symbol_count: 0, symbols: [], results_truncated: false }; }
+    let stride = 12; if is64 { stride = 16; }
+    if count > 100000 or symoff + count * stride > len(bytes) or stroff + strsize > len(bytes) { throw "invalid Mach-O symbol table"; }
+    let out = []; let total = 0;
+    for index count {
+        let base = symoff + index * stride; let name_offset = _u32(bytes, base, little);
+        if name_offset >= strsize { throw "Mach-O symbol name offset is invalid"; }
+        let name = _cstring(bytes, stroff + name_offset, 4096); let type_id = bytes[base + 4];
+        let base_type = type_id % 16 - (type_id % 2); let undefined = base_type == 0;
+        let row = map{ name: name, kind: if undefined { "notype" } else { "function" },
+            undefined: undefined, exported: not undefined and type_id % 2 == 1,
+            section_index: bytes[base + 5], value_hex: _field_hex(bytes, base + 8, stride - 8, little),
+            source: "LC_SYMTAB" };
+        if name != "" and _symbol_selected(row, filter) {
+            total = total + 1; if len(out) < maximum { out[len(out)] = row; }
+        }
+    }
+    return map{ binary_format: "mach-o", scanned_symbols: count, symbol_count: total,
+        symbols: out, results_truncated: total > len(out) };
+}
+
+fn re_symbols(args) {
+    args = _strict(args, ["path", "file", "symbol_type", "max_symbols", "max_bytes"]);
+    _inspect_gate("binary symbol inspection");
+    let path = _path(args); if path == "" { throw "path is required"; }
+    let filter = _symbol_filter(try args.symbol_type catch nil);
+    let maximum = _integer(try args.max_symbols catch nil, "max_symbols", 1, 10000, 2000);
+    let max_bytes = _integer(try args.max_bytes catch nil, "max_bytes", 64, MAX_RE_BYTES, MAX_RE_BYTES);
+    let loaded = sec.read_project_bytes_info(path, max_bytes); let bytes = loaded.bytes; let parsed = nil;
+    if len(bytes) >= 4 and bytes[0] == 127 and bytes[1] == 69 and bytes[2] == 76 and bytes[3] == 70 {
+        parsed = _symbols_elf(bytes, filter, maximum);
+    } elif len(bytes) >= 2 and bytes[0] == 77 and bytes[1] == 90 { parsed = _symbols_pe(bytes, filter, maximum); }
+    else { parsed = _symbols_macho(bytes, filter, maximum); }
+    parsed.ok = true; parsed.tool = "re_symbols"; parsed.format = "pb_mcp.re.symbols.v1"; parsed.filter = filter;
+    parsed.path = path; parsed.source_size = loaded.source_size; parsed.inspected_bytes = len(bytes);
+    parsed.input_truncated = loaded.truncated; parsed.complete_parse = not loaded.truncated;
+    parsed.descriptor_bound = true; parsed.race_resistant = true; parsed.shell_used = false;
+    return parsed;
+}
+
+fn _parse_address(value, fallback) {
+    if value == nil { return fallback; }
+    if type(value) == "number" {
+        if value != num_floor(value) or value < 0 or value > 9007199254740991 { throw "start_addr must be a non-negative safe integer"; }
+        return value;
+    }
+    if type(value) != "string" or len(value) < 1 or len(value) > 32 { throw "start_addr must be a decimal or hexadecimal integer"; }
+    let source = str_lower(str_trim(value)); let base = 10; let cursor = 0;
+    if str_starts_with(source, "0x") { base = 16; cursor = 2; }
+    if cursor >= len(source) { throw "start_addr is invalid"; }
+    let result = 0;
+    while cursor < len(source) {
+        let digit = _hex_value(strcharcodeat(source, cursor));
+        if digit < 0 or digit >= base { throw "start_addr is invalid"; }
+        if result > num_floor((9007199254740991 - digit) / base) { throw "start_addr exceeds safe integer range"; }
+        result = result * base + digit; cursor = cursor + 1;
+    }
+    return result;
+}
+
+fn _signed8(value) { if value >= 128 { return value - 256; } return value; }
+fn _signed32(bytes, offset) {
+    let value = _u32(bytes, offset, true);
+    if value >= 2147483648 { return value - 4294967296; }
+    return value;
+}
+fn _bytes_hex(bytes, offset, count) {
+    let out = "";
+    for i count { if i > 0 { out = out + " "; } out = out + _hex_byte(bytes[offset + i]); }
+    return out;
+}
+
+fn _x86_register(index, is64) {
+    let r32 = ["eax","ecx","edx","ebx","esp","ebp","esi","edi"];
+    let r64 = ["rax","rcx","rdx","rbx","rsp","rbp","rsi","rdi"];
+    if is64 { return r64[index]; } return r32[index];
+}
+
+fn _decode_x86(bytes, pc, address, is64) {
+    let opcode = bytes[pc]; let size = 1; let mnemonic = ".byte 0x" + _hex_byte(opcode); let known = false;
+    if opcode == 144 { mnemonic = "nop"; known = true; }
+    elif opcode == 195 { mnemonic = "ret"; known = true; }
+    elif opcode == 204 { mnemonic = "int3"; known = true; }
+    elif opcode >= 80 and opcode <= 87 { mnemonic = "push " + _x86_register(opcode - 80, is64); known = true; }
+    elif opcode >= 88 and opcode <= 95 { mnemonic = "pop " + _x86_register(opcode - 88, is64); known = true; }
+    elif (opcode == 232 or opcode == 233) and pc + 5 <= len(bytes) {
+        size = 5; let target = address + size + _signed32(bytes, pc + 1);
+        mnemonic = if opcode == 232 { "call " } else { "jmp " }; mnemonic = mnemonic + "0x" + _hex_number(target, 16); known = true;
+    } elif opcode == 235 and pc + 2 <= len(bytes) {
+        size = 2; mnemonic = "jmp 0x" + _hex_number(address + size + _signed8(bytes[pc + 1]), 16); known = true;
+    } elif opcode >= 112 and opcode <= 127 and pc + 2 <= len(bytes) {
+        let conditions = ["jo","jno","jb","jae","je","jne","jbe","ja","js","jns","jp","jnp","jl","jge","jle","jg"];
+        size = 2; mnemonic = conditions[opcode - 112] + " 0x" + _hex_number(address + size + _signed8(bytes[pc + 1]), 16); known = true;
+    } elif opcode >= 184 and opcode <= 191 and pc + 5 <= len(bytes) {
+        size = 5; mnemonic = "mov " + _x86_register(opcode - 184, false) + ", 0x" + _hex_number(_u32(bytes, pc + 1, true), 8); known = true;
+    } elif opcode == 15 and pc + 2 <= len(bytes) and bytes[pc + 1] == 5 {
+        size = 2; mnemonic = "syscall"; known = true;
+    } elif is64 and opcode == 72 and pc + 3 <= len(bytes) and bytes[pc + 1] == 137 and bytes[pc + 2] == 229 {
+        size = 3; mnemonic = "mov rbp, rsp"; known = true;
+    } elif is64 and opcode == 72 and pc + 3 <= len(bytes) and bytes[pc + 1] == 49 and bytes[pc + 2] == 192 {
+        size = 3; mnemonic = "xor rax, rax"; known = true;
+    } elif is64 and opcode == 72 and pc + 4 <= len(bytes) and bytes[pc + 1] == 131 and
+           (bytes[pc + 2] == 236 or bytes[pc + 2] == 196) {
+        size = 4; mnemonic = if bytes[pc + 2] == 236 { "sub rsp, " } else { "add rsp, " };
+        mnemonic = mnemonic + str(bytes[pc + 3]); known = true;
+    } elif is64 and opcode == 72 and pc + 10 <= len(bytes) and bytes[pc + 1] >= 184 and bytes[pc + 1] <= 191 {
+        size = 10; mnemonic = "mov " + _x86_register(bytes[pc + 1] - 184, true) + ", " + _field_hex(bytes, pc + 2, 8, true); known = true;
+    }
+    return map{ size: size, mnemonic: mnemonic, known: known };
+}
+
+fn _decode_arm64(bytes, pc, address) {
+    if pc + 4 > len(bytes) { return map{ size: 1, mnemonic: ".byte 0x" + _hex_byte(bytes[pc]), known: false }; }
+    let word = _u32(bytes, pc, true); let mnemonic = ".word 0x" + _hex_number(word, 8); let known = false;
+    if word == 3596551104 { mnemonic = "ret"; known = true; }
+    elif word == 3573751839 { mnemonic = "nop"; known = true; }
+    elif word % 4294967264 == 3556769793 { mnemonic = "svc #" + str(num_floor(word / 32) % 65536); known = true; }
+    elif num_floor(word / 67108864) == 5 or num_floor(word / 67108864) == 37 {
+        let immediate = word % 67108864; if immediate >= 33554432 { immediate = immediate - 67108864; }
+        let operation = if num_floor(word / 67108864) == 37 { "bl" } else { "b" };
+        mnemonic = operation + " 0x" + _hex_number(address + immediate * 4, 16); known = true;
+    }
+    return map{ size: 4, mnemonic: mnemonic, known: known };
+}
+
+fn _auto_architecture(bytes) {
+    if len(bytes) >= 20 and bytes[0] == 127 and bytes[1] == 69 and bytes[2] == 76 and bytes[3] == 70 {
+        return _elf_machine(_u16(bytes, 18, bytes[5] == 1));
+    }
+    if len(bytes) >= 64 and bytes[0] == 77 and bytes[1] == 90 {
+        let pe = _u32(bytes, 60, true); if pe != nil and pe + 6 <= len(bytes) { return _pe_machine(_u16(bytes, pe + 4, true)); }
+    }
+    if len(bytes) >= 8 { let macho = _binary_info_macho(bytes); if macho != nil { return try macho.architecture catch "unknown"; } }
+    return "unknown";
+}
+
+fn re_disassemble(args) {
+    args = _strict(args, ["path", "file", "section", "architecture", "start_addr", "count", "offset", "max_bytes"]);
+    _inspect_gate("binary disassembly");
+    let path = _path(args); if path == "" { throw "path is required"; }
+    let count = _integer(try args.count catch nil, "count", 1, 10000, 256);
+    let offset = _integer(try args.offset catch nil, "offset", 0, 9007199254740991, 0);
+    let maximum = _integer(try args.max_bytes catch nil, "max_bytes", 1, 1048576, 65536);
+    let section = try args.section catch nil;
+    if section != nil {
+        if type(section) != "string" or len(section) < 1 or len(section) > 256 { throw "section must be a bounded non-empty string"; }
+        let sections = re_sections(map{ path: path, max_sections: 4096, max_bytes: MAX_RE_BYTES });
+        let selected = nil;
+        for i len(sections.sections) { if sections.sections[i].name == section { selected = sections.sections[i]; break; } }
+        if selected == nil { throw "requested section was not found"; }
+        offset = try selected.file_offset catch throw "requested section has no file offset";
+        maximum = try selected.size catch maximum; if maximum > 1048576 { maximum = 1048576; }
+    }
+    let loaded = sec.read_project_bytes_range_info(path, offset, maximum); let bytes = loaded.bytes;
+    let architecture = try args.architecture catch nil;
+    if architecture == nil or architecture == "" {
+        let header = sec.read_project_bytes_info(path, 65536); architecture = _auto_architecture(header.bytes);
+    }
+    architecture = str_lower(str(architecture)); if architecture == "amd64" { architecture = "x86_64"; }
+    if architecture == "i386" { architecture = "x86"; } if architecture == "arm64" { architecture = "aarch64"; }
+    if architecture != "x86" and architecture != "x86_64" and architecture != "aarch64" {
+        throw "architecture must be x86, x86_64, or aarch64";
+    }
+    let base = _parse_address(try args.start_addr catch nil, offset); let instructions = [];
+    let pc = 0; let known = 0;
+    while pc < len(bytes) and len(instructions) < count {
+        let decoded = if architecture == "aarch64" { _decode_arm64(bytes, pc, base + pc) }
+                      else { _decode_x86(bytes, pc, base + pc, architecture == "x86_64") };
+        if decoded.size < 1 or pc + decoded.size > len(bytes) { throw "decoder produced an invalid instruction width"; }
+        if decoded.known { known = known + 1; }
+        instructions[len(instructions)] = map{ offset: loaded.offset + pc, address: base + pc,
+            address_hex: "0x" + _hex_number(base + pc, 16), bytes: _bytes_hex(bytes, pc, decoded.size),
+            size: decoded.size, mnemonic: decoded.mnemonic, known: decoded.known };
+        pc = pc + decoded.size;
+    }
+    return map{ ok: true, tool: "re_disassemble", format: "pb_mcp.re.disassembly.v1",
+        path: path, section: section, architecture: architecture, source_size: loaded.source_size,
+        offset: loaded.offset, decoded_bytes: pc, instruction_count: len(instructions),
+        known_instruction_count: known, unknown_instruction_count: len(instructions) - known,
+        instructions: instructions, count_truncated: pc < len(bytes) and len(instructions) == count,
+        input_truncated: loaded.truncated, byte_exact_unknown_fallback: true,
+        descriptor_bound: true, race_resistant: true, shell_used: false, external_objdump_used: false };
+}
+
+fn _trace_args(value) {
+    if value == nil { return []; }
+    if type(value) != "array" or len(value) > 32 { throw "extra_args must contain at most 32 strings"; }
+    let out = []; let total = 0;
+    for i len(value) {
+        if type(value[i]) != "string" or str_contains(value[i], strfromcharcode(0)) or
+           len(str_to_bytes(value[i])) > 4096 { throw "trace arguments must be NUL-free strings up to 4096 bytes"; }
+        total = total + len(str_to_bytes(value[i]));
+        if total > 32768 { throw "trace arguments exceed the 32768-byte aggregate limit"; }
+        out[len(out)] = value[i];
+    }
+    return out;
+}
+
+fn _bind_optional(argv, source, destination) {
+    // Let bwrap test and bind in one operation. A separate existence check
+    // would reopen a TOCTOU window before the sandbox starts.
+    argv[len(argv)] = "--ro-bind-try";
+    argv[len(argv)] = source;
+    argv[len(argv)] = destination;
+}
+
+fn re_strace(args) {
+    args = _strict(args, ["path", "file", "extra_args", "args", "timeout_secs", "max_output_bytes", "memory_mb"]);
+    _inspect_gate("system-call tracing");
+    sec.require_trusted("system-call tracing target execution", "PB_RE_EXECUTE_ENABLE");
+    if platform() != "linux" or not LINUX_DIRFS.available().ok {
+        throw "re_strace requires Linux directory handles";
+    }
+    let path = _path(args); if path == "" { throw "path is required"; }
+    if map_has(args, "extra_args") and map_has(args, "args") { throw "extra_args and args are aliases; provide one"; }
+    let target_args = _trace_args(try args.extra_args catch try args.args catch nil);
+    let timeout_secs = _integer(try args.timeout_secs catch nil, "timeout_secs", 1, 120, 30);
+    let max_output = _integer(try args.max_output_bytes catch nil, "max_output_bytes", 1024, 1048576, 131072);
+    let memory_mb = _integer(try args.memory_mb catch nil, "memory_mb", 32, 1024, 256);
+    let root = LINUX_DIRFS.open(".", false, false);
+    if not root.ok { throw "project root cannot be held for tracing"; }
+    let target = LINUX_DIRFS.child_file_descriptor(root, path);
+    if not target.ok { LINUX_DIRFS.close(root); throw "trace target cannot be opened without following links"; }
+
+    let sandbox = ["--unshare-user", "--unshare-pid", "--unshare-net", "--unshare-ipc", "--unshare-uts",
+        "--die-with-parent", "--new-session", "--clearenv", "--setenv", "PATH", "/usr/bin:/bin",
+        "--setenv", "HOME", "/tmp", "--setenv", "LANG", "C", "--setenv", "LC_ALL", "C"];
+    _bind_optional(sandbox, "/usr", "/usr"); _bind_optional(sandbox, "/bin", "/bin");
+    _bind_optional(sandbox, "/lib", "/lib"); _bind_optional(sandbox, "/lib64", "/lib64");
+    sandbox[len(sandbox)] = "--proc"; sandbox[len(sandbox)] = "/proc";
+    sandbox[len(sandbox)] = "--dev"; sandbox[len(sandbox)] = "/dev";
+    sandbox[len(sandbox)] = "--tmpfs"; sandbox[len(sandbox)] = "/tmp";
+    sandbox[len(sandbox)] = "--cap-drop"; sandbox[len(sandbox)] = "ALL";
+    sandbox[len(sandbox)] = "--"; sandbox[len(sandbox)] = "/usr/bin/strace";
+    sandbox[len(sandbox)] = "-f"; sandbox[len(sandbox)] = "-qq";
+    sandbox[len(sandbox)] = "-e"; sandbox[len(sandbox)] = "trace=file,process,network,signal,desc";
+    sandbox[len(sandbox)] = "-s"; sandbox[len(sandbox)] = "128";
+    sandbox[len(sandbox)] = "--"; sandbox[len(sandbox)] = "/proc/self/fd/" + str(target.fd);
+    for i len(target_args) { sandbox[len(sandbox)] = target_args[i]; }
+
+    let ran = LINUX_PROCESS.run_fixed(["/usr/bin/bwrap", "/bin/bwrap"], sandbox, map{
+        timeout_secs: timeout_secs, max_output_bytes: max_output,
+        max_memory_bytes: memory_mb * 1048576, inherit_environment: false
+    });
+    let target_closed = LINUX_DIRFS.close_child_descriptor(root, target);
+    let root_closed = LINUX_DIRFS.close(root);
+    if not target_closed or not root_closed { throw "trace target descriptor cleanup failed"; }
+    if not ran.ok { throw "trace sandbox failed: " + str(try ran.error catch "process supervisor error"); }
+    return map{ ok: true, tool: "re_strace", format: "pb_mcp.re.strace.v1", executed: true,
+        path: path, exit_code: ran.exit_code, command_ok: ran.command_ok,
+        timed_out: ran.timed_out, elapsed_ms: ran.elapsed_ms,
+        stdout: ran.stdout, trace: ran.stderr, stdout_utf8: ran.stdout_utf8, trace_utf8: ran.stderr_utf8,
+        returned_output_bytes: ran.returned_output_bytes, max_output_bytes: ran.max_output_bytes,
+        output_truncated: ran.output_truncated, process_group_terminated: ran.process_group_terminated,
+        target_descriptor_held: true, target_nofollow: true, target_path_reopened: false,
+        network_namespace: "private", pid_namespace: "private", capability_drop: "all",
+        memory_limit_enforced: ran.memory_limit_enforced, max_memory_bytes: ran.max_memory_bytes,
+        bounded_process_supervisor: true, shell_used: false, argv_encoded: true };
+}
+
+fn _context(bytes, offset, amount = 32) {
+    let end = offset + amount; if end > len(bytes) { end = len(bytes); }
+    let hex = ""; let ascii = ""; let i = offset;
+    while i < end {
+        if i > offset { hex = hex + " "; }
+        hex = hex + _hex_byte(bytes[i]);
+        if bytes[i] >= 32 and bytes[i] <= 126 { ascii = ascii + strfromcharcode(bytes[i]); }
+        else { ascii = ascii + "."; }
+        i = i + 1;
+    }
+    return map{ hex: hex, ascii: ascii };
+}
+
+fn re_pattern_search(args) {
+    args = _strict(args, ["path", "file", "pattern", "needle", "max_results", "max_bytes"]);
+    _inspect_gate("binary pattern inspection");
+    let path = _path(args); if path == "" { throw "path is required"; }
+    let parsed = _parse_pattern(try args.pattern catch try args.needle catch nil);
+    let maximum = _integer(try args.max_results catch nil, "max_results", 1, 500, 500);
+    let max_bytes = _integer(try args.max_bytes catch nil, "max_bytes", 1, MAX_RE_BYTES, MAX_RE_BYTES);
+    let loaded = sec.read_project_bytes_info(path, max_bytes); let bytes = loaded.bytes; let needle = parsed.bytes;
+    let prefix = []; prefix[0] = 0; let pi = 1; let matched = 0;
+    while pi < len(needle) {
+        while matched > 0 and needle[pi] != needle[matched] { matched = prefix[matched - 1]; }
+        if needle[pi] == needle[matched] { matched = matched + 1; }
+        prefix[pi] = matched; pi = pi + 1;
+    }
+    let offsets = []; let matches = []; let total = 0; let i = 0; matched = 0;
+    while i < len(bytes) {
+        while matched > 0 and bytes[i] != needle[matched] { matched = prefix[matched - 1]; }
+        if bytes[i] == needle[matched] { matched = matched + 1; }
+        if matched == len(needle) {
+            let offset = i + 1 - len(needle);
+            total = total + 1;
+            if len(offsets) < maximum {
+                offsets[len(offsets)] = offset;
+                let context = _context(bytes, offset, 32);
+                matches[len(matches)] = map{ offset: offset, offset_hex: "0x" + _hex_number(offset, 16),
+                    context_hex: context.hex, context_ascii: context.ascii };
+            }
+            matched = prefix[matched - 1];
+        }
+        i = i + 1;
+    }
+    return map{ ok: true, tool: "re_pattern_search", format: "pb_mcp.re.pattern-search.v1",
+        path: path, pattern_mode: parsed.mode, pattern_bytes: len(needle), source_size: loaded.source_size,
+        inspected_bytes: len(bytes), match_count: total, offsets: offsets, matches: matches,
+        results_truncated: total > len(matches), input_truncated: loaded.truncated,
+        descriptor_bound: true, race_resistant: true, shell_used: false };
+}
+
+fn _append_string(out, bytes, offset, count, scalar_count, encoding, maximum, max_value_bytes) {
+    if scalar_count < maximum.minimum { return; }
+    out.total = out.total + 1;
+    if len(out.items) >= maximum.results { out.truncated = true; return; }
+    let take = count; if take > max_value_bytes { take = max_value_bytes; }
+    let raw = slice(bytes, offset, offset + take); let text = ""; let published_bytes = take;
+    if encoding == "ascii" { for i len(raw) { text = text + strfromcharcode(raw[i]); } }
+    else {
+        let accepted = raw; let decoded = try bytes_to_str(accepted) catch nil;
+        while decoded == nil and len(accepted) > 0 { array_pop(accepted); decoded = try bytes_to_str(accepted) catch nil; }
+        published_bytes = len(accepted); if decoded != nil { text = str(decoded); }
+    }
+    out.items[len(out.items)] = map{ offset: offset, offset_hex: "0x" + _hex_number(offset, 16),
+        byte_length: count, scalar_length: scalar_count, encoding: encoding,
+        value: text, published_bytes: published_bytes, value_truncated: published_bytes < count };
+}
+
+fn _scan_ascii(bytes, minimum, maximum, max_value_bytes) {
+    let out = map{ items: [], total: 0, truncated: false, minimum: minimum, results: maximum };
+    let start = -1; let i = 0;
+    while i <= len(bytes) {
+        let printable = i < len(bytes) and bytes[i] >= 32 and bytes[i] <= 126;
+        if printable and start < 0 { start = i; }
+        if not printable and start >= 0 {
+            _append_string(out, bytes, start, i - start, i - start, "ascii", out, max_value_bytes); start = -1;
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn _utf8_scalar(bytes, offset) {
+    let b0 = bytes[offset];
+    if b0 <= 127 { return map{ ok: b0 >= 32 and b0 != 127, width: 1, cp: b0 }; }
+    let width = 0; let cp = -1;
+    if b0 >= 194 and b0 <= 223 { width = 2; }
+    elif b0 >= 224 and b0 <= 239 { width = 3; }
+    elif b0 >= 240 and b0 <= 244 { width = 4; }
+    else { return map{ ok: false, width: 1, cp: -1 }; }
+    if offset + width > len(bytes) { return map{ ok: false, width: 1, cp: -1 }; }
+    let j = 1; while j < width {
+        if bytes[offset + j] < 128 or bytes[offset + j] > 191 { return map{ ok: false, width: 1, cp: -1 }; }
+        j = j + 1;
+    }
+    if width == 2 { cp = (b0 - 192) * 64 + bytes[offset + 1] - 128; }
+    elif width == 3 {
+        if (b0 == 224 and bytes[offset + 1] < 160) or (b0 == 237 and bytes[offset + 1] > 159) {
+            return map{ ok: false, width: 1, cp: -1 };
+        }
+        cp = (b0 - 224) * 4096 + (bytes[offset + 1] - 128) * 64 + bytes[offset + 2] - 128;
+    } else {
+        if (b0 == 240 and bytes[offset + 1] < 144) or (b0 == 244 and bytes[offset + 1] > 143) {
+            return map{ ok: false, width: 1, cp: -1 };
+        }
+        cp = (b0 - 240) * 262144 + (bytes[offset + 1] - 128) * 4096
+            + (bytes[offset + 2] - 128) * 64 + bytes[offset + 3] - 128;
+    }
+    return map{ ok: cp >= 32 and cp != 127, width: width, cp: cp };
+}
+
+fn _scan_utf8(bytes, minimum, maximum, max_value_bytes) {
+    let out = map{ items: [], total: 0, truncated: false, minimum: minimum, results: maximum };
+    let start = -1; let scalars = 0; let i = 0;
+    while i < len(bytes) {
+        let scalar = _utf8_scalar(bytes, i);
+        if scalar.ok {
+            if start < 0 { start = i; scalars = 0; }
+            scalars = scalars + 1; i = i + scalar.width;
+        } else {
+            if start >= 0 { _append_string(out, bytes, start, i - start, scalars, "utf-8", out, max_value_bytes); }
+            start = -1; scalars = 0; i = i + 1;
+        }
+    }
+    if start >= 0 { _append_string(out, bytes, start, i - start, scalars, "utf-8", out, max_value_bytes); }
+    return out;
+}
+
+fn _scan_utf16(bytes, minimum, maximum, max_value_bytes, little) {
+    let out = map{ items: [], total: 0, truncated: false, minimum: minimum, results: maximum };
+    let start = -1; let scalars = 0; let i = 0;
+    while i + 1 < len(bytes) {
+        let cp = if little { bytes[i] + bytes[i + 1] * 256 } else { bytes[i] * 256 + bytes[i + 1] };
+        let width = 2; let printable = cp >= 32 and cp != 127;
+        if cp >= 55296 and cp <= 56319 and i + 3 < len(bytes) {
+            let low = if little { bytes[i + 2] + bytes[i + 3] * 256 } else { bytes[i + 2] * 256 + bytes[i + 3] };
+            if low >= 56320 and low <= 57343 {
+                width = 4; printable = true;
+            } else { printable = false; }
+        } elif cp >= 55296 and cp <= 57343 { printable = false; }
+        if printable { if start < 0 { start = i; scalars = 0; } scalars = scalars + 1; }
+        else {
+            if start >= 0 {
+                let count = i - start; let take = count; if take > max_value_bytes { take = max_value_bytes - (max_value_bytes % 2); }
+                out.total = out.total + if scalars >= minimum { 1 } else { 0 };
+                if scalars >= minimum and len(out.items) < maximum {
+                    let text = ""; let p = start; while p < start + take {
+                        let value = if little { bytes[p] + bytes[p + 1] * 256 } else { bytes[p] * 256 + bytes[p + 1] };
+                        if value >= 55296 and value <= 56319 and p + 3 < start + take {
+                            let low = if little { bytes[p + 2] + bytes[p + 3] * 256 } else { bytes[p + 2] * 256 + bytes[p + 3] };
+                            text = text + strfromcharcode(65536 + (value - 55296) * 1024 + (low - 56320)); p = p + 4;
+                        } elif value >= 55296 and value <= 56319 { p = start + take; }
+                        else { text = text + strfromcharcode(value); p = p + 2; }
+                    }
+                    out.items[len(out.items)] = map{ offset: start, offset_hex: "0x" + _hex_number(start, 16),
+                        byte_length: count, scalar_length: scalars,
+                        encoding: if little { "utf-16le" } else { "utf-16be" }, value: text,
+                        value_truncated: take < count };
+                } elif scalars >= minimum { out.truncated = true; }
+            }
+            start = -1; scalars = 0;
+        }
+        i = i + width;
+    }
+    if start >= 0 {
+        let count = i - start; let take = count; if take > max_value_bytes { take = max_value_bytes - (max_value_bytes % 2); }
+        if scalars >= minimum {
+            out.total = out.total + 1;
+            if len(out.items) < maximum {
+                let text = ""; let p = start; while p < start + take {
+                    let value = if little { bytes[p] + bytes[p + 1] * 256 } else { bytes[p] * 256 + bytes[p + 1] };
+                    if value >= 55296 and value <= 56319 and p + 3 < start + take {
+                        let low = if little { bytes[p + 2] + bytes[p + 3] * 256 } else { bytes[p + 2] * 256 + bytes[p + 3] };
+                        text = text + strfromcharcode(65536 + (value - 55296) * 1024 + (low - 56320)); p = p + 4;
+                    } elif value >= 55296 and value <= 56319 { p = start + take; }
+                    else { text = text + strfromcharcode(value); p = p + 2; }
+                }
+                out.items[len(out.items)] = map{ offset: start, offset_hex: "0x" + _hex_number(start, 16),
+                    byte_length: count, scalar_length: scalars,
+                    encoding: if little { "utf-16le" } else { "utf-16be" }, value: text,
+                    value_truncated: take < count };
+            } else { out.truncated = true; }
+        }
+    }
+    return out;
+}
+
+fn re_strings(args) {
+    args = _strict(args, ["path", "file", "min_length", "min_len", "encoding", "limit", "max_bytes", "max_value_bytes"]);
+    _inspect_gate("binary string inspection");
+    let path = _path(args); if path == "" { throw "path is required"; }
+    let minimum = _integer(try args.min_length catch try args.min_len catch nil, "min_length", 1, 1024, 4);
+    let encoding = str_lower(str(try args.encoding catch "ascii"));
+    if encoding == "unicode" { encoding = "utf-8"; }
+    if encoding != "ascii" and encoding != "utf-8" and encoding != "utf-16le"
+       and encoding != "utf-16be" and encoding != "all" { throw "unsupported string encoding"; }
+    let limit = _integer(try args.limit catch nil, "limit", 1, 2000, 500);
+    let max_bytes = _integer(try args.max_bytes catch nil, "max_bytes", 1, MAX_RE_BYTES, MAX_RE_BYTES);
+    let max_value = _integer(try args.max_value_bytes catch nil, "max_value_bytes", 16, 4096, 1024);
+    let loaded = sec.read_project_bytes_info(path, max_bytes); let scans = [];
+    if encoding == "ascii" { scans[len(scans)] = _scan_ascii(loaded.bytes, minimum, limit, max_value); }
+    if encoding == "utf-8" or encoding == "all" { scans[len(scans)] = _scan_utf8(loaded.bytes, minimum, limit, max_value); }
+    if encoding == "utf-16le" or encoding == "all" { scans[len(scans)] = _scan_utf16(loaded.bytes, minimum, limit, max_value, true); }
+    if encoding == "utf-16be" or encoding == "all" { scans[len(scans)] = _scan_utf16(loaded.bytes, minimum, limit, max_value, false); }
+    let strings = []; let total = 0; let truncated = false;
+    for s len(scans) {
+        total = total + scans[s].total; if scans[s].truncated { truncated = true; }
+        for i len(scans[s].items) { if len(strings) < limit { strings[len(strings)] = scans[s].items[i]; } else { truncated = true; } }
+    }
+    return map{ ok: true, tool: "re_strings", format: "pb_mcp.re.strings.v1", path: path,
+        encoding: encoding, minimum_length: minimum, source_size: loaded.source_size,
+        inspected_bytes: len(loaded.bytes), string_count: total, strings: strings,
+        results_truncated: truncated or total > len(strings), input_truncated: loaded.truncated,
+        descriptor_bound: true, race_resistant: true, shell_used: false };
+}
+
+fn re_diff_binary(args) {
+    args = _strict(args, ["path_a", "path_b", "path", "other_path", "max_bytes", "max_details", "include_hash"]);
+    _inspect_gate("binary difference inspection");
+    let path_a = sec.safe_rel_path(try args.path_a catch try args.path catch "", "");
+    let path_b = sec.safe_rel_path(try args.path_b catch try args.other_path catch "", "");
+    if path_a == "" or path_b == "" { throw "path_a and path_b are required"; }
+    let maximum = _integer(try args.max_bytes catch nil, "max_bytes", 1, MAX_RE_BYTES, MAX_RE_BYTES);
+    let max_details = _integer(try args.max_details catch nil, "max_details", 0, 256, 64);
+    let include_hash = try args.include_hash catch false;
+    if type(include_hash) != "bool" { throw "include_hash must be a boolean"; }
+    let a = sec.read_project_bytes_info(path_a, maximum); let b = sec.read_project_bytes_info(path_b, maximum);
+    let common = len(a.bytes); if len(b.bytes) < common { common = len(b.bytes); }
+    let details = []; let differing_common = 0; let first = -1; let last = -1; let i = 0;
+    while i < common {
+        if a.bytes[i] != b.bytes[i] {
+            differing_common = differing_common + 1; if first < 0 { first = i; } last = i;
+            if len(details) < max_details { details[len(details)] = map{ offset: i,
+                offset_hex: "0x" + _hex_number(i, 16), a: a.bytes[i], b: b.bytes[i],
+                a_hex: _hex_byte(a.bytes[i]), b_hex: _hex_byte(b.bytes[i]) }; }
+        }
+        i = i + 1;
+    }
+    let size_difference = num_abs(a.source_size - b.source_size);
+    let complete = not a.truncated and not b.truncated;
+    let differing = differing_common; if complete { differing = differing + size_difference; }
+    let hash_a = nil; let hash_b = nil;
+    if include_hash { hash_a = SHA256.sha256_hex_bytes(a.bytes); hash_b = SHA256.sha256_hex_bytes(b.bytes); }
+    let identical = complete and a.source_size == b.source_size and differing_common == 0;
+    return map{ ok: true, tool: "re_diff_binary", format: "pb_mcp.re.binary-diff.v1",
+        path_a: path_a, path_b: path_b, size_a: a.source_size, size_b: b.source_size,
+        inspected_a: len(a.bytes), inspected_b: len(b.bytes), inspected_common_bytes: common,
+        sha256_a: hash_a, sha256_b: hash_b, hashes_computed: include_hash,
+        hashes_cover_complete_files: include_hash and complete,
+        identical: identical,
+        complete_comparison: complete, differing_bytes: if complete { differing } else { nil },
+        differing_bytes_in_inspected_common_prefix: differing_common, size_difference: size_difference,
+        first_difference: if first < 0 { nil } else { first },
+        last_difference: if last < 0 { nil } else { last }, details: details,
+        details_truncated: differing_common > len(details), input_truncated: a.truncated or b.truncated,
+        descriptor_bound: true, race_resistant: true, shell_used: false };
+}
+
+fn re_carve(args) {
+    args = _strict(args, ["path", "file", "offset", "length", "output", "output_path", "require_exact"]);
+    _inspect_gate("binary range carving");
+    let path = _path(args); if path == "" { throw "path is required"; }
+    let offset = _integer(try args.offset catch nil, "offset", 0, 9007199254740991, 0);
+    let length = _integer(try args.length catch nil, "length", 1, MAX_RE_BYTES, 1024);
+    let require_exact = try args.require_exact catch false;
+    if type(require_exact) != "bool" { throw "require_exact must be a boolean"; }
+    let loaded = sec.read_project_bytes_range_info(path, offset, length);
+    if loaded.offset_past_end { throw "carve offset is past end of file"; }
+    if require_exact and len(loaded.bytes) != length { throw "carve range extends past end of file"; }
+    let output = try args.output catch try args.output_path catch nil;
+    let output_path = nil; let published = false; let publication = nil;
+    if output != nil {
+        if type(output) != "string" or str_trim(output) == "" { throw "output must be a non-empty project-relative path"; }
+        output_path = sec.safe_rel_path(output, "");
+        sec.require_trusted("binary carve publication", "PB_RE_WRITE_ENABLE");
+        publication = sec.write_project_bytes_new_atomic(output_path, loaded.bytes, MAX_RE_BYTES);
+        published = true;
+    }
+    let preview_count = len(loaded.bytes); if preview_count > 512 { preview_count = 512; }
+    let preview_rows = []; let position = 0;
+    while position < preview_count {
+        let count = 16; if position + count > preview_count { count = preview_count - position; }
+        let context = _context(loaded.bytes, position, count);
+        preview_rows[len(preview_rows)] = map{ offset: loaded.offset + position,
+            offset_hex: "0x" + _hex_number(loaded.offset + position, 16),
+            hex: context.hex, ascii: context.ascii };
+        position = position + count;
+    }
+    return map{ ok: true, tool: "re_carve", format: "pb_mcp.re.carve.v1", path: path,
+        source_size: loaded.source_size, requested_offset: offset, offset: loaded.offset,
+        requested_bytes: length, carved_bytes: len(loaded.bytes),
+        range_truncated: len(loaded.bytes) < length, require_exact: require_exact,
+        output_path: output_path, published: published,
+        publication_atomic: try publication.atomic catch false,
+        publication_no_replace: try publication.no_replace catch false,
+        preview_bytes: preview_count, preview_rows: preview_rows,
+        preview_truncated: len(loaded.bytes) > preview_count,
+        descriptor_bound: true, race_resistant: true, shell_used: false };
+}
+
+fn _struct_specs(format) {
+    if type(format) != "string" or len(format) < 1 or len(format) > 4096 {
+        throw "format must be a non-empty string of at most 4096 characters";
+    }
+    let tokens = str_split(format, ",");
+    if len(tokens) < 1 or len(tokens) > 128 { throw "format must contain between 1 and 128 fields"; }
+    let fields = []; let total = 0;
+    for i len(tokens) {
+        let token = str_lower(str_trim(tokens[i]));
+        if token == "" { throw "format contains an empty field"; }
+        let spec = map{};
+        if token == "u8" or token == "i8" {
+            spec = map{ type: token, kind: "integer", size: 1, signed: token == "i8", little: true, bits: 8 };
+        } elif regex_match(token, "^[ui](16|32|64)(le|be)$") {
+            let signed = str_starts_with(token, "i"); let little = str_ends_with(token, "le");
+            let bits_text = str_slice(token, 1, len(token) - 2); let bits = parse_number(bits_text);
+            spec = map{ type: token, kind: "integer", size: bits / 8, signed: signed, little: little, bits: bits };
+        } elif regex_match(token, "^f(32|64)(le|be)$") {
+            let bits = parse_number(str_slice(token, 1, len(token) - 2));
+            spec = map{ type: token, kind: "float", size: bits / 8,
+                signed: true, little: str_ends_with(token, "le"), bits: bits };
+        } elif str_starts_with(token, "bytes:") {
+            let amount_text = str_slice(token, 6, len(token));
+            if not regex_match(amount_text, "^[0-9]+$") { throw "bytes field requires a decimal length"; }
+            let amount = parse_number(amount_text);
+            if amount < 1 or amount > 4096 { throw "bytes field length must be between 1 and 4096"; }
+            spec = map{ type: token, kind: "bytes", size: amount, signed: false, little: false, bits: amount * 8 };
+        } else { throw "unsupported structure field: " + token; }
+        total = total + spec.size;
+        if total > 65536 { throw "structure format exceeds the 65536-byte range limit"; }
+        spec.index = i; spec.relative_offset = total - spec.size; fields[len(fields)] = spec;
+    }
+    return map{ fields: fields, total_bytes: total };
+}
+
+fn _integer_field(bytes, offset, spec) {
+    let value = bigint(0); let multiplier = bigint(1);
+    if spec.little {
+        for i spec.size { value = value + bigint(bytes[offset + i]) * multiplier; multiplier = multiplier * bigint(256); }
+    } else {
+        for i spec.size { value = value * bigint(256) + bigint(bytes[offset + i]); }
+    }
+    let signed_value = value;
+    if spec.signed {
+        let sign_byte = if spec.little { bytes[offset + spec.size - 1] } else { bytes[offset] };
+        if sign_byte >= 128 {
+            let modulus = bigint(1); let remaining_bytes = spec.size;
+            while remaining_bytes > 0 { modulus = modulus * bigint(256); remaining_bytes = remaining_bytes - 1; }
+            signed_value = value - modulus;
+        }
+    }
+    let safe = signed_value >= bigint("-9007199254740991") and signed_value <= bigint("9007199254740991");
+    return map{ decimal: str(signed_value), value: if safe { parse_number(str(signed_value)) } else { nil },
+        exact_integer: true, numeric_value_exact: safe,
+        hex: _field_hex(bytes, offset, spec.size, spec.little) };
+}
+
+fn _float_field(bytes, offset, spec) {
+    let raw = slice(bytes, offset, offset + spec.size); let ordered = [];
+    if spec.little {
+        let i = len(raw) - 1; while i >= 0 { ordered[len(ordered)] = raw[i]; i = i - 1; }
+    } else { ordered = raw; }
+    let decoded = FLOATN.unpack(ordered, 1, if spec.bits == 32 { "f32" } else { "f64" });
+    return map{ value: decoded[0], exact_integer: false,
+        hex: _field_hex(bytes, offset, spec.size, spec.little), ieee754: true };
+}
+
+fn re_struct_parse(args) {
+    args = _strict(args, ["path", "file", "offset", "format", "require_complete"]);
+    _inspect_gate("binary structure inspection");
+    let path = _path(args); if path == "" { throw "path is required"; }
+    let offset = _integer(try args.offset catch nil, "offset", 0, 9007199254740991, 0);
+    let format = try args.format catch nil; let parsed = _struct_specs(format);
+    let require_complete = try args.require_complete catch false;
+    if type(require_complete) != "bool" { throw "require_complete must be a boolean"; }
+    let loaded = sec.read_project_bytes_range_info(path, offset, parsed.total_bytes);
+    if loaded.offset_past_end { throw "structure offset is past end of file"; }
+    let fields = []; let complete = true;
+    for i len(parsed.fields) {
+        let spec = parsed.fields[i]; let available = len(loaded.bytes) - spec.relative_offset;
+        if available < spec.size {
+            complete = false;
+            fields[len(fields)] = map{ index: i, type: spec.type,
+                offset: loaded.offset + spec.relative_offset,
+                offset_hex: "0x" + _hex_number(loaded.offset + spec.relative_offset, 16),
+                size: spec.size, available_bytes: if available > 0 { available } else { 0 },
+                decoded: false, error: "not enough data" };
+        } else {
+            let value = map{};
+            if spec.kind == "integer" { value = _integer_field(loaded.bytes, spec.relative_offset, spec); }
+            elif spec.kind == "float" { value = _float_field(loaded.bytes, spec.relative_offset, spec); }
+            else {
+                let context = _context(loaded.bytes, spec.relative_offset, spec.size);
+                value = map{ hex: context.hex, ascii: context.ascii, exact_integer: false };
+            }
+            value.index = i; value.type = spec.type; value.kind = spec.kind;
+            value.offset = loaded.offset + spec.relative_offset;
+            value.offset_hex = "0x" + _hex_number(value.offset, 16);
+            value.size = spec.size; value.decoded = true; fields[len(fields)] = value;
+        }
+    }
+    if require_complete and not complete { throw "structure extends past end of file"; }
+    return map{ ok: true, tool: "re_struct_parse", format: "pb_mcp.re.struct-parse.v1",
+        path: path, format_spec: format, source_size: loaded.source_size,
+        requested_offset: offset, offset: loaded.offset, expected_bytes: parsed.total_bytes,
+        inspected_bytes: len(loaded.bytes), field_count: len(parsed.fields), fields: fields,
+        complete: complete, require_complete: require_complete,
+        descriptor_bound: true, race_resistant: true, shell_used: false };
+}
+
+fn re_binary_info(args) {
+    args = _strict(args, ["path", "file"]); _inspect_gate("binary header inspection");
+    let path = _path(args); if path == "" { throw "path is required"; }
+    let loaded = sec.read_project_bytes_info(path, 65536); let bytes = loaded.bytes;
+    let parsed = map{ format: "data", class: "unknown", architecture: nil, header_available: false };
+    if len(bytes) >= 4 and bytes[0] == 127 and bytes[1] == 69 and bytes[2] == 76 and bytes[3] == 70 {
+        parsed = _binary_info_elf(bytes);
+    } elif len(bytes) >= 2 and bytes[0] == 77 and bytes[1] == 90 {
+        parsed = _binary_info_pe(bytes);
+    } elif len(bytes) >= 8 {
+        let macho = _binary_info_macho(bytes); if macho != nil { parsed = macho; }
+    }
+    parsed.ok = true; parsed.tool = "re_binary_info"; parsed.path = path;
+    parsed.source_size = loaded.source_size; parsed.inspected_bytes = len(bytes);
+    parsed.inspection_truncated = loaded.truncated; parsed.descriptor_bound = true;
+    parsed.race_resistant = true; parsed.shell_used = false;
+    return parsed;
+}
+
+fn re_hexdump(args) {
+    args = _strict(args, ["path", "file", "offset", "length", "width"]);
+    _inspect_gate("binary hexadecimal inspection");
+    let path = _path(args); if path == "" { throw "path is required"; }
+    let offset = _integer(try args.offset catch nil, "offset", 0, 9007199254740991, 0);
+    let length = _integer(try args.length catch nil, "length", 1, MAX_HEXDUMP_BYTES, 256);
+    let width = _integer(try args.width catch nil, "width", 1, 32, 16);
+    let loaded = sec.read_project_bytes_range_info(path, offset, length);
+    let rows = []; let text = ""; let position = 0;
+    while position < len(loaded.bytes) {
+        let count = width; if position + count > len(loaded.bytes) { count = len(loaded.bytes) - position; }
+        let hex = ""; let ascii = "";
+        for j count {
+            if j > 0 { hex = hex + " "; }
+            let byte = loaded.bytes[position + j]; hex = hex + _hex_byte(byte);
+            if byte >= 32 and byte <= 126 { ascii = ascii + strfromcharcode(byte); } else { ascii = ascii + "."; }
+        }
+        let absolute = loaded.offset + position;
+        let row = map{ offset: absolute, offset_hex: "0x" + _hex_number(absolute, 16), hex: hex, ascii: ascii };
+        rows[len(rows)] = row;
+        if text != "" { text = text + "\n"; }
+        text = text + row.offset_hex + "  " + hex + str_repeat(" ", (width - count) * 3) + "  |" + ascii + "|";
+        position = position + count;
+    }
+    return map{
+        ok: true, tool: "re_hexdump", format: "pb_mcp.re.hexdump.v1", path: path,
+        source_size: loaded.source_size, requested_offset: offset, offset: loaded.offset,
+        requested_bytes: length, inspected_bytes: len(loaded.bytes), width: width,
+        rows: rows, text: text, truncated: loaded.truncated,
+        offset_past_end: loaded.offset_past_end, descriptor_bound: true,
+        race_resistant: true, shell_used: false
+    };
+}
+
+fn re_entropy(args) {
+    args = _strict(args, ["path", "file", "block_size", "max_bytes", "max_blocks", "max_chars"]);
+    _inspect_gate("binary entropy inspection");
+    let path = _path(args); if path == "" { throw "path is required"; }
+    let legacy = try args.max_chars catch nil;
+    let max_bytes = _integer(try args.max_bytes catch legacy, "max_bytes", 1, MAX_RE_BYTES, MAX_RE_BYTES);
+    let block_size = _integer(try args.block_size catch nil, "block_size", 1, MAX_RE_BYTES, 1024);
+    let max_blocks = _integer(try args.max_blocks catch nil, "max_blocks", 1, MAX_ENTROPY_BLOCKS, MAX_ENTROPY_BLOCKS);
+    let loaded = sec.read_project_bytes_info(path, max_bytes); let bytes = loaded.bytes;
+    let blocks = []; let position = 0; let block_total = 0;
+    while position < len(bytes) {
+        let count = block_size; if position + count > len(bytes) { count = len(bytes) - position; }
+        if len(blocks) < max_blocks {
+            blocks[len(blocks)] = map{ index: block_total, offset: position, bytes: count,
+                entropy_bits_per_byte: _shannon(bytes, position, count) };
+        }
+        block_total = block_total + 1; position = position + count;
+    }
+    return map{
+        ok: true, tool: "re_entropy", format: "pb_mcp.re.entropy.v1", path: path,
+        source_size: loaded.source_size, inspected_bytes: len(bytes),
+        entropy_bits_per_byte: _shannon(bytes, 0, len(bytes)), block_size: block_size,
+        block_count: block_total, blocks: blocks, block_results_truncated: block_total > len(blocks),
+        input_truncated: loaded.truncated, descriptor_bound: true,
+        race_resistant: true, shell_used: false
+    };
 }
 
 fn _printable(c) {
@@ -76,72 +1582,47 @@ fn _strings(raw, min_len, limit) {
 
 fn re_tool(tool, args) {
     if args == nil { args = map{}; }
-    let path = _path(args);
     if tool == "re_entropy" {
-        let max_chars = sec.clamp(try args.max_chars catch 200000, 1, sec.MAX_READ_CHARS);
-        let raw = try FS.read(path) catch "";
-        if len(raw) > max_chars { raw = str_slice(raw, 0, max_chars); }
-        return map{ ok: true, tool: tool, input: _meta(path), entropy_bits_per_char: _entropy_text(raw), scanned_chars: len(raw), method: "pblang character entropy" };
+        return re_entropy(args);
     }
     if tool == "re_strings" {
-        let raw = try FS.read(path) catch "";
-        let max_chars = sec.clamp(try args.max_chars catch 200000, 1, sec.MAX_READ_CHARS);
-        if len(raw) > max_chars { raw = str_slice(raw, 0, max_chars); }
-        return map{ ok: true, tool: tool, input: _meta(path), strings: _strings(raw, sec.clamp(try args.min_len catch 4, 1, 200), sec.clamp(try args.limit catch 100, 1, 2000)), scanned_chars: len(raw) };
+        return re_strings(args);
     }
     if tool == "re_pattern_search" {
-        let raw = try FS.read(path) catch "";
-        let needle = str(try args.pattern catch try args.needle catch "");
-        let hits = [];
-        let start = 0;
-        while needle != "" and start < len(raw) and len(hits) < sec.clamp(try args.limit catch 100, 1, 2000) {
-            let idx = str_index_of(str_slice(raw, start, len(raw)), needle);
-            if idx < 0 { start = len(raw); }
-            else {
-                hits[len(hits)] = start + idx;
-                start = start + idx + len(needle);
-            }
-        }
-        return map{ ok: true, tool: tool, input: _meta(path), pattern: needle, offsets: hits, match_count: len(hits), mode: "literal text/byte-string fallback" };
+        return re_pattern_search(args);
     }
     if tool == "re_hexdump" {
-        let offset = sec.clamp(try args.offset catch 0, 0, 1000000000);
-        let length = sec.clamp(try args.length catch 256, 1, 4096);
-        return _plan(tool, path, "xxd", ["xxd", "-s", str(offset), "-l", str(length), path], map{ offset: offset, length: length });
+        return re_hexdump(args);
     }
     if tool == "re_carve" {
-        let offset = sec.clamp(try args.offset catch 0, 0, 1000000000);
-        let length = sec.clamp(try args.length catch 1024, 1, 1000000000);
-        let outp = sec.safe_rel_path(try args.output_path catch "carve.bin", "carve.bin");
-        return _plan(tool, path, "dd", ["dd", "if=" + path, "of=" + outp, "bs=1", "skip=" + str(offset), "count=" + str(length)], map{ output_path: outp, offset: offset, length: length });
+        return re_carve(args);
     }
     if tool == "re_binary_info" {
-        return _plan(tool, path, "file/readelf", ["file", path], map{ bytes: try FS.size(path) catch nil });
+        return re_binary_info(args);
     }
     if tool == "re_binwalk_scan" {
-        return _plan(tool, path, "binwalk", ["binwalk", path], map{});
+        return re_binwalk_scan(args);
     }
     if tool == "re_dependencies" {
-        return _plan(tool, path, "ldd/otool", ["ldd", path], map{});
+        return re_dependencies(args);
     }
     if tool == "re_diff_binary" {
-        let other = sec.safe_rel_path(try args.other_path catch try args.path_b catch "", "");
-        return _plan(tool, path, "cmp", ["cmp", "-l", path, other], map{ other_path: other });
+        return re_diff_binary(args);
     }
     if tool == "re_disassemble" {
-        return _plan(tool, path, "objdump", ["objdump", "-d", path], map{ section: try args.section catch "" });
+        return re_disassemble(args);
     }
     if tool == "re_sections" {
-        return _plan(tool, path, "readelf", ["readelf", "-S", path], map{});
+        return re_sections(args);
     }
     if tool == "re_symbols" {
-        return _plan(tool, path, "nm", ["nm", "-C", path], map{});
+        return re_symbols(args);
     }
     if tool == "re_struct_parse" {
-        return _plan(tool, path, "struct-parser", ["parse-struct", path], map{ offset: sec.clamp(try args.offset catch 0, 0, 1000000000), fields: try args.fields catch [] });
+        return re_struct_parse(args);
     }
     if tool == "re_strace" {
-        return _plan(tool, path, "strace", ["strace", "-f", path], map{ executes_target: true });
+        return re_strace(args);
     }
     return nil;
 }
@@ -157,4 +1638,5 @@ fn implemented_tools() {
     return out;
 }
 
-export implemented_tools, call_re, re_tool;
+export implemented_tools, call_re, re_tool, re_binary_info, re_binwalk_scan, re_sections, re_dependencies, re_symbols, re_disassemble, re_strace, re_hexdump, re_entropy,
+       re_strings, re_pattern_search, re_diff_binary, re_carve, re_struct_parse;

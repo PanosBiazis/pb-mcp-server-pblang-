@@ -1,0 +1,23 @@
+fn require(condition, message) { if not condition { throw "FAIL pb_mcp_terminal: " + message; } }
+
+let runtime = "../pblang/target/release/pblang";
+let enabled = proc_spawn_wait("/usr/bin/env", [
+    "PB_TERMINAL_ENABLE=1", "PB_TERMINAL_ALLOW=printf,wc,pwd,sleep,false",
+    "PB_NETWORK_PROFILE=local", runtime, "run",
+    "tests/fixtures/pb_mcp_terminal_enabled_fixture.sapp", "--allow-all"
+]);
+require(enabled.exit_code == 0 and str_contains(enabled.stdout, "pb_mcp_terminal_enabled_fixture_pass"),
+    "isolated enabled terminal contract: " + enabled.stderr);
+
+let public = proc_spawn_wait("/usr/bin/env", [
+    "PB_TERMINAL_ENABLE=1", "PB_TERMINAL_ALLOW=printf",
+    "PB_NETWORK_PROFILE=public", runtime, "run",
+    "tests/fixtures/pb_mcp_terminal_public_fixture.sapp", "--allow-all"
+]);
+require(public.exit_code == 0 and str_contains(public.stdout, "pb_mcp_terminal_public_fixture_pass"),
+    "isolated public-profile denial: " + public.stderr);
+
+let T = import("src/terminal_tools.sapp");
+let default_gate = T.terminal_run(map{ program: "printf", argv: ["blocked"] });
+require(default_gate.blocked, "default process environment remains fail closed");
+print "pb_mcp_terminal_contract_pass";

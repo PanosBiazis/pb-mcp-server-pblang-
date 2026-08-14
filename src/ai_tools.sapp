@@ -1,12 +1,31 @@
-// Native pblang deterministic AI helper fallbacks.
-//
-// These tools do not call Ollama or external providers. They provide lexical,
-// schema, and scoring fallbacks so the pblang port remains useful and honest.
+// Native pblang AI helpers with bounded local-model execution and explicit
+// deterministic fallbacks. Model-backed modes accept loopback Ollama only.
 
-let FS = import("stdlib:fs.sapp");
 let sec = import("src/security.sapp");
 let texttools = import("src/text_tools.sapp");
 let context = import("src/context_tools.sapp");
+let terminal = import("src/terminal_tools.sapp");
+let ollama = import("stdlib:ollama.sapp");
+
+fn _has_control(value) {
+    for i len(value) {
+        let code = strcharcodeat(value, i);
+        if code < 32 or code == 127 { return true; }
+    }
+    return false;
+}
+
+fn _ai_args(args, allowed) {
+    if args == nil { args = map{}; }
+    if type(args) != "map" { throw "AI tool arguments must be an object"; }
+    let keys = map_keys(args);
+    for i len(keys) {
+        let accepted = false;
+        for j len(allowed) { if keys[i] == allowed[j] { accepted = true; } }
+        if not accepted { throw "unknown AI tool argument: " + str(keys[i]); }
+    }
+    return args;
+}
 
 fn _lower(v) { return str_lower(str(v)); }
 
@@ -31,6 +50,17 @@ fn _words(s) {
 fn _contains(arr, value) {
     for i len(arr) { if arr[i] == value { return true; } }
     return false;
+}
+
+fn _str_before(a, b) {
+    a = str(a); b = str(b);
+    let count = len(a); if len(b) < count { count = len(b); }
+    for i count {
+        let ac = strcharcodeat(a, i); let bc = strcharcodeat(b, i);
+        if ac < bc { return true; }
+        if ac > bc { return false; }
+    }
+    return len(a) < len(b);
 }
 
 fn _word_overlap(a, b) {
@@ -58,10 +88,13 @@ fn _label_score(text, label) {
     return score;
 }
 
-fn ai_zero_shot_classify(args) {
-    if args == nil { args = map{}; }
-    let input = str(try args.text catch try args.input catch "");
-    let labels = try args.labels catch try args.classes catch [];
+fn ai_zero_shot_classify_with(args, post_fn = nil) {
+    args = _ai_args(args, ["text", "input", "labels", "classes", "model", "ollama_url", "mode"]);
+    if map_has(args, "text") and map_has(args, "input") { throw "text and input are mutually exclusive"; }
+    if map_has(args, "labels") and map_has(args, "classes") { throw "labels and classes are mutually exclusive"; }
+    let input = try args.text catch try args.input catch nil;
+    if type(input) != "string" or len(input) < 1 or len(input) > 65536 { throw "text must contain 1..65536 characters"; }
+    let labels = _bounded_strings(try args.labels catch try args.classes catch nil, "labels", 64, 128, 4096);
     let out = [];
     let best = "";
     let best_score = -1.0;
@@ -74,22 +107,41 @@ fn ai_zero_shot_classify(args) {
             best_score = score;
         }
     }
-    return map{ label: best, confidence: best_score, scores: out, method: "pblang-lexical-zero-shot" };
+    if _ai_mode(args) == "lexical" {
+        return map{ label: best, confidence: best_score, scores: out, method: "pblang-lexical-zero-shot" };
+    }
+    sec.require_trusted("zero-shot classification", "PB_AI_MODEL_ENABLE");
+    let model = _ai_model(args, "llama3.2");
+    let prompt = "Classify the text into exactly one allowed label. Return only the label.\nAllowed labels: " +
+        json_stringify(labels) + "\nText: " + input;
+    let predicted = _exact_label(_generated(model, prompt, post_fn, 64), labels);
+    return map{ format: "pb_mcp.ai_zero_shot_classify.v1", label: predicted,
+        scores: out, model: model, method: "ollama-exact-label", bounded: true };
 }
 
-fn ai_few_shot_classify(args) {
-    if args == nil { args = map{}; }
-    let input = str(try args.text catch try args.input catch "");
-    let examples = try args.examples catch [];
+fn ai_zero_shot_classify(args) { return ai_zero_shot_classify_with(args, nil); }
+
+fn ai_few_shot_classify_with(args, post_fn = nil) {
+    args = _ai_args(args, ["text", "input", "examples", "model", "ollama_url", "mode"]);
+    if map_has(args, "text") and map_has(args, "input") { throw "text and input are mutually exclusive"; }
+    let input = try args.text catch try args.input catch nil;
+    if type(input) != "string" or len(input) < 1 or len(input) > 65536 { throw "text must contain 1..65536 characters"; }
+    let examples = try args.examples catch nil;
+    if type(examples) != "array" or len(examples) < 1 or len(examples) > 64 { throw "examples must contain 1..64 objects"; }
     let scores = map{};
+    let labels = []; let prompt_examples = [];
     for i len(examples) {
         let ex = examples[i];
-        let label = str(try ex.label catch try ex.class catch "");
-        let sample = str(try ex.text catch try ex.input catch "");
-        if label != "" {
-            let cur = try scores[label] catch 0.0;
-            scores[label] = cur + _word_overlap(input, sample);
+        if type(ex) != "map" { throw "examples entries must be objects"; }
+        let label = try ex.label catch try ex.class catch nil;
+        let sample = try ex.text catch try ex.input catch nil;
+        if type(label) != "string" or len(label) < 1 or len(label) > 128 or
+           type(sample) != "string" or len(sample) < 1 or len(sample) > 8192 {
+            throw "examples require bounded text and label strings";
         }
+        let cur = try scores[label] catch 0.0; scores[label] = cur + _word_overlap(input, sample);
+        if not _contains(labels, label) { labels[len(labels)] = label; }
+        prompt_examples[len(prompt_examples)] = map{ text: sample, label: label };
     }
     let keys = map_keys(scores);
     let best = "";
@@ -100,20 +152,129 @@ fn ai_few_shot_classify(args) {
             best_score = scores[keys[i]];
         }
     }
-    return map{ label: best, confidence: best_score, scores: scores, method: "pblang-lexical-few-shot" };
+    if _ai_mode(args) == "lexical" {
+        return map{ label: best, confidence: best_score, scores: scores, method: "pblang-lexical-few-shot" };
+    }
+    sec.require_trusted("few-shot classification", "PB_AI_MODEL_ENABLE");
+    let model = _ai_model(args, "llama3.2");
+    let prompt = "Classify the final text using the examples. Return only one label from " +
+        json_stringify(labels) + ".\nExamples: " + json_stringify(prompt_examples) + "\nText: " + input;
+    let predicted = _exact_label(_generated(model, prompt, post_fn, 64), labels);
+    return map{ format: "pb_mcp.ai_few_shot_classify.v1", label: predicted,
+        scores: scores, model: model, method: "ollama-exact-label", bounded: true };
 }
 
-fn ai_semantic_search(args) {
-    if args == nil { args = map{}; }
-    let query = str(try args.query catch "");
-    let docs = try args.documents catch try args.docs catch [];
+fn ai_few_shot_classify(args) { return ai_few_shot_classify_with(args, nil); }
+
+fn _ai_mode(args) {
+    let mode = try args.mode catch "model";
+    if mode != "model" and mode != "lexical" { throw "mode must be model or lexical"; }
+    return mode;
+}
+
+fn _ai_model(args, fallback) {
+    let model = try args.model catch fallback;
+    if type(model) != "string" or len(model) < 1 or len(model) > ollama.MAX_MODEL_CHARS or
+       not regex_match(model, "^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$") or
+       str_contains(str_lower(model), ":cloud") { throw "model must be a valid local Ollama model name"; }
+    let url = try args.ollama_url catch "http://127.0.0.1:11434";
+    if url != "http://127.0.0.1:11434" and url != "http://localhost:11434" {
+        throw "ollama_url must be the fixed loopback Ollama endpoint";
+    }
+    return model;
+}
+
+fn _generated(model, prompt, post_fn, max_tokens = 512) {
+    let result = ollama.generate_result(model, prompt, map{
+        max_tokens: max_tokens, temperature: 0.1, local_only: true
+    }, post_fn);
+    if not result.ok or type(result.text) != "string" or len(result.text) < 1 {
+        throw "local Ollama generation failed";
+    }
+    return str_trim(result.text);
+}
+
+fn _bounded_strings(values, label, maximum, item_maximum, total_maximum) {
+    if type(values) != "array" or len(values) < 1 or len(values) > maximum {
+        throw label + " must contain 1.." + str(maximum) + " strings";
+    }
+    let out = []; let total = 0;
+    for i len(values) {
+        if type(values[i]) != "string" or len(values[i]) < 1 or len(values[i]) > item_maximum {
+            throw label + " entries must contain 1.." + str(item_maximum) + " characters";
+        }
+        total = total + len(values[i]);
+        if total > total_maximum { throw label + " exceeds its combined character budget"; }
+        out[len(out)] = values[i];
+    }
+    return out;
+}
+
+fn _exact_label(output, labels) {
+    let wanted = str_lower(str_trim(output));
+    for i len(labels) { if str_lower(labels[i]) == wanted { return labels[i]; } }
+    throw "model returned a label outside the allowed set";
+}
+
+fn _bounded_texts(values, label, maximum, total_maximum) {
+    if type(values) != "array" or len(values) < 1 or len(values) > maximum {
+        throw label + " must contain 1.." + str(maximum) + " strings";
+    }
+    let out = []; let total = 0;
+    for i len(values) {
+        if type(values[i]) != "string" or len(values[i]) < 1 or len(values[i]) > 65536 {
+            throw label + " entries must contain 1..65536 characters";
+        }
+        total = total + len(values[i]);
+        if total > total_maximum { throw label + " exceeds the combined character budget"; }
+        out[len(out)] = values[i];
+    }
+    return out;
+}
+
+fn _cosine(a, b) {
+    if len(a) != len(b) or len(a) == 0 { throw "embedding dimensions must match"; }
+    let dot = 0.0; let aa = 0.0; let bb = 0.0;
+    for i len(a) { dot = dot + a[i] * b[i]; aa = aa + a[i] * a[i]; bb = bb + b[i] * b[i]; }
+    if aa == 0 or bb == 0 { return 0.0; }
+    return dot / (num_sqrt(aa) * num_sqrt(bb));
+}
+
+fn _embed(model, text, post_fn) {
+    let result = ollama.embed_result(model, text, map{ local_only: true }, post_fn);
+    if not result.ok { throw "local Ollama embedding failed"; }
+    return result.embedding;
+}
+
+fn ai_semantic_search_with(args, post_fn = nil) {
+    args = _ai_args(args, ["query", "documents", "docs", "model", "ollama_url", "limit", "mode"]);
+    if map_has(args, "documents") and map_has(args, "docs") { throw "documents and docs are mutually exclusive"; }
+    let query = try args.query catch nil;
+    if type(query) != "string" or len(query) < 1 or len(query) > 65536 { throw "query must contain 1..65536 characters"; }
+    let docs = _bounded_texts(try args.documents catch try args.docs catch nil, "documents", 128, 262144);
+    let limit = try args.limit catch 10;
+    if type(limit) != "number" or num_floor(limit) != limit or limit < 1 or limit > 128 { throw "limit must be an integer in 1..128"; }
+    if _ai_mode(args) == "lexical" {
+        let rows = [];
+        for i len(docs) { rows[len(rows)] = map{ index: i, score: _word_overlap(query, docs[i]), text: docs[i] }; }
+        return map{ format: "pb_mcp.ai_semantic_search.v1", results: _top_rows(rows, limit),
+                    query: query, model: nil, method: "pblang-lexical-overlap", bounded: true };
+    }
+    sec.require_trusted("semantic embedding search", "PB_AI_MODEL_ENABLE");
+    let model = _ai_model(args, "nomic-embed-text");
+    let query_vector = _embed(model, query, post_fn);
     let rows = [];
     for i len(docs) {
-        let doc = if type(docs[i]) == "map" { str(try docs[i].text catch try docs[i].content catch "") } else { str(docs[i]) };
-        rows[len(rows)] = map{ index: i, score: _word_overlap(query, doc), text: doc };
+        let score = _cosine(query_vector, _embed(model, docs[i], post_fn));
+        let snippet = docs[i]; if len(snippet) > 100 { snippet = str_slice(snippet, 0, 100) + "..."; }
+        rows[len(rows)] = map{ index: i, document_index: i, score: score,
+            similarity_score: score, text: docs[i], text_snippet: snippet };
     }
-    return _top_rows(rows, try args.limit catch 10);
+    return map{ format: "pb_mcp.ai_semantic_search.v1", results: _top_rows(rows, limit),
+                query: query, model: model, method: "ollama-cosine", bounded: true };
 }
+
+fn ai_semantic_search(args) { return ai_semantic_search_with(args, nil); }
 
 fn _top_rows(rows, limit) {
     let used = map{};
@@ -136,10 +297,49 @@ fn _top_rows(rows, limit) {
     return out;
 }
 
-fn ai_cluster_texts(args) {
-    if args == nil { args = map{}; }
-    let docs = try args.texts catch try args.documents catch [];
+fn _copy_vector(vector) { let out = []; for i len(vector) { out[len(out)] = vector[i]; } return out; }
+
+fn _kmeans(vectors, k) {
+    if k > len(vectors) { k = len(vectors); }
+    let centroids = []; for i k { centroids[len(centroids)] = _copy_vector(vectors[i]); }
+    let assignments = []; for i len(vectors) { assignments[i] = 0; }
+    for iteration 20 {
+        for i len(vectors) {
+            let best = 0; let best_score = -2.0;
+            for c k { let score = _cosine(vectors[i], centroids[c]); if score > best_score { best = c; best_score = score; } }
+            assignments[i] = best;
+        }
+        let sums = []; let counts = [];
+        for c k {
+            let row = [];
+            for d len(vectors[0]) { row[d] = 0.0; }
+            sums[c] = row; counts[c] = 0;
+        }
+        for i len(vectors) {
+            let c = assignments[i]; counts[c] = counts[c] + 1;
+            let row = sums[c];
+            for d len(vectors[i]) { row[d] = row[d] + vectors[i][d]; }
+            sums[c] = row;
+        }
+        for c k {
+            if counts[c] > 0 {
+                let centroid = centroids[c];
+                for d len(sums[c]) { centroid[d] = sums[c][d] / counts[c]; }
+                centroids[c] = centroid;
+            }
+        }
+    }
+    return map{ assignments: assignments, centroids: centroids };
+}
+
+fn ai_cluster_texts_with(args, post_fn = nil) {
+    args = _ai_args(args, ["texts", "documents", "k", "model", "ollama_url", "threshold", "mode"]);
+    if map_has(args, "texts") and map_has(args, "documents") { throw "texts and documents are mutually exclusive"; }
+    let docs = _bounded_texts(try args.texts catch try args.documents catch nil, "texts", 64, 262144);
+    let mode = _ai_mode(args);
+    if mode == "lexical" {
     let threshold = try args.threshold catch 0.25;
+    if type(threshold) != "number" or threshold < 0 or threshold > 1 { throw "threshold must be in 0..1"; }
     let clusters = [];
     for i len(docs) {
         let doc = str(docs[i]);
@@ -159,13 +359,38 @@ fn ai_cluster_texts(args) {
             clusters[len(clusters)] = map{ representative: doc, members: [i] };
         }
     }
-    return map{ clusters: clusters, method: "pblang-lexical-overlap" };
+        return map{ clusters: clusters, method: "pblang-lexical-overlap" };
+    }
+    sec.require_trusted("semantic text clustering", "PB_AI_MODEL_ENABLE");
+    let k = try args.k catch 3;
+    if type(k) != "number" or num_floor(k) != k or k < 1 or k > len(docs) { throw "k must be an integer in 1..texts length"; }
+    let model = _ai_model(args, "nomic-embed-text");
+    let vectors = [];
+    for i len(docs) {
+        let vector = _embed(model, docs[i], post_fn);
+        if i > 0 and len(vector) != len(vectors[0]) { throw "embedding dimensions changed between texts"; }
+        vectors[len(vectors)] = vector;
+    }
+    let state = _kmeans(vectors, k); let clusters = [];
+    for c k { clusters[c] = map{ id: c, texts: [], centroid_similarity: 0.0 }; }
+    for i len(docs) {
+        let c = state.assignments[i];
+        let members = clusters[c].texts;
+        members[len(members)] = i;
+        clusters[c].texts = members;
+    }
+    let present = [];
+    for c k { if len(clusters[c].texts) > 0 {
+        let total = 0.0; for m len(clusters[c].texts) { total = total + _cosine(vectors[clusters[c].texts[m]], state.centroids[c]); }
+        clusters[c].centroid_similarity = total / len(clusters[c].texts); present[len(present)] = clusters[c];
+    } }
+    return map{ format: "pb_mcp.ai_cluster_texts.v1", clusters: present, model: model,
+                total_texts: len(docs), method: "ollama-deterministic-kmeans", bounded: true };
 }
 
-fn ai_embed_text(args) {
-    if args == nil { args = map{}; }
-    let input = str(try args.text catch "");
-    let dims = sec.clamp(try args.dimensions catch 16, 4, 128);
+fn ai_cluster_texts(args) { return ai_cluster_texts_with(args, nil); }
+
+fn _lexical_embedding(input, dims) {
     let vec = [];
     for i dims { vec[len(vec)] = 0.0; }
     let words = _words(input);
@@ -175,19 +400,46 @@ fn ai_embed_text(args) {
         let idx = n % dims;
         vec[idx] = vec[idx] + 1.0;
     }
-    return map{ embedding: vec, dimensions: dims, method: "pblang-hash-bag-of-words" };
+    return vec;
 }
 
-fn ai_structured_extract(args) {
-    if args == nil { args = map{}; }
-    let input = str(try args.text catch try args.input catch "");
-    let schema = try args.schema catch map{};
-    let fields = try schema.fields catch try args.fields catch [];
+fn ai_embed_text_with(args, post_fn = nil) {
+    args = _ai_args(args, ["text", "input", "model", "ollama_url", "mode", "dimensions"]);
+    if map_has(args, "text") and map_has(args, "input") { throw "text and input are mutually exclusive"; }
+    let input = try args.text catch try args.input catch nil;
+    if type(input) != "string" or len(input) < 1 or len(input) > 65536 { throw "text must contain 1..65536 characters"; }
+    if _ai_mode(args) == "lexical" {
+        let dims = try args.dimensions catch 16;
+        if type(dims) != "number" or num_floor(dims) != dims or dims < 4 or dims > 128 { throw "dimensions must be an integer in 4..128"; }
+        let vector = _lexical_embedding(input, dims);
+        return map{ embedding: vector, embedding_full_length: dims, dimensions: dims, method: "pblang-hash-bag-of-words" };
+    }
+    sec.require_trusted("text embedding", "PB_AI_MODEL_ENABLE");
+    let model = _ai_model(args, "nomic-embed-text");
+    let full = _embed(model, input, post_fn); let preview = [];
+    let count = len(full); if count > 20 { count = 20; }
+    for i count { preview[len(preview)] = full[i]; }
+    return map{ format: "pb_mcp.ai_embed_text.v1", embedding: preview,
+                embedding_full_length: len(full), dimensions: len(full), model: model,
+                truncated: len(full) > len(preview), method: "ollama-embedding", bounded: true };
+}
+
+fn ai_embed_text(args) { return ai_embed_text_with(args, nil); }
+
+fn ai_structured_extract_with(args, post_fn = nil) {
+    args = _ai_args(args, ["text", "input", "schema", "fields", "model", "ollama_url", "mode"]);
+    if map_has(args, "text") and map_has(args, "input") { throw "text and input are mutually exclusive"; }
+    if map_has(args, "schema") and map_has(args, "fields") { throw "schema and fields are mutually exclusive"; }
+    let input = try args.text catch try args.input catch nil;
+    if type(input) != "string" or len(input) < 1 or len(input) > 65536 { throw "text must contain 1..65536 characters"; }
+    let schema = try args.schema catch map{ fields: try args.fields catch nil };
+    if type(schema) != "map" or len(json_stringify(schema)) > 32768 { throw "schema must be a JSON object of at most 32768 characters"; }
+    let fields = try schema.fields catch [];
     let out = map{};
     let lines = str_split(input, "\n");
     for f len(fields) {
         let name = str(if type(fields[f]) == "map" { try fields[f].name catch "" } else { fields[f] });
-        let value = nil;
+    let value: any = nil;
         for i len(lines) {
             let line = lines[i];
             let prefix = name + ":";
@@ -197,13 +449,27 @@ fn ai_structured_extract(args) {
         }
         out[name] = value;
     }
-    return map{ data: out, method: "pblang-key-value-extract" };
+    if _ai_mode(args) == "lexical" { return map{ data: out, extracted: out, method: "pblang-key-value-extract" }; }
+    sec.require_trusted("structured extraction", "PB_AI_MODEL_ENABLE");
+    let model = _ai_model(args, "llama3.2");
+    let prompt = "Extract data matching this JSON schema. Return only one valid JSON object.\nSchema: " +
+        json_stringify(schema) + "\nText: " + input;
+    let raw = _generated(model, prompt, post_fn, 1024);
+    let extracted = try json_parse(raw) catch nil;
+    if type(extracted) != "map" { throw "model did not return one valid JSON object"; }
+    return map{ format: "pb_mcp.ai_structured_extract.v1", data: extracted, extracted: extracted,
+        model: model, method: "ollama-strict-json", bounded: true };
 }
 
-fn ai_verify_factual(args) {
-    if args == nil { args = map{}; }
-    let claim = str(try args.claim catch "");
-    let refs = try args.references catch try args.documents catch [];
+fn ai_structured_extract(args) { return ai_structured_extract_with(args, nil); }
+
+fn ai_verify_factual_with(args, post_fn = nil) {
+    args = _ai_args(args, ["claim", "references", "documents", "model", "ollama_url", "mode"]);
+    if map_has(args, "references") and map_has(args, "documents") { throw "references and documents are mutually exclusive"; }
+    let claim = try args.claim catch nil;
+    if type(claim) != "string" or len(claim) < 1 or len(claim) > 65536 { throw "claim must contain 1..65536 characters"; }
+    let refs = _bounded_strings(try args.references catch try args.documents catch nil,
+        "references", 64, 65536, 262144);
     let evidence = [];
     for i len(refs) {
         let r = str(refs[i]);
@@ -212,34 +478,82 @@ fn ai_verify_factual(args) {
         }
     }
     let verdict = if len(evidence) > 0 { "supported" } else { "unverifiable" };
-    return map{ verdict: verdict, evidence: evidence, method: "pblang-lexical-reference-check" };
+    if _ai_mode(args) == "lexical" { return map{ claim: claim, verdict: verdict, evidence: evidence, method: "pblang-lexical-reference-check" }; }
+    sec.require_trusted("factual verification", "PB_AI_MODEL_ENABLE");
+    let model = _ai_model(args, "llama3.2");
+    let prompt = "Evaluate the claim only against the references. Return JSON exactly as " +
+        "{\"verdict\":\"supported|contradicted|unverifiable\",\"evidence\":[\"...\"]}.\nClaim: " +
+        claim + "\nReferences: " + json_stringify(refs);
+    let parsed = try json_parse(_generated(model, prompt, post_fn, 1024)) catch nil;
+    if type(parsed) != "map" { throw "model did not return valid verification JSON"; }
+    let model_verdict = try parsed.verdict catch nil;
+    if model_verdict != "supported" and model_verdict != "contradicted" and model_verdict != "unverifiable" {
+        throw "model returned an invalid factual verdict";
+    }
+    let model_evidence = try parsed.evidence catch nil;
+    _bounded_strings(model_evidence, "model evidence", 5, 4096, 16384);
+    return map{ format: "pb_mcp.ai_verify_factual.v1", claim: claim, verdict: model_verdict,
+        evidence: model_evidence, model: model, method: "ollama-strict-json", bounded: true };
 }
 
-fn ai_rewrite_style(args) {
-    if args == nil { args = map{}; }
-    let input = str(try args.text catch "");
+fn ai_verify_factual(args) { return ai_verify_factual_with(args, nil); }
+
+fn ai_rewrite_style_with(args, post_fn = nil) {
+    args = _ai_args(args, ["text", "style", "model", "ollama_url", "mode", "max_chars"]);
+    let input = try args.text catch nil;
+    if type(input) != "string" or len(input) < 1 or len(input) > 65536 { throw "text must contain 1..65536 characters"; }
     let style = _lower(try args.style catch "concise");
+    if not _contains(["technical", "casual", "academic", "eli5", "concise"], style) { throw "unsupported rewrite style"; }
+    let max_chars = try args.max_chars catch 4096;
+    if type(max_chars) != "number" or num_floor(max_chars) != max_chars or max_chars < 1 or max_chars > 16384 { throw "max_chars must be an integer in 1..16384"; }
     let out = input;
     if style == "concise" { out = texttools.compress_sentences(input, 3, try args.max_chars catch 800); }
     else if style == "eli5" { out = "Simple version: " + texttools.compress_sentences(input, 4, try args.max_chars catch 1000); }
     else if style == "technical" { out = "Technical summary: " + texttools.compress_sentences(input, 6, try args.max_chars catch 1400); }
     else { out = texttools.compress_sentences(input, 5, try args.max_chars catch 1200); }
-    return map{ text: out, style: style, method: "pblang-deterministic-rewrite" };
+    if _ai_mode(args) == "lexical" { return map{ text: out, rewritten: out, style: style, method: "pblang-deterministic-rewrite" }; }
+    sec.require_trusted("style rewrite", "PB_AI_MODEL_ENABLE");
+    let model = _ai_model(args, "llama3.2");
+    let rewritten = _generated(model, "Rewrite the text in " + style + " style. Return only rewritten text.\nText: " + input,
+        post_fn, 2048);
+    if len(rewritten) > max_chars { throw "rewritten response exceeds max_chars"; }
+    return map{ format: "pb_mcp.ai_rewrite_style.v1", text: rewritten, rewritten: rewritten,
+        style: style, model: model, method: "ollama-bounded-rewrite", bounded: true };
 }
 
-fn ai_self_critique(args) {
-    if args == nil { args = map{}; }
-    let response = str(try args.response catch try args.text catch "");
+fn ai_rewrite_style(args) { return ai_rewrite_style_with(args, nil); }
+
+fn ai_self_critique_with(args, post_fn = nil) {
+    args = _ai_args(args, ["original_prompt", "original_response", "response", "text", "model", "ollama_url", "mode", "max_chars"]);
+    let original_prompt = try args.original_prompt catch "Review this response";
+    let response = try args.original_response catch try args.response catch try args.text catch nil;
+    if type(original_prompt) != "string" or len(original_prompt) < 1 or len(original_prompt) > 65536 or
+       type(response) != "string" or len(response) < 1 or len(response) > 65536 { throw "prompt and response must contain 1..65536 characters"; }
     let issues = [];
     if len(response) < 20 { issues[len(issues)] = "response is very short"; }
     if not str_contains(response, ".") { issues[len(issues)] = "response may lack complete sentences"; }
     if str_contains(_lower(response), "maybe") or str_contains(_lower(response), "probably") { issues[len(issues)] = "uncertainty markers present"; }
-    return map{ critique: issues, improved: texttools.compress_sentences(response, 5, try args.max_chars catch 1200), method: "pblang-rule-critique" };
+    if _ai_mode(args) == "lexical" { return map{ critique: issues, improved_response: texttools.compress_sentences(response, 5, try args.max_chars catch 1200), method: "pblang-rule-critique" }; }
+    sec.require_trusted("AI self critique", "PB_AI_MODEL_ENABLE"); let model = _ai_model(args, "llama3.2");
+    let critique = _generated(model, "Critique this response against the question. Return only the critique.\nQuestion: " + original_prompt + "\nResponse: " + response, post_fn, 1024);
+    let improved = _generated(model, "Improve the response using the critique. Return only the improved response.\nQuestion: " + original_prompt + "\nResponse: " + response + "\nCritique: " + critique, post_fn, 2048);
+    return map{ format: "pb_mcp.ai_self_critique.v1", critique: critique, improved_response: improved,
+        model: model, method: "ollama-two-pass", bounded: true };
 }
+fn ai_self_critique(args) { return ai_self_critique_with(args, nil); }
 
-fn ai_chain_of_thought(args) {
-    if args == nil { args = map{}; }
-    let q = str(try args.question catch try args.prompt catch "");
+fn ai_chain_of_thought_with(args, post_fn = nil) {
+    args = _ai_args(args, ["question", "prompt", "steps", "model", "ollama_url", "mode"]);
+    let q = try args.question catch try args.prompt catch nil;
+    if type(q) != "string" or len(q) < 1 or len(q) > 65536 { throw "prompt must contain 1..65536 characters"; }
+    let steps = try args.steps catch 3;
+    if type(steps) != "number" or num_floor(steps) != steps or steps < 1 or steps > 16 { throw "steps must be an integer in 1..16"; }
+    if _ai_mode(args) == "model" {
+        sec.require_trusted("bounded reasoning", "PB_AI_MODEL_ENABLE"); let model = _ai_model(args, "llama3.2");
+        let answer = _generated(model, "Give a concise, verifiable reasoning summary in at most " + str(steps) + " numbered steps, then a conclusion. Do not expose hidden chain-of-thought.\nQuestion: " + q, post_fn, 2048);
+        return map{ format: "pb_mcp.ai_chain_of_thought.v1", question: q, reasoning_summary: answer,
+            steps: steps, model: model, hidden_reasoning_exposed: false, bounded: true };
+    }
     return map{
         question: q,
         reasoning_outline: ["identify task type", "list known facts", "check for missing evidence", "return concise conclusion"],
@@ -247,10 +561,29 @@ fn ai_chain_of_thought(args) {
         method: "pblang-reasoning-outline",
     };
 }
+fn ai_chain_of_thought(args) { return ai_chain_of_thought_with(args, nil); }
 
-fn ai_debate(args) {
-    if args == nil { args = map{}; }
-    let topic = str(try args.topic catch try args.prompt catch "");
+fn ai_debate_with(args, post_fn = nil) {
+    args = _ai_args(args, ["topic", "prompt", "model_a", "model_b", "rounds", "ollama_url", "mode"]);
+    let topic = try args.topic catch try args.prompt catch nil;
+    if type(topic) != "string" or len(topic) < 1 or len(topic) > 65536 { throw "topic must contain 1..65536 characters"; }
+    let rounds = try args.rounds catch 2;
+    if type(rounds) != "number" or num_floor(rounds) != rounds or rounds < 1 or rounds > 5 { throw "rounds must be an integer in 1..5"; }
+    if _ai_mode(args) == "model" {
+        sec.require_trusted("bounded model debate", "PB_AI_MODEL_ENABLE");
+        let model_a = _ai_model(map{ model: try args.model_a catch "llama3.2", ollama_url: try args.ollama_url catch "http://127.0.0.1:11434" }, "llama3.2");
+        let model_b = _ai_model(map{ model: try args.model_b catch "llama3.2", ollama_url: try args.ollama_url catch "http://127.0.0.1:11434" }, "llama3.2");
+        let log = [];
+        for round rounds {
+            log[len(log)] = map{ round: round + 1, side: "for", model: model_a,
+                argument: _generated(model_a, "Argue briefly for: " + topic, post_fn, 512) };
+            log[len(log)] = map{ round: round + 1, side: "against", model: model_b,
+                argument: _generated(model_b, "Argue briefly against: " + topic, post_fn, 512) };
+        }
+        let synthesis = _generated(model_a, "Give a balanced synthesis of: " + topic, post_fn, 512);
+        return map{ format: "pb_mcp.ai_debate.v1", topic: topic, debate_log: log,
+            synthesis: synthesis, rounds: rounds, bounded: true };
+    }
     return map{
         topic: topic,
         pro: "Best argument for: " + topic,
@@ -259,43 +592,227 @@ fn ai_debate(args) {
         method: "pblang-deterministic-debate-template",
     };
 }
+fn ai_debate(args) { return ai_debate_with(args, nil); }
 
-fn ai_multi_model_compare(args) {
-    if args == nil { args = map{}; }
-    let models = try args.models catch ["pblang-local-fallback"];
-    let prompt = str(try args.prompt catch "");
+fn ai_multi_model_compare_with(args, post_fn = nil) {
+    args = _ai_args(args, ["models", "prompt", "ollama_url", "mode"]);
+    let models = _bounded_strings(try args.models catch ["llama3.2"], "models", 8, 128, 1024);
+    let prompt = try args.prompt catch nil;
+    if type(prompt) != "string" or len(prompt) < 1 or len(prompt) > 65536 { throw "prompt must contain 1..65536 characters"; }
     let out = [];
     for i len(models) {
-        out[len(out)] = map{ model: str(models[i]), output: "No external model called. Prompt length=" + str(len(prompt)), latency_ms: 0 };
+        let model = _ai_model(map{ model: models[i], ollama_url: try args.ollama_url catch "http://127.0.0.1:11434" }, "llama3.2");
+        if _ai_mode(args) == "lexical" { out[len(out)] = map{ model: model, response: "Prompt length=" + str(len(prompt)), executed: false }; }
+        else { sec.require_trusted("multi-model comparison", "PB_AI_MODEL_ENABLE"); out[len(out)] = map{ model: model, response: _generated(model, prompt, post_fn, 2048), executed: true }; }
     }
-    return map{ comparisons: out, external_calls: false };
+    return map{ format: "pb_mcp.ai_multi_model_compare.v1", results: out,
+        prompt: prompt, external_calls: _ai_mode(args) == "model", bounded: true };
 }
+fn ai_multi_model_compare(args) { return ai_multi_model_compare_with(args, nil); }
 
 fn ai_context_pack_smart(args) {
-    if args == nil { args = map{}; }
-    let paths = try args.paths catch try args.files catch [];
-    let segments = [];
-    let labels = [];
-    let max_each = sec.clamp(try args.max_chars_each catch 4000, 1, sec.MAX_READ_CHARS);
-    for i len(paths) {
-        let p = sec.safe_rel_path(paths[i], "");
-        let raw = try FS.read(p) catch "";
-        if len(raw) > max_each { raw = str_slice(raw, 0, max_each); }
-        segments[len(segments)] = raw;
-        labels[len(labels)] = p;
+    args = _ai_args(args, ["paths", "files", "max_tokens", "model"]);
+    if map_has(args, "paths") and map_has(args, "files") { throw "paths and files are mutually exclusive"; }
+    let paths = try args.paths catch try args.files catch nil;
+    if type(paths) != "array" or len(paths) < 1 or len(paths) > 128 {
+        throw "paths must contain 1..128 project-relative paths";
     }
-    return context.pack_context(map{ segments: segments, segment_labels: labels, max_chars: try args.max_chars catch try args.token_budget catch 12000 });
+    let max_tokens = try args.max_tokens catch 8000;
+    if type(max_tokens) != "number" or num_floor(max_tokens) != max_tokens or
+       max_tokens < 1 or max_tokens > 50000 { throw "max_tokens must be an integer in 1..50000"; }
+    let model = try args.model catch "";
+    if type(model) != "string" or len(model) > 128 or _has_control(model) {
+        throw "model must contain at most 128 printable characters";
+    }
+    sec.require_trusted("AI context file packing", "PB_AI_CONTEXT_READ_ENABLE");
+
+    let entries = []; let unreadable = []; let seen = map{};
+    for i len(paths) {
+        if type(paths[i]) != "string" or len(paths[i]) < 1 or len(paths[i]) > 4096 {
+            throw "paths entries must contain 1..4096 characters";
+        }
+        let p = sec.safe_rel_path(paths[i], "");
+        if try seen[p] catch false { throw "duplicate context path: " + p; }
+        seen[p] = true;
+        let loaded = try sec.read_project_text_info(p, sec.MAX_READ_CHARS) catch nil;
+        if loaded == nil {
+            unreadable[len(unreadable)] = map{ path: p, reason: "confined_read_refused" };
+        } else if loaded.truncated {
+            unreadable[len(unreadable)] = map{ path: p, reason: "file_exceeds_200000_character_limit" };
+        } else {
+            entries[len(entries)] = map{ path: p, content: loaded.text, chars: len(loaded.text) };
+        }
+    }
+
+    // Stable insertion sort by content size, then path for deterministic ties.
+    let i = 1;
+    while i < len(entries) {
+        let current = entries[i]; let j = i;
+        while j > 0 and (entries[j - 1].chars > current.chars or
+              (entries[j - 1].chars == current.chars and _str_before(current.path, entries[j - 1].path))) {
+            entries[j] = entries[j - 1]; j = j - 1;
+        }
+        entries[j] = current; i = i + 1;
+    }
+
+    let max_chars = max_tokens * 4;
+    let packed = ""; let included = []; let excluded = []; let used_chars = 0;
+    for i len(entries) {
+        let block = "--- " + entries[i].path + " ---\n" + entries[i].content + "\n\n";
+        if used_chars + len(block) <= max_chars {
+            packed = packed + block; used_chars = used_chars + len(block);
+            included[len(included)] = entries[i].path;
+        } else {
+            excluded[len(excluded)] = entries[i].path;
+        }
+    }
+    return map{
+        format: "pb_mcp.ai_context_pack_smart.v1", packed_content: packed,
+        files_included: included, files_excluded: excluded, files_unreadable: unreadable,
+        estimated_tokens: num_floor((used_chars + 3) / 4), used_chars: used_chars,
+        max_tokens: max_tokens, model: model, complete_files_only: true,
+        race_resistant: true, bounded: true
+    };
 }
 
-fn ai_stack_probe(args) {
+fn _ollama_model_args(args, text_key) {
+    args = _ai_args(args, ["model", text_key, "system_prompt", "max_tokens", "temperature"]);
+    let model = try args.model catch nil;
+    let text = try args[text_key] catch nil;
+    if type(model) != "string" or len(model) < 1 or len(model) > ollama.MAX_MODEL_CHARS or
+       not regex_match(model, "^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$") {
+        throw "model must be a valid local Ollama model name";
+    }
+    if str_contains(str_lower(model), ":cloud") { throw "cloud Ollama models are refused"; }
+    if type(text) != "string" or len(text) < 1 or len(text) > ollama.MAX_PROMPT_CHARS {
+        throw text_key + " must contain 1..65536 characters";
+    }
+    return map{ args: args, model: model, text: text };
+}
+
+fn ai_ollama_generate_with(args, post_fn = nil) {
+    sec.require_trusted("local Ollama generation", "PB_AI_MODEL_ENABLE");
+    let input = _ollama_model_args(args, "prompt");
+    let system_prompt = try input.args.system_prompt catch "";
+    if type(system_prompt) != "string" or len(system_prompt) > 32768 {
+        throw "system_prompt must contain at most 32768 characters";
+    }
+    let options = map{
+        max_tokens: try input.args.max_tokens catch 512,
+        temperature: try input.args.temperature catch 0.2,
+        local_only: true, system_prompt: system_prompt
+    };
+    let result = ollama.generate_result(input.model, input.text, options, post_fn);
+    if not result.ok { throw "local Ollama generation failed"; }
     return map{
-        external_probes_run: false,
-        reason: "pblang fallback does not execute CLIs; use terminal_program_version with explicit allowlist for live probing",
-        known_optional_tools: ["python3", "tesseract", "ollama", "ffmpeg", "codex", "claude", "aider", "gemini"],
+        format: "pb_mcp.ai_ollama_generate.v1", executed: true,
+        model: result.model, text: result.text, response: result.response,
+        prompt_chars: len(input.text), system_prompt_chars: len(system_prompt),
+        response_chars: result.response_chars, bounded: result.bounded,
+        transport: "pblang-bounded-loopback-http"
+    };
+}
+
+fn ai_ollama_generate(args) { return ai_ollama_generate_with(args, nil); }
+
+fn ai_ollama_embed_with(args, post_fn = nil) {
+    sec.require_trusted("local Ollama embedding", "PB_AI_MODEL_ENABLE");
+    args = _ai_args(args, ["model", "input", "text"]);
+    let supplied = 0;
+    if map_has(args, "input") { supplied = supplied + 1; }
+    if map_has(args, "text") { supplied = supplied + 1; }
+    if supplied != 1 { throw "exactly one of input or text is required"; }
+    let text = if map_has(args, "input") { args.input } else { args.text };
+    let normalized = map{ model: try args.model catch nil, input: text };
+    let input = _ollama_model_args(normalized, "input");
+    let result = ollama.embed_result(input.model, input.text, map{ local_only: true }, post_fn);
+    if not result.ok { throw "local Ollama embedding failed"; }
+    return map{
+        format: "pb_mcp.ai_ollama_embed.v1", executed: true,
+        model: result.model, embedding: result.embedding,
+        dimensions: result.dimensions, input_chars: result.input_chars,
+        bounded: result.bounded, transport: "pblang-bounded-loopback-http"
+    };
+}
+
+fn ai_ollama_embed(args) { return ai_ollama_embed_with(args, nil); }
+
+fn ai_stack_probe(args) {
+    args = _ai_args(args, ["stack_type"]);
+    let stack_type = str_lower(str_trim(str(try args.stack_type catch "general")));
+    let kinds = ["general", "ai", "llm", "media", "ocr", "dev", "toolchain"];
+    if not _contains(kinds, stack_type) or _has_control(stack_type) {
+        throw "stack_type must be general, ai, llm, media, ocr, dev, or toolchain";
+    }
+    let all = [
+        map{ program: "python3", role: "Python runtime", groups: ["general", "media", "ocr", "dev", "toolchain"] },
+        map{ program: "tesseract", role: "OCR engine", groups: ["general", "media", "ocr"] },
+        map{ program: "ollama", role: "local model runtime", groups: ["general", "ai", "llm"] },
+        map{ program: "ffmpeg", role: "media processor", groups: ["general", "media"] },
+        map{ program: "ffprobe", role: "media inspector", groups: ["general", "media"] },
+        map{ program: "codex", role: "coding agent CLI", groups: ["general", "ai", "llm", "dev", "toolchain"] },
+        map{ program: "claude", role: "coding agent CLI", groups: ["general", "ai", "llm", "dev", "toolchain"] },
+        map{ program: "aider", role: "coding agent CLI", groups: ["general", "ai", "llm", "dev", "toolchain"] },
+        map{ program: "gemini", role: "model CLI", groups: ["general", "ai", "llm"] },
+        map{ program: "cargo", role: "Rust reference toolchain", groups: ["general", "dev", "toolchain"] },
+        map{ program: "rustc", role: "Rust reference compiler", groups: ["general", "dev", "toolchain"] },
+        map{ program: "git", role: "source control", groups: ["general", "dev", "toolchain"] },
+        map{ program: "gh", role: "GitHub CLI", groups: ["general", "dev", "toolchain"] },
+        map{ program: "glab", role: "GitLab CLI", groups: ["general", "dev", "toolchain"] },
+        map{ program: "node", role: "JavaScript runtime", groups: ["general", "dev", "toolchain"] }
+    ];
+    let tools = []; let available = 0; let versions = 0; let blocked = 0;
+    for i len(all) {
+        if _contains(all[i].groups, stack_type) {
+            let located = terminal.terminal_which(map{ program: all[i].program });
+            let row = map{ program: all[i].program, role: all[i].role,
+                available_on_path: false, path: nil, allowlisted: false,
+                version_probe_allowed: false, version: nil, status: "not_found" };
+            if located.ok {
+                row.available_on_path = true; row.path = located.path; row.allowlisted = true;
+                available = available + 1;
+                let probed = terminal.terminal_program_version(map{
+                    program: all[i].program, max_output_bytes: 4096
+                });
+                row.version_probe_allowed = true;
+                if probed.ok and probed.command_ok {
+                    let version = str_trim(if probed.stdout != "" { probed.stdout } else { probed.stderr });
+                    if len(version) > 512 { version = str_slice(version, 0, 512); }
+                    row.version = version; row.status = "version_detected"; versions = versions + 1;
+                } else {
+                    row.status = "version_probe_failed";
+                }
+            } else if try located.blocked catch false {
+                row.status = "probe_blocked_by_gate"; blocked = blocked + 1;
+            }
+            tools[len(tools)] = row;
+        }
+    }
+    return map{
+        format: "pb-mcp.ai_stack_probe.v2", stack_type: stack_type,
+        probe_results: map{
+            summary: map{ programs_checked: len(tools), available_on_path: available,
+                version_probes_attempted: versions,
+                available_but_version_blocked_by_gate: blocked },
+            terminal_gate: map{
+                policy: "path and version probes require trusted profile, explicit terminal enable, and an exact allowlist entry",
+                fail_closed: true, shell_used: false, descriptor_bound_executable: true
+            },
+            tools: tools,
+            honesty: map{ simulated_metrics: false, network_calls: false,
+                claims_connected_api: false }
+        },
+        recommendations: [
+            "Install optional tools only for workflows that require them",
+            "Enable exact-name probing with PB_TERMINAL_ENABLE and PB_TERMINAL_ALLOW",
+            "Use ai_inference_integration_guide for bounded integration patterns"
+        ]
     };
 }
 
 fn call_ai(tool, args) {
+    if tool == "ai_ollama_generate" { return ai_ollama_generate(args); }
+    if tool == "ai_ollama_embed" { return ai_ollama_embed(args); }
     if tool == "ai_zero_shot_classify" { return ai_zero_shot_classify(args); }
     if tool == "ai_few_shot_classify" { return ai_few_shot_classify(args); }
     if tool == "ai_semantic_search" { return ai_semantic_search(args); }
@@ -329,12 +846,20 @@ fn implemented_tools() {
         "ai_multi_model_compare",
         "ai_context_pack_smart",
         "ai_stack_probe",
+        "ai_ollama_generate",
+        "ai_ollama_embed",
     ];
 }
 
 export implemented_tools, call_ai,
-       ai_zero_shot_classify, ai_few_shot_classify, ai_semantic_search,
-       ai_cluster_texts, ai_embed_text, ai_structured_extract,
-       ai_verify_factual, ai_rewrite_style, ai_self_critique,
-       ai_chain_of_thought, ai_debate, ai_multi_model_compare,
-       ai_context_pack_smart, ai_stack_probe;
+       ai_zero_shot_classify, ai_zero_shot_classify_with,
+       ai_few_shot_classify, ai_few_shot_classify_with, ai_semantic_search,
+       ai_semantic_search_with, ai_cluster_texts, ai_cluster_texts_with,
+       ai_embed_text, ai_embed_text_with, ai_structured_extract, ai_structured_extract_with,
+       ai_verify_factual, ai_verify_factual_with, ai_rewrite_style, ai_rewrite_style_with,
+       ai_self_critique, ai_self_critique_with,
+       ai_chain_of_thought, ai_chain_of_thought_with,
+       ai_debate, ai_debate_with, ai_multi_model_compare, ai_multi_model_compare_with,
+       ai_context_pack_smart, ai_stack_probe,
+       ai_ollama_generate, ai_ollama_generate_with,
+       ai_ollama_embed, ai_ollama_embed_with;

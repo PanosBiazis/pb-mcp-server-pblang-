@@ -1,0 +1,634 @@
+// Resource-bounded, process-isolated release test matrix for pb-mcp-server.
+// Every semantic file receives a fresh PBLang VM under an inherited RLIMIT_AS;
+// completed workers return all memory to the OS before the next file starts.
+
+let PROCESS = import("stdlib:linux_process.sapp");
+let SECURE = import("stdlib:secure_file.sapp");
+let OS = import("stdlib:os.sapp");
+
+let TEST_DIR = "tests/semantics";
+let REPORT_PATH = "release/PB-MCP-semantic-matrix.json";
+let FOCUSED_REPORT_PATH = "release/PB-MCP-semantic-matrix-focused.json";
+let CHECKPOINT_PATH = "release/PB-MCP-semantic-matrix-checkpoint.json";
+let FOCUSED_CHECKPOINT_PATH = "release/PB-MCP-semantic-matrix-focused-checkpoint.json";
+let RELEASE_INPUTS = import("src/release_inputs.sapp");
+let DEFAULT_MEMORY_MIB = 768;
+let DEFAULT_TIMEOUT_SECONDS = 300;
+let DEFAULT_WORKERS = 1;
+let MAX_WORKERS = 8;
+let MAX_OUTPUT_BYTES = 131072;
+
+fn _integer(value, fallback, minimum, maximum, label) {
+    if value == nil { return fallback; }
+    let parsed = try parse_number(str(value)) catch nil;
+    if parsed == nil or parsed != num_floor(parsed) or parsed < minimum or parsed > maximum {
+        throw label + " must be an integer in " + str(minimum) + ".." + str(maximum);
+    }
+    return parsed;
+}
+
+fn _digits(value) {
+    if value == "" { return false; }
+    for i len(value) {
+        let c = strcharcodeat(value, i);
+        if c < 48 or c > 57 { return false; }
+    }
+    return true;
+}
+
+fn _compact_fields(text) {
+    let raw = str_split(str_trim(text), " ");
+    let out = [];
+    for i len(raw) { if raw[i] != "" { out[len(out)] = raw[i]; } }
+    return out;
+}
+
+fn _last_index_of(text, needle) {
+    let found = -1;
+    let start = 0;
+    while start < len(text) {
+        let relative = str_index_of(str_slice(text, start, len(text)), needle);
+        if relative < 0 { break; }
+        found = start + relative;
+        start = found + len(needle);
+    }
+    return found;
+}
+
+fn _group_rss_kib(process_group_id) {
+    if platform() != "linux" or process_group_id <= 1 { return 0; }
+    let entries = try fs_listdir("/proc") catch [];
+    let total = 0;
+    for i len(entries) {
+        if _digits(entries[i]) {
+            let stat = try fs_read("/proc/" + entries[i] + "/stat") catch "";
+            let close = _last_index_of(stat, ")");
+            if close >= 0 and close + 2 < len(stat) {
+                let fields = _compact_fields(str_slice(stat, close + 2, len(stat)));
+                if len(fields) >= 3 and (try parse_number(fields[2]) catch -1) == process_group_id {
+                    let status = try fs_read("/proc/" + entries[i] + "/status") catch "";
+                    let lines = str_split(status, "\n");
+                    for j len(lines) {
+                        if str_starts_with(lines[j], "VmRSS:") {
+                            let rss = _compact_fields(lines[j]);
+                            if len(rss) >= 2 { total = total + (try parse_number(rss[1]) catch 0); }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return total;
+}
+
+fn _runtime_path() {
+    let override = try env_get("PBLANG_BIN") catch nil;
+    if override != nil and override != "" and str_starts_with(override, "/") and fs_exists(override) {
+        return override;
+    }
+    let local = path_join(cwd(), "../pblang/target/release/pblang");
+    if not fs_exists(local) { throw "current PBLang runtime is missing: " + local; }
+    return local;
+}
+
+fn _hex_digest(value) {
+    if type(value) != "string" or len(value) != 64 { return false; }
+    for i 64 {
+        let c = str_slice(value, i, i + 1);
+        if not str_contains("0123456789abcdef", c) { return false; }
+    }
+    return true;
+}
+
+fn _runtime_digest(runtime) {
+    let executable = "";
+    if fs_exists("/usr/bin/sha256sum") { executable = "/usr/bin/sha256sum"; }
+    else if fs_exists("/bin/sha256sum") { executable = "/bin/sha256sum"; }
+    if executable == "" { throw "bounded SHA-256 executable is unavailable"; }
+    let result = PROCESS.run(executable, [runtime], map{
+        timeout_secs: 30, max_output_bytes: 256,
+        max_memory_bytes: 67108864, inherit_environment: false
+    });
+    let digest = if result.ok and result.command_ok {
+        try str_split(str_trim(result.stdout), " ")[0] catch ""
+    } else { "" };
+    if not _hex_digest(digest) { throw "runtime SHA-256 fingerprint failed"; }
+    return map{ value: digest, method: "supervised-sha256sum-argv",
+        memory_limit_bytes: 67108864 };
+}
+
+fn _test_files() {
+    let entries = array_sort(fs_listdir(TEST_DIR));
+    let out = [];
+    for i len(entries) {
+        if str_ends_with(entries[i], ".sapp") { out[len(out)] = entries[i]; }
+    }
+    return out;
+}
+
+fn _selected_test_files(filter) {
+    let files = _test_files();
+    if filter == nil or str_trim(str(filter)) == "" { return files; }
+    let wanted = str_split(str(filter), ",");
+    let selected = [];
+    for i len(files) {
+        let id = _test_id(files[i]);
+        for j len(wanted) {
+            if id == str_trim(wanted[j]) { selected[len(selected)] = files[i]; }
+        }
+    }
+    if len(selected) != len(wanted) { throw "test filter contains an unknown or duplicate semantic test"; }
+    return selected;
+}
+
+fn _publish_checkpoint(report_path, report) {
+    fs_mkdirs("release");
+    let wrote = SECURE.write_text_atomic(report_path, json_stringify(report), true, false);
+    if not wrote.ok { throw "release matrix checkpoint cannot be published atomically"; }
+}
+
+fn _test_id(filename) {
+    return str_slice(filename, 0, len(filename) - len(".sapp"));
+}
+
+fn _serial_only(filename) {
+    // These contracts use real sockets, devices, fixed project paths, or
+    // nested supervised workers. Keep them isolated from the parallel pool so
+    // the release result measures product behavior instead of test contention.
+    let names = map{
+        "pb_mcp_identity_contract_test.sapp": true,
+        "pb_mcp_file_crypto_concurrency_test.sapp": true,
+        "pb_mcp_file_crypto_contract_test.sapp": true,
+        "pb_mcp_log_contract_test.sapp": true,
+        "pb_mcp_net_http_benchmark_contract_test.sapp": true,
+        "pb_mcp_net_inventory_contract_test.sapp": true,
+        "pb_mcp_net_modbus_contract_test.sapp": true,
+        "pb_mcp_net_mqtt_contract_test.sapp": true,
+        "pb_mcp_net_nmap_quick_contract_test.sapp": true,
+        "pb_mcp_net_ping_live_test.sapp": true,
+        "pb_mcp_net_port_scan_contract_test.sapp": true,
+        "pb_mcp_net_serial_list_live_test.sapp": true,
+        "pb_mcp_net_vpn_live_test.sapp": true,
+        "pb_mcp_notify_webhook_contract_test.sapp": true,
+        "pb_mcp_openssh_contract_test.sapp": true,
+        "pb_mcp_packet_capture_contract_test.sapp": true,
+        "pb_mcp_port_test.sapp": true,
+        "pb_mcp_sandbox_diff_contract_test.sapp": true,
+        "pb_mcp_sandbox_exec_contract_test.sapp": true,
+        "pb_mcp_sandbox_file_watch_contract_test.sapp": true,
+        "pb_mcp_sandbox_network_contract_test.sapp": true,
+        "pb_mcp_sqlite_contract_test.sapp": true,
+        "pb_mcp_sqlite_exec_contract_test.sapp": true,
+        "pb_mcp_web_feed_contract_test.sapp": true,
+        "pb_mcp_web_screenshot_live_test.sapp": true
+    };
+    return try names[filename] catch false;
+}
+
+fn _test_environment(filename) {
+    let policies = map{
+        "pb_mcp_codebase_contract_test.sapp": [
+            "PB_CODEBASE_READ_ENABLE=1", "PB_CODE_INDEX_WRITE_ENABLE=1"
+        ],
+        "pb_mcp_consensus_contract_test.sapp": ["PB_CONSENSUS_WRITE_ENABLE=1"],
+        "pb_mcp_archive_extract_contract_test.sapp": ["PB_CONVERT_WRITE_ENABLE=1"],
+        "pb_mcp_dependency_audit_contract_test.sapp": ["PB_PROTECT_INSPECT_ENABLE=1"],
+        "pb_mcp_re_binary_contract_test.sapp": ["PB_RE_INSPECT_ENABLE=1"],
+        "pb_mcp_re_content_contract_test.sapp": ["PB_RE_INSPECT_ENABLE=1"],
+        "pb_mcp_re_carve_contract_test.sapp": ["PB_RE_INSPECT_ENABLE=1", "PB_RE_WRITE_ENABLE=1"],
+        "pb_mcp_re_struct_contract_test.sapp": ["PB_RE_INSPECT_ENABLE=1"],
+        "pb_mcp_identity_contract_test.sapp": ["PB_IAM_ADMIN_ENABLE=1", "PB_IAM_WRITE_ENABLE=1"],
+        "pb_mcp_identity_credentials_contract_test.sapp": ["PB_IAM_ADMIN_ENABLE=1", "PB_IAM_WRITE_ENABLE=1"],
+        "pb_mcp_identity_lifecycle_contract_test.sapp": ["PB_IAM_ADMIN_ENABLE=1", "PB_IAM_WRITE_ENABLE=1"],
+        "pb_mcp_history_contract_test.sapp": ["PB_HISTORY_READ_ENABLE=1"],
+        "pb_mcp_integrity_contract_test.sapp": [
+            "PB_PROTECT_INSPECT_ENABLE=1", "PB_PROTECT_WRITE_ENABLE=1"
+        ],
+        "pb_mcp_image_pipeline_contract_test.sapp": [
+            "PB_MCP_IMAGE_PIPELINE_CHILD=1", "PB_MEDIA_READ_ENABLE=1",
+            "PB_MEDIA_WRITE_ENABLE=1", "PB_MEDIA_CODEC_ENABLE=1"
+        ],
+        "pb_mcp_audio_pipeline_contract_test.sapp": [
+            "PB_MCP_AUDIO_PIPELINE_CHILD=1", "PB_MEDIA_READ_ENABLE=1",
+            "PB_MEDIA_WRITE_ENABLE=1", "PB_MEDIA_CODEC_ENABLE=1"
+        ],
+        "pb_mcp_screenshot_contract_test.sapp": [
+            "PB_MCP_SCREENSHOT_CHILD=1", "PB_MEDIA_READ_ENABLE=1",
+            "PB_MEDIA_WRITE_ENABLE=1"
+        ],
+        "pb_mcp_ocr_contract_test.sapp": [
+            "PB_MCP_OCR_CHILD=1", "PB_MEDIA_READ_ENABLE=1",
+            "PB_MEDIA_WRITE_ENABLE=1", "PB_OCR_ENABLE=1"
+        ],
+        "pb_mcp_net_inventory_contract_test.sapp": [
+            "PB_NET_INVENTORY_ENABLE=1", "PB_NET_RADIO_INVENTORY_ENABLE=1",
+            "PB_IOT_INVENTORY_ENABLE=1"
+        ],
+        "pb_mcp_net_port_scan_contract_test.sapp": [
+            "PB_NET_PORT_SCAN_ENABLE=1", "PB_NET_PRIVATE_ENABLE=1"
+        ],
+        "pb_mcp_net_ping_live_test.sapp": ["PB_NET_PING_ENABLE=1"],
+        "pb_mcp_net_serial_list_live_test.sapp": ["PB_NET_SERIAL_ENABLE=1"],
+        "pb_mcp_net_vpn_live_test.sapp": ["PB_NET_VPN_ENABLE=1"],
+        "pb_mcp_net_nmap_quick_contract_test.sapp": [
+            "PB_NET_NMAP_ENABLE=1", "PB_NET_PRIVATE_ENABLE=1"
+        ],
+        "pb_mcp_packet_capture_contract_test.sapp": ["PB_NET_PACKET_CAPTURE_ENABLE=1"],
+        "pb_mcp_notify_webhook_contract_test.sapp": ["PB_NOTIFY_WEBHOOK_ENABLE=1"],
+        "pb_mcp_web_feed_contract_test.sapp": ["PB_WEB_NETWORK_ENABLE=1"],
+        "pb_mcp_web_screenshot_live_test.sapp": ["PB_WEB_SCREENSHOT_ENABLE=1"],
+        "pb_mcp_speech_catalog_contract_test.sapp": ["PB_SPEECH_INSPECT_ENABLE=1"],
+        "pb_mcp_desktop_device_contract_test.sapp": [],
+        "pb_mcp_openssh_contract_test.sapp": [
+            "PB_NETWORK_PROFILE=local", "PB_NET_PRIVATE_ENABLE=1",
+            "PB_NET_SSH_EXEC_ENABLE=1", "PB_NET_SFTP_UPLOAD_ENABLE=1",
+            "PB_NET_SFTP_DOWNLOAD_ENABLE=1"
+        ],
+        "pb_mcp_net_modbus_contract_test.sapp": [
+            "PB_NET_MODBUS_ENABLE=1", "PB_NET_PRIVATE_ENABLE=1"
+        ],
+        "pb_mcp_net_mqtt_contract_test.sapp": [
+            "PB_NET_MQTT_PUBLISH_ENABLE=1", "PB_NET_MQTT_SUBSCRIBE_ENABLE=1",
+            "PB_NET_PRIVATE_ENABLE=1"
+        ],
+        "pb_mcp_net_wake_contract_test.sapp": [
+            "PB_NET_WAKE_ENABLE=1", "PB_PROJECT_TEST_ENABLE=1"
+        ],
+        "pb_mcp_net_http_benchmark_contract_test.sapp": [
+            "PB_NET_HTTP_BENCHMARK_ENABLE=1", "PB_PROJECT_TEST_ENABLE=1"
+        ],
+        "pb_mcp_net_traceroute_contract_test.sapp": [
+            "PB_NETWORK_PROFILE=local", "PB_NET_TRACEROUTE_ENABLE=1",
+            "PB_NET_PRIVATE_ENABLE=1"
+        ],
+        "pb_mcp_net_dns_zone_transfer_contract_test.sapp": [
+            "PB_NETWORK_PROFILE=local", "PB_NET_DNS_AXFR_ENABLE=1"
+        ],
+        "pb_mcp_net_bandwidth_contract_test.sapp": [
+            "PB_NETWORK_PROFILE=local", "PB_NET_BANDWIDTH_ENABLE=1"
+        ],
+        "pb_mcp_serial_contract_test.sapp": ["PB_NETWORK_PROFILE=local",
+            "PB_PROJECT_TEST_ENABLE=1","PB_NET_SERIAL_READ_ENABLE=1",
+            "PB_NET_SERIAL_WRITE_ENABLE=1","PB_IOT_SERIAL_READ_ENABLE=1",
+            "PB_IOT_SERIAL_WRITE_ENABLE=1"],
+        "pb_mcp_log_contract_test.sapp": [
+            "PB_LOG_ACCESS_ENABLE=1", "PB_LOG_AUDIT_READ_ENABLE=1",
+            "PB_LOG_EXPORT_ENABLE=1", "PB_PROJECT_TEST_ENABLE=1",
+            "PB_LOG_AUDIT_TEST_PATH=.pb-mcp-log-contract/audit.jsonl"
+        ],
+        // The matrix worker is already an isolated process group with an
+        // inherited address-space limit. Run the full-port body directly so
+        // the test does not nest another complete VM inside that same limit.
+        "pb_mcp_port_test.sapp": [
+            "PB_MCP_PORT_TEST_CHILD=1", "PB_WORKSPACE_MUTATION_ENABLE=1",
+            "PB_AGENT_BUS_WRITE_ENABLE=1", "PB_WORKSPACE_READ_ENABLE=1",
+            "PB_HISTORY_READ_ENABLE=1", "PB_FILE_EFFECTS_ENABLE=1",
+            "PB_LOG_ACCESS_ENABLE=1", "PB_CONSENSUS_WRITE_ENABLE=1",
+            "PB_SYSTEM_INSPECT_ENABLE=1", "PB_SANDBOX_EXEC_ENABLE=1",
+            "PB_PROTECT_WRITE_ENABLE=1", "PB_CODE_INDEX_WRITE_ENABLE=1",
+            "PB_CODE_INDEX_READ_ENABLE=1", "PB_CODEBASE_READ_ENABLE=1",
+            "PB_SANDBOX_NETWORK_ENABLE=1",
+            "PB_DEBUG_WRITE_ENABLE=1", "PB_PROTECT_INSPECT_ENABLE=1",
+            "PB_RE_INSPECT_ENABLE=1", "PB_THINKING_WRITE_ENABLE=1",
+            "PB_THINKING_READ_ENABLE=1", "PB_AGENT_SYNC_ENABLE=1",
+            "PB_PROJECT_TEST_ENABLE=1", "PB_DB_WRITE_ENABLE=1",
+            "PB_AI_MODEL_ENABLE=1", "PB_AI_CONTEXT_READ_ENABLE=1",
+            "PB_TERMINAL_ENABLE=1",
+            "PB_TERMINAL_ALLOW=ps"
+        ],
+        "pb_mcp_malware_scan_contract_test.sapp": ["PB_PROTECT_SCAN_ENABLE=1"],
+        "pb_mcp_permission_contract_test.sapp": ["PB_PROTECT_INSPECT_ENABLE=1"],
+        "pb_mcp_protect_content_contract_test.sapp": ["PB_PROTECT_INSPECT_ENABLE=1"],
+        "pb_mcp_quarantine_contract_test.sapp": [
+            "PB_PROTECT_WRITE_ENABLE=1", "PB_PROTECT_INSPECT_ENABLE=1",
+            "PB_PROTECT_DELETE_ENABLE=1"
+        ],
+        "pb_mcp_thinking_contract_test.sapp": [
+            "PB_THINKING_READ_ENABLE=1", "PB_THINKING_WRITE_ENABLE=1"
+        ],
+        "pb_mcp_workspace_contract_test.sapp": [
+            "PB_WORKSPACE_READ_ENABLE=1", "PB_WORKSPACE_MUTATION_ENABLE=1"
+        ]
+    };
+    let capabilities = try policies[filename] catch [];
+    if len(capabilities) == 0 { return []; }
+    let environment = ["PB_NETWORK_PROFILE=local"];
+    for i len(capabilities) { environment[len(environment)] = capabilities[i]; }
+    return environment;
+}
+
+fn _address_space_bytes(filename, aggregate_memory_bytes) {
+    // The monolithic compatibility contract loads every routed tool and needs
+    // sparse virtual mappings beyond its small resident set. Keep physical RSS
+    // under the common aggregate budget while giving this one VM the measured,
+    // still-bounded 1.5 GiB address-space ceiling. Its current successful peak
+    // resident set is below 180 MiB; this exception does not raise that RSS gate.
+    let nested_vm = filename == "pb_mcp_port_test.sapp" or
+        filename == "pb_mcp_sqlite_contract_test.sapp" or
+        filename == "pb_mcp_sqlite_exec_contract_test.sapp";
+    if nested_vm and aggregate_memory_bytes < 1610612736 {
+        return 1610612736;
+    }
+    return aggregate_memory_bytes;
+}
+
+fn _run_one(runtime, filename, memory_bytes, timeout_seconds) {
+    let path = TEST_DIR + "/" + filename;
+    let environment = _test_environment(filename);
+    let program = runtime;
+    let argv = ["run", path, "--allow-all"];
+    if len(environment) > 0 {
+        program = "/usr/bin/env";
+        argv = [];
+        for i len(environment) { argv[len(argv)] = environment[i]; }
+        argv[len(argv)] = runtime;
+        argv[len(argv)] = "run";
+        argv[len(argv)] = path;
+        argv[len(argv)] = "--allow-all";
+    }
+    let address_space_bytes = _address_space_bytes(filename, memory_bytes);
+    let state = PROCESS.start(program, argv, map{
+        timeout_secs: timeout_seconds,
+        max_output_bytes: MAX_OUTPUT_BYTES,
+        max_memory_bytes: address_space_bytes,
+        inherit_environment: true
+    });
+    if not state.ok {
+        return map{ id: _test_id(filename), path: path, passed: false,
+            runner_error: try state.error catch "worker start failed", duration_ms: 0,
+            peak_group_rss_kib: 0, memory_limit_bytes: memory_bytes,
+            address_space_limit_bytes: address_space_bytes };
+    }
+    let peak = 0;
+    let aggregate_memory_exceeded = false;
+    let pause = channel();
+    while true {
+        let rss = _group_rss_kib(state.process_group_id);
+        if rss > peak { peak = rss; }
+        if rss * 1024 > memory_bytes {
+            aggregate_memory_exceeded = true;
+            PROCESS.cancel(state, 250);
+            break;
+        }
+        let status = PROCESS.poll(state);
+        if status.complete { break; }
+        if not status.active { break; }
+        recv_timeout(pause.receiver, 100);
+    }
+    let result = PROCESS.finish(state, 5000);
+    let passed = result.ok and result.command_ok and result.exit_code == 0
+        and not (try result.timed_out catch false) and not aggregate_memory_exceeded;
+    let row = map{
+        id: _test_id(filename), path: path,
+        passed: passed,
+        exit_code: try result.exit_code catch -1,
+        signal: try result.signal catch 0,
+        timed_out: try result.timed_out catch false,
+        output_truncated: try result.output_truncated catch false,
+        process_group_terminated: try result.process_group_terminated catch false,
+        explicit_test_environment: environment,
+        duration_ms: try result.elapsed_ms catch 0,
+        peak_group_rss_kib: peak,
+        memory_limit_bytes: memory_bytes,
+        address_space_limit_bytes: address_space_bytes,
+        aggregate_memory_enforced: true,
+        aggregate_memory_exceeded: aggregate_memory_exceeded
+    };
+    // Successful output is intentionally discarded so the release runner remains bounded.
+    if not passed {
+        row.stdout = try result.stdout catch "";
+        row.stderr = try result.stderr catch "";
+    }
+    return row;
+}
+
+fn _start_parallel_job(runtime, filename, memory_bytes, timeout_seconds) {
+    let path = TEST_DIR + "/" + filename;
+    let environment = _test_environment(filename);
+    let program = runtime;
+    let argv = ["run", path, "--allow-all"];
+    if len(environment) > 0 {
+        program = "/usr/bin/env";
+        argv = [];
+        for i len(environment) { argv[len(argv)] = environment[i]; }
+        argv[len(argv)] = runtime;
+        argv[len(argv)] = "run";
+        argv[len(argv)] = path;
+        argv[len(argv)] = "--allow-all";
+    }
+    let address_space_bytes = _address_space_bytes(filename, memory_bytes);
+    let state = PROCESS.start(program, argv, map{
+        timeout_secs: timeout_seconds,
+        max_output_bytes: MAX_OUTPUT_BYTES,
+        max_memory_bytes: address_space_bytes,
+        inherit_environment: true
+    });
+    if not state.ok {
+        return map{ started: false, row: map{
+            id: _test_id(filename), path: path, passed: false,
+            runner_error: try state.error catch "worker start failed", duration_ms: 0,
+            peak_group_rss_kib: 0, memory_limit_bytes: memory_bytes,
+            address_space_limit_bytes: address_space_bytes,
+            aggregate_memory_enforced: true, aggregate_memory_exceeded: false,
+            process_group_terminated: true
+        } };
+    }
+    return map{ started: true, filename: filename, path: path,
+        environment: environment, state: state, peak_group_rss_kib: 0,
+        memory_limit_bytes: memory_bytes, address_space_limit_bytes: address_space_bytes,
+        aggregate_memory_exceeded: false, pool_memory_exceeded: false };
+}
+
+fn _finish_parallel_job(job) {
+    let result = PROCESS.finish(job.state, 5000);
+    let passed = result.ok and result.command_ok and result.exit_code == 0
+        and not (try result.timed_out catch false)
+        and not job.aggregate_memory_exceeded and not job.pool_memory_exceeded;
+    let row = map{
+        id: _test_id(job.filename), path: job.path,
+        passed: passed,
+        exit_code: try result.exit_code catch -1,
+        signal: try result.signal catch 0,
+        timed_out: try result.timed_out catch false,
+        output_truncated: try result.output_truncated catch false,
+        process_group_terminated: try result.process_group_terminated catch false,
+        explicit_test_environment: job.environment,
+        duration_ms: try result.elapsed_ms catch 0,
+        peak_group_rss_kib: job.peak_group_rss_kib,
+        memory_limit_bytes: job.memory_limit_bytes,
+        address_space_limit_bytes: job.address_space_limit_bytes,
+        aggregate_memory_enforced: true,
+        aggregate_memory_exceeded: job.aggregate_memory_exceeded,
+        pool_memory_exceeded: job.pool_memory_exceeded
+    };
+    if not passed {
+        row.stdout = try result.stdout catch "";
+        row.stderr = try result.stderr catch "";
+    }
+    return row;
+}
+
+fn _ordered_rows(files, rows) {
+    let by_id = map{};
+    for i len(rows) { by_id[rows[i].id] = rows[i]; }
+    let ordered = [];
+    for i len(files) {
+        let id = _test_id(files[i]);
+        if map_has(by_id, id) { ordered[len(ordered)] = by_id[id]; }
+    }
+    return ordered;
+}
+
+fn _record_row(progress, row, files, checkpoint_path, focused, filter,
+               runtime, fingerprint, memory_mib, timeout_seconds,
+               worker_count, aggregate_memory_limit_bytes) {
+    progress.rows[len(progress.rows)] = row;
+    progress.completed = progress.completed + 1;
+    if row.peak_group_rss_kib > progress.peak { progress.peak = row.peak_group_rss_kib; }
+    if row.passed { progress.passed = progress.passed + 1; print "test " + row.id + " ... ok"; }
+    else { progress.failed = progress.failed + 1; print "test " + row.id + " ... FAILED"; }
+    _publish_checkpoint(checkpoint_path, map{
+        format: "pb_mcp.release-semantic-matrix.v1", checkpoint: true,
+        focused: focused, filter: if focused { str(filter) } else { nil },
+        generated_at_ms: now_ms(), runtime: runtime,
+        runtime_sha256: fingerprint.value, runtime_sha256_method: fingerprint.method,
+        discovered: len(files), completed: progress.completed,
+        passed: progress.passed, failed: progress.failed,
+        memory_limit_mib_per_worker: memory_mib,
+        aggregate_memory_limit_bytes: aggregate_memory_limit_bytes,
+        worker_count: worker_count,
+        timeout_seconds_per_worker: timeout_seconds,
+        tests: _ordered_rows(files, progress.rows)
+    });
+}
+
+fn main() {
+    if platform() != "linux" { throw "release semantic matrix currently requires Linux process supervision"; }
+    let args = OS.script_args();
+    let memory_mib = _integer(try args[0] catch nil, DEFAULT_MEMORY_MIB, 64, 8192, "memory MiB");
+    let timeout_seconds = _integer(try args[1] catch nil, DEFAULT_TIMEOUT_SECONDS, 10, 3600, "timeout seconds");
+    let filter = try args[2] catch nil;
+    let worker_count = _integer(try args[3] catch nil, DEFAULT_WORKERS, 1, MAX_WORKERS, "worker count");
+    let aggregate_memory_mib = _integer(try args[4] catch nil,
+        memory_mib * worker_count, memory_mib, 65536, "aggregate memory MiB");
+    let focused = filter != nil and str_trim(str(filter)) != "";
+    let report_path = if focused { FOCUSED_REPORT_PATH } else { REPORT_PATH };
+    let checkpoint_path = if focused { FOCUSED_CHECKPOINT_PATH } else { CHECKPOINT_PATH };
+    let runtime = _runtime_path();
+    let fingerprint = _runtime_digest(runtime);
+    let release_inputs = RELEASE_INPUTS.current();
+    let files = _selected_test_files(filter);
+    if len(files) == 0 { throw "no semantic tests discovered"; }
+    let rows = [];
+    let passed = 0;
+    let failed = 0;
+    let peak = 0;
+    let started = now_ms();
+    let memory_bytes = memory_mib * 1048576;
+    let aggregate_memory_limit_bytes = aggregate_memory_mib * 1048576;
+    let progress = map{ rows: rows, passed: 0, failed: 0, completed: 0, peak: 0 };
+    if worker_count == 1 {
+        for i len(files) {
+            let row = _run_one(runtime, files[i], memory_bytes, timeout_seconds);
+            _record_row(progress, row, files, checkpoint_path, focused, filter,
+                runtime, fingerprint, memory_mib, timeout_seconds,
+                worker_count, aggregate_memory_limit_bytes);
+        }
+    } else {
+        let next_file = 0;
+        let active = [];
+        let pause = channel();
+        while next_file < len(files) or len(active) > 0 {
+            if next_file < len(files) and _serial_only(files[next_file]) and len(active) == 0 {
+                let row = _run_one(runtime, files[next_file], memory_bytes, timeout_seconds);
+                next_file = next_file + 1;
+                _record_row(progress, row, files, checkpoint_path, focused, filter,
+                    runtime, fingerprint, memory_mib, timeout_seconds,
+                    worker_count, aggregate_memory_limit_bytes);
+                continue;
+            }
+            while next_file < len(files) and len(active) < worker_count and
+                  not _serial_only(files[next_file]) {
+                let job = _start_parallel_job(runtime, files[next_file], memory_bytes, timeout_seconds);
+                next_file = next_file + 1;
+                if job.started { active[len(active)] = job; }
+                else {
+                    _record_row(progress, job.row, files, checkpoint_path, focused, filter,
+                        runtime, fingerprint, memory_mib, timeout_seconds,
+                        worker_count, aggregate_memory_limit_bytes);
+                }
+            }
+            let pool_rss_kib = 0;
+            for i len(active) {
+                let rss = _group_rss_kib(active[i].state.process_group_id);
+                active[i].current_rss_kib = rss;
+                if rss > active[i].peak_group_rss_kib { active[i].peak_group_rss_kib = rss; }
+                pool_rss_kib = pool_rss_kib + rss;
+            }
+            let pool_exceeded = pool_rss_kib * 1024 > aggregate_memory_limit_bytes;
+            let survivors = [];
+            for i len(active) {
+                let job = active[i];
+                if job.current_rss_kib * 1024 > memory_bytes {
+                    job.aggregate_memory_exceeded = true;
+                    PROCESS.cancel(job.state, 250);
+                }
+                if pool_exceeded {
+                    job.pool_memory_exceeded = true;
+                    PROCESS.cancel(job.state, 250);
+                }
+                let status = PROCESS.poll(job.state);
+                if job.aggregate_memory_exceeded or job.pool_memory_exceeded
+                   or status.complete or not status.active {
+                    let row = _finish_parallel_job(job);
+                    _record_row(progress, row, files, checkpoint_path, focused, filter,
+                        runtime, fingerprint, memory_mib, timeout_seconds,
+                        worker_count, aggregate_memory_limit_bytes);
+                } else { survivors[len(survivors)] = job; }
+            }
+            active = survivors;
+            if len(active) > 0 { recv_timeout(pause.receiver, 100); }
+        }
+    }
+    rows = _ordered_rows(files, progress.rows);
+    passed = progress.passed; failed = progress.failed; peak = progress.peak;
+    let report = map{
+        format: "pb_mcp.release-semantic-matrix.v1",
+        focused: focused,
+        filter: if focused { str(filter) } else { nil },
+        generated_at_ms: now_ms(),
+        runtime: runtime,
+        runtime_sha256: fingerprint.value,
+        runtime_sha256_method: fingerprint.method,
+        release_inputs_sha256: release_inputs.sha256,
+        release_input_file_count: release_inputs.file_count,
+        platform: platform(),
+        architecture: try proc_spawn_wait("/usr/bin/uname", ["-m"]).stdout catch "unknown",
+        isolated_process_per_file: true,
+        inherited_address_space_limit: true,
+        process_group_timeout: true,
+        bounded_output: true,
+        aggregate_memory_sampling_and_cancellation: true,
+        successful_output_retained: false,
+        memory_limit_mib_per_worker: memory_mib,
+        aggregate_memory_limit_mib: aggregate_memory_mib,
+        aggregate_memory_limit_bytes: aggregate_memory_limit_bytes,
+        worker_count: worker_count,
+        timeout_seconds_per_worker: timeout_seconds,
+        discovered: len(files), passed: passed, failed: failed,
+        peak_group_rss_kib: peak,
+        duration_ms: now_ms() - started,
+        complete: passed + failed == len(files),
+        production_gate_passed: not focused and failed == 0 and passed == len(files),
+        focused_gate_passed: focused and failed == 0 and passed == len(files),
+        tests: rows
+    };
+    _publish_checkpoint(report_path, report);
+    print json_stringify(map{ report: report_path, discovered: len(files), passed: passed,
+        failed: failed, peak_group_rss_kib: peak, duration_ms: report.duration_ms,
+        production_gate_passed: report.production_gate_passed,
+        focused_gate_passed: report.focused_gate_passed });
+    if failed > 0 { OS.exit(1); }
+}
+
+main();

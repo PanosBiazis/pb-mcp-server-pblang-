@@ -1,0 +1,38 @@
+let MCP = import("src/mcp_tools.sapp");
+
+let catalog_a = [];
+let catalog_b = [];
+for i 256 {
+    catalog_a[len(catalog_a)] = map{ name: "tool_" + str(i), description: "read item " + str(i) };
+    catalog_b[len(catalog_b)] = map{ name: "tool_" + str(i), description: "read item " + str(i) };
+}
+catalog_b[128] = map{ name: "tool_128", description: "updated item 128" };
+catalog_b[len(catalog_b)] = map{ name: "tool_256", description: "new item" };
+
+for warmup 5 {
+    MCP.mcp_catalog_diff(map{ before: catalog_a, after: catalog_b });
+    MCP.mcp_tool_rank(map{ query: "read item 128", tools: catalog_a, limit: 10 });
+}
+
+let samples = 31; let diffs = []; let ranks = [];
+for sample samples {
+    let started = clock();
+    let diff = MCP.mcp_catalog_diff(map{ before: catalog_a, after: catalog_b });
+    diffs[len(diffs)] = (clock() - started) * 1000;
+    if len(diff.added) != 1 or len(diff.changed) != 1 { throw "catalog diff benchmark mismatch"; }
+
+    started = clock();
+    let rank = MCP.mcp_tool_rank(map{ query: "read item 128", tools: catalog_a, limit: 10 });
+    ranks[len(ranks)] = (clock() - started) * 1000;
+    if len(rank.results) != 10 { throw "tool rank benchmark mismatch"; }
+}
+
+diffs = array_sort(diffs); ranks = array_sort(ranks);
+print json_stringify(map{
+    format: "pb_mcp.interop-benchmark.v1", samples: samples, catalog_tools: 256,
+    catalog_diff_median_ms: diffs[num_floor(samples / 2)],
+    catalog_diff_p95_ms: diffs[num_floor(samples * 0.95)],
+    tool_rank_median_ms: ranks[num_floor(samples / 2)],
+    tool_rank_p95_ms: ranks[num_floor(samples * 0.95)],
+    external_process: false, network: false
+});

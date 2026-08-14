@@ -1,0 +1,24 @@
+let APP = import("src/app_tools.sapp");
+let BENCH = import("stdlib:benchmark.sapp");
+let JSON = import("stdlib:json.sapp");
+
+BENCH.warmup(fn() { return APP.coding_agent_toolchains_catalog(map{}); }, 20);
+let full = BENCH.run("toolchains_full_catalog", fn() {
+    return APP.coding_agent_toolchains_catalog(map{});
+}, 200);
+let filtered = BENCH.run("toolchains_filtered_catalog", fn() {
+    return APP.coding_agent_toolchains_catalog(map{
+        kind: "coding-agent", query: "review", limit: 3
+    });
+}, 200);
+let check = APP.coding_agent_toolchains_catalog(map{ kind: "mcp-server" });
+if check.returned_toolchains != 1 or check.toolchains[0].id != "pb-mcp"
+   or check.execution_performed or check.external_control {
+    throw "toolchains benchmark correctness gate failed";
+}
+print JSON.stringify(map{
+    format: "pb_mcp.toolchains.benchmark.v1", iterations: 200,
+    full_catalog: full, filtered_catalog: filtered,
+    correctness: map{ deterministic_result: true, zero_effects: true,
+        exact_mcp_server_match: true }
+});

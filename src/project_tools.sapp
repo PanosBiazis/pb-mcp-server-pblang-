@@ -1,9 +1,7 @@
-// Native pblang project tool plans.
-//
-// These mirror the Rust server's bounded command builders without executing
-// cargo/pytest. The terminal execution gate remains a separate porting step.
+// Native PBLang project analysis and bounded test tools.
 
 let sec = import("src/security.sapp");
+let terminal = import("src/terminal_tools.sapp");
 let survey = import("stdlib:project_survey.sapp");
 let audit = import("stdlib:project_audit.sapp");
 
@@ -16,6 +14,24 @@ fn _push_if(arr, cond, value) {
     return arr;
 }
 
+fn _bounded_value(value, maximum, label, allow_dash = true) {
+    let text = str(value);
+    if len(text) > maximum or (not allow_dash and str_starts_with(text, "-")) {
+        throw label + " is invalid";
+    }
+    for i len(text) {
+        let code = strcharcodeat(text, i);
+        if code < 32 or code == 127 { throw label + " contains control characters"; }
+    }
+    return text;
+}
+
+fn _positional_path(path) {
+    let safe = sec.safe_rel_path(path, ".");
+    if str_starts_with(safe, "-") { return "./" + safe; }
+    return safe;
+}
+
 fn _cargo_args(args, mode) {
     let argv = [mode, "--message-format", "short"];
     argv = _push_if(argv, _bool(args, "workspace", false), "--workspace");
@@ -23,13 +39,13 @@ fn _cargo_args(args, mode) {
     argv = _push_if(argv, _bool(args, "all_features", false), "--all-features");
     argv = _push_if(argv, _bool(args, "no_default_features", false), "--no-default-features");
     let package = try args.package catch "";
-    if package != "" { argv[len(argv)] = "-p"; argv[len(argv)] = str(package); }
+    if package != "" { argv[len(argv)] = "-p"; argv[len(argv)] = _bounded_value(package, 256, "package", false); }
     let jobs = sec.clamp(try args.jobs catch 0, 0, 256);
     if jobs > 0 { argv[len(argv)] = "-j"; argv[len(argv)] = str(jobs); }
     if mode == "test" {
         argv = _push_if(argv, _bool(args, "no_run", false), "--no-run");
         let filter = try args.filter catch "";
-        if filter != "" { argv[len(argv)] = str(filter); }
+        if filter != "" { argv[len(argv)] = _bounded_value(filter, 256, "filter", false); }
         if _bool(args, "nocapture", false) { argv[len(argv)] = "--"; argv[len(argv)] = "--nocapture"; }
     }
     return argv;
@@ -38,50 +54,56 @@ fn _cargo_args(args, mode) {
 fn project_cargo_check(args) {
     if args == nil { args = map{}; }
     let dir = sec.safe_rel_path(try args.dir catch try args.directory catch ".", ".");
-    return map{
-        ok: true,
-        executed: false,
-        program: "cargo",
-        argv: _cargo_args(args, "check"),
-        directory: dir,
-        timeout_ms: sec.clamp(try args.timeout_ms catch 600000, 1000, 600000),
-        gates: ["trusted-or-lan profile", "MINT_PROJECT_TEST_ENABLE=1", "cargo in terminal allowlist"],
-    };
+    sec.require_trusted("project cargo check", "PB_PROJECT_TEST_ENABLE");
+    let result = terminal.terminal_run(map{ program: "cargo", argv: _cargo_args(args, "check"),
+        cwd: dir, timeout_ms: sec.clamp(try args.timeout_ms catch 120000, 1000, 120000),
+        max_output_bytes: sec.clamp(try args.max_output_bytes catch 80000, 1, 120000) });
+    result.format = "pb_mcp.project-test.v1"; result.kind = "cargo-check";
+    result.success = result.ok and result.command_ok; return result;
 }
 
 fn project_cargo_test(args) {
     if args == nil { args = map{}; }
     let dir = sec.safe_rel_path(try args.dir catch try args.directory catch ".", ".");
-    return map{
-        ok: true,
-        executed: false,
-        program: "cargo",
-        argv: _cargo_args(args, "test"),
-        directory: dir,
-        timeout_ms: sec.clamp(try args.timeout_ms catch 600000, 1000, 600000),
-        gates: ["trusted-or-lan profile", "MINT_PROJECT_TEST_ENABLE=1", "cargo in terminal allowlist"],
-    };
+    sec.require_trusted("project cargo test", "PB_PROJECT_TEST_ENABLE");
+    let result = terminal.terminal_run(map{ program: "cargo", argv: _cargo_args(args, "test"),
+        cwd: dir, timeout_ms: sec.clamp(try args.timeout_ms catch 120000, 1000, 120000),
+        max_output_bytes: sec.clamp(try args.max_output_bytes catch 80000, 1, 120000) });
+    result.format = "pb_mcp.project-test.v1"; result.kind = "cargo-test";
+    result.success = result.ok and result.command_ok; return result;
 }
 
 fn project_pytest(args) {
     if args == nil { args = map{}; }
     let dir = sec.safe_rel_path(try args.dir catch try args.directory catch ".", ".");
-    let path = sec.safe_rel_path(try args.test_path catch try args.path catch ".", ".");
+    let path = _positional_path(try args.test_path catch try args.path catch ".");
     let argv = [path];
     if _bool(args, "quiet", true) { argv[len(argv)] = "-q"; }
     let keyword = try args.keyword catch try args.k catch "";
-    if keyword != "" { argv[len(argv)] = "-k"; argv[len(argv)] = str(keyword); }
+    if keyword != "" { argv[len(argv)] = "-k"; argv[len(argv)] = _bounded_value(keyword, 256, "keyword"); }
     let maxfail = sec.clamp(try args.maxfail catch 0, 0, 100);
     if maxfail > 0 { argv[len(argv)] = "--maxfail"; argv[len(argv)] = str(maxfail); }
-    return map{
-        ok: true,
-        executed: false,
-        program: "pytest",
-        argv: argv,
-        directory: dir,
-        timeout_ms: sec.clamp(try args.timeout_ms catch 600000, 1000, 600000),
-        gates: ["trusted-or-lan profile", "MINT_PROJECT_TEST_ENABLE=1", "pytest in terminal allowlist"],
-    };
+    sec.require_trusted("project pytest", "PB_PROJECT_TEST_ENABLE");
+    let result = terminal.terminal_run(map{ program: "pytest", argv: argv,
+        cwd: dir, timeout_ms: sec.clamp(try args.timeout_ms catch 120000, 1000, 120000),
+        max_output_bytes: sec.clamp(try args.max_output_bytes catch 80000, 1, 120000) });
+    result.format = "pb_mcp.project-test.v1"; result.kind = "pytest";
+    result.success = result.ok and result.command_ok; return result;
+}
+
+fn project_pblang_test(args) {
+    if args == nil { args = map{}; }
+    let dir = sec.safe_rel_path(try args.dir catch try args.directory catch ".", ".");
+    let path = _positional_path(try args.test_path catch try args.path catch "tests");
+    sec.require_trusted("project PBLang test", "PB_PROJECT_TEST_ENABLE");
+    let argv = ["test", path, "--quiet", "--jobs", str(sec.clamp(try args.jobs catch 1, 1, 16))];
+    let filter = str(try args.filter catch "");
+    if filter != "" { argv[len(argv)] = "--filter"; argv[len(argv)] = _bounded_value(filter, 256, "filter"); }
+    let result = terminal.terminal_run(map{ program: "pblang", argv: argv,
+        cwd: dir, timeout_ms: sec.clamp(try args.timeout_ms catch 120000, 1000, 120000),
+        max_output_bytes: sec.clamp(try args.max_output_bytes catch 80000, 1, 120000) });
+    result.format = "pb_mcp.project-test.v1"; result.kind = "pblang-test";
+    result.success = result.ok and result.command_ok; return result;
 }
 
 fn _array_arg(args, name) {
@@ -90,9 +112,44 @@ fn _array_arg(args, name) {
     return v;
 }
 
+fn _bounded_strings(values, maximum, item_maximum, label) {
+    if type(values) != "array" or len(values) > maximum { throw label + " exceeds its item limit"; }
+    let out = [];
+    for i len(values) {
+        if type(values[i]) != "string" or len(values[i]) > item_maximum
+           or str_contains(values[i], strfromcharcode(0)) {
+            throw label + " contains an invalid string";
+        }
+        out[len(out)] = values[i];
+    }
+    return out;
+}
+
+fn _bounded_records(values, label) {
+    if type(values) != "array" or len(values) > 1000 { throw label + " exceeds 1000 records"; }
+    let out = []; let total_chars = 0;
+    for i len(values) {
+        if type(values[i]) != "map" { throw label + " records must be objects"; }
+        let keys = map_keys(values[i]);
+        for j len(keys) {
+            if keys[j] != "path" and keys[j] != "text" { throw label + " record contains an unknown field"; }
+        }
+        let path = str(try values[i].path catch "[input]");
+        let text = try values[i].text catch "";
+        if type(text) != "string" or len(path) > 4096 or len(text) > 200000
+           or str_contains(path, strfromcharcode(0)) {
+            throw label + " record exceeds its field limit";
+        }
+        total_chars = total_chars + len(text);
+        if total_chars > 1000000 { throw label + " exceeds 1000000 text characters"; }
+        out[len(out)] = map{ path: path, text: text };
+    }
+    return out;
+}
+
 fn project_safe_idea_survey(args) {
     if args == nil { args = map{}; }
-    let paths = _array_arg(args, "paths");
+    let paths = _bounded_strings(_array_arg(args, "paths"), 64, 4096, "paths");
     if len(paths) == 0 {
         paths = [
             ".",
@@ -129,7 +186,7 @@ fn project_safe_idea_survey(args) {
 
 fn project_gap_audit(args) {
     if args == nil { args = map{}; }
-    let records = _array_arg(args, "records");
+    let records = _bounded_records(_array_arg(args, "records"), "records");
     let text = try args.text catch "";
     if len(records) == 0 and text != "" {
         records = [map{ path: str(try args.path catch "[input]"), text: str(text) }];
@@ -139,7 +196,7 @@ fn project_gap_audit(args) {
     let audit_options = map{
         allow_inline_suppressions: try args.allow_inline_suppressions catch true,
         suppress_test_fixtures: try args.suppress_test_fixtures catch false,
-        suppress_paths: _array_arg(args, "suppress_paths")
+        suppress_paths: _bounded_strings(_array_arg(args, "suppress_paths"), 100, 4096, "suppress_paths")
     };
     let result = audit.audit_project(project, records, max_findings, audit_options);
     let gate = audit.quality_gate(result.report, map{
@@ -162,7 +219,7 @@ fn project_gap_audit(args) {
 }
 
 fn _records_from_args(args, records_name, text_name, path_name) {
-    let records = _array_arg(args, records_name);
+    let records = _bounded_records(_array_arg(args, records_name), records_name);
     let text = try args[text_name] catch "";
     if len(records) == 0 and text != "" {
         records = [map{ path: str(try args[path_name] catch "[input]"), text: str(text) }];
@@ -179,7 +236,7 @@ fn project_gap_compare(args) {
     let audit_options = map{
         allow_inline_suppressions: try args.allow_inline_suppressions catch true,
         suppress_test_fixtures: try args.suppress_test_fixtures catch false,
-        suppress_paths: _array_arg(args, "suppress_paths")
+        suppress_paths: _bounded_strings(_array_arg(args, "suppress_paths"), 100, 4096, "suppress_paths")
     };
     let before = audit.audit_project(project, before_records, max_findings, audit_options);
     let after = audit.audit_project(project, after_records, max_findings, audit_options);
@@ -208,6 +265,7 @@ fn call_project(tool, args) {
     if tool == "project_cargo_check" { return project_cargo_check(args); }
     if tool == "project_cargo_test" { return project_cargo_test(args); }
     if tool == "project_pytest" { return project_pytest(args); }
+    if tool == "project_pblang_test" { return project_pblang_test(args); }
     if tool == "project_safe_idea_survey" { return project_safe_idea_survey(args); }
     if tool == "project_gap_audit" { return project_gap_audit(args); }
     if tool == "project_gap_compare" { return project_gap_compare(args); }
@@ -215,8 +273,25 @@ fn call_project(tool, args) {
 }
 
 fn implemented_tools() {
-    return ["project_cargo_check", "project_cargo_test", "project_pytest", "project_safe_idea_survey", "project_gap_audit", "project_gap_compare"];
+    return ["project_cargo_check", "project_cargo_test", "project_pytest", "project_pblang_test",
+        "project_safe_idea_survey", "project_gap_audit", "project_gap_compare"];
 }
 
-export implemented_tools, call_project,
-       project_cargo_check, project_cargo_test, project_pytest, project_safe_idea_survey, project_gap_audit, project_gap_compare;
+fn catalog_entries() {
+    return [map{ name: "project_pblang_test", category: "project", profile: "local-power",
+        read_only: false, destructive: false, open_world: false, source: "src/project_tools.sapp",
+        description: "Run a bounded PBLang test path through the explicitly selected self-hosted compiler with smart worker limits, literal argv and no shell." },
+        map{ name: "project_safe_idea_survey", category: "project", profile: "core-code",
+            read_only: true, destructive: false, open_world: false, source: "src/project_tools.sapp",
+            description: "Classify bounded path metadata, redact sensitive locations and produce deterministic product-specific improvement ideas without reading file contents." },
+        map{ name: "project_gap_audit", category: "project", profile: "core-code",
+            read_only: true, destructive: false, open_world: false, source: "src/project_tools.sapp",
+            description: "Audit bounded caller-provided source records for completion, security, reliability and performance gaps with explicit suppressions and a quality gate." },
+        map{ name: "project_gap_compare", category: "project", profile: "core-code",
+            read_only: true, destructive: false, open_world: false, source: "src/project_tools.sapp",
+            description: "Compare bounded before/after project-audit records and fail a deterministic progress gate on newly introduced risks." }];
+}
+
+export implemented_tools, catalog_entries, call_project,
+       project_cargo_check, project_cargo_test, project_pytest, project_pblang_test,
+       project_safe_idea_survey, project_gap_audit, project_gap_compare;

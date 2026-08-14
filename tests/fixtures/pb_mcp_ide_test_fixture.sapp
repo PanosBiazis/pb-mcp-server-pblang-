@@ -1,0 +1,27 @@
+let IDE = import("src/ide_tools.sapp");
+
+fn expect(value, message) { if not value { throw "FAIL IDE test fixture: " + message; } }
+
+fn main() {
+    let expected = env_get("PB_IDE_TEST_EXPECTED");
+    let result = try IDE.ide_run_test(map{
+        language: "pblang", path: "tests/fixtures/pb_mcp_ide_test_target.sapp",
+        timeout_ms: 10000, max_output_bytes: 12000
+    }) catch nil;
+    if expected == "allow" {
+        expect(result != nil and result.ok and result.executed and result.success,
+            "enabled test runner must execute successfully: " + json_stringify(result));
+        expect(str_contains(result.output, "pb_mcp_ide_test_target_pass")
+               and result.shell_used == false and result.process_group_terminated
+               and not result.runner_network_fetch,
+            "runner must preserve output and security postconditions");
+        expect(result.executable == env_get("PBLANG_BIN"),
+            "PBLANG_BIN must select the current explicit compiler");
+    } else {
+        expect(result == nil or not result.ok or (try result.blocked catch false),
+            "disabled test runner must fail closed");
+    }
+    print "pb_mcp_ide_test_fixture_pass";
+}
+
+main();

@@ -1,0 +1,96 @@
+let NET = import("src/net_iot_tools.sapp");
+let FUNCTIONAL = import("src/functional_registry.sapp");
+let CATALOG = import("src/catalog.sapp");
+
+fn expect(value, message) { if not value { throw "FAIL network inventory: " + message; } }
+fn rejected(work) { return try { work(); false } catch true; }
+
+fn verify_parsers() {
+    let neighbors = NET._parse_ip_neigh(
+        "192.168.1.1 dev wlan0 lladdr aa:bb:cc:dd:ee:ff STALE\n"
+        + "fe80::1 dev eth0 FAILED\n");
+    expect(len(neighbors) == 2 and neighbors[0].ip == "192.168.1.1"
+        and neighbors[0].interface == "wlan0" and neighbors[0].mac == "aa:bb:cc:dd:ee:ff"
+        and neighbors[1].mac == "" and neighbors[1].state == "FAILED",
+        "kernel-neighbor rows preserve address, interface, MAC, and state");
+
+    let wifi = NET._parse_wifi(
+        "SSID:Office:5G\nSIGNAL:87\nSECURITY:WPA2 WPA3\n\n"
+        + "SSID:Guest network\nSIGNAL:31\nSECURITY:--\n");
+    expect(len(wifi) == 2 and wifi[0].ssid == "Office:5G" and wifi[0].signal == 87
+        and wifi[0].security == "WPA2 WPA3" and wifi[1].ssid == "Guest network",
+        "multiline Wi-Fi parsing preserves colons and spaces in SSIDs");
+
+    let bluetooth = NET._parse_bluetooth(
+        "Device AA:BB:CC:DD:EE:FF Keyboard Pro\nController 00:11:22:33:44:55 host\n");
+    expect(len(bluetooth) == 1 and bluetooth[0].mac == "AA:BB:CC:DD:EE:FF"
+        and bluetooth[0].name == "Keyboard Pro",
+        "known Bluetooth devices are parsed without controller leakage");
+}
+
+fn verify_live() {
+    let neighbors = NET.net_tool("net_arp_scan", map{});
+    expect(neighbors.executed and neighbors.ok and not neighbors.active_scan
+        and neighbors.cached_kernel_neighbors_only and neighbors.shell_used == false,
+        "cached kernel-neighbor inventory executes without active scan");
+
+    let wifi = NET.net_tool("net_wifi_scan", map{});
+    expect(wifi.executed and wifi.ok and not wifi.active_scan and not wifi.secrets_exposed
+        and wifi.shell_used == false,
+        "cached Wi-Fi inventory executes without rescan or secret exposure");
+
+    let bluetooth = NET.net_tool("net_bluetooth_scan", map{});
+    expect((bluetooth.ok and bluetooth.executed and not bluetooth.active_scan
+            and not bluetooth.pairing_attempted)
+        or (not bluetooth.ok and bluetooth.executed and bluetooth.tool_available),
+        "Bluetooth backend either returns known devices or an honest daemon error");
+
+    let devices = NET.iot_tool("iot_device_inventory", map{});
+    expect(devices.ok and devices.executed and devices.descriptor_bound_directories
+        and not devices.active_probe and type(devices.groups.serial) == "array"
+        and type(devices.groups.usb) == "array",
+        "device buses use bounded held-directory snapshots without probing hardware");
+}
+
+fn verify_registry() {
+    for name in ["net_arp_scan", "net_wifi_scan", "net_bluetooth_scan", "iot_device_inventory"] {
+        let state = FUNCTIONAL.classify(name, true);
+        expect(state.status == "complete" and not state.public_mcp
+            and len(state.evidence_ids) == 3 and not state.input_schema.additionalProperties,
+            name + " has strict private complete evidence");
+        let discovered = CATALOG.find_tool(name);
+        expect(discovered != nil and discovered.functional_status == "complete",
+            name + " publishes complete discovery status");
+    }
+    expect(not FUNCTIONAL.validate_arguments("net_wifi_scan", map{
+        interface: "wlan0", iface: "wlan1"
+    }).ok, "ambiguous Wi-Fi interface aliases are rejected by schema");
+    expect(rejected(fn() { NET.net_tool("net_arp_scan", map{ active: true }); })
+        and rejected(fn() { NET.net_tool("net_bluetooth_scan", map{ pair: true }); })
+        and rejected(fn() { NET.iot_tool("iot_device_inventory", map{ probe: true }); }),
+        "unknown effectful options fail closed");
+}
+
+fn verify_default_deny() {
+    let runtime = "../pblang/target/release/pblang";
+    for mode in ["network", "radio", "iot", "public"] {
+        let profile = if mode == "public" { "public" } else { "local" };
+        let environment = ["-u", "PB_NET_INVENTORY_ENABLE",
+            "-u", "PB_NET_RADIO_INVENTORY_ENABLE", "-u", "PB_IOT_INVENTORY_ENABLE",
+            "PB_MCP_NET_INVENTORY_DENY_MODE=" + mode, "PB_NETWORK_PROFILE=" + profile];
+        if mode == "public" { array_push(environment, "PB_NET_INVENTORY_ENABLE=1"); }
+        array_push(environment, runtime); array_push(environment, "run");
+        array_push(environment, "tests/fixtures/pb_mcp_net_inventory_default_deny_fixture.sapp");
+        array_push(environment, "--allow-all");
+        let result = proc_spawn_wait("/usr/bin/env", environment);
+        expect(result.exit_code == 0 and str_contains(result.stdout,
+            "pb_mcp_net_inventory_default_deny_pass:" + mode),
+            mode + " policy must fail closed: " + result.stderr);
+    }
+}
+
+verify_parsers();
+verify_live();
+verify_registry();
+verify_default_deny();
+print "pb_mcp_net_inventory_contract_pass";

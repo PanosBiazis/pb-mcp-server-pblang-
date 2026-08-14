@@ -1,0 +1,100 @@
+let GIT = import("src/git_tools.sapp");
+let TERMINAL = import("src/terminal_tools.sapp");
+
+fn expect(value, message) { if not value { throw "FAIL git fixture: " + message; } }
+
+let marker = "pb-mcp-git-shell-marker";
+try fs_remove(marker) catch nil;
+
+let status = GIT.git_status(map{ max_chars: 12000 });
+expect(status.ok and status.command_ok and status.executed and status.read_only
+       and status.git_hardened and status.environment_inherited == false
+       and status.shell_used == false and status.descriptor_bound_cwd
+       and status.descriptor_bound_executable and status.process_group_terminated,
+       "status uses the bounded clean descriptor executor");
+
+let injection = GIT.git_diff(map{ file: "README.md;touch " + marker, max_chars: 4096 });
+expect(injection.ok and injection.executed and not fs_exists(marker)
+       and injection.shell_used == false and injection.argv_encoded,
+       "path metacharacters remain one literal argv value");
+
+let remotes = GIT.git_remote_list(map{});
+expect(remotes.ok and remotes.command_ok and remotes.urls_redacted
+       and not str_contains(remotes.stdout, "://")
+       and not str_contains(remotes.stdout, "git@"),
+       "remote inventory returns names without URLs or embedded credentials");
+
+let head = GIT.git_rev_parse(map{ refs: ["HEAD"] });
+expect(len(head) == 1 and head[0].result.ok and head[0].result.command_ok
+       and len(str_trim(head[0].result.stdout)) == 40,
+       "bounded ref resolution returns the full object id");
+
+let rejected_ref = try GIT.git_show(map{ revision: "--help" }) catch "rejected";
+expect(rejected_ref == "rejected", "option-like revisions are rejected before execution");
+let rejected_mode = try GIT.git_ls_files(map{ mode: "everything" }) catch "rejected";
+expect(rejected_mode == "rejected", "unknown modes fail closed");
+let conflicting = try GIT.git_diff_stat(map{ staged: true, revision_range: "HEAD~1..HEAD" }) catch "rejected";
+expect(conflicting == "rejected", "conflicting diff selectors fail closed");
+
+let branch_write = try TERMINAL.git_readonly_run(map{
+    argv: ["branch", "must-not-be-created"]
+}) catch "rejected";
+let stash_write = try TERMINAL.git_readonly_run(map{
+    argv: ["stash", "push"]
+}) catch "rejected";
+let diff_write = try TERMINAL.git_readonly_run(map{
+    argv: ["diff", "--output=must-not-be-written"]
+}) catch "rejected";
+let worktree_write = try TERMINAL.git_readonly_run(map{
+    argv: ["worktree", "add", "must-not-exist"]
+}) catch "rejected";
+expect(branch_write == "rejected" and stash_write == "rejected"
+       and diff_write == "rejected" and worktree_write == "rejected",
+       "low-level Git policy rejects state-changing or file-writing argv");
+expect(not fs_exists("must-not-be-written") and not fs_exists("must-not-exist"),
+       "rejected argv causes no filesystem effects");
+
+let stash = GIT.git_stash_list(map{ max_count: 2 });
+expect(stash.ok and stash.command_ok and stash.read_only,
+       "stash pointers are listed without mutating repository state");
+
+let operations = [
+    map{ name: "remote", result: remotes },
+    map{ name: "branches", result: GIT.git_branches(map{}) },
+    map{ name: "tags", result: GIT.git_tag_list(map{ pattern: "v*" }) },
+    map{ name: "worktrees", result: GIT.git_worktree_list(map{}) },
+    map{ name: "describe", result: GIT.git_describe(map{}) },
+    map{ name: "last-commit", result: GIT.git_last_commit(map{ style: "subject" }) },
+    map{ name: "log", result: GIT.git_log(map{ limit: 2, path_filter: "README.md" }) },
+    map{ name: "reflog", result: GIT.git_reflog(map{ limit: 2 }) },
+    map{ name: "shortlog", result: GIT.git_shortlog(map{ limit: 2 }) },
+    map{ name: "ls-files", result: GIT.git_ls_files(map{ mode: "tracked" }) },
+    map{ name: "diff-stat", result: GIT.git_diff_stat(map{}) },
+    map{ name: "diff", result: GIT.git_diff(map{ file: "README.md" }) },
+    map{ name: "show", result: GIT.git_show(map{ rev: "HEAD", patch: false }) },
+    map{ name: "merge-base", result: GIT.git_merge_base(map{ commit_a: "HEAD", commit_b: "HEAD" }) },
+    map{ name: "stash-list", result: stash },
+    map{ name: "log-or-diff", result: GIT.git_log_or_diff(map{ action: "log", limit: 1 }) },
+    map{ name: "blame", result: GIT.git_blame(map{
+        file: "README.md", start_line: 1, end_line: 2, rev: "HEAD"
+    }) }
+];
+for i len(operations) {
+    let result = operations[i].result;
+    expect(result.ok and result.command_ok and result.read_only
+           and result.environment_inherited == false and result.shell_used == false,
+           operations[i].name + " obeys the complete read-only execution contract");
+}
+
+let snippets = GIT.git_diff_snippets(map{
+    file: "README.md", pattern: "PB", context: 1, max_matches: 2
+});
+expect(type(snippets) == "array", "diff snippet extraction returns a bounded collection");
+
+let alias_status = GIT.call_git("gk_git_status", map{});
+let alias_log = GIT.call_git("gk_git_log_or_diff", map{ action: "log", limit: 1 });
+let alias_blame = GIT.call_git("gk_git_blame", map{ file: "README.md", start_line: 1, end_line: 1 });
+expect(alias_status.ok and alias_log.ok and alias_blame.ok,
+       "all three GitKraken-compatible read-only aliases execute through the same boundary");
+
+print "pb_mcp_git_readonly_fixture_pass";

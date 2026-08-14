@@ -8,6 +8,9 @@ let DIRFS = import("stdlib:linux_dirfs.sapp");
 let SHA256 = import("stdlib:sha256_pb.sapp");
 let SANDBOX_NETWORK = import("src/sandbox_network.sapp");
 let SANDBOX_EXEC = import("src/sandbox_exec.sapp");
+let EXECUTION = import("stdlib:execution_pipeline.sapp");
+let COMMAND_ARGV = import("stdlib:command_argv.sapp");
+let TERMINAL = import("src/terminal_tools.sapp");
 
 let WATCH_MAX_BYTES = 16777216;
 let WATCH_MAX_OUTPUT_CHARS = 32768;
@@ -49,10 +52,10 @@ fn _clip(value, maximum) {
     return map{ text: str_slice(value, 0, maximum), truncated: true };
 }
 
-fn _interpreter(value) {
-    let p = _safe_word(value, "python3");
-    if p == "python3" or p == "node" or p == "bash" or p == "ruby" or p == "perl" { return p; }
-    throw "unsupported sandbox interpreter: " + p;
+fn _language(value) {
+    let p = str_lower(_safe_word(value, "pblang"));
+    if p == "pblang" or p == "pb" or p == "sapp" { return "pblang"; }
+    throw "sandbox source execution currently accepts only pblang";
 }
 
 fn _gate(kind) {
@@ -73,17 +76,108 @@ fn _plan(tool, program, argv, extra = nil) {
 
 fn sandbox_docker_run(args) {
     if args == nil { args = map{}; }
-    let image = str(try args.image catch "debian:stable-slim");
-    let mem = sec.clamp(try args.memory_mb catch 256, 32, 8192);
-    let argv = ["docker", "run", "--rm", "--network=none", "--cpus=1", "--memory=" + str(mem) + "m", "-v", "$PWD:/workspace:ro", image];
-    return _plan("sandbox_docker_run", "docker", argv, map{ image: image, memory_mb: mem });
+    if not is_map(args) { throw "sandbox_docker_run arguments must be an object"; }
+    let allowed = ["image", "argv", "command", "timeout_secs", "memory_mb", "cpus",
+        "pids_limit", "max_output_bytes", "confirm"];
+    let keys = map_keys(args);
+    for i len(keys) { if not _contains(allowed, keys[i]) { throw "sandbox_docker_run received unknown argument: " + keys[i]; } }
+    let image = str_lower(str_trim(str(try args.image catch "")));
+    if not regex_match(image, "^[a-z0-9][a-z0-9_.-]*(/[a-z0-9][a-z0-9_.-]*)*(:[a-z0-9_][a-z0-9_.-]{0,127})?(@sha256:[a-f0-9]{64})?$") {
+        throw "image must be a bounded lowercase Docker reference";
+    }
+    if not str_contains(image, ":") and not str_contains(image, "@sha256:") {
+        throw "image must include an explicit tag or sha256 digest";
+    }
+    let has_argv = map_has(args, "argv"); let has_command = map_has(args, "command");
+    if has_argv == has_command { throw "provide exactly one of argv or command"; }
+    let parsed = if has_argv { COMMAND_ARGV.validate(args.argv) } else { COMMAND_ARGV.parse(args.command) };
+    if not parsed.ok or len(parsed.argv) > 32 { throw "invalid literal container argv"; }
+    let shells = ["sh", "bash", "dash", "ash", "zsh", "fish", "ksh", "csh", "tcsh"];
+    for i len(shells) { if str_lower(parsed.argv[0]) == shells[i] { throw "container shell interpreters are not allowed"; } }
+    if not (try args.confirm catch false) { throw "confirm=true is required to run a container"; }
+    sec.require_trusted("run isolated local Docker image", "PB_SANDBOX_DOCKER_ENABLE");
+    let memory_mb = _bounded_integer(try args.memory_mb catch nil, 256, 32, 4096, "memory_mb");
+    let cpus = try args.cpus catch 1;
+    if type(cpus) != "number" or cpus < 0.1 or cpus > 4 { throw "cpus must be in 0.1..4"; }
+    let pids = _bounded_integer(try args.pids_limit catch nil, 64, 1, 256, "pids_limit");
+    let timeout_secs = _bounded_integer(try args.timeout_secs catch nil, 30, 1, 120, "timeout_secs");
+    let maximum = _bounded_integer(try args.max_output_bytes catch nil, 32768, 1, 64000, "max_output_bytes");
+    let docker_argv = ["run", "--rm", "--pull=never", "--network=none", "--read-only",
+        "--cap-drop=ALL", "--security-opt=no-new-privileges", "--pids-limit=" + str(pids),
+        "--cpus=" + str(cpus), "--memory=" + str(memory_mb) + "m", "--memory-swap=" + str(memory_mb) + "m",
+        "--tmpfs", "/tmp:rw,noexec,nosuid,nodev,size=16m", "--workdir=/tmp", image];
+    for i len(parsed.argv) { array_push(docker_argv, parsed.argv[i]); }
+    let result = TERMINAL.terminal_run(map{ program: "docker", argv: docker_argv, cwd: ".",
+        timeout_ms: timeout_secs * 1000, max_output_bytes: maximum });
+    result.format = "pb_mcp.sandbox-docker.v1"; result.image = image;
+    result.command_exposed = false; result.command_sha256 = SHA256.sha256_hex(json_stringify(parsed.argv));
+    result.argument_count = len(parsed.argv); result.program = parsed.argv[0];
+    result.command_ok = result.ok and result.command_ok;
+    result.network_isolated = true; result.root_filesystem_read_only = true;
+    result.workspace_mounted = false; result.capabilities_dropped = true;
+    result.no_new_privileges = true; result.pull_disabled = true;
+    result.shell_used = false; result.literal_argv = true;
+    result.memory_mb = memory_mb; result.cpus = cpus; result.pids_limit = pids;
+    return result;
+}
+
+fn _source_request(args, source_names, tool) {
+    if args == nil { args = map{}; }
+    if not is_map(args) { throw tool + " arguments must be an object"; }
+    let allowed = ["language", "interpreter", "timeout_secs", "max_steps", "max_source_bytes",
+        "max_output", "max_frames", "max_stack", "max_locals", "max_value_items"];
+    for i len(source_names) { array_push(allowed, source_names[i]); }
+    let keys = map_keys(args);
+    for i len(keys) { if not _contains(allowed, keys[i]) { throw tool + " received unknown argument: " + keys[i]; } }
+    let selected = nil; let selected_name = "";
+    for i len(source_names) {
+        if map_has(args, source_names[i]) {
+            if selected != nil { throw "provide exactly one source field"; }
+            selected = args[source_names[i]]; selected_name = source_names[i];
+        }
+    }
+    if type(selected) != "string" or len(selected) < 1 { throw tool + " source is required"; }
+    let language = _language(try args.language catch try args.interpreter catch "pblang");
+    let max_source_bytes = _bounded_integer(try args.max_source_bytes catch nil, 262144, 1, 1048576, "max_source_bytes");
+    let source_bytes = len(str_to_bytes(selected));
+    if source_bytes > max_source_bytes { throw tool + " source exceeds max_source_bytes"; }
+    let timeout_secs = _bounded_integer(try args.timeout_secs catch nil, 10, 1, 30, "timeout_secs");
+    let max_steps = _bounded_integer(try args.max_steps catch nil,
+        timeout_secs * 100000, 1, 3000000, "max_steps");
+    return map{ source: selected, source_field: selected_name, language: language,
+        source_bytes: source_bytes, timeout_secs: timeout_secs,
+        options: map{
+            max_source_bytes: max_source_bytes, max_eval_steps: max_steps,
+            max_output: _bounded_integer(try args.max_output catch nil, 32768, 1, 65536, "max_output"),
+            max_frames: _bounded_integer(try args.max_frames catch nil, 128, 1, 256, "max_frames"),
+            max_stack: _bounded_integer(try args.max_stack catch nil, 2048, 1, 4096, "max_stack"),
+            max_locals: _bounded_integer(try args.max_locals catch nil, 8192, 1, 65536, "max_locals"),
+            max_value_items: _bounded_integer(try args.max_value_items catch nil, 65536, 1, 1048576, "max_value_items")
+        }
+    };
+}
+
+fn _execute_source(request, tool) {
+    sec.require_trusted("execute bounded PBLang source", "PB_SANDBOX_SOURCE_ENABLE");
+    let started = now_ms();
+    let result = EXECUTION.run_source(request.source, request.options);
+    let elapsed = now_ms() - started;
+    return map{ ok: result.ok, format: "pb_mcp.sandbox-source.v1", tool: tool,
+        executed: try result.executed catch false, command_ok: result.ok,
+        language: request.language, source_field: request.source_field,
+        source_bytes: request.source_bytes, source_exposed: false,
+        source_sha256: SHA256.sha256_hex(request.source),
+        output: try result.output catch [], globals: try result.globals catch map{},
+        diagnostics: try result.diagnostics catch [], error: try result.error catch "",
+        runtime: try result.runtime catch nil, optimization: try result.optimization catch nil,
+        limits: try result.limits catch request.options, elapsed_ms: elapsed,
+        host_process_spawned: false, shell_used: false, network_available: false,
+        filesystem_available: false, host_syscalls_available: false,
+        bounded_vm: true, deterministic_limits: true };
 }
 
 fn sandbox_eval_code(args) {
-    if args == nil { args = map{}; }
-    let lang = _interpreter(try args.language catch try args.interpreter catch "python3");
-    let code = str(try args.code catch "");
-    return _plan("sandbox_eval_code", lang, [lang, "<inline>"], map{ code_chars: len(code), stdin_bytes: len(str(try args.stdin catch try args.stdin_text catch "")) });
+    return _execute_source(_source_request(args, ["code"], "sandbox_eval_code"), "sandbox_eval_code");
 }
 
 fn sandbox_exec(args) {
@@ -92,7 +186,7 @@ fn sandbox_exec(args) {
 
 fn sandbox_file_watch(args) {
     if args == nil { args = map{}; }
-    sec.require_trusted("sandbox file watch");
+    sec.require_trusted("sandbox file watch", "PB_FILE_WATCH_ENABLE");
     let path = sec.safe_rel_path(try args.path catch "", "");
     if path == "" { throw "path is required"; }
     let primary = str(try args.program catch "");
@@ -180,10 +274,7 @@ fn sandbox_network_request(args) {
 }
 
 fn sandbox_script(args) {
-    if args == nil { args = map{}; }
-    let lang = _interpreter(try args.language catch try args.interpreter catch "python3");
-    let script = str(try args.script catch try args.source catch "");
-    return _plan("sandbox_script", lang, [lang, ".mint-mcp/agent-temp/script"], map{ script_chars: len(script), temp_dir: ".mint-mcp/agent-temp" });
+    return _execute_source(_source_request(args, ["script", "source"], "sandbox_script"), "sandbox_script");
 }
 
 fn call_sandbox(tool, args) {

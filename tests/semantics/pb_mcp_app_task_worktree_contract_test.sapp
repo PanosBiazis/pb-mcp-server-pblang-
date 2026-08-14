@@ -1,0 +1,80 @@
+let APP = import("src/app_tools.sapp");
+let REGISTRY = import("src/functional_registry.sapp");
+let PROTOCOL = import("src/mcp_protocol.sapp");
+
+fn expect(condition, message) {
+    if not condition { throw "FAIL pb_mcp_app_task_worktree: " + message; }
+}
+fn rejects(work, message) {
+    if not (try { work(); false } catch true) {
+        throw "FAIL pb_mcp_app_task_worktree: " + message;
+    }
+}
+fn public_call(name, args) {
+    return PROTOCOL.handle(map{ jsonrpc: "2.0", id: 29, method: "tools/call",
+        params: map{ name: name, arguments: args } });
+}
+
+let tasks = [
+    map{ id: "test", description: "verify", deps: ["build"] },
+    map{ id: "fetch", description: "read inputs" },
+    map{ id: "build", depends_on: ["fetch"] },
+    map{ id: "docs", deps: ["build"] }
+];
+let plan = APP.app_task_queue_plan(map{ tasks: tasks });
+expect(plan.format == "pb-mcp-server.app.task_queue_plan.v1"
+    and plan.task_count == 4 and len(plan.levels) == 3
+    and plan.levels[0][0] == "fetch" and plan.levels[1][0] == "build"
+    and plan.levels[2][0] == "docs" and plan.levels[2][1] == "test"
+    and plan.completed == 4 and plan.blocked == 0
+    and not plan.executed and not plan.external_control,
+    "task plan is not a stable complete topological schedule");
+rejects(fn() { APP.app_task_queue_plan(map{ tasks: [] }); }, "empty queue accepted");
+rejects(fn() { APP.app_task_queue_plan(map{ tasks: [map{ id: "a" }, map{ name: "a" }] }); },
+    "duplicate task ids accepted");
+rejects(fn() { APP.app_task_queue_plan(map{ tasks: [map{ id: "a", deps: ["missing"] }] }); },
+    "unknown dependency accepted");
+rejects(fn() { APP.app_task_queue_plan(map{ tasks: [
+    map{ id: "a", deps: ["b"] }, map{ id: "b", deps: ["a"] }
+] }); }, "dependency cycle accepted");
+rejects(fn() { APP.app_task_queue_plan(map{ tasks: [map{ id: "a", typo: true }] }); },
+    "unknown nested task field accepted");
+
+let session = APP.app_worktree_session_plan(map{
+    goal: "Fix Parser / Security Checks!", files: ["src/parser.sapp", "src/parser.sapp", "tests/parser.sapp"]
+});
+expect(session.format == "pb-mcp-server.app.worktree_session_plan.v1"
+    and session.branch == "work/fix-parser-security-checks"
+    and session.branch_suggestion == session.branch and len(session.files) == 2
+    and not session.creates_worktree and not session.executed and not session.external_control,
+    "worktree plan is not safe, stable, deduplicated, and effect-free");
+let explicit = APP.app_worktree_session_plan(map{
+    task: "Review", branch: "review/parser-v2", files: []
+});
+expect(explicit.branch == "review/parser-v2" and explicit.goal == "Review",
+    "valid explicit branch or task alias was not preserved");
+rejects(fn() { APP.app_worktree_session_plan(map{ goal: "a", task: "b" }); },
+    "goal aliases accepted together");
+rejects(fn() { APP.app_worktree_session_plan(map{ goal: "a", branch: "../escape" }); },
+    "unsafe branch accepted");
+rejects(fn() { APP.app_worktree_session_plan(map{ goal: "a", files: ["../secret"] }); },
+    "path traversal accepted");
+
+let names = ["app_task_queue_plan", "app_worktree_session_plan"];
+for i len(names) {
+    let record = REGISTRY.classify(names[i], true);
+    expect(record.status == "complete" and record.public_mcp and len(record.evidence_ids) == 3,
+        names[i] + " lacks complete public evidence");
+}
+expect(not REGISTRY.validate_arguments("app_task_queue_plan", map{
+    tasks: [map{ id: "a", name: "b" }]
+}).ok, "public schema accepted conflicting task ids");
+expect(not REGISTRY.validate_arguments("app_worktree_session_plan", map{
+    goal: "x", files: ["../secret"]
+}).ok, "public schema accepted path traversal");
+let public_plan = public_call("app_task_queue_plan", map{ tasks: tasks });
+expect(not public_plan.value.result.isError
+    and public_plan.value.result.structuredContent.completed == 4,
+    "task queue is not available through strict public MCP");
+
+print "pb_mcp_app_task_worktree_contract_pass";

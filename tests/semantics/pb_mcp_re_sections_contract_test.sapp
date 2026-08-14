@@ -1,0 +1,66 @@
+let RE = import("src/re_tools.sapp");
+let SEC = import("src/security.sapp");
+let F = import("src/functional_registry.sapp");
+let FILE = ".pb-mcp-sections-fixture.elf";
+let PE_FILE = ".pb-mcp-sections-fixture.exe";
+let MACHO_FILE = ".pb-mcp-sections-fixture.macho";
+fn fail(message) { throw "FAIL " + message; }
+fn expect(value, message) { if not value { fail(message); } }
+fn put16(bytes, at, value) { bytes[at] = value % 256; bytes[at + 1] = num_floor(value / 256) % 256; }
+fn put32(bytes, at, value) { let n = value; for i 4 { bytes[at + i] = n % 256; n = num_floor(n / 256); } }
+fn put64(bytes, at, value) { let n = value; for i 8 { bytes[at + i] = n % 256; n = num_floor(n / 256); } }
+fn put_text(bytes, at, value) { let raw = str_to_bytes(value); for i len(raw) { bytes[at + i] = raw[i]; } }
+fn cleanup() { try SEC.remove_project_file(FILE) catch nil; try SEC.remove_project_file(PE_FILE) catch nil; try SEC.remove_project_file(MACHO_FILE) catch nil; }
+
+fn main() {
+    if (try env_get("PB_MCP_RE_SECTIONS_CHILD") catch "") != "1" {
+        let child = proc_spawn_wait("/usr/bin/env", ["PB_MCP_RE_SECTIONS_CHILD=1", "PB_NETWORK_PROFILE=local",
+            "PB_RE_INSPECT_ENABLE=1", "../pblang/target/release/pblang", "run",
+            "tests/semantics/pb_mcp_re_sections_contract_test.sapp", "--allow-all"]);
+        expect(child.exit_code == 0 and str_contains(child.stdout, "pb_mcp_re_sections_contract_pass"),
+            "isolated sections contract failed: " + child.stderr);
+        print "pb_mcp_re_sections_contract_pass"; return;
+    }
+    cleanup(); let bytes = []; for i 512 { bytes[i] = 0; }
+    bytes[0]=127; bytes[1]=69; bytes[2]=76; bytes[3]=70; bytes[4]=2; bytes[5]=1; bytes[6]=1;
+    put16(bytes,16,1); put16(bytes,18,62); put64(bytes,40,64); put16(bytes,52,64);
+    put16(bytes,58,64); put16(bytes,60,3); put16(bytes,62,2);
+    // Section 1: .text
+    put32(bytes,128,1); put32(bytes,132,1); put64(bytes,136,6); put64(bytes,144,4198400);
+    put64(bytes,152,320); put64(bytes,160,16); put64(bytes,176,16);
+    // Section 2: .shstrtab
+    put32(bytes,192,7); put32(bytes,196,3); put64(bytes,216,384); put64(bytes,224,17); put64(bytes,240,1);
+    put_text(bytes,384,"\x00.text\x00.shstrtab\x00");
+    SEC.write_project_bytes_new_atomic(FILE, bytes, 4194304);
+    let report = RE.re_sections(map{ path: FILE });
+    expect(report.ok and report.binary_format == "elf" and report.section_count == 3,
+        "ELF section table is parsed");
+    expect(report.sections[1].name == ".text" and report.sections[1].file_offset == 320 and report.sections[1].size == 16,
+        "section name, offset, and size are exact");
+    expect(report.sections[2].name == ".shstrtab" and report.descriptor_bound and not report.shell_used,
+        "name table is descriptor-confined and no external tool executes");
+    let limited = RE.re_sections(map{ path: FILE, max_sections: 1 });
+    expect(len(limited.sections) == 1 and limited.results_truncated and limited.section_count == 3,
+        "publication bound preserves exact section count");
+
+    let pe=[];for i 512{pe[i]=0;}pe[0]=77;pe[1]=90;put32(pe,60,64);pe[64]=80;pe[65]=69;
+    put16(pe,68,34404);put16(pe,70,1);put16(pe,84,240);put16(pe,88,523);
+    put_text(pe,328,".text");put32(pe,336,32);put32(pe,340,4096);put32(pe,344,32);put32(pe,348,400);put32(pe,364,1610612768);
+    SEC.write_project_bytes_new_atomic(PE_FILE,pe,4194304);
+    let pe_report=RE.re_sections(map{path:PE_FILE});
+    expect(pe_report.binary_format=="pe" and pe_report.section_count==1 and pe_report.sections[0].name==".text" and pe_report.sections[0].file_offset==400,
+        "PE/COFF section table is parsed natively");
+
+    let macho=[];for i 256{macho[i]=0;}macho[0]=207;macho[1]=250;macho[2]=237;macho[3]=254;
+    put32(macho,4,16777223);put32(macho,12,2);put32(macho,16,1);put32(macho,20,152);
+    put32(macho,32,25);put32(macho,36,152);put_text(macho,40,"__TEXT");put32(macho,96,1);
+    put_text(macho,104,"__text");put_text(macho,120,"__TEXT");put64(macho,136,4096);put64(macho,144,16);put32(macho,152,200);
+    SEC.write_project_bytes_new_atomic(MACHO_FILE,macho,4194304);
+    let macho_report=RE.re_sections(map{path:MACHO_FILE});
+    expect(macho_report.binary_format=="mach-o" and macho_report.section_count==1 and macho_report.sections[0].name=="__text" and macho_report.sections[0].segment=="__TEXT",
+        "Mach-O64 segment sections are parsed natively");
+    let state = F.classify("re_sections", true);
+    expect(state.status == "complete" and not state.public_mcp, "sections has exact private completion evidence");
+    cleanup(); print "pb_mcp_re_sections_contract_pass";
+}
+main();

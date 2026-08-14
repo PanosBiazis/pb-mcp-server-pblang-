@@ -1,0 +1,118 @@
+let MCPTOOLS = import("src/mcp_tools.sapp");
+let FUNCTIONAL = import("src/functional_registry.sapp");
+let CATALOG = import("src/catalog.sapp");
+
+fn expect(value, message) { if not value { throw "FAIL " + message; } }
+fn rejected(work) { return (try { work(); false } catch true); }
+
+let protocol = MCPTOOLS.mcp_protocol_negotiate(map{
+    client_versions: ["2025-03-26", "2024-11-05"],
+    server_versions: ["2025-06-18", "2025-03-26"]
+});
+expect(protocol.compatible and protocol.selected == "2025-03-26",
+       "protocol negotiation follows explicit server preference");
+expect(not MCPTOOLS.mcp_protocol_negotiate(map{
+    client_versions: ["2024-01-01"], server_versions: ["2025-06-18"]
+}).compatible, "protocol negotiation reports an incompatible pair");
+
+let capabilities = MCPTOOLS.mcp_capability_negotiate(map{
+    requested: ["tools", "resources", "sampling"],
+    available: ["tools", "sampling"], required: ["tools"]
+});
+expect(capabilities.compatible and len(capabilities.accepted) == 2 and
+       capabilities.missing_optional[0] == "resources",
+       "capability negotiation distinguishes required and optional gaps");
+
+let base = [map{ name: "file.read", description: "read" }];
+let extra = [map{ name: "tool.search", description: "search" }];
+let merged = MCPTOOLS.mcp_catalog_merge(map{ catalogs: [base, extra, base] });
+expect(merged.compatible and merged.tool_count == 2 and merged.conflict_count == 0,
+       "identical duplicate catalog entries merge without conflict");
+let reordered = map{};
+reordered.description = "read";
+reordered.name = "file.read";
+let reordered_merge = MCPTOOLS.mcp_catalog_merge(map{ catalogs: [base, [reordered]] });
+expect(reordered_merge.compatible and reordered_merge.conflict_count == 0,
+       "object insertion order does not create a false catalog conflict");
+let conflicting = MCPTOOLS.mcp_catalog_conflicts(map{ catalogs: [base,
+    [map{ name: "file.read", description: "different" }]] });
+expect(not conflicting.compatible and conflicting.conflict_count == 1,
+       "different duplicate catalog entries remain visible conflicts");
+
+let diff = MCPTOOLS.mcp_catalog_diff(map{ before: base, after: [
+    map{ name: "file.read", description: "updated" }, extra[0]
+] });
+expect(diff.breaking and diff.added[0] == "tool.search" and
+       diff.changed[0] == "file.read" and len(diff.removed) == 0,
+       "catalog diff classifies added and changed tools");
+
+let retry = MCPTOOLS.mcp_retry_schedule(map{ attempts: 4, base_delay_ms: 100,
+    maximum_delay_ms: 1000, multiplier: 2 });
+expect(retry.delays_ms == [0, 100, 200, 400] and retry.total_delay_ms == 700,
+       "retry schedule is deterministic and bounded");
+let allowed = MCPTOOLS.mcp_rate_limit_evaluate(map{
+    limit: 10, used: 8, cost: 2, window_ms: 1000, elapsed_ms: 400
+});
+let denied = MCPTOOLS.mcp_rate_limit_evaluate(map{
+    limit: 10, used: 9, cost: 2, window_ms: 1000, elapsed_ms: 400
+});
+expect(allowed.allowed and allowed.remaining == 0 and not denied.allowed and
+       denied.retry_after_ms == 600, "rate limit decisions preserve exact capacity");
+
+let timeout = MCPTOOLS.mcp_timeout_allocate(map{
+    total_ms: 1000, connect_percent: 20, execute_percent: 70
+});
+expect(timeout.connect_ms + timeout.execute_ms + timeout.cleanup_ms == 1000 and
+       timeout.cleanup_ms == 100, "timeout allocation preserves the exact total");
+let batches = MCPTOOLS.mcp_batch_partition(map{
+    items: [1, 2, 3, 4, 5], batch_size: 2
+});
+expect(batches.batch_count == 3 and batches.batches[2] == [5] and batches.lossless,
+       "batch partition preserves every input value and order");
+
+let normalized = MCPTOOLS.mcp_error_normalize(map{
+    code: -32602, message: "bad input", source: "remote"
+});
+expect(normalized.error.category == "parameters" and not normalized.error.retryable,
+       "error normalization uses stable JSON-RPC categories");
+let redacted = MCPTOOLS.mcp_output_redact(map{
+    text: "Authorization: Bearer private\nvalue=secret-value",
+    secrets: ["secret-value"]
+});
+expect(not str_contains(redacted.text, "Bearer private") and
+       not str_contains(redacted.text, "secret-value") and
+       redacted.redaction_groups == 2,
+       "redaction removes explicit values and sensitive header values");
+
+let ranked = MCPTOOLS.mcp_tool_rank(map{ query: "read project file", tools: [
+    map{ name: "network_ping", description: "ping host" },
+    map{ name: "project_file_read", description: "read one project file" }
+], limit: 1 });
+expect(len(ranked.results) == 1 and ranked.results[0].name == "project_file_read" and
+       not ranked.model_used, "tool ranking is deterministic and model-free");
+
+let names = MCPTOOLS.implemented_tools(); let entries = MCPTOOLS.catalog_entries();
+let records = MCPTOOLS.functional_records(); let interop_count = 0;
+for i len(names) { if str_starts_with(names[i], "mcp_") and CATALOG.find_tool(names[i]) != nil { interop_count = interop_count + 1; } }
+expect(len(entries) == 12 and len(records) == 12 and interop_count >= 19,
+       "all interoperability tools are cataloged alongside the original MCP tools");
+for i len(records) {
+    expect(records[i].status == "complete" and records[i].public_mcp and
+           len(records[i].evidence_ids) == 3,
+           "every interoperability tool has complete public evidence");
+    expect(FUNCTIONAL.validate_arguments(records[i].name, map{}).ok or
+           len(try records[i].input_schema.required catch []) > 0,
+           "schemas either accept defaults or state explicit required arguments");
+    expect(not FUNCTIONAL.validate_arguments(records[i].name,
+        map{ definitely_unknown: true }).ok,
+        "every interoperability schema rejects unknown arguments");
+}
+
+expect(rejected(fn() { MCPTOOLS.mcp_retry_schedule(map{ attempts: 21 }); }) and
+       rejected(fn() { MCPTOOLS.mcp_timeout_allocate(map{
+           total_ms: 1000, connect_percent: 50, execute_percent: 50
+       }); }) and
+       rejected(fn() { MCPTOOLS.mcp_catalog_merge(map{ catalogs: [] }); }),
+       "invalid resource bounds and ambiguous catalog input fail closed");
+
+print "pb_mcp_interop_contract_pass";

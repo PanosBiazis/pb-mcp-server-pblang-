@@ -1,0 +1,43 @@
+let APP = import("src/app_tools.sapp");
+let BENCH = import("stdlib:benchmark.sapp");
+let JSON = import("stdlib:json.sapp");
+
+let skills = [];
+for i 128 {
+    skills[len(skills)] = map{
+        name: "skill-" + str(i),
+        description: if num_mod(i, 8) == 0 { "security review helper" }
+            else { "coding helper" },
+        body: "Inspect bounded context.",
+        triggers: if num_mod(i, 8) == 0 { ["security", "review"] } else { ["coding"] }
+    };
+}
+let plugins = [];
+for i 64 {
+    plugins[len(plugins)] = map{
+        name: "plugin-" + str(i), version: "1.0.0",
+        tools: [map{ name: "tool-a" }, map{ name: "tool-b" }],
+        skills: [map{ name: "skill-a" }], commands: [map{ name: "/run" }]
+    };
+}
+
+BENCH.warmup(fn() { return APP.app_skill_route_match(map{
+    query: "security review", skills: skills
+}); }, 10);
+let match_result = BENCH.run("app_skill_route_match_128", fn() {
+    return APP.app_skill_route_match(map{ query: "security review", skills: skills });
+}, 100);
+let matrix_result = BENCH.run("app_plugin_capability_matrix_64", fn() {
+    return APP.app_plugin_capability_matrix(map{ plugins: plugins });
+}, 100);
+let check = APP.app_skill_route_match(map{ query: "security review", skills: skills });
+let matrix = APP.app_plugin_capability_matrix(map{ plugins: plugins });
+if check.count != 16 or check.matches[0].score != 2 or matrix.count != 64
+   or check.executed or matrix.external_control {
+    throw "app plugin/skill benchmark correctness gate failed";
+}
+print JSON.stringify(map{
+    format: "pb_mcp.app_plugin_skill.benchmark.v1",
+    skill_match: match_result, capability_matrix: matrix_result,
+    correctness: map{ strict: true, deterministic: true, external_effects: false }
+});

@@ -1,0 +1,50 @@
+let CATALOG = import("src/catalog.sapp");
+let ROUTER = import("src/router.sapp");
+let FUNCTIONAL = import("src/functional_registry.sapp");
+
+fn expect(condition, message) { if not condition { throw "FAIL readiness dashboard: " + message; } }
+
+let registry = CATALOG.functional_registry();
+let dashboard = CATALOG.readiness_dashboard(map{ limit: 10 });
+expect(dashboard.ok and dashboard.format == "pb_mcp.tool_readiness_dashboard.v1" and
+       dashboard.counts.complete == registry.counts.complete and
+       dashboard.counts.missing == registry.counts.missing and
+       dashboard.completion_percent == registry.functional_completion_percent and
+       not dashboard.production_ready,
+    "dashboard must derive readiness from the canonical functional registry");
+expect(dashboard.returned == 10 and dashboard.matched >= dashboard.returned and dashboard.truncated,
+    "dashboard rows must obey the caller bound and report truncation");
+expect(str_contains(dashboard.legend["plan-only"], "not executed") and
+       str_contains(dashboard.legend.missing, "no verified"),
+    "status wording must not exaggerate routing as implementation");
+
+let filtered = ROUTER.call("tool_readiness_dashboard", map{
+    status: "complete", category: "agent", query: "coordination", limit: 20
+});
+expect(filtered.ok and filtered.value.filters.status == "complete" and
+       filtered.value.filters.category == "agent" and filtered.value.matched >= 2,
+    "combined status/category/query filters must work");
+for i len(filtered.value.tools) {
+    expect(filtered.value.tools[i].status == "complete" and
+           filtered.value.tools[i].category == "agent" and
+           str_contains(filtered.value.tools[i].name, "coordination"),
+        "filtered rows must satisfy every filter");
+}
+
+let state = FUNCTIONAL.classify("tool_readiness_dashboard", true);
+expect(state.status == "complete" and len(state.evidence_ids) == 2,
+    "PBLang-native dashboard must carry focused completion evidence");
+expect(FUNCTIONAL.validate_arguments("tool_readiness_dashboard", map{
+    status: "missing", limit: 1
+}).ok and not FUNCTIONAL.validate_arguments("tool_readiness_dashboard", map{
+    status: "ready"
+}).ok, "schema must reject invented readiness states");
+expect((try CATALOG.readiness_dashboard(map{ typo: true }) catch "blocked") == "blocked" and
+       (try CATALOG.readiness_dashboard(map{ limit: 501 }) catch "blocked") == "blocked",
+    "direct calls must reject unknown fields and excessive limits");
+let discovered = CATALOG.find_tool("tool_readiness_dashboard");
+expect(discovered != nil and discovered.functional_status == "complete" and
+       discovered.read_only and discovered.public_mcp,
+    "dashboard must be discoverable as a public read-only native tool");
+
+print "pb_mcp_readiness_dashboard_contract_pass";

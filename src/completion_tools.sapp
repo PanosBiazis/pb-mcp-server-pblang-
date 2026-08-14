@@ -4,13 +4,16 @@
 // helpers where pblang can do the work safely, and explicit gated plans for
 // operations that require external binaries, network/device access, or mutation.
 
-let FS = import("stdlib:fs.sapp");
 let sec = import("src/security.sapp");
 let texttools = import("src/text_tools.sapp");
 let core = import("src/core_tools.sapp");
+let FLATE = import("stdlib:flate.sapp");
+
+let MAX_GZIP_INPUT_BYTES = 262144;
+let MAX_GZIP_COMPRESSED_BYTES = 2250000;
+let MAX_GZIP_OUTPUT_BYTES = 2097152;
 
 let COMPLETION_TOOLS = [
-    "thinking_session_append", "thinking_session_read",
     "ai_ollama_embed", "ai_ollama_generate",
     "algo_roman_numeral", "code_ast_dump",
     "code_complexity_score", "code_dead_code_hints", "code_detect_language",
@@ -22,19 +25,13 @@ let COMPLETION_TOOLS = [
     "data_parquet_read",
     "db_sqlite_exec", "db_sqlite_query",
     "db_sqlite_schema",
-    "git_add_or_commit", "git_branch", "git_checkout", "git_fetch",
-    "git_pull", "git_push", "git_stash", "git_stash_list",
-    "git_stash_push", "git_worktree", "gk_git_add_or_commit",
-    "gk_git_branch", "gk_git_checkout", "gk_git_push", "gk_git_stash",
-    "gk_git_worktree", "protect_cron_audit", "protect_firewall_status",
+    "git_stash_list", "protect_cron_audit", "protect_firewall_status",
     "protect_network_anomaly", "protect_process_anomaly",
     "protect_quarantine_file", "protect_rootkit_check",
     "protect_ssh_key_audit", "sys_cron_add", "sys_docker_build",
-    "sys_docker_exec", "sys_k8s_apply", "sys_process_kill",
+    "sys_docker_exec", "sys_k8s_apply",
     "sys_service_control",
 ];
-
-let THINKING_PATH = ".mint-mcp/agent-thinking.log";
 
 fn _contains(arr, value) {
     for i len(arr) {
@@ -44,7 +41,7 @@ fn _contains(arr, value) {
 }
 
 fn _ensure_dir(path) {
-    try FS.mkdir(path) catch nil;
+    sec.ensure_project_dir(path);
 }
 
 fn _now_ms() {
@@ -92,7 +89,27 @@ fn _read_text_arg(args) {
     if raw != nil { return str(raw); }
     let path = _safe_path(try args.path catch "", "");
     if path == "" { return ""; }
-    return _clip(try FS.read(path) catch "", try args.max_chars catch sec.MAX_READ_CHARS);
+    return _clip(try sec.read_project_text(path, sec.MAX_READ_CHARS) catch "", try args.max_chars catch sec.MAX_READ_CHARS);
+}
+
+fn _exact_args(args, allowed, tool) {
+    if args == nil or type(args) != "map" { throw tool + " arguments must be an object"; }
+    let keys = map_keys(args);
+    for i len(keys) {
+        if not _contains(allowed, keys[i]) { throw tool + " received unknown argument: " + str(keys[i]); }
+    }
+}
+
+fn _strict_base64_bytes(payload, max_chars, max_bytes) {
+    if type(payload) != "string" or payload == "" or len(payload) > max_chars or
+       num_mod(len(payload), 4) != 0 {
+        throw "payload_base64 must be non-empty canonical standard Base64 within its bound";
+    }
+    let decoded = try base64_decode_bytes(payload) catch nil;
+    if decoded == nil or len(decoded) > max_bytes or base64_encode_bytes(decoded) != payload {
+        throw "payload_base64 must be canonical standard Base64 within its decoded-byte bound";
+    }
+    return decoded;
 }
 
 fn _words(s) {
@@ -109,29 +126,6 @@ fn _words(s) {
 fn _hash_int(s) {
     let h = texttools.text_djb2_hash(str(s));
     return parse_number(h);
-}
-
-fn thinking_session_append(args) {
-    if args == nil { args = map{}; }
-    _ensure_dir(".mint-mcp");
-    let line = json_stringify(map{ ts_ms: _now_ms(), text: _s(args, "text", _s(args, "message", "")), tag: _s(args, "tag", "") });
-    let old = try FS.read(THINKING_PATH) catch "";
-    FS.write(THINKING_PATH, old + line + "\n");
-    return map{ ok: true, path: THINKING_PATH, appended: true, bytes: len(line) };
-}
-
-fn thinking_session_read(args) {
-    if args == nil { args = map{}; }
-    let raw = try FS.read(THINKING_PATH) catch "";
-    let lines = str_split(raw, "\n");
-    let limit = sec.clamp(try args.limit catch 40, 1, 1000);
-    let start = len(lines) - limit;
-    if start < 0 { start = 0; }
-    let out = [];
-    for i len(lines) {
-        if i >= start and str_trim(lines[i]) != "" { out[len(out)] = lines[i]; }
-    }
-    return map{ ok: true, path: THINKING_PATH, lines: out, count: len(out) };
 }
 
 fn ai_ollama_generate(args) {
@@ -407,7 +401,10 @@ fn _import_category(language, module, raw) {
             "iostream", "string", "vector", "map", "set", "algorithm", "memory", "thread"];
     }
     for standard_index len(standard) {
-        if m == standard[standard_index] or str_starts_with(m, standard[standard_index]) {
+        let item = standard[standard_index];
+        let namespace_prefix = str_ends_with(item, ":") or str_ends_with(item, ".");
+        if m == item or str_starts_with(m, item + ".") or
+           (namespace_prefix and str_starts_with(m, item)) {
             return "standard";
         }
     }
@@ -1017,31 +1014,41 @@ fn _outline_line(clean, language) {
         if item == nil { item = _outline_match(clean, "^(?:export[ \\t]+)?(?:default[ \\t]+)?class[ \\t]+([A-Za-z_$][A-Za-z0-9_$]*)", "class"); }
         if item == nil { item = _outline_match(clean, "^(?:export[ \\t]+)?interface[ \\t]+([A-Za-z_$][A-Za-z0-9_$]*)", "interface"); }
         if item == nil { item = _outline_match(clean, "^(?:export[ \\t]+)?type[ \\t]+([A-Za-z_$][A-Za-z0-9_$]*)", "type"); }
-        if item == nil and str_starts_with(str_trim(clean), "import ") { item = map{ kind: "import", name: str_trim(clean) }; }
+        if item == nil and str_starts_with(str_trim(clean), "import ") {
+            item = _outline_match(str_trim(clean), "^(.+)$", "import");
+        }
         if item == nil { item = _outline_match(clean, "^(?:export[ \\t]+)?(?:const|let|var)[ \\t]+([A-Za-z_$][A-Za-z0-9_$]*)", "binding"); }
     } else if language == "go" {
         item = _outline_match(clean, "^package[ \\t]+([A-Za-z_][A-Za-z0-9_]*)", "package");
         if item == nil { item = _outline_match(clean, "^func[ \\t]+(?:\\([^)]*\\)[ \\t]+)?([A-Za-z_][A-Za-z0-9_]*)", "function"); }
         if item == nil { item = _outline_match(clean, "^type[ \\t]+([A-Za-z_][A-Za-z0-9_]*)[ \\t]+(?:struct|interface)", "type"); }
-        if item == nil and str_starts_with(str_trim(clean), "import") { item = map{ kind: "import", name: str_trim(clean) }; }
+        if item == nil and str_starts_with(str_trim(clean), "import") {
+            item = _outline_match(str_trim(clean), "^(.+)$", "import");
+        }
         if item == nil { item = _outline_match(clean, "^(?:var|const)[ \\t]+([A-Za-z_][A-Za-z0-9_]*)", "binding"); }
     } else if language == "java" or language == "kotlin" or language == "csharp" {
         item = _outline_match(clean, "^package[ \\t]+([^;]+)", "package");
         if item == nil { item = _outline_match(clean, "^(?:import|using)[ \\t]+([^;]+)", "import"); }
         if item == nil { item = _outline_match(clean, "^(?:public[ \\t]+|private[ \\t]+|protected[ \\t]+|internal[ \\t]+|abstract[ \\t]+|final[ \\t]+)*(?:class|interface|enum|record)[ \\t]+([A-Za-z_][A-Za-z0-9_]*)", "type"); }
         if item == nil and language == "kotlin" { item = _outline_match(clean, "^(?:public[ \\t]+|private[ \\t]+|internal[ \\t]+)?fun[ \\t]+([A-Za-z_][A-Za-z0-9_]*)", "function"); }
-        if item == nil { item = _function_start(clean, language); if item != nil { item = map{ kind: "function", name: item }; } }
+        if item == nil {
+            let function_name = _function_start(clean, language);
+            if function_name != nil { item = _outline_match(function_name, "^(.+)$", "function"); }
+        }
     } else if language == "c" or language == "cpp" {
         item = _outline_match(clean, "^#include[ \\t]+(.+)$", "include");
         if item == nil { item = _outline_match(clean, "^#define[ \\t]+([A-Za-z_][A-Za-z0-9_]*)", "define"); }
         if item == nil { item = _outline_match(clean, "^(?:typedef[ \\t]+)?(?:struct|class|enum|union)[ \\t]+([A-Za-z_][A-Za-z0-9_]*)", "type"); }
-        if item == nil { item = _function_start(clean, language); if item != nil { item = map{ kind: "function", name: item }; } }
+        if item == nil {
+            let function_name = _function_start(clean, language);
+            if function_name != nil { item = _outline_match(function_name, "^(.+)$", "function"); }
+        }
     } else if language == "ruby" or language == "php" or language == "swift" or language == "shell" {
         let name = _function_start(clean, language);
-        if name != nil { item = map{ kind: "function", name: name }; }
+        if name != nil { item = _outline_match(name, "^(.+)$", "function"); }
         if item == nil { item = _outline_match(clean, "^(?:class|module|struct|enum)[ \\t]+([A-Za-z_][A-Za-z0-9_]*)", "type"); }
         if item == nil and _starts_any(str_trim(clean), ["import ", "require ", "require_once ", "include ", "source ", ". "]) {
-            item = map{ kind: "import", name: str_trim(clean) };
+            item = _outline_match(str_trim(clean), "^(.+)$", "import");
         }
     }
     if item != nil { out[len(out)] = item; }
@@ -1190,7 +1197,7 @@ fn _collapse_context_whitespace(text) {
 
 fn _context_head_tail(text, max_chars) {
     if len(text) <= max_chars { return text; }
-    let marker = "\n... context omitted ...\n";
+    let marker = "\n... omitted ...\n";
     if max_chars <= len(marker) { return str_slice(text, 0, max_chars); }
     let payload = max_chars - len(marker);
     let head = num_ceil(payload / 2);
@@ -1365,13 +1372,41 @@ fn compress_file(args) {
 
 fn compress_gzip_base64(args) {
     if args == nil { args = map{}; }
-    let raw = _read_text_arg(args);
-    return _plan("compress_gzip_base64", "gzip", ["gzip", "-c"], map{ input_chars: len(raw), reason: "gzip codec not yet exposed as a pblang builtin" });
+    _exact_args(args, ["text", "input_path"], "compress_gzip_base64");
+    let has_text = map_has(args, "text") and type(args.text) == "string" and args.text != "";
+    let has_path = map_has(args, "input_path") and type(args.input_path) == "string" and
+                   str_trim(args.input_path) != "";
+    if has_text == has_path { throw "compress_gzip_base64 requires exactly one non-empty text or input_path"; }
+    let bytes = [];
+    if has_text {
+        bytes = str_to_bytes(args.text);
+        if len(bytes) > MAX_GZIP_INPUT_BYTES { throw "compress_gzip_base64 text exceeds 262144 UTF-8 bytes"; }
+    } else {
+        let loaded = sec.read_project_bytes_info(args.input_path, MAX_GZIP_INPUT_BYTES);
+        if loaded.truncated { throw "compress_gzip_base64 input file exceeds 262144 bytes"; }
+        bytes = loaded.bytes;
+    }
+    let compressed = FLATE.gzip_encode(bytes);
+    return base64_encode_bytes(compressed);
+}
+
+fn decode_gzip_base64_bounded(payload, max_output_bytes) {
+    if type(max_output_bytes) != "number" or num_floor(max_output_bytes) != max_output_bytes or
+       max_output_bytes < 1 or max_output_bytes > MAX_GZIP_OUTPUT_BYTES {
+        throw "gzip output bound must be an integer in 1..2097152";
+    }
+    let compressed = _strict_base64_bytes(payload, 3000000, MAX_GZIP_COMPRESSED_BYTES);
+    return FLATE.gzip_decode(compressed, max_output_bytes, true);
 }
 
 fn decompress_gzip_base64(args) {
     if args == nil { args = map{}; }
-    return _plan("decompress_gzip_base64", "gzip", ["base64", "-d", "|", "gzip", "-d"], map{ input_chars: len(_s(args, "text", _s(args, "data", ""))) });
+    _exact_args(args, ["payload_base64"], "decompress_gzip_base64");
+    if not map_has(args, "payload_base64") { throw "decompress_gzip_base64 requires payload_base64"; }
+    let bytes = decode_gzip_base64_bounded(args.payload_base64, MAX_GZIP_OUTPUT_BYTES);
+    let text = try bytes_to_str(bytes) catch nil;
+    if text != nil { return text; }
+    return json_stringify(map{ binary: true, bytes: len(bytes), data_base64: base64_encode_bytes(bytes) });
 }
 
 fn data_parquet_read(args) {
@@ -1440,8 +1475,6 @@ fn sys_plan(tool, args) {
 }
 
 fn call_completion(tool, args) {
-    if tool == "thinking_session_append" { return thinking_session_append(args); }
-    if tool == "thinking_session_read" { return thinking_session_read(args); }
     if tool == "ai_ollama_generate" { return ai_ollama_generate(args); }
     if tool == "ai_ollama_embed" { return ai_ollama_embed(args); }
     if tool == "algo_roman_numeral" { return algo_roman_numeral(args); }
@@ -1470,4 +1503,4 @@ fn implemented_tools() {
     return out;
 }
 
-export implemented_tools, call_completion;
+export implemented_tools, call_completion, decode_gzip_base64_bounded;

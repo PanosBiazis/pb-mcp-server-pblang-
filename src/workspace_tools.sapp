@@ -1,81 +1,205 @@
-// Native pblang translations for bounded workspace scratch tools.
+// Race-resistant bounded workspace scratch tools, implemented in PBLang.
 
-let FS = import("stdlib:fs.sapp");
+let DIRFS = import("stdlib:linux_dirfs.sapp");
 let sec = import("src/security.sapp");
 
 let TEMP_DIR = ".mint-mcp/agent-temp";
-let MAX_TEMP_CHARS = 524288;
+let LOCK_NAME = ".workspace-temp.lock";
+let MAX_TEMP_BYTES = 524288;
+let MAX_TEMP_ENTRIES = 1000;
 
-fn _valid_name(name) {
-    name = str(name);
-    if name == "" or len(name) > 120 { return false; }
-    if str_contains(name, "/") or str_contains(name, "\\") or str_contains(name, "..") { return false; }
+fn _args(args, allowed) {
+    if args == nil { args = map{}; }
+    if type(args) != "map" { throw "workspace arguments must be an object"; }
+    let keys = map_keys(args);
+    for i len(keys) {
+        let accepted = false;
+        for j len(allowed) { if keys[i] == allowed[j] { accepted = true; } }
+        if not accepted { throw "unknown workspace argument: " + str(keys[i]); }
+    }
+    return args;
+}
+
+fn _one(args, names, label) {
+    let count = 0; let value = nil;
+    for i len(names) {
+        if map_has(args, names[i]) { count = count + 1; value = args[names[i]]; }
+    }
+    if count != 1 { throw "exactly one " + label + " alias is required"; }
+    return value;
+}
+
+fn _valid_name(value) {
+    if type(value) != "string" or value == "" or len(value) > 120 or value == LOCK_NAME { return false; }
+    if str_contains(value, "/") or str_contains(value, "\\") or str_contains(value, "..") { return false; }
     let allowed = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-";
-    for i len(name) {
-        let ch = str_slice(name, i, i + 1);
-        if not str_contains(allowed, ch) { return false; }
+    for i len(value) {
+        if not str_contains(allowed, str_slice(value, i, i + 1)) { return false; }
     }
     return true;
 }
 
-fn _temp_path(name) {
-    if not _valid_name(name) { throw "invalid temp filename: use ASCII letters, numbers, dot, dash, underscore"; }
-    return sec.join_path(TEMP_DIR, name);
+fn _name(args) {
+    let value = _one(args, ["name", "path"], "name");
+    if not _valid_name(value) {
+        throw "name must contain 1..120 ASCII letters, numbers, dot, dash, or underscore";
+    }
+    return value;
 }
 
-fn _ensure_dir() {
-    sec.require_trusted("workspace temp write/delete");
-    if platform() != "linux" { FS.mkdirs(TEMP_DIR); }
-    return true;
+fn _integer(value, fallback, minimum, maximum, label) {
+    if value == nil { return fallback; }
+    if type(value) != "number" or value != num_floor(value) or value < minimum or value > maximum {
+        throw label + " must be an integer in " + str(minimum) + ".." + str(maximum);
+    }
+    return value;
+}
+
+fn _open(create, capability) {
+    sec.require_trusted("workspace scratch", capability);
+    if platform() != "linux" { throw "workspace scratch requires the race-resistant Linux DIRFS backend"; }
+    // Some removable/shared filesystems do not preserve POSIX mode bits. Keep
+    // the stronger descriptor/no-follow boundary, and report mode verification
+    // honestly through the adjacent lock instead of making the product unusable.
+    let root = DIRFS.open(TEMP_DIR, create, false);
+    if not root.ok { throw "workspace scratch directory cannot be held"; }
+    let lock = DIRFS.acquire_lock(root, LOCK_NAME, 3000, 10);
+    if not lock.ok { DIRFS.close(root); throw "workspace scratch remained busy"; }
+    return map{ root: root, lock: lock,
+        private_mode_verified: try lock.private_mode_verified catch false };
+}
+
+fn _release(held) {
+    let unlocked = DIRFS.release_lock(held.root, held.lock);
+    let closed = DIRFS.close(held.root);
+    if not unlocked or not closed { throw "workspace scratch cleanup failed"; }
+}
+
+fn _decode_prefix(bytes) {
+    let candidate = [];
+    for i len(bytes) { candidate[len(candidate)] = bytes[i]; }
+    let removed = 0; let decoded = try bytes_to_str(candidate) catch nil;
+    while decoded == nil and len(candidate) > 0 and removed < 3 {
+        array_pop(candidate); removed = removed + 1;
+        decoded = try bytes_to_str(candidate) catch nil;
+    }
+    if decoded == nil { throw "scratch file is not valid UTF-8"; }
+    return map{ text: decoded, bytes: len(candidate), utf8_boundary_bytes_omitted: removed };
 }
 
 fn workspace_temp_write(args) {
-    _ensure_dir();
-    let name = try args.name catch try args.path catch "scratch.txt";
-    let text = str(try args.text catch try args.contents catch "");
-    if len(text) > MAX_TEMP_CHARS {
-        text = str_slice(text, 0, MAX_TEMP_CHARS);
+    args = _args(args, ["name", "path", "content", "text", "contents",
+        "max_store_bytes", "max_bytes"]);
+    let name = _name(args);
+    let content = _one(args, ["content", "text", "contents"], "content");
+    if type(content) != "string" { throw "content must be a string"; }
+    if map_has(args, "max_store_bytes") and map_has(args, "max_bytes") {
+        throw "max_store_bytes aliases are mutually exclusive";
     }
-    let path = _temp_path(name);
-    sec.write_project_text_atomic(path, text);
-    return map{ path: path, name: name, chars: len(text), truncated: len(str(try args.text catch try args.contents catch "")) > MAX_TEMP_CHARS };
+    let maximum = _integer(try args.max_store_bytes catch try args.max_bytes catch nil,
+        MAX_TEMP_BYTES, 1, MAX_TEMP_BYTES, "max_store_bytes");
+    let bytes = str_to_bytes(content);
+    if len(bytes) > maximum { throw "content exceeds max_store_bytes; scratch writes never truncate silently"; }
+    let held = _open(true, "PB_WORKSPACE_MUTATION_ENABLE");
+    let wrote = DIRFS.write_atomic(held.root, name, bytes, false);
+    _release(held);
+    if not wrote.ok { throw "scratch file publication failed"; }
+    return map{ ok: true, format: "pb_mcp.workspace_temp_write.v2", path: TEMP_DIR + "/" + name,
+        name: name, chars: len(content), bytes: len(bytes), max_store_bytes: maximum,
+        truncated: false, atomic: true, dedicated_directory: true,
+        private_mode_verified: held.private_mode_verified,
+        race_resistant: true, cooperative_serialization: true };
 }
 
 fn workspace_temp_read(args) {
-    let name = try args.name catch try args.path catch "";
-    let path = _temp_path(name);
-    let raw = sec.read_project_text(path, MAX_TEMP_CHARS);
-    let max_chars = sec.clamp(try args.max_chars catch MAX_TEMP_CHARS, 1, MAX_TEMP_CHARS);
-    if len(raw) > max_chars { raw = str_slice(raw, 0, max_chars); }
-    return map{ path: path, name: name, text: raw, chars: len(raw) };
+    args = _args(args, ["name", "path", "max_read_bytes", "max_chars"]);
+    let name = _name(args);
+    if map_has(args, "max_read_bytes") and map_has(args, "max_chars") {
+        throw "max_read_bytes aliases are mutually exclusive";
+    }
+    let maximum = _integer(try args.max_read_bytes catch try args.max_chars catch nil,
+        MAX_TEMP_BYTES, 1, MAX_TEMP_BYTES, "max_read_bytes");
+    let held = _open(false, "PB_WORKSPACE_READ_ENABLE");
+    let loaded = DIRFS.read_prefix_bytes(held.root, name, maximum);
+    _release(held);
+    if not loaded.ok { throw "scratch file cannot be read safely"; }
+    let decoded = _decode_prefix(loaded.bytes);
+    return map{ ok: true, format: "pb_mcp.workspace_temp_read.v2", path: TEMP_DIR + "/" + name,
+        name: name, text: decoded.text, chars: len(decoded.text),
+        source_bytes: loaded.source_size, returned_bytes: decoded.bytes,
+        max_read_bytes: maximum,
+        truncated: loaded.truncated or decoded.utf8_boundary_bytes_omitted > 0,
+        utf8_boundary_bytes_omitted: decoded.utf8_boundary_bytes_omitted,
+        race_resistant: true, bounded_snapshot: true };
 }
 
 fn workspace_temp_list(args) {
-    let items = try sec.list_project_dir(TEMP_DIR, 1000) catch [];
-    let out = [];
-    let limit = sec.clamp(try args.max_entries catch 200, 1, 1000);
-    for i len(items) {
-        if len(out) >= limit { return out; }
-        if _valid_name(items[i]) {
-            let path = _temp_path(items[i]);
-            out[len(out)] = map{ name: items[i], path: path, bytes: try FS.size(path) catch 0 };
+    args = _args(args, ["limit", "max_entries"]);
+    if map_has(args, "limit") and map_has(args, "max_entries") {
+        throw "list limit aliases are mutually exclusive";
+    }
+    let limit = _integer(try args.limit catch try args.max_entries catch nil,
+        200, 1, MAX_TEMP_ENTRIES, "limit");
+    let held = _open(false, "PB_WORKSPACE_READ_ENABLE");
+    let listed = DIRFS.list(held.root, "root", MAX_TEMP_ENTRIES + 1);
+    if not listed.ok { _release(held); throw "scratch directory cannot be listed safely"; }
+    let names = array_sort(listed.entries); let entries = []; let skipped = 0; let more = false;
+    for i len(names) {
+        if names[i] != LOCK_NAME {
+            // file_size uses one held descriptor and lseek; unlike metadata it
+            // does not spawn `stat` once per entry and rejects directories.
+            let info = DIRFS.file_size(held.root, names[i]);
+            if info.ok {
+                if len(entries) < limit {
+                    entries[len(entries)] = map{ name: names[i], path: TEMP_DIR + "/" + names[i],
+                        bytes: info.size };
+                } else { more = true; }
+            } else { skipped = skipped + 1; }
         }
     }
-    return out;
+    _release(held);
+    return map{ ok: true, format: "pb_mcp.workspace_temp_list.v2",
+        entries: entries, count: len(entries), limit: limit,
+        truncated: listed.truncated or more, skipped_unsafe_entries: skipped,
+        race_resistant: true, deterministic_order: true };
 }
 
 fn workspace_temp_delete(args) {
-    sec.require_trusted("workspace temp delete");
-    let name = try args.name catch try args.path catch "";
-    let path = _temp_path(name);
-    let existed = try sec.read_project_text(path, MAX_TEMP_CHARS) catch nil;
-    existed = existed != nil;
-    if existed == true { sec.remove_project_path(path); }
-    return map{ path: path, name: name, deleted: existed };
+    args = _args(args, ["name", "path", "expected_sha256"]);
+    let name = _name(args);
+    let expected = try args.expected_sha256 catch "";
+    if type(expected) != "string" or (expected != "" and not regex_match(expected, "^[0-9a-f]{64}$")) {
+        throw "expected_sha256 must be empty or 64 lowercase hexadecimal characters";
+    }
+    let held = _open(false, "PB_WORKSPACE_MUTATION_ENABLE");
+    let loaded = DIRFS.read_bytes(held.root, name, MAX_TEMP_BYTES);
+    if not loaded.ok {
+        _release(held);
+        return map{ ok: true, format: "pb_mcp.workspace_temp_delete.v2",
+            path: TEMP_DIR + "/" + name, name: name, deleted: false,
+            missing_or_unsafe: true, race_resistant: true };
+    }
+    let exact_text = try bytes_to_str(loaded.bytes) catch nil;
+    if exact_text == nil {
+        _release(held); throw "scratch delete refuses non-UTF-8 content";
+    }
+    let actual = sha256(exact_text);
+    if expected != "" and not constant_time_eq(expected, actual) {
+        _release(held); throw "scratch delete expected_sha256 mismatch";
+    }
+    let removed = DIRFS.remove_file(held.root, name);
+    _release(held);
+    if not removed.ok { throw "scratch file deletion failed"; }
+    return map{ ok: true, format: "pb_mcp.workspace_temp_delete.v2",
+        path: TEMP_DIR + "/" + name, name: name, deleted: true,
+        sha256: actual, conditional: expected != "", directory_removal: false,
+        symlink_target_followed: false, dedicated_directory: true,
+        private_mode_verified: held.private_mode_verified,
+        race_resistant_parent: true, cooperative_serialization: true,
+        external_writer_conflict_detection: false };
 }
 
-fn call_workspace(tool, args) {
-    if args == nil { args = map{}; }
+fn call_workspace(tool, args = nil) {
     if tool == "workspace_temp_write" { return workspace_temp_write(args); }
     if tool == "workspace_temp_read" { return workspace_temp_read(args); }
     if tool == "workspace_temp_list" { return workspace_temp_list(args); }
@@ -84,12 +208,8 @@ fn call_workspace(tool, args) {
 }
 
 fn implemented_tools() {
-    return [
-        "workspace_temp_write",
-        "workspace_temp_read",
-        "workspace_temp_list",
-        "workspace_temp_delete",
-    ];
+    return ["workspace_temp_write", "workspace_temp_read",
+        "workspace_temp_list", "workspace_temp_delete"];
 }
 
 export implemented_tools, call_workspace,

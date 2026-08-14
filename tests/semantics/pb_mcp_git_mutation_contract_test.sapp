@@ -1,0 +1,62 @@
+let GIT = import("src/git_tools.sapp");
+let TERMINAL = import("src/terminal_tools.sapp");
+let FUNCTIONAL = import("src/functional_registry.sapp");
+
+let ROOT = ".pb-mcp-git-mutation-fixture";
+let REPO = ROOT + "/repo"; let REMOTE = ROOT + "/remote.git"; let PEER = ROOT + "/peer";
+let TREE = ROOT + "/tree";
+fn expect(value, message) { if not value { throw "FAIL git mutation: " + message; } }
+fn rejected(callable) { return try { callable(); false } catch true; }
+fn run(cwd, argv) { let result = TERMINAL.terminal_run(map{ program: "git", cwd: cwd, argv: argv,
+    timeout_ms: 30000, max_output_bytes: 80000 }); expect(result.ok and result.command_ok, "fixture git failed"); return result; }
+fn cleanup() { try proc_spawn_wait("/usr/bin/rm", ["-rf", ROOT]) catch nil; }
+
+fn main() {
+    if (try env_get("PB_MCP_GIT_CHILD") catch "") != "1" {
+        let child = proc_spawn_wait("/usr/bin/env", ["PB_MCP_GIT_CHILD=1", "PB_NETWORK_PROFILE=local",
+            "PB_GIT_WRITE_ENABLE=1", "PB_GIT_REMOTE_ENABLE=1", "PB_GIT_PUSH_ENABLE=1",
+            "PB_GIT_REMOTE_ALLOW=origin", "PB_TERMINAL_ENABLE=1", "PB_TERMINAL_ALLOW=git",
+            "../pblang/target/release/pblang", "run", "tests/semantics/pb_mcp_git_mutation_contract_test.sapp", "--allow-all"]);
+        expect(child.exit_code == 0 and str_contains(child.stdout, "pb_mcp_git_mutation_contract_pass"),
+            "isolated mutation contract failed: " + child.stderr); print "pb_mcp_git_mutation_contract_pass"; return;
+    }
+    cleanup(); fs_mkdirs(REPO); fs_mkdirs(REMOTE);
+    run(REPO, ["init", "-b", "main"]); run(REMOTE, ["init", "--bare"]);
+    run(REPO, ["config", "user.name", "PBLang Test"]); run(REPO, ["config", "user.email", "test@example.invalid"]);
+    run(REPO, ["remote", "add", "origin", "../../" + REMOTE]);
+    fs_write(REPO + "/one.txt", "one\n");
+    let added = GIT.git_add_or_commit(map{ directory: REPO, action: "add", files: ["one.txt"], confirm: true });
+    let committed = GIT.git_add_or_commit(map{ directory: REPO, action: "commit", message: "initial", confirm: true });
+    expect(added.ok and added.postcondition_verified and committed.ok and committed.head_changed,
+        "add and commit execute with state postconditions");
+    let branch = GIT.git_branch(map{ directory: REPO, action: "create", branch_name: "feature", confirm: true });
+    let checkout = GIT.git_checkout(map{ directory: REPO, target: "feature", confirm: true });
+    expect(branch.ok and branch.postcondition_verified and checkout.ok and checkout.postcondition_verified,
+        "branch creation and checkout verify the selected ref");
+    fs_write(REPO + "/one.txt", "changed\n");
+    let stash = GIT.git_stash_push(map{ directory: REPO, message: "fixture", confirm: true });
+    expect(stash.ok and stash.postcondition_verified, "stash verifies a changed stash tip");
+    let tree = GIT.git_worktree(map{ directory: REPO, action: "add", path: TREE, branch: "main", confirm: true });
+    expect(tree.ok and tree.postcondition_verified and fs_exists(TREE + "/one.txt"),
+        "worktree add verifies the confined target in the worktree inventory");
+    let pushed = GIT._git_remote_operation("git_push", map{ directory: REPO, remote: "origin", branch: "feature", confirm: true });
+    expect(pushed.ok and pushed.postcondition_verified, "push verifies the exact remote branch hash");
+    fs_mkdirs(PEER); run(PEER, ["init", "-b", "main"]); run(PEER, ["remote", "add", "origin", "../../" + REMOTE]);
+    let fetched = GIT._git_remote_operation("git_fetch", map{ directory: PEER, remote: "origin", confirm: true });
+    expect(fetched.ok and fetched.postcondition_verified, "fetch verifies FETCH_HEAD");
+    run(PEER, ["checkout", "-b", "feature", "FETCH_HEAD"]);
+    let pulled = GIT._git_remote_operation("git_pull", map{ directory: PEER, remote: "origin", branch: "feature", confirm: true });
+    expect(pulled.ok and pulled.postcondition_verified, "pull is fast-forward-only and verifies FETCH_HEAD");
+    expect(rejected(fn() { GIT.git_checkout(map{ directory: REPO, target: "main", confirm: false }); })
+        and rejected(fn() { GIT._git_remote_operation("git_push", map{ directory: REPO, remote: "other", confirm: true }); })
+        and not TERMINAL._git_mutation_argv(["push", "--force", "origin", "main"]),
+        "confirmation, remote allowlist, and no-force policy fail closed");
+    let names = ["git_add_or_commit", "gk_git_add_or_commit", "git_checkout", "gk_git_checkout",
+        "git_branch", "gk_git_branch", "git_stash_push", "git_stash", "gk_git_stash",
+        "git_worktree", "gk_git_worktree", "git_fetch", "git_pull", "git_push", "gk_git_push"];
+    for i len(names) { let record = FUNCTIONAL.classify(names[i], true);
+        expect(record.status == "complete" and not record.public_mcp and len(record.evidence_ids) == 3,
+            names[i] + " is complete and private"); }
+    cleanup(); print "pb_mcp_git_mutation_contract_pass";
+}
+main();

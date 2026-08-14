@@ -1,0 +1,62 @@
+// Repair only the known UTF-8-as-Latin-1 sequences in the generated catalog.
+// This deliberately avoids heuristic whole-repository transcoding.
+
+let SEC = import("src/security.sapp");
+
+let PATH = "src/generated_catalog.sapp";
+let REPLACEMENTS = [
+    ["â", "—"],
+    ["â", "–"],
+    ["â", "’"],
+    ["â", "“"],
+    ["â", "”"],
+    ["â¦", "…"],
+    ["â", "→"],
+    ["Ã", "×"]
+];
+
+fn occurrences(text, needle) {
+    if needle == "" { return 0; }
+    return len(str_split(text, needle)) - 1;
+}
+
+fn repair(text) {
+    let output = text;
+    let replacements = 0;
+    for i len(REPLACEMENTS) {
+        let count = occurrences(output, REPLACEMENTS[i][0]);
+        if count > 0 {
+            output = str_replace_all(output, REPLACEMENTS[i][0], REPLACEMENTS[i][1]);
+            replacements = replacements + count;
+        }
+    }
+    return map{ text: output, replacements: replacements };
+}
+
+fn assert_clean(text) {
+    for i len(REPLACEMENTS) {
+        if str_contains(text, REPLACEMENTS[i][0]) {
+            throw "generated catalog still contains a known mojibake signature";
+        }
+    }
+    if str_contains(text, "�") {
+        throw "generated catalog contains a Unicode replacement character";
+    }
+    return true;
+}
+
+fn main() {
+    SEC.require_trusted("generated catalog UTF-8 repair", "PB_CATALOG_MAINTENANCE_ENABLE");
+    let original = SEC.read_project_text(PATH, 2000000);
+    let result = repair(original);
+    assert_clean(result.text);
+    if result.replacements > 0 {
+        SEC.write_project_text_atomic(PATH, result.text);
+    }
+    print json_stringify(map{
+        ok: true, path: PATH, replacements: result.replacements,
+        changed: result.replacements > 0, utf8_clean: true
+    });
+}
+
+main();

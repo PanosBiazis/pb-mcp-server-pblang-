@@ -1,119 +1,556 @@
-// Native pblang translations for simple consensus proposal tools.
+// Bounded event-sourced consensus tools implemented in PBLang.
+//
+// Mutations hold one descriptor-relative lock across read, validation and
+// atomic publication. Agent names remain advisory caller labels: these tools
+// stay private until transport authentication supplies the identity context.
 
-let FS = import("stdlib:fs.sapp");
 let JSON = import("stdlib:json.sapp");
+let DIRFS = import("stdlib:linux_dirfs.sapp");
 let sec = import("src/security.sapp");
 
 let CONSENSUS_PATH = ".mint-mcp/consensus.jsonl";
+let MAX_STATE_BYTES = 1048576;
+let MAX_EVENTS = 10000;
 
-fn _now_ms() { return try now_ms() catch try clock() catch 0; }
+fn _now_ms() { return num_floor(try now_ms() catch clock() * 1000.0); }
 
-fn _rows() {
-    let raw = try FS.read(CONSENSUS_PATH) catch "";
-    let lines = str_split(raw, "\n");
-    let out = [];
-    for i len(lines) {
-        let t = str_trim(lines[i]);
-        if t != "" {
-            let v = try JSON.parse(t) catch nil;
-            if v != nil { out[len(out)] = v; }
-        }
+fn _args(args, allowed) {
+    if args == nil { args = map{}; }
+    if type(args) != "map" { throw "consensus arguments must be an object"; }
+    let keys = map_keys(args);
+    for i len(keys) {
+        let accepted = false;
+        for j len(allowed) { if keys[i] == allowed[j] { accepted = true; } }
+        if not accepted { throw "unknown consensus argument: " + str(keys[i]); }
+    }
+    return args;
+}
+
+fn _text(value, label, maximum, required = true, single_line = true) {
+    if value == nil { value = ""; }
+    if type(value) != "string" { throw label + " must be a string"; }
+    value = str_trim(value);
+    if required and value == "" { throw label + " must not be empty"; }
+    if len(value) > maximum { throw label + " exceeds " + str(maximum) + " characters"; }
+    if str_contains(value, strfromcharcode(0)) or
+       (single_line and (str_contains(value, "\n") or str_contains(value, "\r"))) {
+        throw label + " contains an unsupported control character";
+    }
+    return value;
+}
+
+fn _integer(value, label, fallback, minimum, maximum) {
+    if value == nil { value = fallback; }
+    if type(value) != "number" or value != num_floor(value) or value < minimum or value > maximum {
+        throw label + " must be an integer in " + str(minimum) + ".." + str(maximum);
+    }
+    return value;
+}
+
+fn _number(value, label, fallback, minimum, maximum) {
+    if value == nil { value = fallback; }
+    if type(value) != "number" or value != value or value < minimum or value > maximum {
+        throw label + " must be a number in " + str(minimum) + ".." + str(maximum);
+    }
+    return value;
+}
+
+fn _identity(value, label) {
+    let out = _text(value, label, 128);
+    if not regex_match(out, "^[A-Za-z0-9_.-]+$") {
+        throw label + " may contain only letters, digits, underscore, dot, and hyphen";
     }
     return out;
 }
 
-fn _append(row) {
-    sec.require_trusted("consensus write");
-    FS.mkdirs(".mint-mcp");
-    FS.append(CONSENSUS_PATH, JSON.stringify(row) + "\n");
-    return row;
+fn _proposal_id(value) {
+    let out = _text(value, "proposal_id", 96);
+    if not regex_match(out, "^proposal-[A-Za-z0-9_.-]{1,87}$") { throw "invalid proposal_id"; }
+    return out;
 }
 
-fn _proposal(id) {
-    let rows = _rows();
-    let p = nil;
-    for i len(rows) {
-        if str(try rows[i].proposal_id catch "") == str(id) {
-            if (try rows[i].event catch "") == "proposal" { p = rows[i]; }
-            if (try rows[i].event catch "") == "close" and p != nil { p.closed = true; }
+fn _path(args) {
+    return sec.safe_rel_path(try args._path catch CONSENSUS_PATH, CONSENSUS_PATH);
+}
+
+fn _parent_and_name(path) {
+    let parts = str_split(path, "/"); let parent = "root";
+    if len(parts) > 1 {
+        parent = parts[0]; let i = 1;
+        while i + 1 < len(parts) { parent = parent + "/" + parts[i]; i = i + 1; }
+    }
+    return map{ parent: parent, name: parts[len(parts) - 1] };
+}
+
+fn _parse_rows(bytes) {
+    if len(bytes) > MAX_STATE_BYTES { throw "consensus state exceeds 1 MiB"; }
+    let text = try bytes_to_str(bytes) catch nil;
+    if text == nil { throw "consensus state is not valid UTF-8"; }
+    let rows = []; let lines = str_split(text, "\n");
+    for i len(lines) {
+        let line = str_trim(lines[i]);
+        if line != "" {
+            if len(line) > 65536 { throw "consensus event exceeds 65536 characters"; }
+            let row = try JSON.parse(line) catch nil;
+            if type(row) != "map" { throw "consensus state contains malformed JSONL"; }
+            rows[len(rows)] = row;
+            if len(rows) > MAX_EVENTS { throw "consensus state exceeds 10000 events"; }
         }
     }
-    return p;
+    return rows;
+}
+
+fn _encode_rows(rows) {
+    let parts = [];
+    for i len(rows) { parts[len(parts)] = JSON.stringify(rows[i]); }
+    let text = "";
+    if len(parts) > 0 { text = str_join(parts, "\n") + "\n"; }
+    if len(str_to_bytes(text)) > MAX_STATE_BYTES { throw "consensus state would exceed 1 MiB"; }
+    return text;
+}
+
+fn _open_locked(path) {
+    sec.require_trusted("consensus state", "PB_CONSENSUS_WRITE_ENABLE");
+    if platform() != "linux" { throw "consensus requires the race-resistant Linux DIRFS backend"; }
+    if path == CONSENSUS_PATH { sec.ensure_project_dir(".mint-mcp"); }
+    let root = DIRFS.open(".", false, false);
+    if not root.ok { throw "consensus project root cannot be held safely"; }
+    let lock = DIRFS.acquire_lock(root, path + ".lock", 3000, 10);
+    if not lock.ok { DIRFS.close(root); throw "consensus state remained busy"; }
+    let loaded = DIRFS.read_prefix_bytes(root, path, MAX_STATE_BYTES);
+    let bytes = [];
+    if loaded.ok {
+        if loaded.truncated {
+            DIRFS.release_lock(root, lock); DIRFS.close(root);
+            throw "consensus state exceeds 1 MiB";
+        }
+        for i len(loaded.bytes) { bytes[len(bytes)] = loaded.bytes[i]; }
+    } else {
+        let split = _parent_and_name(path);
+        let listing = DIRFS.list(root, split.parent, 4096);
+        let occupied = not listing.ok;
+        if listing.ok {
+            for i len(listing.entries) { if listing.entries[i] == split.name { occupied = true; } }
+        }
+        if occupied {
+            DIRFS.release_lock(root, lock); DIRFS.close(root);
+            throw "consensus path exists but is not a safe regular file";
+        }
+    }
+    let rows = try _parse_rows(bytes) catch nil;
+    if rows == nil {
+        DIRFS.release_lock(root, lock); DIRFS.close(root);
+        throw "consensus state validation failed";
+    }
+    return map{ root: root, lock: lock, path: path, rows: rows };
+}
+
+fn _release(held) {
+    let unlocked = DIRFS.release_lock(held.root, held.lock);
+    let closed = DIRFS.close(held.root);
+    if not unlocked or not closed { throw "consensus lock cleanup failed"; }
+}
+
+fn _publish(held) {
+    let text = _encode_rows(held.rows);
+    let wrote = DIRFS.write_atomic(held.root, held.path, str_to_bytes(text), true);
+    let unlocked = DIRFS.release_lock(held.root, held.lock);
+    let closed = DIRFS.close(held.root);
+    if not wrote.ok { throw "consensus atomic publication failed"; }
+    if not unlocked or not closed { throw "consensus publication cleanup failed"; }
+    return true;
+}
+
+fn _contains(values, wanted) {
+    for i len(values) { if values[i] == wanted { return true; } }
+    return false;
+}
+
+fn _options(value) {
+    if type(value) == "string" { value = str_split(value, ","); }
+    if type(value) != "array" or len(value) < 2 or len(value) > 32 {
+        throw "options must contain 2 to 32 choices";
+    }
+    let out = [];
+    for i len(value) {
+        let option = _text(value[i], "options[" + str(i) + "]", 128);
+        if _contains(out, option) { throw "consensus options must be unique"; }
+        out[len(out)] = option;
+    }
+    return out;
+}
+
+fn _strategy(value) {
+    value = str_lower(_text(value, "strategy", 32));
+    value = str_replace_all(value, "_", "-");
+    if value == "simplemajority" { value = "simple-majority"; }
+    if value == "supermajority" { value = "super-majority"; }
+    if value == "weighted" or value == "weightedvoting" { value = "weighted-voting"; }
+    if value == "ranked" or value == "rankedchoice" { value = "ranked-choice"; }
+    let allowed = ["simple-majority", "super-majority", "unanimous",
+        "weighted-voting", "ranked-choice", "delegation"];
+    if not _contains(allowed, value) { throw "unsupported consensus strategy"; }
+    return value;
+}
+
+fn _find_proposal(rows, id) {
+    let proposal = nil; let closed = false; let votes = map{}; let delegations = map{};
+    for i len(rows) {
+        let row = rows[i];
+        if str(try row.proposal_id catch "") == id {
+            let event = try row.event catch "";
+            if event == "proposal" {
+                if proposal != nil { throw "duplicate proposal event in consensus state"; }
+                proposal = row;
+            } else if event == "vote" {
+                if closed { throw "consensus state contains a vote after close"; }
+                let voter = str(try row.voter catch try row.agent catch "");
+                if voter == "" or map_has(votes, voter) or map_has(delegations, voter) {
+                    throw "consensus state contains duplicate or malformed participation";
+                }
+                votes[voter] = row;
+            } else if event == "delegation" {
+                if closed { throw "consensus state contains a delegation after close"; }
+                let voter = str(try row.voter catch "");
+                if voter == "" or map_has(votes, voter) or map_has(delegations, voter) {
+                    throw "consensus state contains duplicate or malformed participation";
+                }
+                delegations[voter] = row;
+            } else if event == "close" {
+                if closed { throw "consensus state contains duplicate close events"; }
+                closed = true;
+            }
+            else { throw "unknown consensus event type"; }
+        }
+    }
+    if proposal == nil { return nil; }
+    // Read-only compatibility for v1 JSONL. New writes always use v2 and
+    // cryptographically random identifiers.
+    if not map_has(proposal, "created_ms") { proposal.created_ms = num_floor(try proposal.ts_ms catch 0); }
+    if not map_has(proposal, "deadline_ms") { proposal.deadline_ms = 604800000; }
+    if not map_has(proposal, "deadline_ts_ms") {
+        proposal.deadline_ts_ms = proposal.created_ms + proposal.deadline_ms;
+    }
+    if not map_has(proposal, "topic") { proposal.topic = try proposal.title catch "legacy proposal"; }
+    if not map_has(proposal, "proposer") { proposal.proposer = try proposal.from_agent catch "legacy-agent"; }
+    if not map_has(proposal, "strategy") { proposal.strategy = "simple-majority"; }
+    if not map_has(proposal, "options") { proposal.options = ["yes", "no"]; }
+    proposal.proposal_id = _proposal_id(proposal.proposal_id);
+    proposal.proposer = _identity(proposal.proposer, "persisted proposer");
+    proposal.topic = _text(proposal.topic, "persisted topic", 256);
+    proposal.options = _options(proposal.options);
+    proposal.strategy = _strategy(proposal.strategy);
+    proposal.created_ms = _integer(proposal.created_ms, "persisted created_ms", 0, 0, 9007199254740991);
+    proposal.deadline_ms = _integer(proposal.deadline_ms, "persisted deadline_ms", 60000, 1000, 604800000);
+    proposal.deadline_ts_ms = _integer(proposal.deadline_ts_ms, "persisted deadline_ts_ms",
+        proposal.created_ms + proposal.deadline_ms, proposal.created_ms, 9007199254740991);
+    let voter_names = map_keys(votes);
+    for vi len(voter_names) {
+        let vote = votes[voter_names[vi]];
+        if not map_has(vote, "voter") { vote.voter = try vote.agent catch voter_names[vi]; }
+        if not map_has(vote, "choice") { vote.choice = try vote.option catch ""; }
+        if not map_has(vote, "confidence") { vote.confidence = 1.0; }
+        if not map_has(vote, "rankings") { vote.rankings = [vote.choice]; }
+        vote.voter = _identity(vote.voter, "persisted voter");
+        if vote.voter != voter_names[vi] { throw "persisted voter identity mismatch"; }
+        vote.choice = _text(vote.choice, "persisted choice", 128);
+        if not _contains(proposal.options, vote.choice) { throw "persisted vote has an invalid choice"; }
+        vote.confidence = _number(vote.confidence, "persisted confidence", 1.0, 0.0, 1.0);
+        if type(vote.rankings) != "array" or len(vote.rankings) < 1 or
+           len(vote.rankings) > len(proposal.options) { throw "persisted rankings are invalid"; }
+        let ranked_seen = map{};
+        for ri len(vote.rankings) {
+            let ranked = _text(vote.rankings[ri], "persisted ranking", 128);
+            if not _contains(proposal.options, ranked) or map_has(ranked_seen, ranked) {
+                throw "persisted rankings contain duplicates or unknown options";
+            }
+            ranked_seen[ranked] = true; vote.rankings[ri] = ranked;
+        }
+        if vote.rankings[0] != vote.choice { throw "persisted choice is not first ranking"; }
+        votes[voter_names[vi]] = vote;
+    }
+    let delegator_names = map_keys(delegations);
+    for di len(delegator_names) {
+        let delegation = delegations[delegator_names[di]];
+        delegation.voter = _identity(delegation.voter, "persisted delegator");
+        delegation.delegate_to = _identity(try delegation.delegate_to catch nil, "persisted delegate");
+        if delegation.voter != delegator_names[di] or delegation.voter == delegation.delegate_to {
+            throw "persisted delegation identity is invalid";
+        }
+        delegations[delegator_names[di]] = delegation;
+    }
+    return map{ proposal: proposal, closed: closed, votes: votes, delegations: delegations };
+}
+
+fn _winner(counts, options, threshold) {
+    let best = nil; let best_count = -1; let tied = false;
+    for i len(options) {
+        let count = try counts[options[i]] catch 0;
+        if count > best_count { best = options[i]; best_count = count; tied = false; }
+        else if count == best_count { tied = true; }
+    }
+    return map{ option: if not tied and best_count > threshold { best } else { nil },
+        count: best_count, tied: tied };
+}
+
+fn _raw_counts(state) {
+    let counts = map{}; let options = state.proposal.options;
+    for i len(options) { counts[options[i]] = 0; }
+    let voters = map_keys(state.votes);
+    for i len(voters) {
+        let choice = state.votes[voters[i]].choice;
+        counts[choice] = counts[choice] + 1;
+    }
+    return counts;
+}
+
+fn _ranked_tally(state) {
+    let active = [];
+    for i len(state.proposal.options) { active[len(active)] = state.proposal.options[i]; }
+    let voters = array_sort(map_keys(state.votes)); let rounds = [];
+    while len(active) > 0 {
+        let counts = map{}; for ai len(active) { counts[active[ai]] = 0; }
+        for vi len(voters) {
+            let vote = state.votes[voters[vi]];
+            let ranking = try vote.rankings catch [vote.choice];
+            for ri len(ranking) {
+                if _contains(active, ranking[ri]) { counts[ranking[ri]] = counts[ranking[ri]] + 1; break; }
+            }
+        }
+        rounds[len(rounds)] = map{ active: array_sort(active), tally: counts };
+        let win = _winner(counts, active, len(voters) / 2.0);
+        if win.option != nil { return map{ winner: win.option, tally: counts, rounds: rounds }; }
+        if len(active) == 1 or win.tied { return map{ winner: nil, tally: counts, rounds: rounds }; }
+        let least = nil; let least_count = 9007199254740991; let least_tied = false;
+        let ordered = array_sort(active);
+        for ai len(ordered) {
+            let count = counts[ordered[ai]];
+            if count < least_count { least = ordered[ai]; least_count = count; least_tied = false; }
+            else if count == least_count { least_tied = true; }
+        }
+        if least_tied { return map{ winner: nil, tally: counts, rounds: rounds }; }
+        let next = []; for ai len(active) { if active[ai] != least { next[len(next)] = active[ai]; } }
+        active = next;
+    }
+    return map{ winner: nil, tally: map{}, rounds: rounds };
+}
+
+fn _delegation_target(voter, state) {
+    let current = voter; let seen = map{};
+    while map_has(state.delegations, current) {
+        if map_has(seen, current) { return nil; }
+        seen[current] = true; current = state.delegations[current].delegate_to;
+    }
+    if map_has(state.votes, current) { return current; }
+    return nil;
+}
+
+fn _tally_state(state) {
+    let proposal = state.proposal; let options = proposal.options;
+    let voters = array_sort(map_keys(state.votes)); let counts = _raw_counts(state);
+    let winner = nil; let consensus = false; let strategy = proposal.strategy;
+    let details = map{};
+    if strategy == "unanimous" {
+        let result = _winner(counts, options, len(voters) - 1);
+        winner = result.option; consensus = winner != nil and len(voters) > 0;
+    } else if strategy == "super-majority" {
+        let result = _winner(counts, options, len(voters) * 2.0 / 3.0);
+        winner = result.option; consensus = winner != nil;
+    } else if strategy == "weighted-voting" {
+        let weighted = map{}; for oi len(options) { weighted[options[oi]] = 0; }
+        let total = 0;
+        for vi len(voters) {
+            let vote = state.votes[voters[vi]];
+            let weight = num_floor(vote.confidence * 1000000.0);
+            weighted[vote.choice] = weighted[vote.choice] + weight; total = total + weight;
+        }
+        let result = _winner(weighted, options, total / 2.0);
+        winner = result.option; consensus = winner != nil;
+        details.weighted_tally_micros = weighted; details.total_weight_micros = total;
+    } else if strategy == "ranked-choice" {
+        let result = _ranked_tally(state);
+        winner = result.winner; consensus = winner != nil;
+        counts = result.tally; details.rounds = result.rounds;
+    } else if strategy == "delegation" {
+        counts = map{}; for oi len(options) { counts[options[oi]] = 0; }
+        let participants = map{};
+        for vi len(voters) { participants[voters[vi]] = true; }
+        let delegators = map_keys(state.delegations);
+        for di len(delegators) { participants[delegators[di]] = true; }
+        let names = array_sort(map_keys(participants));
+        for ni len(names) {
+            let target = _delegation_target(names[ni], state);
+            if target != nil { counts[state.votes[target].choice] = counts[state.votes[target].choice] + 1; }
+        }
+        let total = 0; for oi len(options) { total = total + counts[options[oi]]; }
+        let result = _winner(counts, options, total / 2.0);
+        winner = result.option; consensus = winner != nil;
+        details.participant_count = len(names); details.effective_vote_count = total;
+    } else {
+        let result = _winner(counts, options, len(voters) / 2.0);
+        winner = result.option; consensus = winner != nil;
+    }
+    let status = "open";
+    if state.closed { status = "closed"; }
+    else if _now_ms() >= proposal.deadline_ts_ms { status = "expired"; }
+    return map{
+        ok: true, format: "pb_mcp.consensus_tally.v2", proposal_id: proposal.proposal_id,
+        topic: proposal.topic, strategy: strategy, status: status, options: options,
+        votes: counts, tally: counts, vote_count: len(voters), voters: voters,
+        winning_option: winner, consensus_reached: consensus,
+        details: details, advisory_only: true, authenticated_identity: false
+    };
 }
 
 fn consensus_propose(args) {
-    let id = "proposal-" + str(_now_ms()) + "-" + str(len(_rows()) + 1);
+    args = _args(args, ["from_agent", "topic", "title", "description", "body",
+        "options", "deadline_ms", "strategy", "_path"]);
+    if map_has(args, "topic") and map_has(args, "title") { throw "topic aliases are mutually exclusive"; }
+    if map_has(args, "description") and map_has(args, "body") { throw "description aliases are mutually exclusive"; }
+    let proposer = _identity(try args.from_agent catch "pblang-agent", "from_agent");
+    let topic = _text(try args.topic catch try args.title catch "proposal", "topic", 256);
+    let description = _text(try args.description catch try args.body catch "", "description", 8192, false, false);
+    let options = _options(try args.options catch ["yes", "no"]);
+    let window = _integer(try args.deadline_ms catch nil, "deadline_ms", 60000, 1000, 604800000);
+    let strategy = _strategy(try args.strategy catch "simple-majority");
+    let now = _now_ms();
+    let id = "proposal-" + str_slice(sha256(base64_encode_bytes(random_bytes(32)) + ":" + str(now)), 0, 32);
+    let held = _open_locked(_path(args));
     let row = map{
-        event: "proposal",
-        proposal_id: id,
-        ts_ms: _now_ms(),
-        from_agent: try args.from_agent catch "pblang-agent",
-        title: try args.title catch try args.question catch "proposal",
-        body: try args.body catch "",
-        options: try args.options catch ["yes", "no"],
-        closed: false,
+        event: "proposal", proposal_id: id, created_ms: now,
+        deadline_ms: window, deadline_ts_ms: now + window,
+        from_agent: proposer, proposer: proposer, topic: topic, title: topic,
+        description: description, body: description, options: options,
+        strategy: strategy, version: 2
     };
-    return _append(row);
+    held.rows[len(held.rows)] = row; _publish(held);
+    row.ok = true; row.format = "pb_mcp.consensus_proposal.v2";
+    row.status = "open"; row.advisory_only = true; row.authenticated_identity = false;
+    return row;
 }
 
 fn consensus_vote(args) {
-    let id = str(try args.proposal_id catch try args.id catch "");
-    let p = _proposal(id);
-    if p == nil { return map{ ok: false, error: "proposal not found", proposal_id: id }; }
-    if (try p.closed catch false) == true { return map{ ok: false, error: "proposal is closed", proposal_id: id }; }
-    let row = map{
-        event: "vote",
-        proposal_id: id,
-        ts_ms: _now_ms(),
-        agent: try args.agent catch try args.from_agent catch "pblang-agent",
-        option: try args.option catch try args.vote catch "",
-        reason: try args.reason catch "",
-    };
-    return _append(row);
+    args = _args(args, ["proposal_id", "id", "voter", "agent", "from_agent",
+        "choice", "option", "vote", "confidence", "rationale", "reason",
+        "rankings", "delegate_to", "_path"]);
+    let aliases = 0;
+    if map_has(args, "proposal_id") { aliases = aliases + 1; }
+    if map_has(args, "id") { aliases = aliases + 1; }
+    if aliases != 1 { throw "exactly one proposal_id alias is required"; }
+    let who_count = 0;
+    if map_has(args, "voter") { who_count = who_count + 1; }
+    if map_has(args, "agent") { who_count = who_count + 1; }
+    if map_has(args, "from_agent") { who_count = who_count + 1; }
+    if who_count > 1 { throw "voter aliases are mutually exclusive"; }
+    let id = _proposal_id(try args.proposal_id catch args.id);
+    let voter = _identity(try args.voter catch try args.agent catch try args.from_agent catch "pblang-agent", "voter");
+    let held = _open_locked(_path(args)); let state = _find_proposal(held.rows, id);
+    if state == nil { _release(held); throw "proposal not found"; }
+    if state.closed { _release(held); throw "proposal is closed"; }
+    if _now_ms() >= state.proposal.deadline_ts_ms { _release(held); throw "proposal has expired"; }
+    if map_has(state.votes, voter) or map_has(state.delegations, voter) {
+        _release(held); throw "voter has already participated in this proposal";
+    }
+    let delegate = try args.delegate_to catch nil;
+    if delegate != nil {
+        delegate = _identity(delegate, "delegate_to");
+        if delegate == voter { _release(held); throw "a voter cannot delegate to itself"; }
+        if state.proposal.strategy != "delegation" { _release(held); throw "delegation requires the delegation strategy"; }
+        let cursor = delegate; let seen = map{}; seen[voter] = true;
+        while map_has(state.delegations, cursor) {
+            if map_has(seen, cursor) { _release(held); throw "circular delegation rejected"; }
+            seen[cursor] = true; cursor = state.delegations[cursor].delegate_to;
+        }
+        if map_has(seen, cursor) { _release(held); throw "circular delegation rejected"; }
+        let row = map{ event: "delegation", proposal_id: id, voter: voter,
+            delegate_to: delegate, ts_ms: _now_ms(), version: 2 };
+        held.rows[len(held.rows)] = row; _publish(held);
+        row.ok = true; row.format = "pb_mcp.consensus_vote.v2";
+        row.status = "recorded"; row.advisory_only = true; row.authenticated_identity = false;
+        return row;
+    }
+    let choice_count = 0;
+    if map_has(args, "choice") { choice_count = choice_count + 1; }
+    if map_has(args, "option") { choice_count = choice_count + 1; }
+    if map_has(args, "vote") { choice_count = choice_count + 1; }
+    if choice_count > 1 { _release(held); throw "choice aliases are mutually exclusive"; }
+    let choice = _text(try args.choice catch try args.option catch try args.vote catch "", "choice", 128);
+    if not _contains(state.proposal.options, choice) { _release(held); throw "choice is not a proposal option"; }
+    let confidence = _number(try args.confidence catch nil, "confidence", 1.0, 0.0, 1.0);
+    let rationale = _text(try args.rationale catch try args.reason catch "", "rationale", 4096, false, false);
+    if sec.looks_like_secret(rationale) { _release(held); throw "rationale appears to contain a secret"; }
+    let rankings = try args.rankings catch [choice];
+    if type(rankings) != "array" or len(rankings) < 1 or len(rankings) > len(state.proposal.options) {
+        _release(held); throw "rankings must contain between 1 and the proposal option count";
+    }
+    let clean_rankings = [];
+    for i len(rankings) {
+        let ranked = _text(rankings[i], "rankings[" + str(i) + "]", 128);
+        if not _contains(state.proposal.options, ranked) or _contains(clean_rankings, ranked) {
+            _release(held); throw "rankings must be unique proposal options";
+        }
+        clean_rankings[len(clean_rankings)] = ranked;
+    }
+    if clean_rankings[0] != choice { _release(held); throw "choice must be the first ranked option"; }
+    let row = map{ event: "vote", proposal_id: id, voter: voter, agent: voter,
+        choice: choice, option: choice, confidence: confidence, rationale: rationale,
+        rankings: clean_rankings, ts_ms: _now_ms(), version: 2 };
+    held.rows[len(held.rows)] = row; _publish(held);
+    row.ok = true; row.format = "pb_mcp.consensus_vote.v2";
+    row.status = "recorded"; row.advisory_only = true; row.authenticated_identity = false;
+    return row;
 }
 
 fn consensus_tally(args) {
-    let id = str(try args.proposal_id catch try args.id catch "");
-    let rows = _rows();
-    let votes_by_agent = map{};
-    let closed = false;
-    let proposal = nil;
-    for i len(rows) {
-        if str(try rows[i].proposal_id catch "") == id {
-            if (try rows[i].event catch "") == "proposal" { proposal = rows[i]; }
-            if (try rows[i].event catch "") == "close" { closed = true; }
-            if (try rows[i].event catch "") == "vote" {
-                votes_by_agent[str(try rows[i].agent catch "")] = rows[i].option;
-            }
-        }
-    }
-    let counts = map{};
-    let agents = map_keys(votes_by_agent);
-    for i len(agents) {
-        let opt = str(votes_by_agent[agents[i]]);
-        let cur = try counts[opt] catch 0;
-        counts[opt] = cur + 1;
-    }
-    return map{ proposal_id: id, proposal: proposal, closed: closed, votes: counts, participants: len(agents) };
+    args = _args(args, ["proposal_id", "id", "_path"]);
+    let id = _proposal_id(try args.proposal_id catch try args.id catch "");
+    let held = _open_locked(_path(args)); let state = _find_proposal(held.rows, id); _release(held);
+    if state == nil { throw "proposal not found"; }
+    return _tally_state(state);
 }
 
 fn consensus_list(args) {
-    let rows = _rows();
-    let proposals = [];
+    args = _args(args, ["limit", "_path"]);
+    let limit = _integer(try args.limit catch nil, "limit", 100, 1, 500);
+    let held = _open_locked(_path(args)); let rows = held.rows; _release(held);
+    let ids = []; let seen = map{};
     for i len(rows) {
         if (try rows[i].event catch "") == "proposal" {
-            let t = consensus_tally(map{ proposal_id: rows[i].proposal_id });
-            if t.closed != true { proposals[len(proposals)] = t; }
+            let id = str(try rows[i].proposal_id catch "");
+            if id != "" and not map_has(seen, id) { ids[len(ids)] = id; seen[id] = true; }
         }
     }
-    return proposals;
+    let proposals = [];
+    for i len(ids) {
+        if len(proposals) < limit {
+            let state = _find_proposal(rows, ids[i]); let tally = _tally_state(state);
+            if tally.status == "open" {
+                proposals[len(proposals)] = map{
+                    proposal_id: ids[i], topic: state.proposal.topic,
+                    proposer: state.proposal.proposer, strategy: state.proposal.strategy,
+                    options: state.proposal.options, deadline_ts_ms: state.proposal.deadline_ts_ms,
+                    vote_count: tally.vote_count, status: "open"
+                };
+            }
+        }
+    }
+    return map{ ok: true, format: "pb_mcp.consensus_list.v2", proposals: proposals,
+        entries: proposals, total: len(proposals), limit: limit,
+        advisory_only: true, authenticated_identity: false };
 }
 
 fn consensus_close(args) {
-    let id = str(try args.proposal_id catch try args.id catch "");
-    let row = map{ event: "close", proposal_id: id, ts_ms: _now_ms(), by: try args.by catch try args.from_agent catch "pblang-agent" };
-    _append(row);
-    return consensus_tally(map{ proposal_id: id });
+    args = _args(args, ["proposal_id", "id", "by", "from_agent", "_path"]);
+    let id = _proposal_id(try args.proposal_id catch try args.id catch "");
+    let by = _identity(try args.by catch try args.from_agent catch "pblang-agent", "by");
+    let held = _open_locked(_path(args)); let state = _find_proposal(held.rows, id);
+    if state == nil { _release(held); throw "proposal not found"; }
+    if state.closed { _release(held); throw "proposal is already closed"; }
+    if _now_ms() >= state.proposal.deadline_ts_ms { _release(held); throw "proposal has expired"; }
+    let row = map{ event: "close", proposal_id: id, by: by, ts_ms: _now_ms(), version: 2 };
+    held.rows[len(held.rows)] = row; _publish(held); state.closed = true;
+    let result = _tally_state(state); result.closed_by = by; result.status = "closed";
+    result.format = "pb_mcp.consensus_close.v2"; return result;
 }
 
 fn call_consensus(tool, args) {
@@ -127,15 +564,9 @@ fn call_consensus(tool, args) {
 }
 
 fn implemented_tools() {
-    return [
-        "consensus_propose",
-        "consensus_vote",
-        "consensus_tally",
-        "consensus_list",
-        "consensus_close",
-    ];
+    return ["consensus_propose", "consensus_vote", "consensus_tally",
+        "consensus_list", "consensus_close"];
 }
 
-export implemented_tools, call_consensus,
-       consensus_propose, consensus_vote, consensus_tally,
-       consensus_list, consensus_close;
+export implemented_tools, call_consensus, consensus_propose, consensus_vote,
+       consensus_tally, consensus_list, consensus_close;

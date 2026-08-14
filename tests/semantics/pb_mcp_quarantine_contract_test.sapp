@@ -1,0 +1,96 @@
+let PROTECT = import("src/protect_tools.sapp");
+let SEC = import("src/security.sapp");
+let REGISTRY = import("src/functional_registry.sapp");
+let CATALOG = import("src/catalog.sapp");
+
+fn fail(message) { throw "FAIL pb_mcp_quarantine_contract: " + message; }
+fn expect(value, message) { if value != true { fail(message); } }
+fn rejected(action) { return (try { action(); false } catch true); }
+
+let token = str_slice(sha256(str(now_ms()) + base64_encode_bytes(random_bytes(16))), 0, 24);
+let first_path = ".pb-mcp-quarantine-fixture-" + token + ".bin";
+let rollback_path = ".pb-mcp-quarantine-rollback-" + token + ".bin";
+let payload = [0, 1, 2, 255, 10, 65];
+fs_write_bytes(first_path, payload);
+fs_write_bytes(rollback_path, [1, 2, 3]);
+
+expect(rejected(fn() {
+    PROTECT.protect_quarantine_file(map{ path: first_path, unexpected: true });
+}), "unknown arguments fail closed");
+let rollback_rejected = rejected(fn() {
+    PROTECT.protect_quarantine_file(map{ path: rollback_path, max_bytes: 2 });
+});
+expect(rollback_rejected and fs_read_bytes(rollback_path) == [1, 2, 3],
+    "bounded validation failure rolls the original namespace entry back byte-exactly");
+
+let quarantined = PROTECT.protect_quarantine_file(map{ path: first_path, max_bytes: 64 });
+expect(quarantined.ok and quarantined.quarantined and quarantined.source_removed
+       and quarantined.namespace_move_atomic and quarantined.destination_no_replace
+       and quarantined.descriptor_bound_parents and quarantined.metadata_verified
+       and quarantined.metadata_atomic_visibility and quarantined.metadata_no_replace
+       and regex_match(quarantined.sha256, "^[0-9a-f]{64}$")
+       and (quarantined.confidentiality_boundary == "unix-owner-only"
+            or quarantined.confidentiality_boundary == "filesystem-mount-policy")
+       and not (try fs_exists(first_path) catch false),
+    "binary file is moved into private quarantine with verified metadata");
+
+let listed = PROTECT.protect_quarantine_list(map{ max_entries: 1000 });
+let listed_record = nil;
+for i len(listed.entries) {
+    if listed.entries[i].id == quarantined.id { listed_record = listed.entries[i]; break; }
+}
+expect(listed_record != nil and listed_record.integrity_ok
+       and listed_record.original_path == first_path and listed_record.size == len(payload),
+    "bounded list exposes the integrity-checked quarantine record");
+
+fs_write_bytes(first_path, [9]);
+expect(rejected(fn() {
+    PROTECT.protect_quarantine_restore(map{ id: quarantined.id, confirm: true });
+}) and fs_read_bytes(first_path) == [9],
+    "restore refuses to replace an occupied original path");
+fs_remove(first_path);
+expect(rejected(fn() {
+    PROTECT.protect_quarantine_restore(map{ id: quarantined.id, confirm: false });
+}), "restore requires explicit confirmation");
+let restored = PROTECT.protect_quarantine_restore(map{ id: quarantined.id, confirm: true });
+expect(restored.ok and restored.restored and restored.destination_no_replace
+       and fs_read_bytes(first_path) == payload,
+    "confirmed restore returns byte-exact content without replacement");
+
+let second = PROTECT.protect_quarantine_file(map{ path: first_path, max_bytes: 64 });
+expect(rejected(fn() {
+    PROTECT.protect_quarantine_delete(map{ id: second.id, confirmation: "DELETE:wrong" });
+}), "permanent deletion confirmation is bound to the exact quarantine id");
+let deleted = PROTECT.protect_quarantine_delete(map{
+    id: second.id, confirmation: "DELETE:" + second.id
+});
+expect(deleted.ok and deleted.deleted and deleted.object_removed
+       and deleted.metadata_removed and not deleted.recoverable,
+    "confirmed permanent delete removes both verified object and metadata");
+
+let symlink_path = ".pb-mcp-quarantine-link-" + token;
+let linked = try proc_spawn_wait("/bin/ln", ["-s", "/etc/passwd", symlink_path]) catch nil;
+if linked != nil and linked.exit_code == 0 {
+    expect(rejected(fn() { PROTECT.protect_quarantine_file(map{ path: symlink_path }); }),
+        "symlink targets cannot enter quarantine");
+    try fs_remove(symlink_path) catch nil;
+}
+
+let names = ["protect_quarantine_file", "protect_quarantine_list",
+    "protect_quarantine_restore", "protect_quarantine_delete"];
+for i len(names) {
+    let record = REGISTRY.classify(names[i], true);
+    expect(record.status == "complete" and not record.public_mcp
+           and len(record.evidence_ids) > 0,
+        names[i] + " has exact private completion evidence");
+    let discovered = CATALOG.find_tool(names[i]);
+    expect(discovered != nil and discovered.functional_status == "complete"
+           and not discovered.public_mcp,
+        names[i] + " is discoverable with honest private status");
+}
+expect(REGISTRY.validate_arguments("protect_quarantine_file", map{ path: "a.bin" }).ok
+       and not REGISTRY.validate_arguments("protect_quarantine_file", map{ path: "../a" }).ok,
+    "quarantine schema enforces project-relative paths");
+
+try fs_remove(rollback_path) catch nil;
+print "pb_mcp_quarantine_contract_pass";

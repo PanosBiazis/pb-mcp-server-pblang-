@@ -1,0 +1,108 @@
+let MCP = import("src/mcp_tools.sapp");
+let FUNCTIONAL = import("src/functional_registry.sapp");
+let CATALOG = import("src/catalog.sapp");
+
+fn expect(condition, message) {
+    if not condition { throw "FAIL MCP helpers: " + message; }
+}
+
+let manifest = MCP.mcp_manifest_validate(map{ manifest: map{
+    name: "demo", tools: [map{
+        name: "demo.echo", description: "Echo one value",
+        input_schema: map{ type: "object" }, annotations: map{ readOnlyHint: true }
+    }]
+} });
+expect(manifest.valid and manifest.tool_count == 1 and len(manifest.errors) == 0 and
+       len(manifest.warnings) == 0 and manifest.server_name == "demo",
+    "complete manifest must validate without warnings");
+let bad_manifest = MCP.mcp_manifest_validate(map{ text:
+    "{\"server_name\":\"bad\",\"tools\":[{\"name\":\"same\"},{\"name\":\"same\"}]}" });
+expect(not bad_manifest.valid and len(bad_manifest.errors) == 1 and
+       len(bad_manifest.warnings) == 6,
+    "duplicate names and absent descriptive metadata must be reported deterministically");
+expect((try MCP.mcp_manifest_validate(map{ text: "{" }) catch "blocked") == "blocked" and
+       (try MCP.mcp_manifest_validate(map{ manifest: map{}, text: "{}" }) catch "blocked") == "blocked",
+    "invalid JSON and ambiguous manifest inputs must fail closed");
+
+let spec = MCP.mcp_tool_spec_generate(map{
+    name: "demo.echo", description: "Echo", properties: map{ value: map{ type: "string" } },
+    required: ["value"], title: "Demo echo", read_only: true
+});
+expect(spec.format == "pb_mcp.mcp_tool_spec_generate.v1" and not spec.executable and
+       spec.tool.input_schema.required[0] == "value" and
+       not spec.tool.input_schema.additionalProperties,
+    "tool specs must be versioned, strict, and explicitly non-executing");
+expect((try MCP.mcp_tool_spec_generate(map{
+    name: "demo", properties: map{}, required: ["missing"]
+}) catch "blocked") == "blocked", "required fields absent from properties must be refused");
+
+let stdio = MCP.mcp_server_config_generate(map{});
+let http = MCP.mcp_server_config_generate(map{
+    transport: "http", url: "https://127.0.0.1:8090/mcp", headers: map{ Accept: "application/json" }
+});
+expect(stdio.config.transport == "stdio" and stdio.transport == "stdio" and
+       stdio.args[len(stdio.args) - 1] == "stdio" and not stdio.executed and
+       http.config.transport == "http" and http.transport == "streamable-http" and
+       http.url == "https://127.0.0.1:8090/mcp",
+    "server config must preserve canonical and legacy transport views without execution");
+
+let prompt = MCP.mcp_prompt_template_validate(map{
+    template: "Hello {name}, {name}", variables: ["name", "unused"]
+});
+let malformed_prompt = MCP.mcp_prompt_template_validate(map{
+    template: "Hello {not valid", variables: []
+});
+expect(prompt.valid and len(prompt.used_variables) == 1 and len(prompt.warnings) == 1 and
+       not malformed_prompt.valid and len(malformed_prompt.errors) == 1,
+    "prompt placeholders must be deduplicated and malformed braces rejected");
+let resource = MCP.mcp_resource_template_validate(map{
+    uri_template: "pb://project/{project}/file/{path}"
+});
+expect(resource.valid and len(resource.variables) == 2 and resource.variables[0] == "project" and
+       not MCP.mcp_resource_template_validate(map{ template: "missing/{bad name}" }).valid,
+    "resource templates must require a scheme and valid balanced placeholders");
+
+let sampling = MCP.mcp_sampling_request_plan(map{
+    prompt: "Fix this code bug", max_tokens: 2048, temperature: 0.1,
+    include_context: "server"
+});
+expect(not sampling.executed and sampling.request.model_profile == "coding-strong" and
+       sampling.request.max_tokens == 2048 and sampling.request.include_context == "server",
+    "sampling helper must publish a bounded deterministic plan without provider execution");
+expect((try MCP.mcp_sampling_request_plan(map{
+    prompt: "x", max_tokens: 64001
+}) catch "blocked") == "blocked", "sampling bounds must fail closed");
+
+let hints = MCP.mcp_env_hints(map{});
+expect(hints.format == "pb_mcp.mcp_env_hints.v1" and
+       (try hints.PB_PROJECT_ROOT catch "absent") != (try env_get("PB_PROJECT_ROOT") catch "absent"),
+    "environment hints must expose only redacted root metadata");
+
+let public_names = map{};
+let public = CATALOG.tool_catalog();
+for i len(public) { if public[i].public_mcp { public_names[public[i].name] = true; } }
+let public_helpers = ["mcp_tool_spec_generate", "mcp_server_config_generate",
+    "mcp_prompt_template_validate", "mcp_resource_template_validate",
+    "mcp_sampling_request_plan", "mcp_manifest_validate"];
+for i len(public_helpers) {
+    let state = FUNCTIONAL.classify(public_helpers[i], true);
+    expect(state.status == "complete" and len(state.evidence_ids) == 2 and
+           (try public_names[public_helpers[i]] catch false),
+        public_helpers[i] + " must have evidence-backed public discovery");
+}
+let env_state = FUNCTIONAL.classify("mcp_env_hints", true);
+expect(env_state.status == "complete" and not env_state.public_mcp and
+       not (try public_names.mcp_env_hints catch false),
+    "redacted environment diagnostics remain complete but private-only");
+expect(FUNCTIONAL.validate_arguments("mcp_sampling_request_plan", map{
+           prompt: "test", max_tokens: 1, temperature: 0, include_context: "none"
+       }).ok and
+       not FUNCTIONAL.validate_arguments("mcp_resource_template_validate", map{
+           uri_template: "pb://x/{id}", template: "pb://y/{id}"
+       }).ok and
+       not FUNCTIONAL.validate_arguments("mcp_tool_spec_generate", map{
+           name: "bad name"
+       }).ok,
+    "public schemas must reject ambiguous aliases and invalid names");
+
+print "pb_mcp_mcp_helpers_contract_pass";

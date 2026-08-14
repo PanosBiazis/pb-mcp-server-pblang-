@@ -1,0 +1,70 @@
+let CONVERT = import("src/convert_tools.sapp");
+let REGISTRY = import("src/functional_registry.sapp");
+let ROUTER = import("src/router.sapp");
+
+fn expect(condition, message) { if not condition { throw message; } }
+
+fn expect_throw(callable, message) {
+    let failed = try { callable(); false } catch true;
+    expect(failed, message);
+}
+
+fn main() {
+    let latin = CONVERT.convert_encoding(map{
+        text: "caf" + strfromcharcode(233), from_enc: "latin-1", to_enc: "utf-8"
+    });
+    expect(latin.text == "café", "Latin-1 byte envelope decodes to Unicode");
+    expect(latin.hex == "636166c3a9", "UTF-8 output bytes are exact");
+    expect(latin.replacement_characters_used == false, "transcoding never substitutes malformed input");
+
+    let utf16 = CONVERT.convert_encoding(map{ text: "A🙂", from_enc: "utf8", to_enc: "utf16be" });
+    expect(utf16.text == nil and utf16.hex == "0041d83dde42", "UTF-16BE output uses a binary envelope");
+    let back_envelope = "";
+    let utf16_bytes = [0, 65, 216, 61, 222, 66];
+    for i len(utf16_bytes) { back_envelope = back_envelope + strfromcharcode(utf16_bytes[i]); }
+    let back = CONVERT.convert_encoding(map{ text: back_envelope, from_enc: "utf-16be", to_enc: "utf-8" });
+    expect(back.text == "A🙂", "UTF-16BE byte envelope round-trips supplementary scalars");
+
+    expect_throw(fn() { CONVERT.convert_encoding(map{
+        text: strfromcharcode(129), from_enc: "windows-1252", to_enc: "utf-8"
+    }); }, "undefined Windows-1252 bytes fail closed");
+    expect_throw(fn() { CONVERT.convert_encoding(map{
+        text: "Ω", from_enc: "latin-1", to_enc: "utf-8"
+    }); }, "legacy source envelope rejects scalars above one byte");
+    expect_throw(fn() { CONVERT.convert_encoding(map{
+        text: "x", from_enc: "utf-8", to_enc: "ascii", ignored: true
+    }); }, "direct encoding calls reject unknown arguments");
+
+    let fixture = "tests/fixtures/pb_mcp_hexdump_fixture.bin";
+    fs_write_bytes(fixture, [0, 65, 127, 128, 255, 66]);
+    let dump = CONVERT.convert_binary_hexdump(map{ path: fixture, max_bytes: 5, width: 4 });
+    expect(dump.inspected_bytes == 5 and dump.source_size == 6 and dump.truncated,
+           "hexdump reports exact bounded truncation");
+    expect(dump.rows[0].hex == "00 41 7f 80" and dump.rows[0].ascii == ".A..",
+           "hexdump renders binary bytes and printable ASCII exactly");
+    expect(dump.rows[1].offset == 4 and dump.rows[1].hex == "ff",
+           "hexdump preserves row offsets");
+    expect(dump.race_resistant and dump.bounded_prefix,
+           "hexdump uses descriptor-confined bounded reads");
+    expect_throw(fn() { CONVERT.convert_binary_hexdump(map{ path: "../pblang.lock" }); },
+                 "hexdump rejects path traversal");
+    fs_remove(fixture);
+
+    let encoding_state = REGISTRY.classify("convert_encoding", true);
+    expect(encoding_state.status == "complete" and encoding_state.public_mcp,
+           "encoding is public only with complete evidence");
+    let hex_state = REGISTRY.classify("convert_binary_hexdump", true);
+    expect(hex_state.status == "complete" and hex_state.public_mcp,
+           "hexdump is public only with complete evidence");
+    expect(not REGISTRY.validate_arguments("convert_binary_hexdump", map{
+        path: fixture, max_bytes: 65537
+    }).ok, "hexdump schema enforces the byte ceiling");
+
+    let routed = ROUTER.call("convert_encoding", map{
+        text: "plain", from_enc: "utf-8", to_enc: "utf-8"
+    });
+    expect(routed.ok and routed.value.text == "plain", "encoding dispatch is executable");
+    print "pb_mcp_convert_extended_contract_pass";
+}
+
+main();

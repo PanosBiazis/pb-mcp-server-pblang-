@@ -1,0 +1,55 @@
+let IDE = import("src/ide_tools.sapp");
+let FUNCTIONAL = import("src/functional_registry.sapp");
+
+fn expect(value, message) { if not value { throw "FAIL IDE test: " + message; } }
+
+let runtime = path_join(path_dirname(cwd()), "pblang/target/release/pblang");
+let fixture = "tests/fixtures/pb_mcp_ide_test_fixture.sapp";
+
+fn run_case(environment, label) {
+    let argv = environment;
+    argv[len(argv)] = "PBLANG_BIN=" + runtime;
+    argv[len(argv)] = runtime; argv[len(argv)] = "run";
+    argv[len(argv)] = fixture; argv[len(argv)] = "--allow-all";
+    let result = proc_spawn_wait("/usr/bin/env", argv);
+    expect(result.exit_code == 0 and str_contains(result.stdout, "pb_mcp_ide_test_fixture_pass"),
+        label + ": " + result.stderr);
+}
+
+run_case(["PB_NETWORK_PROFILE=local", "PB_IDE_TEST_ENABLE=1",
+    "PB_TERMINAL_ENABLE=1", "PB_TERMINAL_ALLOW=pblang", "PB_IDE_TEST_EXPECTED=allow"],
+    "explicit PBLang runner");
+run_case(["-u", "PB_IDE_TEST_ENABLE", "PB_NETWORK_PROFILE=local", "PB_TERMINAL_ENABLE=1",
+    "PB_TERMINAL_ALLOW=pblang", "PB_IDE_TEST_EXPECTED=deny"],
+    "missing IDE capability");
+run_case(["PB_NETWORK_PROFILE=local", "PB_IDE_TEST_ENABLE=1",
+    "PB_TERMINAL_ENABLE=1", "PB_TERMINAL_ALLOW=printf", "PB_IDE_TEST_EXPECTED=deny"],
+    "missing runner allowlist");
+run_case(["PB_NETWORK_PROFILE=public", "PB_IDE_TEST_ENABLE=1",
+    "PB_TERMINAL_ENABLE=1", "PB_TERMINAL_ALLOW=pblang", "PB_IDE_TEST_EXPECTED=deny"],
+    "public profile");
+
+let state = FUNCTIONAL.classify("ide_run_test", true);
+expect(state.status == "complete" and not state.public_mcp and len(state.evidence_ids) == 3,
+    "ide_run_test must be complete but private");
+expect(FUNCTIONAL.validate_arguments("ide_run_test", map{
+    language: "pblang", path: "tests/fixtures/pb_mcp_ide_test_target.sapp",
+    timeout_ms: 10000, max_output_bytes: 12000
+}).ok, "valid schema rejected");
+expect(not FUNCTIONAL.validate_arguments("ide_run_test", map{
+    language: "cobol", path: "tests"
+}).ok, "unknown language must fail schema validation");
+expect(not FUNCTIONAL.validate_arguments("ide_run_test", map{
+    language: "pblang", path: "../outside"
+}).ok, "traversal must fail schema validation");
+expect(not FUNCTIONAL.validate_arguments("ide_run_test", map{
+    language: "pblang", path: "tests", typo: true
+}).ok, "unknown input must fail schema validation");
+expect(not FUNCTIONAL.validate_arguments("ide_run_test", map{
+    language: "rust", path: "tests", filter: "--doc"
+}).ok or (try { IDE.ide_run_test(map{ language: "rust", path: "tests", filter: "--doc" }); false } catch true),
+    "option-shaped Rust filter must fail at a validated or direct boundary");
+
+let direct_unknown = try { IDE.ide_run_test(map{ language: "cobol", path: "tests" }); false } catch true;
+expect(direct_unknown, "direct unknown language must fail closed");
+print "pb_mcp_ide_test_contract_pass";

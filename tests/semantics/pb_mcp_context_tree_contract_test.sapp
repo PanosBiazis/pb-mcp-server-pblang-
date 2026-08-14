@@ -1,0 +1,113 @@
+let CORE = import("src/core_tools.sapp");
+let CONTEXT = import("src/context_tools.sapp");
+let SEC = import("src/security.sapp");
+let FUNCTIONAL = import("src/functional_registry.sapp");
+let PROTOCOL = import("src/mcp_protocol.sapp");
+
+let ROOT = ".pb-mcp-context-tree-contract";
+
+fn expect(condition, message) { if not condition { throw message; } }
+fn rejected(fn_) { return try { fn_(); false } catch true; }
+
+fn mcp_call(id, name, arguments) {
+    return PROTOCOL.handle(map{
+        jsonrpc: "2.0", id: id, method: "tools/call",
+        params: map{ name: name, arguments: arguments }
+    });
+}
+
+fn cleanup() {
+    try SEC.remove_project_path(ROOT + "/src/nested/data.txt") catch nil;
+    try SEC.remove_project_path(ROOT + "/src/main.sapp") catch nil;
+    try SEC.remove_project_path(ROOT + "/.env") catch nil;
+    try SEC.remove_project_path(ROOT + "/secret-token-cache/key.txt") catch nil;
+    try SEC.remove_project_path(ROOT + "/src/nested") catch nil;
+    try SEC.remove_project_path(ROOT + "/src") catch nil;
+    try SEC.remove_project_path(ROOT + "/secret-token-cache") catch nil;
+    try SEC.remove_project_path(ROOT + "/README.md") catch nil;
+    try SEC.remove_project_path(ROOT) catch nil;
+}
+
+fn main() {
+    if platform() != "linux" { throw "tree contract requires Linux descriptor confinement"; }
+    cleanup();
+    SEC.ensure_project_dir(ROOT + "/src/nested");
+    SEC.ensure_project_dir(ROOT + "/secret-token-cache");
+    SEC.write_project_text_atomic(ROOT + "/README.md", "fixture");
+    SEC.write_project_text_atomic(ROOT + "/src/main.sapp", "print 1;");
+    SEC.write_project_text_atomic(ROOT + "/src/nested/data.txt", "data");
+    SEC.write_project_text_atomic(ROOT + "/.env", "PRIVATE=1");
+    SEC.write_project_text_atomic(ROOT + "/secret-token-cache/key.txt", "private");
+
+    let tree = CORE.project_tree(map{ path: ROOT, max_depth: 3, max_entries: 20 });
+    expect(str_starts_with(tree, ROOT + "\n") and str_contains(tree, "[D] src") and
+           str_contains(tree, "[F] main.sapp") and str_contains(tree, "[F] data.txt"),
+        "tree publishes deterministic typed hierarchy from confined traversal");
+    expect(not str_contains(tree, ".env") and not str_contains(tree, "secret-token-cache") and
+           not str_contains(tree, "PRIVATE"),
+        "tree prunes sensitive paths and never reads file contents");
+    let shallow = CORE.project_tree(map{ dir: ROOT, max_depth: 0, max_entries: 20 });
+    expect(str_contains(shallow, "[D] src") and not str_contains(shallow, "main.sapp"),
+        "depth zero returns only direct children with correct directory typing");
+    let capped = CORE.project_tree(map{ path: ROOT, max_depth: 3, max_entries: 2 });
+    expect(str_contains(capped, "[truncated: max 2 entries"),
+        "global entry cap is visible in the result");
+    expect(rejected(fn() { CORE.project_tree(map{ path: ROOT, dir: ROOT }); }),
+        "tree rejects conflicting path aliases");
+    expect(rejected(fn() { CORE.project_tree(map{ path: ROOT + "/missing" }); }),
+        "missing roots fail closed instead of producing an empty tree");
+
+    let packed = CONTEXT.pack_context(map{
+        segments: ["one\none\ntwo", "three  four"], segment_labels: ["A", "B"],
+        max_chars: 200, mode: "truncate", dedupe_lines: true
+    });
+    expect(packed.format == "pb_mcp.pack_context.v2" and packed.packed_segments == 2 and
+           packed.text == "## A\none\ntwo\n## B\nthree  four" and not packed.truncated,
+        "labeled pack deduplicates lines in first-occurrence order");
+    let head_tail = CONTEXT.pack_context(map{
+        items: ["0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"], labels: ["edge"],
+        max_chars: 30, mode: "head_tail"
+    });
+    expect(len(head_tail.text) == 30 and head_tail.truncated,
+        "head-tail packing obeys the exact global character budget");
+    let complete_lines = CONTEXT.pack_context(map{
+        segments: ["first\nsecond-long\nthird"], segment_labels: ["L"],
+        max_chars: 10, mode: "lines_only"
+    });
+    expect(complete_lines.text == "## L\nfirst" and len(complete_lines.text) == 10,
+        "lines-only packing never emits a partial line");
+    let dense = CONTEXT.pack_context(map{
+        segments: [" alpha  \n beta\t gamma "], max_chars: 100, mode: "dense"
+    });
+    expect(dense.text == "## segment-1 alpha beta gamma" and dense.collapse_whitespace,
+        "dense packing collapses whitespace deterministically");
+    expect(rejected(fn() { CONTEXT.pack_context(map{
+        segments: ["a", "b"], segment_labels: ["only-one"]
+    }); }), "label count must match segment count");
+    expect(rejected(fn() { CONTEXT.pack_context(map{
+        segments: ["a"], items: ["b"]
+    }); }), "segment aliases are mutually exclusive");
+
+    let names = ["project_tree", "pack_context"];
+    for i len(names) {
+        let state = FUNCTIONAL.classify(names[i], true);
+        expect(state.status == "complete" and state.public_mcp and len(state.evidence_ids) >= 2,
+            names[i] + " must be complete, public, and evidenced");
+    }
+    expect(not FUNCTIONAL.validate_arguments("project_tree", map{ path: ROOT, dir: ROOT }).ok,
+        "tree MCP schema rejects path aliases together");
+    expect(not FUNCTIONAL.validate_arguments("pack_context", map{ segments: [], max_chars: 20 }).ok,
+        "pack MCP schema rejects empty segments");
+    let called = mcp_call(101, "pack_context", map{
+        segments: ["alpha", "beta"], segment_labels: ["A", "B"],
+        max_chars: 100, mode: "truncate"
+    });
+    expect(called.value.result.structuredContent.packed_segments == 2 and
+           called.value.result.structuredContent.executes == false,
+        "public MCP exposes the same bounded non-executing pack contract");
+
+    cleanup();
+    print "pb_mcp_context_tree_contract_pass";
+}
+
+main();

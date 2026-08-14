@@ -1,0 +1,44 @@
+let ML = import("src/ml_tools.sapp");
+let F = import("src/functional_registry.sapp");
+let SEC = import("src/security.sapp");
+let GGUF = import("stdlib:gguf.sapp");
+let FIXTURE = import("tests/helpers/safetensors_fixture.sapp");
+
+let SOURCE = ".pb-mcp-gguf-source.safetensors"; let OUTPUT = ".pb-mcp-gguf-output.gguf";
+fn fail(message) { throw "FAIL " + message; }
+fn expect(value, message) { if not value { fail(message); } }
+fn rejects(callable, message) { let rejected = false; try { callable(); } catch { rejected = true; } expect(rejected, message); }
+fn cleanup() { try SEC.remove_project_file(SOURCE) catch nil; try SEC.remove_project_file(OUTPUT) catch nil; }
+
+fn main() {
+    if (try env_get("PB_MCP_GGUF_CHILD") catch "") != "1" {
+        let child = proc_spawn_wait("/usr/bin/env", ["PB_MCP_GGUF_CHILD=1", "PB_NETWORK_PROFILE=local",
+            "PB_AI_MODEL_CONVERT_ENABLE=1", "../pblang/target/release/pblang", "run",
+            "tests/semantics/pb_mcp_gguf_contract_test.sapp", "--allow-all"]);
+        expect(child.exit_code == 0 and str_contains(child.stdout, "pb_mcp_gguf_contract_pass"),
+            "isolated GGUF contract failed: " + child.stderr); print "pb_mcp_gguf_contract_pass"; return;
+    }
+    cleanup(); SEC.write_project_bytes_atomic(SOURCE, FIXTURE.tiny_model());
+    let converted = ML.ml_convert_to_gguf(map{
+        input_path: SOURCE, output_path: OUTPUT, architecture: "pblang-test", model_name: "tiny-linear",
+        metadata: map{ "general.description": "PBLang-native conversion" },
+        tensor_name_map: map{ "linear.weight": "block.weight", "linear.bias": "block.bias" }
+    });
+    expect(converted.executed and converted.version == 3 and converted.tensor_count == 2
+        and converted.atomic and converted.foreign_runtime == false and converted.subprocess == false,
+        "real Safetensors conversion publishes verified GGUF v3 atomically");
+    let published = SEC.read_project_bytes_info(OUTPUT, GGUF.MAX_FILE_BYTES); let info = GGUF.inspect(published.bytes);
+    expect(info.valid_directory and info.valid_data_ranges and info.tensors[0].name == "block.bias"
+        and info.tensors[1].name == "block.weight", "published tensor directory and deterministic renames validate");
+    let alias_output = ".pb-mcp-gguf-alias.gguf";
+    let alias = ML.ml_convert_to_gguf(map{ model_path: SOURCE, output_path: alias_output, architecture: "alias-test" });
+    expect(alias.model_path == SOURCE and alias.model_name == "alias-test",
+        "model_path alias and omitted optional settings use their documented defaults");
+    SEC.remove_project_file(alias_output);
+    rejects(fn() { ML.ml_convert_to_gguf(map{ input_path: SOURCE, output_path: OUTPUT, architecture: "x" }); },
+        "no-replace is the safe default");
+    let registry = F.classify("ml_convert_to_gguf", true);
+    expect(registry.status == "complete" and not registry.public_mcp, "GGUF conversion is evidence-backed and private");
+    cleanup(); print "pb_mcp_gguf_contract_pass";
+}
+main();

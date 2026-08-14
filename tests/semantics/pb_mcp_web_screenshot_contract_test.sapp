@@ -1,0 +1,41 @@
+let WEB = import("src/web_tools.sapp");
+let SNAPSHOT = import("stdlib:web_snapshot.sapp");
+let PNG = import("stdlib:png.sapp");
+let FUNCTIONAL = import("src/functional_registry.sapp");
+
+fn expect(value, message) { if not value { throw "FAIL web screenshot: " + message; } }
+fn rejected(work) { return try { work(); false } catch true; }
+
+let fixture = SNAPSHOT.render_html("https://example.test", "<title>Safe</title><h1>PBLang</h1>" +
+    "<script>throw new Error('must not run')</script><p>Native bounded view.</p>",
+    map{ width: 320, height: 200 });
+let verified = PNG.decode(fixture.png, map{ max_pixels: 64000, max_output_width: 320, max_output_height: 200 });
+expect(verified.ok and fixture.renderer == "pblang-native-flow-png" and
+       not fixture.scripts_executed and not fixture.subresources_fetched and
+       not fixture.css_dom_pixel_parity, "native flow snapshot is a valid honest script-free PNG");
+
+expect(rejected(fn() { WEB.web_screenshot_url(map{ url: "http://example.com", confirm: true }); }) and
+       rejected(fn() { WEB.web_screenshot_url(map{ url: "https://example.com" }); }) and
+       rejected(fn() { WEB.web_screenshot_url(map{ url: "https://example.com", confirm: true, typo: 1 }); }),
+    "plaintext, missing confirmation and unknown arguments fail before effects");
+expect(rejected(fn() { WEB.web_screenshot_url(map{
+    url: "https://example.com", output_path: "shot.jpg", confirm: true
+}); }), "only PNG publication paths are accepted");
+expect(rejected(fn() { WEB.web_screenshot_url(map{
+    url: "https://example.com", width: 319, confirm: true
+}); }), "render dimensions fail before the network capability check");
+expect(rejected(fn() { WEB.web_screenshot_url(map{
+    url: "https://example.com", confirm: true
+}); }), "network effect denies execution without its explicit capability");
+
+let record = FUNCTIONAL.classify("web_screenshot_url", true);
+expect(record.status == "complete" and not record.public_mcp and
+       len(record.evidence_ids) == 3 and not record.input_schema.additionalProperties,
+    "web screenshot has a strict private evidence-backed contract");
+expect(not FUNCTIONAL.validate_arguments("web_screenshot_url", map{
+    url: "https://example.com", confirm: false
+}).ok and not FUNCTIONAL.validate_arguments("web_screenshot_url", map{
+    url: "http://example.com", confirm: true
+}).ok, "schema requires explicit confirmation and HTTPS");
+
+print "pb_mcp_web_screenshot_contract_pass";

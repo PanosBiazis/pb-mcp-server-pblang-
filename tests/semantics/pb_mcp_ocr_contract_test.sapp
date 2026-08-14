@@ -1,0 +1,153 @@
+let MEDIA = import("src/media_tools.sapp");
+let ROUTER = import("src/router.sapp");
+let REGISTRY = import("src/functional_registry.sapp");
+let CATALOG = import("src/catalog.sapp");
+let PIPELINE = import("stdlib:image_pipeline.sapp");
+
+let ROOT = ".pb-mcp-ocr-contract";
+fn expect(condition, message) { if not condition { throw "FAIL OCR: " + message; } }
+fn fails(callable) { return try { callable(); false } catch true; }
+fn cleanup() {
+    for name in ["source.png", "gray.png", "threshold.png", "despeckle.png",
+        "sharpen.png", "resize2x.png", "sample.pdf"] {
+        try fs_remove(ROOT + "/" + name) catch nil;
+    }
+    try fs_remove(ROOT) catch nil;
+}
+
+fn white_image(width, height) {
+    let image = [];
+    let row_template = []; for _x width { array_push(row_template, [255,255,255,255]); }
+    for _y height { array_push(image, slice(row_template, 0, len(row_template))); }
+    return image;
+}
+
+fn pad10(value) {
+    let out = str(value); while len(out) < 10 { out = "0" + out; } return out;
+}
+
+fn pdf_bytes() {
+    let parts = ["%PDF-1.4\n"];
+    let offsets = [0];
+    fn add_object(parts, offsets, number, body) {
+        let prefix = str_join(parts, ""); array_push(offsets, len(str_to_bytes(prefix)));
+        array_push(parts, str(number) + " 0 obj\n" + body + "\nendobj\n");
+    }
+    add_object(parts, offsets, 1, "<< /Type /Catalog /Pages 2 0 R >>");
+    add_object(parts, offsets, 2, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+    add_object(parts, offsets, 3, "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 240 120] /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>");
+    let stream = "BT /F1 28 Tf 20 45 Td (HELLO PB) Tj ET";
+    add_object(parts, offsets, 4, "<< /Length " + str(len(str_to_bytes(stream))) + " >>\nstream\n" + stream + "\nendstream");
+    add_object(parts, offsets, 5, "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>");
+    let body = str_join(parts, ""); let xref = len(str_to_bytes(body));
+    let table = "xref\n0 6\n0000000000 65535 f \n";
+    for i in 1 to 5 { table = table + pad10(offsets[i]) + " 00000 n \n"; }
+    return str_to_bytes(body + table + "trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n"
+        + str(xref) + "\n%%EOF\n");
+}
+
+fn child() {
+    cleanup(); fs_mkdirs(ROOT);
+    let image = white_image(160, 64);
+    let marked = PIPELINE.watermark(image, "HELLO PB", "center").image;
+    fs_write_bytes(ROOT + "/source.png", PIPELINE.encode_png(marked));
+    fs_write_bytes(ROOT + "/sample.pdf", pdf_bytes());
+
+    MEDIA.ocr_tool("ocr_file", map{ path: ROOT + "/source.png", language: "eng" });
+    let plain = ROUTER.call("ocr_file", map{ path: ROOT + "/source.png", language: "eng" });
+    expect(plain.ok and plain.value.executed and plain.value.shell_used == false
+        and plain.value.process_group_terminated and plain.value.race_resistant_read,
+        "real bounded image OCR");
+    let confidence = MEDIA.ocr_tool("ocr_with_confidence", map{ path: ROOT + "/source.png" });
+    expect(confidence.executed and type(confidence.words) == "array"
+        and confidence.word_count <= 10000 and confidence.text != "text",
+        "bounded typed TSV confidence without header leakage");
+    let table = MEDIA.ocr_tool("ocr_table", map{ path: ROOT + "/source.png" });
+    expect(table.executed and type(table.rows) == "array" and table.row_count <= 10000,
+        "bounded typed table rows");
+    let regions = MEDIA.ocr_tool("ocr_detect_text_regions", map{ path: ROOT + "/source.png" });
+    expect(regions.executed and type(regions.regions) == "array" and regions.region_count <= 10000,
+        "bounded typed text regions");
+    let batch = MEDIA.ocr_tool("ocr_batch", map{
+        paths: [ROOT + "/source.png", ROOT + "/source.png"], language: "eng"
+    });
+    expect(batch.executed and batch.input_count == 2 and len(batch.results) == 2
+        and batch.max_inputs == 32, "bounded OCR batch");
+    let languages = MEDIA.ocr_tool("ocr_list_languages", map{});
+    expect(languages.executed and languages.count >= 1 and type(languages.languages) == "array",
+        "real installed OCR language listing");
+
+    for operation in ["grayscale", "threshold", "despeckle", "sharpen", "resize2x"] {
+        let output = ROOT + "/" + operation + ".png";
+        let processed = MEDIA.ocr_tool("ocr_preprocess", map{
+            path: ROOT + "/source.png", operation: operation, output: output
+        });
+        expect(processed.executed and processed.atomic_write and processed.shell_used == false,
+            "native preprocess " + operation);
+        let decoded = PIPELINE.decode_png(fs_read_bytes(output));
+        if operation == "resize2x" { expect(decoded.width == 320 and decoded.height == 128, "resize2x dimensions"); }
+    }
+
+    let pdf = MEDIA.ocr_tool("ocr_pdf", map{
+        path: ROOT + "/sample.pdf", language: "eng", page_range: "1"
+    });
+    expect(pdf.executed and pdf.total_pages == 1 and pdf.processed_pages == 1
+        and len(pdf.pages) == 1 and pdf.max_pages_per_call == 32,
+        "bounded in-memory PDF rendering and OCR");
+
+    let names = ["ocr_batch", "ocr_detect_text_regions", "ocr_file", "ocr_from_clipboard",
+        "ocr_list_languages", "ocr_pdf", "ocr_preprocess", "ocr_screen_region", "ocr_table",
+        "ocr_tesseract", "ocr_with_confidence"];
+    for name in names {
+        let state = REGISTRY.classify(name, true);
+        expect(state.status == "complete" and len(state.evidence_ids) == 3, name + " registry evidence");
+        let discovered = CATALOG.find_tool(name);
+        expect(discovered != nil and discovered.functional_status == "complete", name + " discovery status");
+    }
+    expect(not REGISTRY.validate_arguments("ocr_batch", map{ paths: [] }).ok,
+        "empty batch rejected by schema");
+    expect(not REGISTRY.validate_arguments("ocr_screen_region", map{
+        x: 0, y: 0, width: 0, height: 1
+    }).ok, "zero-width region rejected by schema");
+    expect(fails(fn() { MEDIA.ocr_tool("ocr_file", map{
+        path: ROOT + "/source.png", language: "eng;id"
+    }); }), "language injection rejected");
+    expect(fails(fn() { MEDIA.ocr_tool("ocr_pdf", map{
+        path: ROOT + "/sample.pdf", page_range: "1-999"
+    }); }), "out-of-document page range rejected");
+    expect(fails(fn() { MEDIA.ocr_tool("ocr_file", map{ path: "../escape.png" }); }),
+        "path traversal rejected");
+    cleanup(); print "pb_mcp_ocr_contract_pass";
+}
+
+fn main() {
+    if platform() != "linux" { print "pb_mcp_ocr_contract_skipped_non_linux"; return; }
+    if (try env_get("PB_MCP_OCR_CHILD") catch "") == "1" { child(); return; }
+    let runtime = "../pblang/target/release/pblang";
+    for mode in ["ocr", "read", "write", "clipboard", "screen", "public"] {
+        let environment = ["PB_MCP_OCR_DENY_MODE=" + mode, "PB_NETWORK_PROFILE=local"];
+        if mode != "ocr" and mode != "read" { array_push(environment, "PB_MEDIA_READ_ENABLE=1"); }
+        if mode == "read" { array_push(environment, "PB_OCR_ENABLE=1"); }
+        if mode == "write" { }
+        elif mode == "clipboard" { array_push(environment, "PB_OCR_ENABLE=1"); }
+        elif mode == "screen" { array_push(environment, "PB_OCR_ENABLE=1"); }
+        elif mode == "public" {
+            environment[1] = "PB_NETWORK_PROFILE=public";
+            array_push(environment, "PB_OCR_ENABLE=1"); array_push(environment, "PB_MEDIA_WRITE_ENABLE=1");
+        }
+        array_push(environment, runtime); array_push(environment, "run");
+        array_push(environment, "tests/fixtures/pb_mcp_ocr_default_deny_fixture.sapp");
+        array_push(environment, "--allow-all");
+        let denied = proc_spawn_wait("/usr/bin/env", environment);
+        expect(denied.exit_code == 0 and str_contains(denied.stdout, "ocr_default_deny_pass:" + mode),
+            "OCR " + mode + " policy must fail closed: " + denied.stderr);
+    }
+    let run = proc_spawn_wait("/usr/bin/env", ["PB_MCP_OCR_CHILD=1", "PB_NETWORK_PROFILE=local",
+        "PB_MEDIA_READ_ENABLE=1", "PB_MEDIA_WRITE_ENABLE=1", "PB_OCR_ENABLE=1",
+        runtime, "run", "tests/semantics/pb_mcp_ocr_contract_test.sapp", "--allow-all"]);
+    expect(run.exit_code == 0 and str_contains(run.stdout, "pb_mcp_ocr_contract_pass"),
+        "isolated OCR contract failed: " + run.stderr + run.stdout);
+    print "pb_mcp_ocr_contract_pass";
+}
+
+main();

@@ -1,92 +1,178 @@
 // Native pblang translations for history/audit replay tools.
 
-let FS = import("stdlib:fs.sapp");
 let JSON = import("stdlib:json.sapp");
 let sec = import("src/security.sapp");
 let git = import("src/git_tools.sapp");
 
+fn _args(args, allowed) {
+    if args == nil { args = map{}; }
+    if type(args) != "map" { throw "history arguments must be an object"; }
+    let keys = map_keys(args);
+    for i len(keys) {
+        let accepted = false;
+        for j len(allowed) { if keys[i] == allowed[j] { accepted = true; } }
+        if not accepted { throw "unknown history argument: " + str(keys[i]); }
+    }
+    return args;
+}
+
+fn _limit(value, fallback, maximum) {
+    if value == nil { return fallback; }
+    if type(value) != "number" or value != num_floor(value) or value < 1 or value > maximum {
+        throw "history limit must be an integer in 1.." + str(maximum);
+    }
+    return value;
+}
+
+fn _text(value, label, maximum, required = false) {
+    if value == nil { value = ""; }
+    if type(value) != "string" { throw label + " must be a string"; }
+    value = str_trim(value);
+    if required and value == "" { throw label + " must not be empty"; }
+    if len(value) > maximum { throw label + " exceeds " + str(maximum) + " characters"; }
+    return value;
+}
+
 fn _jsonl(path) {
-    sec.require_trusted("history JSONL read");
-    let raw = try FS.read(sec.safe_rel_path(path, "")) catch "";
-    let lines = str_split(raw, "\n");
+    sec.require_trusted("history JSONL read", "PB_HISTORY_READ_ENABLE");
+    path = sec.safe_rel_path(path, "");
+    if path == "" { throw "history path is required"; }
+    let loaded = sec.read_project_text_info(path, sec.MAX_PROJECT_READ_CHARS);
+    let lines = str_split(loaded.text, "\n");
     let out = [];
+    let malformed = 0;
+    let oversized = 0;
     for i len(lines) {
         let t = str_trim(lines[i]);
         if t != "" {
-            let v = try JSON.parse(t) catch nil;
-            if v != nil { out[len(out)] = v; }
+            if len(t) > 65536 { oversized = oversized + 1; }
+            else {
+                let v = try JSON.parse(t) catch nil;
+                if v != nil and type(v) == "map" { out[len(out)] = v; }
+                else { malformed = malformed + 1; }
+            }
         }
     }
-    return out;
+    return map{ rows: out, malformed_lines: malformed, oversized_lines: oversized,
+        source_truncated: loaded.truncated, source_size_bytes: loaded.size_bytes,
+        race_resistant: loaded.race_resistant, path: path };
 }
 
-fn _contains_json(v, needle) {
-    return str_contains(str_lower(JSON.stringify(v)), str_lower(str(needle)));
+fn _safe_value(value, maximum) {
+    if type(value) == "map" or type(value) == "array" {
+        return "[structured value omitted]";
+    }
+    let text = str(value);
+    if sec.looks_like_secret(text) { return "[redacted]"; }
+    if len(text) > maximum { return str_slice(text, 0, maximum) + "..."; }
+    return text;
+}
+
+fn _tool_projection(row) {
+    return map{
+        timestamp: _safe_value(try row.timestamp_iso catch try row.timestamp catch try row.ts_ms catch "", 128),
+        agent_id: _safe_value(try row.agent_id catch try row.agent catch "", 256),
+        tool_name: _safe_value(try row.tool_name catch try row.tool catch "", 256),
+        status: _safe_value(try row.result_status catch try row.status catch try row.ok catch "", 128)
+    };
+}
+
+fn _bus_projection(row) {
+    return map{
+        from: _safe_value(try row.from catch try row.from_agent catch "", 256),
+        to: _safe_value(try row.to catch try row.to_agent catch "", 256),
+        topic: _safe_value(try row.topic catch "", 256),
+        msg_type: _safe_value(try row.msg_type catch try row.kind catch "", 128),
+        timestamp: _safe_value(try row.timestamp catch try row.ts_ms catch "", 128),
+        content: _safe_value(try row.content catch try row.body catch try row.headline catch "", 4000)
+    };
 }
 
 fn history_bus_replay(args) {
+    args = _args(args, ["path", "since", "since_ts_ms", "agent", "agent_id", "limit"]);
+    if map_has(args, "since") and map_has(args, "since_ts_ms") { throw "since aliases are mutually exclusive"; }
+    if map_has(args, "agent") and map_has(args, "agent_id") { throw "agent aliases are mutually exclusive"; }
     let path = try args.path catch ".mint-mcp/agent-bus.jsonl";
-    let rows = _jsonl(path);
+    let parsed = _jsonl(path); let rows = parsed.rows;
     let out = [];
-    let limit = sec.clamp(try args.limit catch 200, 1, 5000);
+    let limit = _limit(try args.limit catch nil, 100, 500);
     let agent = try args.agent_id catch try args.agent catch nil;
     let since = try args.since_ts_ms catch nil;
+    let since_text = _text(try args.since catch "", "since", 128);
     for i len(rows) {
-        if len(out) >= limit { return out; }
         let ok = true;
-        if agent != nil and str(try rows[i].from_agent catch "") != str(agent) and str(try rows[i].to_agent catch "") != str(agent) { ok = false; }
+        let projected = _bus_projection(rows[i]);
+        if agent != nil and projected.from != str(agent) and projected.to != str(agent) { ok = false; }
         if since != nil and (try rows[i].ts_ms catch 0) < since { ok = false; }
-        if ok == true { out[len(out)] = rows[i]; }
+        if since_text != "" and str(projected.timestamp) < since_text { ok = false; }
+        if ok and len(out) < limit { out[len(out)] = projected; }
     }
-    return out;
+    return map{ format: "pb_mcp.history_bus_replay.v1", messages: out,
+        entries: out, total: len(out), limit: limit, malformed_lines: parsed.malformed_lines,
+        oversized_lines: parsed.oversized_lines, source_truncated: parsed.source_truncated,
+        race_resistant: parsed.race_resistant, sensitive_fields_omitted: true };
 }
 
 fn history_tool_calls(args) {
-    let path = try args.path catch ".mint-mcp/audit/audit-log.jsonl";
-    let rows = _jsonl(path);
+    args = _args(args, ["agent_id", "limit", "_path"]);
+    let path = try args._path catch ".mint-mcp/audit/audit-log.jsonl";
+    let parsed = _jsonl(path); let rows = parsed.rows;
     let out = [];
-    let limit = sec.clamp(try args.limit catch 100, 1, 5000);
+    let limit = _limit(try args.limit catch nil, 50, 500);
     let agent = try args.agent_id catch nil;
     for i len(rows) {
-        if len(out) >= limit { return out; }
         if agent == nil or str(try rows[i].agent_id catch try rows[i].agent catch "") == str(agent) {
-            out[len(out)] = map{
-                timestamp: try rows[i].timestamp catch try rows[i].ts_ms catch nil,
-                agent: try rows[i].agent_id catch try rows[i].agent catch "",
-                tool: try rows[i].tool catch try rows[i].tool_name catch "",
-                status: try rows[i].status catch try rows[i].ok catch "",
-                raw: rows[i],
-            };
+            if len(out) < limit { out[len(out)] = _tool_projection(rows[i]); }
         }
     }
-    return out;
+    return map{ format: "pb_mcp.history_tool_calls.v1", calls: out,
+        entries: out, total: len(out), limit: limit, malformed_lines: parsed.malformed_lines,
+        oversized_lines: parsed.oversized_lines, source_truncated: parsed.source_truncated,
+        race_resistant: parsed.race_resistant, sensitive_fields_omitted: true };
 }
 
 fn history_search_past_calls(args) {
-    let path = try args.path catch ".mint-mcp/audit/audit-log.jsonl";
-    let rows = _jsonl(path);
-    let needle = try args.needle catch try args.query catch "";
+    args = _args(args, ["query", "needle", "limit", "_path"]);
+    if map_has(args, "query") and map_has(args, "needle") { throw "query aliases are mutually exclusive"; }
+    let path = try args._path catch ".mint-mcp/audit/audit-log.jsonl";
+    let parsed = _jsonl(path); let rows = parsed.rows;
+    let needle = str_lower(_text(try args.query catch try args.needle catch "", "query", 256, true));
     let out = [];
-    let limit = sec.clamp(try args.limit catch 100, 1, 5000);
+    let limit = _limit(try args.limit catch nil, 20, 500);
     for i len(rows) {
-        if len(out) >= limit { return out; }
-        if _contains_json(rows[i], needle) { out[len(out)] = rows[i]; }
+        let projected = _tool_projection(rows[i]);
+        let searchable = str_lower(projected.agent_id + " " + projected.tool_name + " " + projected.status);
+        if str_contains(searchable, needle) and len(out) < limit { out[len(out)] = projected; }
     }
-    return out;
+    return map{ format: "pb_mcp.history_search_past_calls.v1", query: needle,
+        results: out, entries: out, total: len(out), limit: limit,
+        malformed_lines: parsed.malformed_lines, oversized_lines: parsed.oversized_lines,
+        source_truncated: parsed.source_truncated, race_resistant: parsed.race_resistant,
+        searched_fields: ["agent_id", "tool_name", "status"], sensitive_fields_omitted: true };
 }
 
 fn history_diff_timeline(args) {
-    let path = try args.path catch "";
-    let n = sec.clamp(try args.limit catch try args.max_count catch 10, 1, 100);
-    let res = git.git_log(map{ path: path, max_count: n, max_chars: 80000 });
+    args = _args(args, ["path", "count", "limit", "max_count"]);
+    let path = _text(try args.path catch "", "path", 4000, true);
+    let present = 0;
+    if map_has(args, "count") { present = present + 1; }
+    if map_has(args, "limit") { present = present + 1; }
+    if map_has(args, "max_count") { present = present + 1; }
+    if present > 1 { throw "timeline count aliases are mutually exclusive"; }
+    let n = _limit(try args.count catch try args.limit catch try args.max_count catch nil, 5, 20);
+    let res = git.git_file_timeline(map{ path: path, count: n, max_chars: 80000 });
     if res.ok != true { return res; }
-    let lines = str_split(res.stdout, "\n");
-    let out = [];
-    for i len(lines) {
-        let t = str_trim(lines[i]);
-        if t != "" { out[len(out)] = map{ index: i, summary: t }; }
+    let out = res.commits;
+    for i len(out) {
+        out[i].index = i;
+        out[i].summary = out[i].sha + " " + out[i].message;
     }
-    return out;
+    return map{ format: "pb_mcp.history_diff_timeline.v1", path: path,
+        commits: out, entries: out, total: len(out), count_requested: n,
+        command_ok: res.command_ok, output_truncated: res.output_truncated,
+        descriptor_bound_cwd: res.descriptor_bound_cwd,
+        descriptor_bound_executable: res.descriptor_bound_executable,
+        process_group_terminated: res.process_group_terminated };
 }
 
 fn call_history(tool, args) {

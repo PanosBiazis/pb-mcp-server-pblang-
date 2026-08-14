@@ -1,0 +1,27 @@
+let SYSTEM = import("src/system_tools.sapp");
+
+fn expect(value, message) { if not value { throw "FAIL " + message; } }
+
+let harmless = SYSTEM.system_env_get(map{ name: "PB_MCP_TEST_HARMLESS" });
+expect(harmless.ok and harmless.found and not harmless.redacted
+       and harmless.value == "visible-value" and not harmless.value_length_exposed,
+       "harmless environment value remains available without length metadata");
+
+let named_secret = SYSTEM.system_env_get(map{ name: "PB_MCP_TEST_DATABASE_URL" });
+expect(named_secret.ok and named_secret.found and named_secret.redacted
+       and named_secret.value == "[redacted]",
+       "secret-name category is redacted");
+
+let shaped_secret = SYSTEM.system_env_get(map{ name: "PB_MCP_TEST_DATA" });
+expect(shaped_secret.ok and shaped_secret.found and shaped_secret.redacted
+       and shaped_secret.value == "[redacted]",
+       "secret-shaped value is redacted even under a harmless name");
+
+let missing = SYSTEM.system_env_get(map{ name: "PB_MCP_TEST_MISSING_VALUE" });
+expect(missing.ok and not missing.found and missing.value == nil and not missing.redacted,
+       "missing values have an unambiguous non-secret result");
+
+let invalid = SYSTEM.system_env_get(map{ name: "BAD-NAME" });
+expect(not invalid.ok, "invalid environment identifiers fail closed");
+
+print "pb_mcp_env_privacy_fixture_pass";

@@ -1,0 +1,37 @@
+let GIT = import("src/git_tools.sapp");
+let BENCH = import("stdlib:benchmark.sapp");
+
+fn status_probe() {
+    let result = GIT.git_status(map{ max_output_bytes: 12000 });
+    if not result.ok or not result.command_ok or not result.git_hardened
+       or result.environment_inherited or not result.process_group_terminated {
+        throw "git status benchmark correctness failure";
+    }
+    return result.returned_output_bytes;
+}
+
+fn log_probe() {
+    let result = GIT.git_log(map{ limit: 10, max_output_bytes: 12000 });
+    if not result.ok or not result.command_ok or result.shell_used {
+        throw "git log benchmark correctness failure";
+    }
+    return result.returned_output_bytes;
+}
+
+fn diff_probe() {
+    let result = GIT.git_diff(map{ file: "README.md", max_output_bytes: 12000 });
+    if not result.ok or not result.command_ok or not result.read_only {
+        throw "git diff benchmark correctness failure";
+    }
+    return result.returned_output_bytes;
+}
+
+BENCH.warmup(status_probe, 1);
+BENCH.warmup(log_probe, 1);
+BENCH.warmup(diff_probe, 1);
+print json_stringify(map{
+    format: "pb_mcp.git_readonly_benchmark.v1",
+    status: BENCH.run("git-status", status_probe, 10),
+    log: BENCH.run("git-log-10", log_probe, 10),
+    diff: BENCH.run("git-diff-readme", diff_probe, 10)
+});

@@ -1,0 +1,123 @@
+let W = import("src/workspace_tools.sapp");
+let F = import("src/functional_registry.sapp");
+let P = import("src/mcp_protocol.sapp");
+
+let ROOT = ".mint-mcp/agent-temp";
+let OUTSIDE = ".pb-mcp-workspace-outside.txt";
+let NAMES = ["a.txt", "b.txt", "unicode.txt", "dir-entry", "link-entry"];
+
+fn expect(condition, message) {
+    if not condition { throw "FAIL workspace contract: " + message; }
+}
+
+fn cleanup() {
+    for i len(NAMES) { try fs_remove(ROOT + "/" + NAMES[i]) catch nil; }
+    try fs_remove(OUTSIDE) catch nil;
+}
+
+fn public_call(name, arguments) {
+    return P.handle(map{ jsonrpc: "2.0", id: 1, method: "tools/call",
+        params: map{ name: name, arguments: arguments } });
+}
+
+fn main() {
+    if platform() != "linux" {
+        print "pb_mcp_workspace_contract_skipped_non_linux"; return;
+    }
+    cleanup();
+
+    let a = W.workspace_temp_write(map{ name: "a.txt", content: "alpha" });
+    let b = W.workspace_temp_write(map{ path: "b.txt", text: "beta" });
+    expect(a.ok and b.ok and a.atomic and a.dedicated_directory and
+           type(a.private_mode_verified) == "bool" and
+           not a.truncated and a.bytes == 5,
+        "writes must be private, atomic, byte-counted, and never silently truncated");
+    expect((try W.workspace_temp_write(map{
+               name: "large.txt", content: "abcd", max_store_bytes: 3
+           }) catch "blocked") == "blocked" and
+           not fs_exists(ROOT + "/large.txt"),
+        "oversized content must fail before publication");
+    expect((try W.workspace_temp_write(map{
+               name: "../escape", content: "x"
+           }) catch "blocked") == "blocked" and
+           (try W.workspace_temp_write(map{
+               name: "x", content: "x", text: "y"
+           }) catch "blocked") == "blocked",
+        "names and ambiguous aliases must fail closed");
+
+    W.workspace_temp_write(map{ name: "unicode.txt", content: "A" + strfromcharcode(8364) + "B" });
+    let prefix = W.workspace_temp_read(map{ name: "unicode.txt", max_read_bytes: 3 });
+    expect(prefix.text == "A" and prefix.truncated and
+           prefix.utf8_boundary_bytes_omitted == 2 and prefix.source_bytes == 5,
+        "bounded reads must remove only an incomplete UTF-8 suffix and report source bytes");
+
+    let listed = W.workspace_temp_list(map{ limit: 2 });
+    expect(listed.count == 2 and listed.entries[0].name == "a.txt" and
+           listed.entries[1].name == "b.txt" and listed.truncated and
+           listed.deterministic_order,
+        "list must be deterministic, file-only, bounded, and report truncation");
+
+    let mismatch = try W.workspace_temp_delete(map{
+        name: "a.txt", expected_sha256: str_repeat("0", 64)
+    }) catch "blocked";
+    expect(mismatch == "blocked" and fs_exists(ROOT + "/a.txt"),
+        "conditional delete must preserve a file on digest mismatch");
+    let deleted = W.workspace_temp_delete(map{
+        name: "a.txt", expected_sha256: sha256("alpha")
+    });
+    expect(deleted.deleted and deleted.conditional and not deleted.directory_removal and
+           not deleted.symlink_target_followed and not fs_exists(ROOT + "/a.txt"),
+        "matching conditional delete must remove only the intended file entry");
+
+    fs_mkdirs(ROOT + "/dir-entry");
+    let dir_delete = W.workspace_temp_delete(map{ name: "dir-entry" });
+    expect(not dir_delete.deleted and fs_exists(ROOT + "/dir-entry"),
+        "file-only delete must not remove directories");
+    fs_write(OUTSIDE, "outside");
+    let linked = proc_spawn_wait("/bin/ln", ["-s", "../../" + OUTSIDE, ROOT + "/link-entry"]);
+    if linked.exit_code == 0 {
+        let link_read = try W.workspace_temp_read(map{ name: "link-entry" }) catch "blocked";
+        let link_delete = W.workspace_temp_delete(map{ name: "link-entry" });
+        expect(link_read == "blocked" and not link_delete.deleted and
+               fs_read(OUTSIDE) == "outside",
+            "symlink entries and their targets must never be read or deleted through scratch APIs");
+    }
+
+    let command = "PB_NETWORK_PROFILE=local PB_WORKSPACE_MUTATION_ENABLE=1 " +
+        "../pblang/target/release/pblang run tests/fixtures/pb_mcp_workspace_writer.sapp --allow-all -- a.txt one >/dev/null & " +
+        "a=$!; PB_NETWORK_PROFILE=local PB_WORKSPACE_MUTATION_ENABLE=1 " +
+        "../pblang/target/release/pblang run tests/fixtures/pb_mcp_workspace_writer.sapp --allow-all -- b.txt two >/dev/null & " +
+        "b=$!; wait $a; ar=$?; wait $b; br=$?; test $ar -eq 0 -a $br -eq 0";
+    let concurrent = proc_spawn_wait("/bin/sh", ["-c", command]);
+    expect(concurrent.exit_code == 0 and fs_read(ROOT + "/a.txt") == "one" and
+           fs_read(ROOT + "/b.txt") == "two",
+        "two PBLang writers must serialize and publish independent complete files");
+
+    let names = ["workspace_temp_write", "workspace_temp_read",
+        "workspace_temp_list", "workspace_temp_delete"];
+    for i len(names) {
+        let state = F.classify(names[i], true);
+        expect(state.status == "complete" and not state.public_mcp and len(state.evidence_ids) == 2,
+            names[i] + " must be complete but private");
+        expect(public_call(names[i], map{}).value.error.code == -32001,
+            names[i] + " must not expose local scratch state through public MCP");
+    }
+    expect(F.validate_arguments("workspace_temp_write", map{
+               name: "x.txt", content: "x", max_store_bytes: 1
+           }).ok and
+           not F.validate_arguments("workspace_temp_write", map{
+               name: "x.txt", content: "x", text: "y"
+           }).ok and
+           not F.validate_arguments("workspace_temp_read", map{
+               name: "x.txt", max_read_bytes: 0
+           }).ok and
+           not F.validate_arguments("workspace_temp_delete", map{
+               name: "x.txt", expected_sha256: "bad"
+           }).ok,
+        "registry schemas must enforce exact aliases, quotas, and digest shape");
+
+    cleanup();
+    print "pb_mcp_workspace_contract_pass";
+}
+
+main();

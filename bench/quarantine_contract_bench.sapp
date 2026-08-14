@@ -1,0 +1,35 @@
+let PROTECT = import("src/protect_tools.sapp");
+let SEC = import("src/security.sapp");
+let BENCH = import("stdlib:benchmark.sapp");
+
+let TOKEN = str_slice(sha256(str(now_ms()) + base64_encode_bytes(random_bytes(16))), 0, 24);
+let PATH = ".pb-mcp-quarantine-bench-" + TOKEN + ".bin";
+let PAYLOAD = "PBLang quarantine benchmark payload\n";
+
+try SEC.remove_project_file(PATH) catch nil;
+SEC.write_project_text_atomic(PATH, PAYLOAD);
+
+fn quarantine_restore_cycle() {
+    let quarantined = PROTECT.protect_quarantine_file(map{ path: PATH, max_bytes: 4096 });
+    if not quarantined.ok or not quarantined.destination_no_replace
+       or not quarantined.metadata_verified {
+        throw "quarantine benchmark admission failed";
+    }
+    let restored = PROTECT.protect_quarantine_restore(map{
+        id: quarantined.id, confirm: true
+    });
+    if not restored.ok or SEC.read_project_text(PATH, 4096) != PAYLOAD {
+        throw "quarantine benchmark restore failed";
+    }
+    return restored.size;
+}
+
+BENCH.warmup(quarantine_restore_cycle, 1);
+let measured = BENCH.run("atomic-quarantine-restore-cycle", quarantine_restore_cycle, 7);
+SEC.remove_project_file(PATH);
+
+print json_stringify(map{
+    format: "pb_mcp.quarantine.benchmark.v1", warm_samples: 7,
+    full_cycle: true, generated_pblang_syscall_helpers_per_sample: 2,
+    sha256_and_metadata_verification: true, result: measured
+});

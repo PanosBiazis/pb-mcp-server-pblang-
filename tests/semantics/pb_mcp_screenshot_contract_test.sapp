@@ -1,0 +1,107 @@
+let MEDIA = import("src/media_tools.sapp");
+let ROUTER = import("src/router.sapp");
+let REGISTRY = import("src/functional_registry.sapp");
+let CATALOG = import("src/catalog.sapp");
+let PIPELINE = import("stdlib:image_pipeline.sapp");
+
+let ROOT = ".pb-mcp-screenshot-contract";
+fn expect(condition, message) { if not condition { throw "FAIL screenshot: " + message; } }
+fn fails(callable) { return try { callable(); false } catch true; }
+fn cleanup() {
+    for name in ["a.png", "b.png", "annotated.png"] { try fs_remove(ROOT + "/" + name) catch nil; }
+    try fs_remove(ROOT) catch nil;
+}
+
+fn child() {
+    cleanup(); fs_mkdirs(ROOT);
+    let a = [[[10,20,30,255], [40,50,60,255]], [[70,80,90,255], [100,110,120,255]]];
+    let b = [[[10,20,30,255], [40,50,60,255]], [[70,80,90,255], [101,110,120,255]]];
+    fs_write_bytes(ROOT + "/a.png", PIPELINE.encode_png(a));
+    fs_write_bytes(ROOT + "/b.png", PIPELINE.encode_png(b));
+
+    let same = ROUTER.call("screenshot_compare", map{
+        path_a: ROOT + "/a.png", path_b: ROOT + "/a.png", threshold: 0
+    });
+    expect(same.ok and same.value.executed and same.value.verdict == "match"
+        and same.value.identical and same.value.race_resistant_reads
+        and same.value.shell_used == false,
+        "native identical screenshot comparison");
+    let changed = MEDIA.screenshot_tool("screenshot_compare", map{
+        path_a: ROOT + "/a.png", path_b: ROOT + "/b.png", threshold: 0
+    });
+    expect(changed.verdict == "different" and changed.differing_pixels == 1,
+        "native changed screenshot comparison");
+    let annotated = MEDIA.screenshot_tool("screenshot_annotate", map{
+        path: ROOT + "/a.png", output: ROOT + "/annotated.png",
+        annotations: [map{ text: "", x: 0, y: 0, width: 2, height: 2, color: "green" }]
+    });
+    expect(annotated.executed and annotated.atomic_write and annotated.output_bytes > 0
+        and annotated.details.annotation_count == 1 and annotated.shell_used == false,
+        "native bounded annotation publication");
+    let annotated_bytes = fs_read_bytes(ROOT + "/annotated.png");
+    let decoded = PIPELINE.decode_png(annotated_bytes);
+    expect(decoded.image[0][0][0] == 34 and decoded.image[0][0][1] == 197,
+        "annotation pixels are rendered by PBLang");
+
+    let names = ["screenshot_annotate", "screenshot_capture", "screenshot_color_pick",
+        "screenshot_compare", "screenshot_monitor_info", "screenshot_ocr",
+        "screenshot_record", "screenshot_region", "screenshot_timelapse", "screenshot_window"];
+    for name in names {
+        let state = REGISTRY.classify(name, true);
+        expect(state.status == "complete" and len(state.evidence_ids) == 3,
+            name + " registry evidence");
+        let discovered = CATALOG.find_tool(name);
+        expect(discovered != nil and discovered.functional_status == "complete",
+            name + " discovery status");
+    }
+    expect(REGISTRY.validate_arguments("screenshot_region", map{
+        x: 0, y: 0, width: 100, height: 100
+    }).ok, "region schema accepts bounded geometry");
+    expect(not REGISTRY.validate_arguments("screenshot_region", map{
+        x: 0, y: 0, width: 0, height: 100
+    }).ok, "region schema rejects zero width");
+    expect(not REGISTRY.validate_arguments("screenshot_record", map{
+        duration_secs: 601
+    }).ok, "record schema rejects excessive duration");
+    expect(fails(fn() { MEDIA.screenshot_tool("screenshot_compare", map{
+        path_a: ROOT + "/a.png", path_b: ROOT + "/b.png", typo: true
+    }); }), "direct call rejects unknown arguments");
+    expect(fails(fn() { MEDIA.screenshot_tool("screenshot_annotate", map{
+        path: "../escape.png", annotations: [map{ x: 0, y: 0, width: 1, height: 1 }]
+    }); }), "annotation traversal fails closed");
+    cleanup(); print "pb_mcp_screenshot_contract_pass";
+}
+
+fn main() {
+    if platform() != "linux" { print "pb_mcp_screenshot_contract_skipped_non_linux"; return; }
+    if (try env_get("PB_MCP_SCREENSHOT_CHILD") catch "") == "1" { child(); return; }
+    let runtime = "../pblang/target/release/pblang";
+    for mode in ["capture", "write", "record", "ocr", "public"] {
+        let environment = ["PB_MCP_SCREENSHOT_DENY_MODE=" + mode, "PB_NETWORK_PROFILE=local"];
+        if mode == "write" { array_push(environment, "PB_MEDIA_READ_ENABLE=1"); }
+        if mode == "record" {
+            array_push(environment, "PB_SCREEN_CAPTURE_ENABLE=1");
+            array_push(environment, "PB_MEDIA_WRITE_ENABLE=1");
+        }
+        if mode == "ocr" { array_push(environment, "PB_SCREEN_CAPTURE_ENABLE=1"); }
+        if mode == "public" {
+            environment[1] = "PB_NETWORK_PROFILE=public";
+            array_push(environment, "PB_SCREEN_CAPTURE_ENABLE=1");
+            array_push(environment, "PB_MEDIA_WRITE_ENABLE=1");
+        }
+        array_push(environment, runtime); array_push(environment, "run");
+        array_push(environment, "tests/fixtures/pb_mcp_screenshot_default_deny_fixture.sapp");
+        array_push(environment, "--allow-all");
+        let denied = proc_spawn_wait("/usr/bin/env", environment);
+        expect(denied.exit_code == 0 and str_contains(denied.stdout, "default_deny_pass:" + mode),
+            "screenshot " + mode + " policy must fail closed: " + denied.stderr);
+    }
+    let run = proc_spawn_wait("/usr/bin/env", ["PB_MCP_SCREENSHOT_CHILD=1",
+        "PB_NETWORK_PROFILE=local", "PB_MEDIA_READ_ENABLE=1", "PB_MEDIA_WRITE_ENABLE=1",
+        runtime, "run", "tests/semantics/pb_mcp_screenshot_contract_test.sapp", "--allow-all"]);
+    expect(run.exit_code == 0 and str_contains(run.stdout, "pb_mcp_screenshot_contract_pass"),
+        "isolated screenshot contract failed: " + run.stderr);
+    print "pb_mcp_screenshot_contract_pass";
+}
+
+main();

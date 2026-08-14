@@ -1,0 +1,70 @@
+let ROOTKIT = import("src/rootkit_check_tools.sapp");
+let PROTECT = import("src/protect_tools.sapp");
+let REGISTRY = import("src/functional_registry.sapp");
+let CATALOG = import("src/catalog.sapp");
+let SEC = import("src/security.sapp");
+
+fn fail(message) { throw "FAIL pb_mcp_rootkit_check_contract: " + message; }
+fn expect(value, message) { if value != true { fail(message); } }
+fn rejected(action) { return (try { action(); false } catch true); }
+
+let preload = ROOTKIT.analyze_preload(
+    "# comment\n/usr/lib/libaudit-one.so\n\n/usr/lib/libaudit-two.so\n", 10);
+expect(preload.active and preload.active_entry_count == 2
+       and not preload.entries_truncated and not preload.content_exposed
+       and not preload.preload_paths_exposed and not preload.compromise_confirmed,
+    "ld.so.preload analysis counts active lines without exposing paths or claiming compromise");
+let truncated = ROOTKIT.analyze_preload("a\nb\nc\n", 2);
+expect(truncated.active_entry_count == 3 and truncated.entries_truncated,
+    "preload parser retains exact totals when detail policy is truncated");
+
+let clean_summary = ROOTKIT.parse_scanner_output("rkhunter",
+    "System checks summary\nWarnings: 0\nWarnings found: 0\nInfected files: 0\nNo warning found\n",
+    "", 0, false, false);
+expect(clean_summary.complete and clean_summary.indicator_line_count == 0
+       and not clean_summary.clean_claimed and not clean_summary.rootkit_confirmed,
+    "zero-warning summaries do not create false indicators or a clean-system claim");
+let indicators = ROOTKIT.parse_scanner_output("chkrootkit",
+    "INFECTED: fixture\nnot infected: safe\nSuspicious file\nnot suspicious\n",
+    "WARNING fixture\n", 1, false, false);
+expect(indicators.infected_lines == 1 and indicators.suspicious_lines == 1
+       and indicators.warning_lines == 1 and indicators.indicator_line_count == 3
+       and not indicators.raw_output_exposed and not indicators.rootkit_confirmed,
+    "scanner parser counts positive lines while suppressing negated text and raw output");
+let timed = ROOTKIT.parse_scanner_output("unhide", "", "", 1, true, false);
+expect(not timed.complete and timed.timed_out and not timed.clean_claimed,
+    "timeouts remain incomplete rather than clean");
+expect(rejected(fn() { ROOTKIT.parse_scanner_output("unknown", "", "", 0, false, false); })
+       and rejected(fn() { ROOTKIT.analyze_preload([], 10); })
+       and rejected(fn() { PROTECT.protect_rootkit_check(map{ typo: 1 }); }),
+    "unknown scanners, invalid text, and unknown live arguments fail closed");
+
+let record = REGISTRY.classify("protect_rootkit_check", true);
+expect(record.status == "complete" and not record.public_mcp
+       and len(record.evidence_ids) == 4,
+    "rootkit indicator check has exact private completion evidence");
+let discovered = CATALOG.find_tool("protect_rootkit_check");
+expect(discovered != nil and discovered.functional_status == "complete"
+       and not discovered.public_mcp and discovered.read_only
+       and not discovered.destructive and not discovered.open_world,
+    "rootkit indicator check is honestly discoverable as private and read-only");
+expect(REGISTRY.validate_arguments("protect_rootkit_check", map{
+    max_findings: 100, max_preload_bytes: 65536, max_preload_entries: 100,
+    run_external_scanners: false, timeout_seconds: 120, max_output_bytes: 524288
+}).ok and not REGISTRY.validate_arguments("protect_rootkit_check", map{
+    timeout_seconds: 601
+}).ok, "registry schema enforces exact rootkit-check bounds");
+
+if SEC.bool_env("PB_MCP_ROOTKIT_LIVE", false) {
+    let live = PROTECT.protect_rootkit_check(map{ run_external_scanners: false });
+    expect(live.format == "pb_mcp.protect_rootkit_check.v2"
+           and not live.raw_output_exposed and not live.preload_content_exposed
+           and not live.rootkit_confirmed and not live.rootkit_absence_proven
+           and live.heuristic_findings and not live.pid_gaps_treated_as_evidence
+           and live.hidden_processes_confirmed == 0
+           and live.race_resistant_fixed_path_checks and not live.symlinks_followed
+           and live.bounded_output and live.bounded_runtime and not live.shell_used,
+        "live default lane is bounded, redacted, and refuses clean/compromise overclaims");
+}
+
+print "pb_mcp_rootkit_check_contract_pass";

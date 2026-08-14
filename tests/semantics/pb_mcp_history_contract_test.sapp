@@ -1,0 +1,125 @@
+let HISTORY = import("src/history_tools.sapp");
+let FUNCTIONAL = import("src/functional_registry.sapp");
+let PROTOCOL = import("src/mcp_protocol.sapp");
+
+let ROOT = ".pb-mcp-history-contract";
+let AUDIT = ROOT + "/audit.jsonl";
+let BUS = ROOT + "/bus.jsonl";
+
+fn expect(condition, message) {
+    if not condition { throw "FAIL history contract: " + message; }
+}
+
+fn cleanup() {
+    try fs_remove(AUDIT) catch nil;
+    try fs_remove(BUS) catch nil;
+    try fs_remove(ROOT) catch nil;
+}
+
+fn public_call(name, arguments) {
+    return PROTOCOL.handle(map{
+        jsonrpc: "2.0", id: 1, method: "tools/call",
+        params: map{ name: name, arguments: arguments }
+    });
+}
+
+fn main() {
+    if platform() != "linux" {
+        print "pb_mcp_history_contract_skipped_non_linux";
+        return;
+    }
+    cleanup(); fs_mkdirs(ROOT);
+    let secret = "sk-history-contract-secret";
+    fs_write(AUDIT,
+        json_stringify(map{
+            timestamp_iso: "2026-08-13T10:00:00Z", agent_id: "alice",
+            tool_name: "read_file", result_status: "ok",
+            arguments: map{ token: secret }, metadata: "private " + secret
+        }) + "\n" +
+        json_stringify(map{
+            timestamp_iso: "2026-08-13T10:01:00Z", agent_id: "bob",
+            tool_name: "write_file", result_status: "denied"
+        }) + "\n{bad json}\n" + str_repeat("x", 65537) + "\n");
+    fs_write(BUS,
+        json_stringify(map{
+            from: "alice", to: "bob", topic: "review", msg_type: "request",
+            timestamp: "2026-08-13T10:00:00Z", content: secret
+        }) + "\n" +
+        json_stringify(map{
+            from: "bob", to: "alice", topic: "review", msg_type: "reply",
+            timestamp: "2026-08-13T10:01:00Z",
+            content: map{ token: secret, result: "accepted" }
+        }) + "\n{bad json}\n");
+
+    let calls = HISTORY.history_tool_calls(map{ _path: AUDIT, agent_id: "alice", limit: 10 });
+    let calls_json = json_stringify(calls);
+    expect(calls.format == "pb_mcp.history_tool_calls.v1" and len(calls.calls) == 1 and
+           calls.calls[0].agent_id == "alice" and calls.calls[0].tool_name == "read_file" and
+           calls.malformed_lines == 1 and calls.oversized_lines == 1 and
+           calls.race_resistant and calls.sensitive_fields_omitted,
+        "tool history must use bounded descriptor reads and minimized projections");
+    expect(not str_contains(calls_json, secret) and not str_contains(calls_json, "arguments") and
+           not str_contains(calls_json, "metadata"),
+        "tool history must never return raw arguments, metadata, or secrets");
+
+    let metadata_search = HISTORY.history_search_past_calls(map{
+        _path: AUDIT, query: "READ_FILE", limit: 10
+    });
+    let payload_search = HISTORY.history_search_past_calls(map{
+        _path: AUDIT, query: secret, limit: 10
+    });
+    expect(len(metadata_search.results) == 1 and len(payload_search.results) == 0 and
+           metadata_search.searched_fields == ["agent_id", "tool_name", "status"],
+        "search must be case-insensitive but restricted to non-sensitive metadata");
+
+    let replay = HISTORY.history_bus_replay(map{ path: BUS, agent: "alice", limit: 10 });
+    let replay_json = json_stringify(replay);
+    expect(len(replay.messages) == 2 and replay.messages[0].content == "[redacted]" and
+           replay.messages[1].content == "[structured value omitted]" and
+           replay.malformed_lines == 1 and replay.race_resistant,
+        "bus replay must redact secret-shaped strings and omit structured payloads");
+    expect(not str_contains(replay_json, secret), "bus replay must not disclose nested or scalar secrets");
+    expect((try HISTORY.history_bus_replay(map{ path: "../outside" }) catch "blocked") == "blocked" and
+           (try HISTORY.history_tool_calls(map{ _path: AUDIT, limit: 0 }) catch "blocked") == "blocked" and
+           (try HISTORY.history_search_past_calls(map{ _path: AUDIT, query: "" }) catch "blocked") == "blocked",
+        "direct history calls must reject traversal and invalid bounds");
+
+    let timeline = HISTORY.history_diff_timeline(map{ path: "README.md", count: 1 });
+    expect(timeline.format == "pb_mcp.history_diff_timeline.v1" and timeline.command_ok and
+           len(timeline.commits) <= 1 and timeline.descriptor_bound_cwd and
+           timeline.descriptor_bound_executable,
+        "timeline must use the descriptor-bound bounded read-only Git process contract: " +
+        json_stringify(timeline));
+    if len(timeline.commits) == 1 {
+        expect(timeline.commits[0].sha != "" and timeline.commits[0].message != "" and
+               timeline.commits[0].date != "" and
+               (timeline.commits[0].content_length == nil or timeline.commits[0].content_length >= 0),
+            "timeline rows must include SHA, message, date, and honest content-size state");
+    }
+
+    let names = ["history_bus_replay", "history_tool_calls",
+        "history_search_past_calls", "history_diff_timeline"];
+    for i len(names) {
+        let state = FUNCTIONAL.classify(names[i], true);
+        expect(state.status == "complete" and not state.public_mcp and len(state.evidence_ids) == 2,
+            names[i] + " must be verified complete but private");
+        expect(public_call(names[i], map{}).value.error.code == -32001,
+            names[i] + " must remain inaccessible through public MCP");
+    }
+    expect(FUNCTIONAL.validate_arguments("history_bus_replay", map{
+               path: BUS, since: "2026", limit: 1
+           }).ok and
+           not FUNCTIONAL.validate_arguments("history_bus_replay", map{
+               path: BUS, since: "2026", since_ts_ms: 1
+           }).ok and
+           not FUNCTIONAL.validate_arguments("history_tool_calls", map{ _path: AUDIT }).ok and
+           not FUNCTIONAL.validate_arguments("history_diff_timeline", map{
+               path: "README.md", count: 21
+           }).ok,
+        "registry schemas must hide test hooks and enforce exact aliases and limits");
+
+    cleanup();
+    print "pb_mcp_history_contract_pass";
+}
+
+main();

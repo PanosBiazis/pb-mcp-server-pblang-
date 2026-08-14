@@ -1,0 +1,43 @@
+let T = import("src/terminal_tools.sapp");
+fn require(condition, message) { if not condition { throw "FAIL terminal fixture: " + message; } }
+
+let marker = "pb-mcp-terminal-must-not-exist";
+try fs_remove(marker) catch nil;
+let literal = T.terminal_run(map{ program: "printf", argv: ["%s", ";touch " + marker],
+    timeout_ms: 3000, max_output_bytes: 4096 });
+require(literal.ok and literal.executed and literal.command_ok and literal.exit_code == 0,
+    "allowlisted argv command executes");
+require(literal.stdout == ";touch " + marker and not fs_exists(marker)
+    and literal.shell_used == false and literal.argv_encoded
+    and literal.descriptor_bound_cwd and literal.descriptor_bound_executable
+    and literal.process_group_terminated, "literal argv and bound descriptors");
+
+let input = T.terminal_run_stdin(map{ program: "wc", argv: ["-c"], stdin_text: "αβ\n",
+    timeout_ms: 3000, max_output_bytes: 4096 });
+require(input.ok and input.command_ok and input.stdin_source == "text"
+    and input.stdin_bytes == len(str_to_bytes("αβ\n"))
+    and parse_number(str_trim(input.stdout)) == input.stdin_bytes, "exact UTF-8 stdin");
+
+let input_path = ".pb-mcp-terminal-input.bin"; fs_write_bytes(input_path, [0, 1, 2, 3, 255]);
+let file_input = T.terminal_run_stdin(map{ program: "wc", argv: ["-c"], stdin_path: input_path,
+    timeout_ms: 3000, max_output_bytes: 4096 });
+require(file_input.ok and file_input.command_ok and file_input.stdin_source == "path"
+    and file_input.stdin_bytes == 5 and parse_number(str_trim(file_input.stdout)) == 5,
+    "exact binary file stdin");
+try fs_remove(input_path) catch nil;
+
+let pwd = T.terminal_run(map{ program: "pwd", cwd: "tests", timeout_ms: 3000 });
+require(pwd.ok and pwd.command_ok and str_ends_with(str_trim(pwd.stdout), "/tests"), "held cwd");
+let failed = T.terminal_run(map{ program: "false", timeout_ms: 3000 });
+require(failed.ok and failed.executed and not failed.command_ok and failed.exit_code != 0,
+    "command failure distinction");
+let timed = T.terminal_run(map{ program: "sleep", argv: ["5"], timeout_ms: 1000 });
+require(timed.ok and timed.executed and timed.timed_out and timed.process_group_terminated,
+    "timeout group termination");
+let found = T.terminal_which(map{ program: "printf" });
+require(found.ok and found.descriptor_verified and str_ends_with(found.path, "/printf"),
+    "descriptor-verified which");
+let parsed = T._parse_ollama_models("NAME ID SIZE MODIFIED\nllama3:latest abc123 4.7 GB 2 days ago\nnomic:latest def456 274 MB now\n");
+require(len(parsed) == 2 and parsed[0].name == "llama3:latest" and parsed[1].id == "def456",
+    "deterministic Ollama parsing");
+print "pb_mcp_terminal_enabled_fixture_pass";

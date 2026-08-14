@@ -1,0 +1,49 @@
+let IAM = import("stdlib:iam.sapp");
+let BENCH = import("stdlib:benchmark.sapp");
+
+let state = IAM.new_state();
+IAM.create_user(state, "owner", "Owner", 1);
+IAM.bootstrap_system_admin(state, "owner");
+IAM.create_organization(state, "owner", "benchmark_org", "Benchmark", 2);
+let credential_secret = "benchmark-credential-secret";
+IAM.issue_credential(state, "owner", "benchmark_org", "key_0123456789abcdef01234567",
+    "Benchmark", sha256(credential_secret), 3);
+for i 512 {
+    let id = "user_" + str(i + 1000);
+    IAM.create_user(state, id, "User " + str(i), i + 3);
+    let role = "viewer";
+    if i % 3 == 0 { role = "admin"; }
+    elif i % 3 == 1 { role = "member"; }
+    IAM.set_member(state, "owner", "benchmark_org", id, role, i + 1000);
+}
+
+let authorize_case = fn() {
+    let allowed = 0;
+    for i 512 {
+        let id = "user_" + str(i + 1000);
+        if IAM.can(state, id, "benchmark_org", "tools.execute") { allowed = allowed + 1; }
+    }
+    if allowed != 342 { throw "IAM authorization benchmark result mismatch"; }
+};
+
+let list_case = fn() {
+    let members = IAM.list_members(state, "owner", "benchmark_org");
+    if len(members) != 513 or members[0].user.id != "owner" { throw "IAM list benchmark result mismatch"; }
+};
+
+let credential_case = fn() {
+    let authenticated = IAM.authenticate_credential(state, "key_0123456789abcdef01234567",
+        sha256(credential_secret));
+    if authenticated == nil or authenticated.user_id != "owner" or
+       authenticated.organization_id != "benchmark_org" {
+        throw "IAM credential benchmark result mismatch";
+    }
+};
+
+BENCH.warmup(authorize_case, 2); BENCH.warmup(list_case, 2); BENCH.warmup(credential_case, 20);
+let authorize = BENCH.run("iam-authorize-512-members", authorize_case, 11);
+let list_members = BENCH.run("iam-list-513-members", list_case, 11);
+let credential_auth = BENCH.run("iam-credential-authenticate", credential_case, 500);
+print json_stringify(map{ format: "pb_mcp.identity.benchmark.v1",
+    users: 513, organizations: 1, authorize: authorize, list_members: list_members,
+    credential_auth: credential_auth });

@@ -1,0 +1,106 @@
+let ADMISSION = import("src/http_admission.sapp");
+let SERVER = import("src/server.sapp");
+
+fn expect(value, message) { if not value { throw "FAIL " + message; } }
+fn rejected(fn_value) { return try { fn_value(); false } catch true; }
+
+expect(rejected(fn() { ADMISSION.create(map{ max_requests: 0 }); }),
+       "zero request quota fails closed");
+expect(rejected(fn() { ADMISSION.create(map{ window_ms: 99 }); }),
+       "undersized rate window fails closed");
+
+let gate = ADMISSION.create(map{ max_requests: 2, window_ms: 1000, max_identities: 1 });
+expect(ADMISSION.check(gate, "server-token", 1000).allowed,
+       "first authenticated request is admitted");
+expect(ADMISSION.check(gate, "server-token", 1001).allowed,
+       "request quota is consumed exactly");
+let limited = ADMISSION.check(gate, "server-token", 1002);
+expect(not limited.allowed and limited.status == 429 and limited.retry_after_ms == 998,
+       "excess request receives bounded retry metadata");
+let regressed = ADMISSION.check(gate, "server-token", 999);
+expect(not regressed.allowed and regressed.reason == "clock-regression",
+       "clock regression cannot reset the quota");
+expect(ADMISSION.check(gate, "server-token", 2000).allowed,
+       "a complete window deterministically resets the quota");
+let overflow = ADMISSION.check(gate, "different-token", 2000);
+expect(not overflow.allowed and overflow.reason == "identity-capacity",
+       "bucket cardinality is bounded");
+let snapshot = ADMISSION.status(gate);
+expect(snapshot.active_identities == 1 and snapshot.client_headers_trusted == false
+       and snapshot.fail_closed_configuration,
+       "status publishes the bounded trust contract");
+
+let auth_gate = ADMISSION.create(map{
+    max_requests: 10, window_ms: 1000, max_identities: 1,
+    auth_max_failures: 2, auth_window_ms: 1000
+});
+expect(ADMISSION.check_auth_failure(auth_gate, "loopback-peer", 1000).allowed,
+       "first authentication failure is accounted");
+expect(ADMISSION.check_auth_failure(auth_gate, "loopback-peer", 1001).allowed,
+       "authentication failure budget is consumed exactly");
+let auth_limited = ADMISSION.check_auth_failure(auth_gate, "loopback-peer", 1002);
+expect(not auth_limited.allowed and auth_limited.status == 429,
+       "excess authentication failures are throttled");
+expect(ADMISSION.status(auth_gate).auth_failures == 3 and
+       ADMISSION.status(auth_gate).auth_throttled == 1,
+       "authentication telemetry contains counts but no credentials");
+
+fn req(token = nil) {
+    let headers = map{
+        "Content-Type": "application/json",
+        Accept: "application/json, text/event-stream"
+    };
+    if token != nil { headers.Authorization = "Bearer " + token; }
+    // A forged forwarding header must have no influence on the server-owned key.
+    headers["X-Forwarded-For"] = "203.0.113.99";
+    return map{ method: "POST", path: "/mcp", headers: headers,
+        body: json_stringify(map{ jsonrpc: "2.0", id: 1, method: "ping" }) };
+}
+
+let token = "0123456789abcdef0123456789abcdef";
+let live_gate = ADMISSION.create(map{ max_requests: 1, window_ms: 60000, max_identities: 1 });
+expect(SERVER.handler_authenticated_limited(req(), token, live_gate).status == 401,
+       "unauthenticated traffic is denied before consuming authenticated quota");
+expect(SERVER.handler_authenticated_limited(req(token), token, live_gate).status == 200,
+       "authenticated traffic reaches MCP through the live admission path");
+let live_limited = SERVER.handler_authenticated_limited(req(token), token, live_gate);
+expect(live_limited.status == 429 and map_has(live_limited.headers, "Retry-After"),
+       "live authenticated over-limit traffic returns 429 and Retry-After");
+
+let hardened = SERVER.handler_authenticated(req(token), token);
+expect(map_has(hardened.headers, "X-Request-Id") and len(hardened.headers["X-Request-Id"]) == 24
+       and hardened.headers["X-Content-Type-Options"] == "nosniff"
+       and str_contains(hardened.headers["Content-Security-Policy"], "default-src 'none'")
+       and hardened.headers.Vary == "Origin"
+       and hardened.headers["Referrer-Policy"] == "no-referrer",
+       "every authenticated response carries correlation, CORS, CSP and sniffing defenses");
+let second_hardened = SERVER.handler_authenticated(req(token), token);
+expect(hardened.headers["X-Request-Id"] != second_hardened.headers["X-Request-Id"],
+       "request correlation identifiers are server-generated per request");
+
+let live_auth_gate = ADMISSION.create(map{
+    max_requests: 10, window_ms: 60000, max_identities: 1,
+    auth_max_failures: 1, auth_window_ms: 60000
+});
+expect(SERVER.handler_authenticated_limited(req(), token, live_auth_gate).status == 401,
+       "first invalid bearer receives the authentication challenge");
+expect(SERVER.handler_authenticated_limited(req(), token, live_auth_gate).status == 429,
+       "repeated invalid bearer attempts receive bounded throttling");
+expect(SERVER.handler_authenticated_limited(req(token), token, live_auth_gate).status == 200,
+       "authentication throttling never locks out the valid server token");
+
+let executable = "../pblang/target/release/pblang";
+let fixture = "tests/fixtures/pb_mcp_http_admission_env_fixture.sapp";
+let valid_env = proc_spawn_wait("/usr/bin/env", [
+    "PB_MCP_RATE_LIMIT_MAX_REQUESTS=25", "PB_MCP_RATE_LIMIT_WINDOW_MS=1500",
+    executable, fixture, "--allow-all"
+]);
+expect(valid_env.exit_code == 0 and str_contains(valid_env.stdout, "pb_mcp_http_admission_env_pass"),
+       "valid production rate-limit environment is accepted");
+let invalid_env = proc_spawn_wait("/usr/bin/env", [
+    "PB_MCP_RATE_LIMIT_MAX_REQUESTS=0", executable, fixture, "--allow-all"
+]);
+expect(invalid_env.exit_code != 0,
+       "invalid production rate-limit environment refuses startup");
+
+print "pb_mcp_http_admission_pass";

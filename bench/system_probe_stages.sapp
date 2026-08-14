@@ -1,0 +1,30 @@
+let SYSTEM = import("src/system_tools.sapp");
+let BENCH = import("stdlib:benchmark.sapp");
+
+fn process_probe() {
+    let result = SYSTEM.system_process_list(map{ max_entries: 20 });
+    if not result.ok or not result.command_ok or result.arguments_exposed { throw "process benchmark correctness failure"; }
+    return result.returned_entries;
+}
+
+fn disk_probe() {
+    let result = SYSTEM.system_disk_usage(map{ path: "." });
+    if not result.ok or not result.command_ok { throw "disk benchmark correctness failure"; }
+    return result.returned_output_bytes;
+}
+
+fn hardware_probe() {
+    let result = SYSTEM.sys_hardware_info(map{});
+    if not result.ok { throw "hardware benchmark correctness failure"; }
+    return result.cpu.returned_output_bytes;
+}
+
+BENCH.warmup(process_probe, 1);
+BENCH.warmup(disk_probe, 1);
+BENCH.warmup(hardware_probe, 1);
+print json_stringify(map{
+    format: "pb_mcp.system_probe_benchmark.v1",
+    process_list: BENCH.run("system-process-list", process_probe, 10),
+    disk_usage: BENCH.run("system-disk-usage", disk_probe, 10),
+    hardware_info: BENCH.run("system-hardware-info", hardware_probe, 10)
+});

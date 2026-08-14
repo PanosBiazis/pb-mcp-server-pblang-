@@ -1,0 +1,47 @@
+let NET=import("src/net_iot_tools.sapp");
+let FUNCTIONAL=import("src/functional_registry.sapp");
+
+fn expect(value,message){if not value{throw "FAIL net AXFR: "+message;}}
+fn rejected(work) { return try { work(); false } catch true; }
+
+let names=NET._parse_ns_candidates("Z.NS.EXAMPLE.\na.ns.example.\na.ns.example.\ninvalid_name\n");
+expect(len(names)==2 and names[0]=="a.ns.example" and names[1]=="z.ns.example",
+    "NS candidates are strict deduplicated normalized and deterministic");
+
+let successful=NET._parse_axfr_output(
+    ";; ->>HEADER<<- opcode: QUERY, status: NOERROR, id: 1\n"+
+    "example.test. 3600 IN SOA ns.example.test. hostmaster.example.test. 1 2 3 4 5\n"+
+    "example.test. 3600 IN A 192.0.2.10\n"+
+    "example.test. 3600 IN SOA ns.example.test. hostmaster.example.test. 1 2 3 4 5\n");
+expect(successful.ok and successful.transferred and successful.record_count==3
+    and successful.soa_count==2 and successful.response_status=="NOERROR",
+    "complete transfer requires NOERROR and two SOA boundaries");
+let refused=NET._parse_axfr_output(
+    ";; ->>HEADER<<- opcode: QUERY, status: REFUSED, id: 2\n; Transfer failed.\n");
+expect(refused.ok and refused.refused and not refused.transferred and refused.record_count==0,
+    "REFUSED response is not confused with a transfer");
+let incomplete=NET._parse_axfr_output(
+    ";; ->>HEADER<<- opcode: QUERY, status: NOERROR, id: 3\n"+
+    "example.test. 3600 IN A 192.0.2.10\n");
+expect(not incomplete.transferred,"arbitrary answer lines do not imply AXFR success");
+
+expect(rejected(fn(){NET.net_tool("net_dns_zone_transfer",map{domain:"example.com"});})
+    and rejected(fn(){NET.net_tool("net_dns_zone_transfer",map{domain:"bad_name",confirm:true});})
+    and rejected(fn(){NET.net_tool("net_dns_zone_transfer",map{domain:"example.com",confirm:true,typo:true});}),
+    "confirmation malformed domains and unknown arguments fail closed");
+let denied=proc_spawn_wait("/usr/bin/env",["-u","PB_NET_DNS_AXFR_ENABLE",
+    "../pblang/target/release/pblang","run",
+    "tests/fixtures/pb_mcp_net_dns_axfr_default_deny_fixture.sapp","--allow-all"]);
+expect(denied.exit_code==0 and str_contains(denied.stdout,"pb_mcp_net_dns_axfr_default_deny_pass"),
+    "AXFR capability is default deny");
+
+let record=FUNCTIONAL.classify("net_dns_zone_transfer",true);
+expect(record.status=="complete" and not record.public_mcp and len(record.evidence_ids)==3
+    and not record.input_schema.additionalProperties,"strict private registry contract");
+expect(FUNCTIONAL.validate_arguments("net_dns_zone_transfer",map{
+        domain:"example.com",nameserver:"ns1.example.com",confirm:true}).ok
+    and not FUNCTIONAL.validate_arguments("net_dns_zone_transfer",map{
+        domain:"example.com",confirm:false}).ok,
+    "registry requires explicit confirmation");
+
+print "pb_mcp_net_dns_zone_transfer_contract_pass";

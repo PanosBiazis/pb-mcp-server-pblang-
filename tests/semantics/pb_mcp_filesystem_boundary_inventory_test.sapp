@@ -1,0 +1,42 @@
+let SEC = import("src/security.sapp");
+
+fn expect(condition, message) { if not condition { throw message; } }
+
+fn main() {
+    let files = SEC.list_project_dir("src", 500);
+    let direct = [
+        "fs_exists(", "fs_remove(", "fs_read(", "fs_write(", "fs_append(",
+        "fs_rename(", "fs_copy(", "fs_list_dir(", "fs_metadata(", "fs_mkdirs("
+    ];
+    let generic_wrapper_import = "import(\"stdlib:fs.sapp\")";
+    let allowed = map{
+        "src/sandbox_exec.sapp": map{
+            "fs_exists(": 4,
+            "fs_remove(": 1
+        }
+    };
+    let observed = map{};
+    for i len(files) {
+        if str_ends_with(files[i], ".sapp") {
+            let path = "src/" + files[i];
+            let text = SEC.read_project_text(path, 2000000);
+            for j len(direct) {
+                let count = len(str_split(text, direct[j])) - 1;
+                if count > 0 {
+                    let expected = try allowed[path][direct[j]] catch 0;
+                    expect(count == expected,
+                        "new direct filesystem boundary requires explicit review: " + path + " " + direct[j]);
+                    observed[path + "|" + direct[j]] = count;
+                }
+            }
+            expect(not str_contains(text, generic_wrapper_import),
+                "generic filesystem wrapper bypasses the confined project boundary: " + path);
+        }
+    }
+    expect(try observed["src/sandbox_exec.sapp|fs_exists("] catch 0 == 4 and
+           try observed["src/sandbox_exec.sapp|fs_remove("] catch 0 == 1,
+        "sandbox bootstrap/selftest allowlist stays exact");
+    print "pb_mcp_filesystem_boundary_inventory_pass";
+}
+
+main();

@@ -1,0 +1,88 @@
+let NET = import("src/net_iot_tools.sapp");
+let TCP = import("stdlib:native_tcp.sapp");
+let PROCESS = import("stdlib:linux_process.sapp");
+let FUNCTIONAL = import("src/functional_registry.sapp");
+let CATALOG = import("src/catalog.sapp");
+
+fn expect(value, message) { if not value { throw "FAIL MCP Modbus: " + message; } }
+fn rejected(work) { return try { work(); false } catch true; }
+let runtime = path_join(cwd(), "../pblang/target/release/pblang");
+
+expect(rejected(fn() { NET.net_tool("net_modbus_read", map{}); })
+    and rejected(fn() { NET.net_tool("net_modbus_read", map{
+        host: "127.0.0.1", function: "write", allow_private: true
+    }); }) and rejected(fn() { NET.net_tool("net_modbus_read", map{
+        host: "127.0.0.1", function: "holding", count: 126, allow_private: true
+    }); }) and rejected(fn() { NET.net_tool("net_modbus_read", map{
+        host: "127.0.0.1", function: "coil", count: 2001, allow_private: true
+    }); }), "required host, read-only functions and type-specific counts fail closed");
+
+if platform() == "linux" {
+    let listener = TCP.listen_ipv4("127.0.0.1", 0, 4);
+    expect(listener.ok, "loopback Modbus listener");
+    let child_state = PROCESS.start(runtime, ["run",
+        "tests/fixtures/pb_mcp_net_modbus_client_fixture.sapp", "--allow-all"], map{
+        timeout_secs: 10, startup_timeout_ms: 5000, max_output_bytes: 65536,
+        max_memory_bytes: 805306368, inherit_environment: false,
+        environment: map{ PB_MODBUS_TEST_PORT: str(listener.port),
+            PB_NETWORK_PROFILE: "local", PB_NET_MODBUS_ENABLE: "1",
+            PB_NET_PRIVATE_ENABLE: "1" }
+    });
+    expect(child_state.ok, "bounded MCP Modbus client starts: "
+        + str(try child_state.error catch ""));
+    let peer = TCP.accept_bounded(listener, 5000);
+    if not peer.ok {
+        TCP.close(listener); let failed = PROCESS.finish(child_state, 7000);
+        throw "MCP Modbus client did not connect: " + str(try failed.stderr catch "");
+    }
+    let request = TCP.read_exact_bytes(peer, 12, 2000);
+    expect(request.ok and request.bytes[6] == 7 and request.bytes[7] == 3
+        and request.bytes[8] == 1 and request.bytes[9] == 2
+        and request.bytes[10] == 0 and request.bytes[11] == 2,
+        "MCP adapter publishes exact read request");
+    let tx0 = request.bytes[0]; let tx1 = request.bytes[1];
+    let sent = TCP.write_bytes(peer,
+        [tx0,tx1,0,0,0,7,7,3,4,0x12,0x34,0xab,0xcd], 2000);
+    expect(sent.ok, "loopback device response"); TCP.close(peer); TCP.close(listener);
+    let child = PROCESS.finish(child_state, 7000);
+    expect(child.ok and child.exit_code == 0 and child.process_group_terminated,
+        "bounded MCP client exits: " + child.stderr);
+    let result = json_parse(str_trim(child.stdout));
+    expect(result.ok and result.executed and result.values == [0x1234,0xabcd]
+        and result.host == "127.0.0.1" and result.target_address == "127.0.0.1"
+        and result.dns_pinned and result.private_target and result.tool_available
+        and not result.encrypted_transport and not result.authenticated_transport
+        and result.shell_used == false,
+        "full MCP Modbus result and honest transport metadata");
+}
+
+let record = FUNCTIONAL.classify("net_modbus_read", true);
+expect(record.status == "complete" and not record.public_mcp
+    and len(record.evidence_ids) == 3 and not record.input_schema.additionalProperties,
+    "net_modbus_read has strict private complete evidence");
+expect(FUNCTIONAL.validate_arguments("net_modbus_read", map{
+    host: "127.0.0.1", function: "holding", count: 125, allow_private: true
+}).ok and not FUNCTIONAL.validate_arguments("net_modbus_read", map{
+    host: "127.0.0.1", function: "holding", count: 2001
+}).ok, "registry global bound and runtime function-specific bound cooperate");
+expect(CATALOG.find_tool("net_modbus_read").functional_status == "complete",
+    "catalog publishes complete Modbus status");
+
+for mode in ["capability", "private", "public"] {
+    let profile = if mode == "public" { "public" } else { "local" };
+    let environment = ["-u", "PB_NET_MODBUS_ENABLE", "-u", "PB_NET_PRIVATE_ENABLE",
+        "PB_NETWORK_PROFILE=" + profile];
+    if mode == "private" { array_push(environment, "PB_NET_MODBUS_ENABLE=1"); }
+    if mode == "public" {
+        array_push(environment, "PB_NET_MODBUS_ENABLE=1");
+        array_push(environment, "PB_NET_PRIVATE_ENABLE=1");
+    }
+    array_push(environment, runtime); array_push(environment, "run");
+    array_push(environment, "tests/fixtures/pb_mcp_net_modbus_default_deny_fixture.sapp");
+    array_push(environment, "--allow-all");
+    let denied = proc_spawn_wait("/usr/bin/env", environment);
+    expect(denied.exit_code == 0 and str_contains(denied.stdout,
+        "pb_mcp_net_modbus_default_deny_pass"), mode + " admission fails closed");
+}
+
+print "pb_mcp_net_modbus_contract_pass";

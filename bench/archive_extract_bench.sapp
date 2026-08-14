@@ -1,0 +1,39 @@
+let CONVERT = import("src/convert_tools.sapp");
+let BENCH = import("stdlib:benchmark.sapp");
+let ZIP = import("stdlib:zipfile.sapp");
+
+let archive = ".pb-mcp-archive-extract-bench.zip";
+let prefix = ".pb-mcp-archive-extract-bench-out-";
+let files = [];
+for i 100 {
+    files[len(files)] = map{
+        name: "group-" + str(num_mod(i, 10)) + "/entry-" + str(i) + ".bin",
+        data: str_to_bytes(str_repeat("bounded-payload-" + str(i) + "-", 8))
+    };
+}
+fs_write_bytes(archive, ZIP.create(files));
+
+let sequence = 0;
+let extract = fn() {
+    let dest = prefix + str(sequence); sequence = sequence + 1;
+    let result = CONVERT.convert_archive_extract(map{
+        path: archive, dest: dest, max_entries: 100,
+        max_file_bytes: 4096, max_total_bytes: 1048576
+    });
+    if result.files != 100 or not result.atomic_publication or
+       not result.all_files_verified_before_mutation {
+        throw "archive extraction benchmark correctness gate failed";
+    }
+};
+
+BENCH.warmup(extract, 1);
+let result = BENCH.run("transactional-zip-extract-100-files", extract, 7);
+
+for run sequence {
+    let dest = prefix + str(run);
+    for i 100 { fs_remove(dest + "/group-" + str(num_mod(i, 10)) + "/entry-" + str(i) + ".bin"); }
+    for group 10 { fs_remove(dest + "/group-" + str(group)); }
+    fs_remove(dest);
+}
+fs_remove(archive);
+print json_stringify(map{ format: "pb_mcp.archive-extract.benchmark.v1", extraction: result });

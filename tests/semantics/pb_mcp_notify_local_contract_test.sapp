@@ -1,0 +1,39 @@
+let WEB = import("src/web_tools.sapp");
+let TERMINAL = import("src/terminal_tools.sapp");
+let FUNCTIONAL = import("src/functional_registry.sapp");
+
+fn expect(value, message) { if not value { throw "FAIL local notify: " + message; } }
+fn rejected(work) { return try { work(); false } catch true; }
+
+expect(TERMINAL._notification_argv("notify-send", ["--urgency", "normal", "--", "Title", "Body"]) and
+       TERMINAL._notification_argv("sendmail", ["-t", "-oi"]),
+    "closed notification argv accepts exact intended commands");
+expect(not TERMINAL._notification_argv("notify-send", ["--", "Title", "Body"]) and
+       not TERMINAL._notification_argv("sendmail", ["-t", "-oi", "victim@example.com"]) and
+       not TERMINAL._notification_argv("sh", ["-c", "id"]),
+    "closed notification argv rejects alternate and shell shapes");
+
+expect(rejected(fn() { WEB.ntfy_desktop(map{ title: "T", body: "B", urgency: "urgent" }); }) and
+       rejected(fn() { WEB.ntfy_desktop(map{ title: "T", body: "B", message: "duplicate" }); }),
+    "desktop notification validates urgency and aliases");
+expect(rejected(fn() { WEB.ntfy_email(map{
+    to: "victim@example.com\r\nBcc: attacker@example.com", body: "test"
+}); }) and rejected(fn() { WEB.ntfy_email(map{
+    to: "victim@example.com", subject: "hello\nBcc: attacker@example.com", body: "test"
+}); }), "email address and subject header injection fail closed");
+
+expect(rejected(fn() { WEB.ntfy_desktop(map{
+    title: "PB MCP test", body: "Bounded desktop notification"
+}); }) and rejected(fn() { WEB.ntfy_email(map{
+    to: "nobody@example.invalid", subject: "PB MCP test", body: "Bounded email"
+}); }), "local notification effects default deny without their explicit capabilities");
+
+let names = ["notify_desktop", "notify_email"];
+for i len(names) {
+    let record = FUNCTIONAL.classify(names[i], true);
+    expect(record.status == "complete" and not record.public_mcp and
+           len(record.evidence_ids) == 3 and not record.input_schema.additionalProperties,
+        names[i] + " has strict private schema and evidence");
+}
+
+print "pb_mcp_notify_local_contract_pass";

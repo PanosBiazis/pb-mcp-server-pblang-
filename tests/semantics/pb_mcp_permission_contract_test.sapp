@@ -1,0 +1,77 @@
+let PROTECT = import("src/protect_tools.sapp");
+let SEC = import("src/security.sapp");
+let FUNCTIONAL = import("src/functional_registry.sapp");
+let PROTOCOL = import("src/mcp_protocol.sapp");
+
+let ROOT = ".pb-mcp-permission-contract";
+
+fn expect(condition, message) { if not condition { throw message; } }
+fn rejected(fn_) { return try { fn_(); false } catch true; }
+
+fn cleanup() {
+    try SEC.remove_project_path(ROOT + "/sub/data.txt") catch nil;
+    try SEC.remove_project_path(ROOT + "/run.sapp") catch nil;
+    try SEC.remove_project_path(ROOT + "/sub") catch nil;
+    try SEC.remove_project_path(ROOT) catch nil;
+}
+
+fn main() {
+    if platform() != "linux" { throw "permission contract requires Linux descriptor metadata"; }
+
+    let ordinary = PROTECT.permission_mode_risks(32768 + 493, "file");
+    expect(not ordinary.world_writable and not ordinary.suid and not ordinary.sgid and
+           ordinary.executable and ordinary.mode_octal == "755",
+        "ordinary executable mode has no privilege or world-write finding");
+    let suid_sgid = PROTECT.permission_mode_risks(32768 + 2048 + 1024 + 493, "file");
+    expect(suid_sgid.suid and suid_sgid.sgid and suid_sgid.mode_octal == "6755",
+        "setuid and setgid bits are classified independently");
+    let sticky_world = PROTECT.permission_mode_risks(16384 + 1023, "directory");
+    expect(sticky_world.world_writable and sticky_world.sticky and
+           not sticky_world.suid and not sticky_world.sgid,
+        "sticky world-writable directory does not become a SUID/SGID file");
+    expect(rejected(fn() { PROTECT.permission_mode_risks(-1, "file"); }),
+        "invalid negative mode fails closed");
+
+    cleanup();
+    SEC.ensure_project_dir(ROOT + "/sub");
+    SEC.write_project_text_atomic(ROOT + "/run.sapp", "print 1;");
+    SEC.write_project_text_atomic(ROOT + "/sub/data.txt", "data");
+    let result = PROTECT.protect_permissions_scan(map{
+        path: ROOT, max_depth: 3, max_entries: 10, max_findings: 10
+    });
+    expect(result.supported and result.scanned_entries == 3 and
+           result.metadata_errors == 0 and result.race_resistant and
+           result.descriptor_bound_metadata and not result.symlink_targets_followed,
+        "live scan traverses held directories and descriptor-bound metadata");
+    let world = PROTECT.protect_world_writable_find(map{ path: ROOT, max_entries: 10 });
+    expect(world.count == world.world_writable and len(world.files) <= world.count,
+        "world-writable projection preserves the complete count and bounded details");
+    let privileged = PROTECT.protect_suid_find(map{ path: ROOT, max_entries: 10 });
+    expect(privileged.suid_count == privileged.suid_binaries and
+           privileged.sgid_count == privileged.sgid_binaries,
+        "SUID projection preserves both privilege-bit counts");
+    expect(rejected(fn() { PROTECT.protect_permissions_scan(map{ path: ROOT, typo: true }); }),
+        "unknown scan arguments fail closed");
+    expect(rejected(fn() { PROTECT.protect_permissions_scan(map{ path: ROOT + "/missing" }); }),
+        "missing scan root fails closed");
+
+    let names = ["protect_permissions_scan", "protect_world_writable_find", "protect_suid_find"];
+    for i len(names) {
+        let state = FUNCTIONAL.classify(names[i], true);
+        expect(state.status == "complete" and not state.public_mcp and len(state.evidence_ids) >= 2,
+            names[i] + " must be complete, private, and evidenced");
+    }
+    expect(not FUNCTIONAL.validate_arguments("protect_permissions_scan", map{ max_entries: 0 }).ok,
+        "permission schema rejects invalid entry bounds");
+    let denied = PROTOCOL.handle(map{
+        jsonrpc: "2.0", id: 111, method: "tools/call",
+        params: map{ name: "protect_permissions_scan", arguments: map{ path: ROOT } }
+    });
+    expect(denied.value.error.code == -32001,
+        "permission tools remain fail-closed on the public MCP surface");
+
+    cleanup();
+    print "pb_mcp_permission_contract_pass";
+}
+
+main();

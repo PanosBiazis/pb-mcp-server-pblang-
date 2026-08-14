@@ -1,0 +1,42 @@
+let NET = import("src/net_iot_tools.sapp");
+let TERMINAL = import("src/terminal_tools.sapp");
+let FUNCTIONAL = import("src/functional_registry.sapp");
+
+fn expect(value, message) { if not value { throw "FAIL net ping: " + message; } }
+fn rejected(work) { return try { work(); false } catch true; }
+
+let parsed = NET._parse_ping_output("PING example (1.1.1.1)\n" +
+    "4 packets transmitted, 3 received, 25% packet loss, time 3003ms\n" +
+    "rtt min/avg/max/mdev = 10.125/12.500/17.750/2.000 ms\n", 4);
+expect(parsed.sent == 4 and parsed.received == 3 and parsed.packet_loss_pct == 25 and
+       parsed.rtt_min_ms == 10.125 and parsed.rtt_avg_ms == 12.5 and parsed.rtt_max_ms == 17.75,
+    "Linux packet and RTT statistics parse deterministically");
+let failed = NET._parse_ping_output("network unreachable", 2);
+expect(failed.sent == 2 and failed.received == 0 and failed.packet_loss_pct == 100 and
+       failed.rtt_min_ms == nil, "missing statistics fail to conservative total loss");
+
+expect(TERMINAL._network_probe_argv("ping", ["-n", "-c", "4", "-W", "2", "1.1.1.1"]),
+    "fixed bounded ping argv is admitted");
+expect(not TERMINAL._network_probe_argv("ping", ["-c", "4", "example.com"]) and
+       not TERMINAL._network_probe_argv("ping", ["-n", "-c", "101", "-W", "2", "1.1.1.1"]) and
+       not TERMINAL._network_probe_argv("ping", ["-n", "-c", "4", "-W", "2", "1.1.1.1;id"]),
+    "hostname re-resolution, excessive count and token injection are rejected");
+
+expect(rejected(fn() { NET.net_tool("net_ping", map{ host: "example.com" }); }),
+    "ping denies execution without its explicit capability");
+expect(rejected(fn() { NET.net_tool("net_ping", map{ host: "127.0.0.1", allow_private: true }); }),
+    "private ping requires a second explicit capability");
+expect(rejected(fn() { NET.net_tool("net_ping", map{ host: "example.com", count: 0 }); }) and
+       rejected(fn() { NET.net_tool("net_ping", map{ host: "example.com", count: 1.5 }); }) and
+       rejected(fn() { NET.net_tool("net_ping", map{ host: "example.com", typo: true }); }),
+    "invalid counts and unknown arguments fail before resolution");
+
+let record = FUNCTIONAL.classify("net_ping", true);
+expect(record.status == "complete" and not record.public_mcp and
+       len(record.evidence_ids) == 3 and not record.input_schema.additionalProperties,
+    "net_ping has a strict private complete contract");
+expect(FUNCTIONAL.validate_arguments("net_ping", map{ host: "example.com", count: 100 }).ok and
+       not FUNCTIONAL.validate_arguments("net_ping", map{ host: "example.com", count: 101 }).ok,
+    "registry count bound matches runtime");
+
+print "pb_mcp_net_ping_contract_pass";

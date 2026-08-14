@@ -7,6 +7,18 @@ fn expect(value, message) { if not value { throw "FAIL " + message; } }
 fn blocked(args) { return (try { NETWORK.validate_request(args); false } catch true); }
 
 fn main() {
+    if (try env_get("PB_SANDBOX_NETWORK_TEST_CHILD") catch "") != "1" {
+        let child = proc_spawn_wait("/usr/bin/env", [
+            "PB_SANDBOX_NETWORK_TEST_CHILD=1", "PB_NETWORK_PROFILE=local",
+            "PB_SANDBOX_NETWORK_ENABLE=1", "../pblang/target/release/pblang", "run",
+            "tests/semantics/pb_mcp_sandbox_network_contract_test.sapp", "--allow-all"
+        ]);
+        expect(child.exit_code == 0 and
+            str_contains(child.stdout, "pb_mcp_sandbox_network_contract_pass"),
+            "isolated sandbox-network capability contract failed: " + child.stderr);
+        print "pb_mcp_sandbox_network_contract_pass";
+        return;
+    }
     let valid = NETWORK.validate_request(map{
         url: "https://example.com:443/api?q=1", method: "POST",
         header_map: map{ Accept: "application/json", "Content-Type": "application/json" },

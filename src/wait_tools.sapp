@@ -1,12 +1,14 @@
 // Native pblang translations for bounded wait helpers.
 
-let FS = import("stdlib:fs.sapp");
 let sec = import("src/security.sapp");
 
-fn _now_ms() { return try now_ms() catch num_floor(clock() * 1000.0); }
+fn _now_ms() { return num_floor(try now_ms() catch clock() * 1000.0); }
 
 fn _cap_ms(ms) {
     let hi = if sec.is_public_profile() { 5000 } else { 30000 };
+    if type(ms) != "number" or ms != num_floor(ms) or ms < 0 {
+        throw "duration must be a non-negative integer";
+    }
     return sec.clamp(ms, 0, hi);
 }
 
@@ -16,36 +18,125 @@ fn _sleep(ms) {
     return n;
 }
 
-fn server_sleep(args) {
+fn _jitter(maximum, cap) {
+    if type(maximum) != "number" or maximum != num_floor(maximum) or maximum < 0 {
+        throw "jitter must be a non-negative integer";
+    }
+    maximum = sec.clamp(maximum, 0, cap);
+    if maximum == 0 { return 0; }
+    let bytes = random_bytes(4);
+    let value = bytes[0] + bytes[1] * 256 + bytes[2] * 65536 + bytes[3] * 16777216;
+    return value % (maximum + 1);
+}
+
+fn _args(args, allowed) {
     if args == nil { args = map{}; }
+    if type(args) != "map" { throw "wait arguments must be an object"; }
+    let keys = map_keys(args);
+    for i len(keys) {
+        let accepted = false;
+        for j len(allowed) { if keys[i] == allowed[j] { accepted = true; } }
+        if not accepted { throw "unknown wait argument: " + str(keys[i]); }
+    }
+    return args;
+}
+
+fn _reason(value) {
+    if value == nil { return ""; }
+    if type(value) != "string" { throw "reason must be a string"; }
+    value = str_replace_all(str_replace_all(value, "\r", " "), "\n", " ");
+    value = str_trim(value);
+    if len(value) > 200 { value = str_slice(value, 0, 200); }
+    return value;
+}
+
+fn server_sleep(args) {
+    args = _args(args, ["duration_ms", "ms", "jitter_ms_max", "reason"]);
+    if map_has(args, "duration_ms") and map_has(args, "ms") {
+        throw "duration_ms and ms are aliases; provide only one";
+    }
     let requested = try args.duration_ms catch try args.ms catch 0;
-    let slept = _sleep(requested);
-    return map{ requested_ms: requested, slept_ms: slept, profile: sec.network_profile() };
+    let cap = if sec.is_public_profile() { 5000 } else { 30000 };
+    let base = _cap_ms(requested);
+    let jitter_requested = try args.jitter_ms_max catch 0;
+    let jitter = _jitter(jitter_requested, cap);
+    let slept = _sleep(sec.clamp(base + jitter, 0, cap));
+    return map{ format: "pb_mcp.server_sleep.v1", requested_ms: requested,
+        base_ms: base, jitter_ms_max_requested: jitter_requested,
+        jitter_applied_ms: jitter, slept_ms: slept, profile_cap_ms: cap,
+        reason: _reason(try args.reason catch nil), profile: sec.network_profile(),
+        hint: "prefer agent_inbox_wait or agent_topic_wait for coordination" };
 }
 
 fn wait_until_timestamp(args) {
-    if args == nil { args = map{}; }
-    let target = try args.timestamp_ms catch try args.unix_ms catch _now_ms();
+    args = _args(args, ["target_ts_ms", "timestamp_ms", "unix_ms", "jitter_ms_max"]);
+    let present = 0;
+    if map_has(args, "target_ts_ms") { present = present + 1; }
+    if map_has(args, "timestamp_ms") { present = present + 1; }
+    if map_has(args, "unix_ms") { present = present + 1; }
+    if present != 1 { throw "exactly one target timestamp field is required"; }
+    let target = try args.target_ts_ms catch try args.timestamp_ms catch args.unix_ms;
+    if type(target) != "number" or target != num_floor(target) or target < 0 {
+        throw "target timestamp must be a non-negative integer";
+    }
     let before = _now_ms();
     let remaining = target - before;
     let slept = 0;
-    if remaining > 0 { slept = _sleep(remaining); }
-    return map{ target_ms: target, before_ms: before, slept_ms: slept, remaining_ms: target - _now_ms() };
+    let jitter = 0;
+    let cap = if sec.is_public_profile() { 5000 } else { 30000 };
+    if remaining > 0 {
+        jitter = _jitter(try args.jitter_ms_max catch 0, cap);
+        slept = _sleep(sec.clamp(remaining + jitter, 0, cap));
+    }
+    let after = _now_ms();
+    let remaining_after = target - after;
+    if remaining_after < 0 { remaining_after = 0; }
+    return map{ format: "pb_mcp.wait_until_timestamp.v1", target_ts_ms: target,
+        target_ms: target, before_ms: before, server_ts_ms_after: after,
+        slept_ms: slept, jitter_applied_ms: jitter,
+        jitter_ms_max_requested: try args.jitter_ms_max catch 0,
+        remaining_ms: remaining_after, profile_cap_ms: cap };
 }
 
 fn wait_for_path(args) {
-    if args == nil { args = map{}; }
-    let path = sec.safe_rel_path(try args.path catch "", "");
-    if path == "" { return map{ ok: false, error: "path is required" }; }
-    let timeout = _cap_ms(try args.timeout_ms catch 1000);
-    let interval = sec.clamp(try args.interval_ms catch 50, 1, 1000);
-    let start = _now_ms();
-    let found = FS.exists(path);
-    while found != true and (_now_ms() - start) < timeout {
-        _sleep(interval);
-        found = FS.exists(path);
+    args = _args(args, ["path", "timeout_ms", "poll_interval_ms", "interval_ms",
+        "poll_jitter_ms_max", "must_be_file"]);
+    if map_has(args, "poll_interval_ms") and map_has(args, "interval_ms") {
+        throw "poll_interval_ms and interval_ms are aliases; provide only one";
     }
-    return map{ ok: found == true, path: path, exists: found, waited_ms: _now_ms() - start, profile: sec.network_profile() };
+    let path = sec.safe_rel_path(try args.path catch "", "");
+    if path == "" { throw "path is required"; }
+    let timeout = _cap_ms(try args.timeout_ms catch 1000);
+    let interval = try args.poll_interval_ms catch try args.interval_ms catch 50;
+    if type(interval) != "number" or interval != num_floor(interval) or interval < 50 or interval > 2000 {
+        throw "poll interval must be an integer in 50..2000";
+    }
+    let jitter_max = try args.poll_jitter_ms_max catch 0;
+    if type(jitter_max) != "number" or jitter_max != num_floor(jitter_max) or
+       jitter_max < 0 or jitter_max > 5000 { throw "poll_jitter_ms_max must be an integer in 0..5000"; }
+    let must_file = try args.must_be_file catch false;
+    if type(must_file) != "bool" { throw "must_be_file must be a boolean"; }
+    let start = _now_ms();
+    let found = false;
+    let kind = "missing";
+    while not found and (_now_ms() - start) <= timeout {
+        let info = sec.project_path_info(path);
+        if info.ok and info.exists {
+            kind = try info.kind catch "other";
+            found = not must_file or kind == "file";
+        }
+        if not found and (_now_ms() - start) < timeout {
+            let remaining = timeout - (_now_ms() - start);
+            let slice = sec.clamp(interval + _jitter(jitter_max, 5000), 1, remaining);
+            _sleep(slice);
+        }
+    }
+    let waited = _now_ms() - start;
+    return map{ format: "pb_mcp.wait_for_path.v1", ok: found, ready: found,
+        path: path, exists: found, kind: kind, must_be_file: must_file,
+        waited_ms: waited, timed_out: not found, timeout_ms: timeout,
+        poll_interval_ms: interval, poll_jitter_ms_max: jitter_max,
+        race_resistant: true, profile: sec.network_profile() };
 }
 
 fn call_wait(tool, args) {

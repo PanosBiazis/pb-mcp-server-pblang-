@@ -1,12 +1,13 @@
 // Bounded native PBLang data-analysis tools.
 
 let CSV = import("stdlib:csv.sapp");
-
 let JSON = import("stdlib:json.sapp");
+let PARQUET = import("stdlib:parquet.sapp");
+let sec = import("src/security.sapp");
 
 let DATA_TOOLS = [
     "data_csv_analyze", "data_diff_jsonl", "data_json_flatten", "data_regex_extract",
-    "data_timeseries_detect"
+    "data_timeseries_detect", "data_parquet_read"
 ];
 let MAX_JSONL_CHARS = 2000000;
 let MAX_JSONL_RECORDS = 100000;
@@ -19,6 +20,7 @@ let MAX_REGEX_DETAIL_CHARS = 250000;
 let MAX_FLATTEN_ENTRIES = 100000;
 let MAX_FLATTEN_DEPTH = 64;
 let MAX_FLATTEN_OUTPUT_CHARS = 500000;
+let MAX_PARQUET_BYTES = 4194304;
 
 fn _contains(items, value) {
     for item_index len(items) {
@@ -732,12 +734,56 @@ fn data_timeseries_detect(args) {
     };
 }
 
+fn data_parquet_read(args) {
+    if args == nil { args = map{}; }
+    if type(args) != "map" { throw "data_parquet_read arguments must be a map"; }
+    let allowed = ["path", "limit", "max_file_bytes", "max_footer_bytes"];
+    let keys = map_keys(args);
+    for key_index len(keys) {
+        if not _contains(allowed, keys[key_index]) {
+            throw "data_parquet_read unknown argument: " + str(keys[key_index]);
+        }
+    }
+    if not map_has(args, "path") or type(args.path) != "string" or str_trim(args.path) == "" {
+        throw "data_parquet_read requires a non-empty project-relative path";
+    }
+    let limit = try args.limit catch 100;
+    let max_file_bytes = try args.max_file_bytes catch MAX_PARQUET_BYTES;
+    let max_footer_bytes = try args.max_footer_bytes catch 1048576;
+    if type(limit) != "number" or num_floor(limit) != limit or limit < 0 or limit > 10000 {
+        throw "limit must be an integer in 0..10000";
+    }
+    if type(max_file_bytes) != "number" or num_floor(max_file_bytes) != max_file_bytes or
+       max_file_bytes < 12 or max_file_bytes > MAX_PARQUET_BYTES {
+        throw "max_file_bytes must be an integer in 12..4194304";
+    }
+    if type(max_footer_bytes) != "number" or num_floor(max_footer_bytes) != max_footer_bytes or
+       max_footer_bytes < 1 or max_footer_bytes > 1048576 {
+        throw "max_footer_bytes must be an integer in 1..1048576";
+    }
+    sec.require_trusted("read a local Parquet dataset", "PB_DATA_READ_ENABLE");
+    let loaded = sec.read_project_bytes_info(args.path, max_file_bytes);
+    if loaded.truncated { throw "Parquet file exceeds max_file_bytes"; }
+    let decoded = PARQUET.read(loaded.bytes, map{
+        max_file_bytes: max_file_bytes, max_footer_bytes: max_footer_bytes,
+        max_rows: limit, max_columns: 256, max_thrift_items: 100000,
+        max_thrift_depth: 32, max_binary_bytes: 1048576
+    });
+    decoded.path = loaded.path;
+    decoded.source_size = loaded.source_size;
+    decoded.race_resistant = loaded.race_resistant;
+    decoded.bounded_snapshot = loaded.bounded_prefix;
+    decoded.capability = "PB_DATA_READ_ENABLE";
+    return decoded;
+}
+
 fn call_data(tool, args) {
     if tool == "data_csv_analyze" { return data_csv_analyze(args); }
     if tool == "data_diff_jsonl" { return data_diff_jsonl(args); }
     if tool == "data_json_flatten" { return data_json_flatten(args); }
     if tool == "data_regex_extract" { return data_regex_extract(args); }
     if tool == "data_timeseries_detect" { return data_timeseries_detect(args); }
+    if tool == "data_parquet_read" { return data_parquet_read(args); }
     return nil;
 }
 
@@ -748,5 +794,5 @@ fn implemented_tools() {
 }
 
 export data_csv_analyze, data_diff_jsonl, data_json_flatten, data_regex_extract,
-       data_timeseries_detect,
+       data_timeseries_detect, data_parquet_read,
        call_data, implemented_tools, DATA_TOOLS;

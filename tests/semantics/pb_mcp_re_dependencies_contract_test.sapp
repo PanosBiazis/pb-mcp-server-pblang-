@@ -1,0 +1,52 @@
+let RE = import("src/re_tools.sapp");
+let SEC = import("src/security.sapp");
+let F = import("src/functional_registry.sapp");
+let FILE = ".pb-mcp-dependencies-fixture.elf";
+let PE_FILE = ".pb-mcp-dependencies-fixture.exe"; let MACHO_FILE = ".pb-mcp-dependencies-fixture.macho";
+fn fail(message) { throw "FAIL " + message; }
+fn expect(value, message) { if not value { fail(message); } }
+fn put16(bytes, at, value) { bytes[at] = value % 256; bytes[at + 1] = num_floor(value / 256) % 256; }
+fn put32(bytes, at, value) { let n = value; for i 4 { bytes[at+i]=n%256; n=num_floor(n/256); } }
+fn put64(bytes, at, value) { let n = value; for i 8 { bytes[at+i]=n%256; n=num_floor(n/256); } }
+fn put_text(bytes, at, value) { let raw=str_to_bytes(value); for i len(raw) { bytes[at+i]=raw[i]; } }
+fn cleanup() { try SEC.remove_project_file(FILE) catch nil; try SEC.remove_project_file(PE_FILE) catch nil; try SEC.remove_project_file(MACHO_FILE) catch nil; }
+fn main() {
+    if (try env_get("PB_MCP_RE_DEPS_CHILD") catch "") != "1" {
+        let child=proc_spawn_wait("/usr/bin/env", ["PB_MCP_RE_DEPS_CHILD=1", "PB_NETWORK_PROFILE=local",
+            "PB_RE_INSPECT_ENABLE=1", "../pblang/target/release/pblang", "run",
+            "tests/semantics/pb_mcp_re_dependencies_contract_test.sapp", "--allow-all"]);
+        expect(child.exit_code==0 and str_contains(child.stdout,"pb_mcp_re_dependencies_contract_pass"),
+            "isolated dependencies contract failed: "+child.stderr);
+        print "pb_mcp_re_dependencies_contract_pass"; return;
+    }
+    cleanup(); let b=[]; for i 640 { b[i]=0; }
+    b[0]=127;b[1]=69;b[2]=76;b[3]=70;b[4]=2;b[5]=1;b[6]=1;
+    put16(b,16,3);put16(b,18,62);put64(b,40,64);put16(b,52,64);put16(b,58,64);put16(b,60,3);put16(b,62,0);
+    // SHT_DYNAMIC at section 1, linked to STRTAB section 2.
+    put32(b,132,6);put64(b,152,320);put64(b,160,48);put32(b,168,2);put64(b,184,16);
+    put32(b,192,3);put64(b,216,400);put64(b,224,32);put64(b,240,1);
+    put64(b,320,1);put64(b,328,1);put64(b,336,1);put64(b,344,11);put64(b,352,0);put64(b,360,0);
+    put_text(b,400,"\x00libc.so.6\x00libm.so.6\x00");
+    SEC.write_project_bytes_new_atomic(FILE,b,4194304);
+    let report=RE.re_dependencies(map{path:FILE});
+    expect(report.ok and report.binary_format=="elf" and report.dependency_count==2,"DT_NEEDED entries parsed");
+    expect(report.dependencies[0].name=="libc.so.6" and report.dependencies[1].name=="libm.so.6","library names exact");
+    expect(not report.target_executed and report.descriptor_bound and not report.shell_used,"target never executes");
+    let limited=RE.re_dependencies(map{path:FILE,max_dependencies:1});
+    expect(limited.dependency_count==2 and len(limited.dependencies)==1 and limited.results_truncated,"result bound exact");
+    let pe=[];for i 640{pe[i]=0;}pe[0]=77;pe[1]=90;put32(pe,60,64);pe[64]=80;pe[65]=69;
+    put16(pe,68,34404);put16(pe,70,1);put16(pe,84,240);put16(pe,88,523);
+    put32(pe,208,4096);put32(pe,212,40);put_text(pe,328,".idata");put32(pe,336,160);put32(pe,340,4096);put32(pe,344,160);put32(pe,348,400);
+    put32(pe,412,4192);put_text(pe,496,"KERNEL32.dll");SEC.write_project_bytes_new_atomic(PE_FILE,pe,4194304);
+    let pe_report=RE.re_dependencies(map{path:PE_FILE});
+    expect(pe_report.binary_format=="pe" and pe_report.dependency_count==1 and pe_report.dependencies[0].name=="KERNEL32.dll","PE import descriptors parsed");
+    let macho=[];for i 160{macho[i]=0;}macho[0]=207;macho[1]=250;macho[2]=237;macho[3]=254;
+    put32(macho,4,16777223);put32(macho,12,2);put32(macho,16,1);put32(macho,20,48);put32(macho,32,12);put32(macho,36,48);put32(macho,40,24);
+    put_text(macho,56,"/usr/lib/libSystem.B.dylib");SEC.write_project_bytes_new_atomic(MACHO_FILE,macho,4194304);
+    let macho_report=RE.re_dependencies(map{path:MACHO_FILE});
+    expect(macho_report.binary_format=="mach-o" and macho_report.dependency_count==1 and str_contains(macho_report.dependencies[0].name,"libSystem"),"Mach-O dylib commands parsed");
+    let state=F.classify("re_dependencies",true);
+    expect(state.status=="complete" and not state.public_mcp,"dependencies has exact private evidence");
+    cleanup();print "pb_mcp_re_dependencies_contract_pass";
+}
+main();

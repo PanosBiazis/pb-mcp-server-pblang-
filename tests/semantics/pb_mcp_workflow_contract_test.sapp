@@ -1,0 +1,78 @@
+let APP = import("src/app_tools.sapp");
+let FUNCTIONAL = import("src/functional_registry.sapp");
+let CATALOG = import("src/catalog.sapp");
+
+fn expect(condition, message) {
+    if not condition { throw "FAIL workflow contract: " + message; }
+}
+
+let kinds = ["webhook-approval", "schedule-report", "coding-ci",
+    "data-pipeline", "manual-code-review"];
+for i len(kinds) {
+    let generated = APP.workflow_template_generate(map{ kind: kinds[i] });
+    expect(generated.format == "pb_mcp.workflow_template_generate.v1" and
+           generated.kind == kinds[i] and generated.validation.valid and
+           generated.execution_plan.ok and not generated.executed and
+           len(generated.nodes) == generated.execution_plan.ordered_count,
+        kinds[i] + " must produce a validated, planned, non-executing DAG");
+}
+expect((try APP.workflow_template_generate(map{ kind: "invented" }) catch "blocked") == "blocked" and
+       (try APP.workflow_template_generate(map{
+           kind: "coding-ci", template: "coding-ci"
+       }) catch "blocked") == "blocked",
+    "unknown or ambiguous template selectors must fail closed");
+
+let parallel = map{ nodes: [
+    map{ id: "start", type: "trigger" }, map{ id: "alpha", type: "task" },
+    map{ id: "beta", type: "task" }, map{ id: "finish", type: "join" }
+], connections: [
+    map{ from: "start", to: "beta" }, map{ from: "start", to: "alpha" },
+    map{ source: "alpha", target: "finish" }, map{ source: "beta", target: "finish" }
+] };
+let checked = APP.workflow_validate(map{ workflow: parallel });
+let plan = APP.workflow_execution_plan(map{ workflow: parallel });
+expect(checked.valid and checked.node_count == 4 and checked.edge_count == 4 and
+       plan.ok and len(plan.levels) == 3 and plan.levels[0].nodes[0] == "start" and
+       plan.levels[1].nodes[0] == "alpha" and plan.levels[1].nodes[1] == "beta" and
+       plan.levels[2].nodes[0] == "finish" and not plan.executed,
+    "planner must publish stable sorted parallel levels without executing nodes");
+
+let duplicate = APP.workflow_validate(map{ workflow: map{
+    nodes: [map{ id: "x", type: "a" }, map{ id: "x", type: "b" }], connections: []
+} });
+let dangling = APP.workflow_validate(map{ workflow: map{
+    nodes: [map{ id: "x", type: "a" }], connections: [map{ from: "x", to: "missing" }]
+} });
+let cycle_workflow = map{
+    nodes: [map{ id: "a", type: "a" }, map{ id: "b", type: "b" }],
+    connections: [map{ from: "a", to: "b" }, map{ from: "b", to: "a" }]
+};
+let cycle = APP.workflow_validate(map{ workflow: cycle_workflow });
+expect(not duplicate.valid and str_contains(duplicate.errors[0], "duplicate") and
+       not dangling.valid and str_contains(json_stringify(dangling.errors), "unknown to") and
+       not cycle.valid and str_contains(cycle.errors[len(cycle.errors) - 1], "cycle") and
+       not APP.workflow_execution_plan(map{ workflow: cycle_workflow }).ok,
+    "duplicate IDs, dangling edges, and cycles must be refused before planning");
+
+let names = ["workflow_template_generate", "workflow_validate", "workflow_execution_plan"];
+for i len(names) {
+    let state = FUNCTIONAL.classify(names[i], true);
+    let found = CATALOG.find_tool(names[i]);
+    expect(state.status == "complete" and len(state.evidence_ids) == 2 and
+           found != nil and found.public_mcp and found.functional_status == "complete",
+        names[i] + " must be evidence-backed and publicly discoverable");
+}
+expect(FUNCTIONAL.validate_arguments("workflow_validate", map{
+           workflow: parallel
+       }).ok and
+       not FUNCTIONAL.validate_arguments("workflow_validate", map{
+           workflow: map{ nodes: [map{ id: "x", name: "y" }] }
+       }).ok and
+       not FUNCTIONAL.validate_arguments("workflow_validate", map{
+           workflow: map{ nodes: [map{ id: "x" }], connections: [
+               map{ from: "x", target: "x" }
+           ] }
+       }).ok,
+    "schema must reject mixed node and edge aliases before dispatch");
+
+print "pb_mcp_workflow_contract_pass";

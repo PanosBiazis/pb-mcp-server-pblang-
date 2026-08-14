@@ -1,0 +1,33 @@
+let IDE = import("src/ide_tools.sapp");
+let FUNCTIONAL = import("src/functional_registry.sapp");
+
+fn expect(value, message) { if not value { throw "FAIL " + message; } }
+
+let parsed = IDE._detect_from_process_rows([
+    "101 1 Sl code",
+    "102 1 S code-helper",
+    "103 1 Sl cursor",
+    "104 1 Sl nvim",
+    "105 1 Sl python secret-token-in-argv"
+], 10);
+expect(len(parsed) == 3 and parsed[0] == map{ pid: 101, name: "code" }
+    and parsed[1] == map{ pid: 103, name: "cursor" }
+    and parsed[2] == map{ pid: 104, name: "nvim" },
+    "IDE detection uses exact executable names and returns minimized metadata");
+expect(not str_contains(json_stringify(parsed), "secret-token")
+    and not str_contains(json_stringify(parsed), "code-helper"),
+    "arguments and substring false positives are never exposed");
+
+let state = FUNCTIONAL.classify("ide_detect", true);
+expect(state.status == "complete" and state.public_mcp == false
+    and len(state.evidence_ids) == 3,
+    "verified IDE detection is complete but private");
+expect(FUNCTIONAL.validate_arguments("ide_detect", map{ max_entries: 10 }).ok
+    and not FUNCTIONAL.validate_arguments("ide_detect", map{ max_entries: 0 }).ok
+    and not FUNCTIONAL.validate_arguments("ide_detect", map{ typo: true }).ok,
+    "IDE detection has a strict bounded schema");
+
+let denied = try { IDE.ide_detect(map{}); "accepted" } catch "blocked";
+expect(denied == "blocked", "IDE detection fails closed without explicit local capabilities");
+
+print "pb_mcp_ide_detect_contract_pass";

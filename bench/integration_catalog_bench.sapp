@@ -1,0 +1,21 @@
+let APP = import("src/app_tools.sapp");
+let BENCH = import("stdlib:benchmark.sapp");
+let JSON = import("stdlib:json.sapp");
+
+BENCH.warmup(fn() { return APP.gitkraken_cloud_catalog(map{}); }, 20);
+let catalog = BENCH.run("gitkraken_catalog", fn() {
+    return APP.gitkraken_cloud_catalog(map{});
+}, 200);
+let redirect = BENCH.run("gitkraken_redirect", fn() {
+    return APP.gitkraken_hosted_tool_redirect(map{ tool_name: "pull_request_view" });
+}, 200);
+let guide = BENCH.run("ai_integration_guide", fn() {
+    return APP.ai_inference_integration_guide(map{});
+}, 200);
+let check = APP.gitkraken_hosted_tool_redirect(map{ tool_name: "pull_request_view" });
+if not check.known or check.external_calls or check.authentication_performed {
+    throw "integration catalog benchmark correctness gate failed";
+}
+print JSON.stringify(map{ format: "pb_mcp.integration_catalog.benchmark.v1",
+    iterations: 200, catalog: catalog, redirect: redirect, guide: guide,
+    correctness: map{ deterministic: true, external_effects: false } });

@@ -1,0 +1,28 @@
+let CATALOG = import("src/catalog.sapp");
+let SEC = import("src/security.sapp");
+
+fn expect(condition, message) { if not condition { throw message; } }
+
+fn main() {
+    let source = SEC.read_project_text("src/generated_catalog.sapp", 2000000);
+    let forbidden = ["â", "â", "Ã", "�"];
+    for i len(forbidden) {
+        expect(not str_contains(source, forbidden[i]),
+            "generated catalog must be valid, single-decoded UTF-8");
+    }
+
+    let report = CATALOG.functional_registry();
+    expect(report.total > 0 and report.total == len(report.records),
+        "functional registry publishes one status record per known tool");
+    for i len(report.records) {
+        let record = report.records[i];
+        expect(record.status == "complete" or record.status == "plan-only" or
+               record.status == "blocked" or record.status == "missing",
+            "every tool has an explicit functional status");
+        expect(type(record.evidence_ids) == "array",
+            "every functional status publishes machine-readable evidence");
+    }
+    print "pb_mcp_catalog_quality_contract_pass";
+}
+
+main();

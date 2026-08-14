@@ -1,16 +1,16 @@
 // Native pblang translations for debug trace/report helpers.
 
-let FS = import("stdlib:fs.sapp");
 let JSON = import("stdlib:json.sapp");
 let sec = import("src/security.sapp");
+let SANDBOX = import("src/sandbox_exec.sapp");
 
 let TRACE_PATH = ".mint-mcp/debug-traces.jsonl";
 
 fn _now_ms() { return try now_ms() catch num_floor(clock() * 1000.0); }
 
 fn _ensure_dir() {
-    sec.require_trusted("debug trace write");
-    FS.mkdirs(".mint-mcp");
+    sec.require_trusted("debug trace write", "PB_DEBUG_WRITE_ENABLE");
+    sec.ensure_project_dir(".mint-mcp");
     return true;
 }
 
@@ -24,6 +24,33 @@ fn _safe_program(value) {
     return s;
 }
 
+fn _strict(args, allowed, tool) {
+    if args == nil { args = map{}; }
+    if type(args) != "map" { throw tool + " arguments must be an object"; }
+    let keys = map_keys(args);
+    for i len(keys) { let known = false; for j len(allowed) { if keys[i] == allowed[j] { known = true; } } if not known { throw tool + " received unknown argument: " + str(keys[i]); } }
+    return args;
+}
+
+fn _argv(value) {
+    if value == nil { return []; }
+    if type(value) != "array" or len(value) > 16 { throw "argv must contain at most 16 strings"; }
+    let out = []; let total = 0;
+    for i len(value) {
+        if type(value[i]) != "string" or len(str_to_bytes(value[i])) > 4096 or str_contains(value[i], "\x00") { throw "argv contains an invalid value"; }
+        total = total + len(str_to_bytes(value[i])); if total > 16384 { throw "argv exceeds 16384 UTF-8 bytes"; }
+        out[len(out)] = value[i];
+    }
+    return out;
+}
+
+fn _trace_name(value) {
+    if value == nil or value == "" { return _trace_id(); }
+    if type(value) != "string" or len(value) < 1 or len(value) > 120 or
+       not regex_match(value, "^[A-Za-z0-9_.-]+$") { throw "trace_id must be a safe 1..120 character identifier"; }
+    return value;
+}
+
 fn _clip(s, max_chars) {
     s = str(s);
     max_chars = sec.clamp(max_chars, 1, sec.MAX_READ_CHARS);
@@ -31,8 +58,14 @@ fn _clip(s, max_chars) {
     return str_slice(s, 0, max_chars) + "\n... truncated at " + str(max_chars) + " chars";
 }
 
-fn _traces() {
-    let raw = try FS.read(TRACE_PATH) catch "";
+fn _trace_path(args = nil) {
+    if args == nil { return TRACE_PATH; }
+    return sec.safe_rel_path(try args._trace_path catch TRACE_PATH, TRACE_PATH);
+}
+
+fn _traces(args = nil) {
+    sec.require_trusted("debug trace read", "PB_DEBUG_WRITE_ENABLE");
+    let raw = try sec.read_project_text(_trace_path(args), sec.MAX_PROJECT_READ_CHARS) catch "";
     let lines = str_split(raw, "\n");
     let out = [];
     for i len(lines) {
@@ -45,53 +78,96 @@ fn _traces() {
     return out;
 }
 
-fn _append_trace(row) {
+fn _append_trace(row, args = nil) {
     _ensure_dir();
-    FS.append(TRACE_PATH, JSON.stringify(row) + "\n");
+    sec.append_project_text_bounded(_trace_path(args), JSON.stringify(row) + "\n", sec.MAX_PROJECT_READ_CHARS);
     return row;
 }
 
 fn _trace_id() {
-    return "trace-" + str(_now_ms()) + "-" + str(len(_traces()) + 1);
+    return "trace-" + str(_now_ms()) + "-" + str_slice(sha256(base64_encode_bytes(random_bytes(16))), 0, 12);
 }
 
-fn debug_trace_run(args) {
-    if args == nil { args = map{}; }
+fn debug_trace_run_with(args, exec_fn = nil) {
+    args = _strict(args, ["trace_id", "program", "command", "argv", "args", "output", "stdout", "stderr", "exit_code", "timeout_secs", "max_output_bytes", "memory_mb", "cwd", "_trace_path"], "debug_trace_run");
+    if map_has(args, "program") and map_has(args, "command") { throw "program and command are mutually exclusive"; }
+    if map_has(args, "argv") and map_has(args, "args") { throw "argv and args are mutually exclusive"; }
+    if map_has(args, "output") and map_has(args, "stdout") { throw "output and stdout are mutually exclusive"; }
     let program = _safe_program(try args.program catch try args.command catch "");
-    let argv = try args.argv catch [];
-    let dry = try args.dry_run catch true;
+    if program == "" { throw "program is required"; }
+    let argv = _argv(try args.argv catch try args.args catch nil);
     let supplied_output = try args.output catch try args.stdout catch nil;
+    let id = _trace_name(try args.trace_id catch nil);
+    let previous = _find_traces(id, args); let step = len(previous);
+    let executed = false; let stdout = ""; let stderr = ""; let exit_code: any = nil;
+    let duration_ms = 0; let sandboxed = false; let process_group_terminated = false;
+    if supplied_output != nil or map_has(args, "stderr") or map_has(args, "exit_code") {
+        stdout = _clip(if supplied_output == nil { "" } else { supplied_output }, 4000);
+        stderr = _clip(try args.stderr catch "", 4000); exit_code = try args.exit_code catch nil;
+    } else {
+        if exec_fn == nil { exec_fn = SANDBOX.run; }
+        let request = map{ program: program, argv: argv, cwd: try args.cwd catch ".",
+            timeout_secs: try args.timeout_secs catch 10, max_output_bytes: try args.max_output_bytes catch 8192,
+            memory_mb: try args.memory_mb catch 128 };
+        let started = _now_ms(); let ran = exec_fn(request); duration_ms = _now_ms() - started;
+        if not (try ran.ok catch false) or not (try ran.executed catch false) { throw "sandboxed debug execution failed"; }
+        executed = true; stdout = _clip(try ran.stdout catch "", 4000); stderr = _clip(try ran.stderr catch "", 4000);
+        exit_code = try ran.exit_code catch nil; sandboxed = true;
+        process_group_terminated = try ran.process_group_terminated catch false;
+    }
     let row = map{
-        id: _trace_id(),
+        id: id, step: step,
         ts_ms: _now_ms(),
         program: program,
         argv: argv,
-        dry_run: dry,
-        executed: false,
-        stdout: if supplied_output == nil { "" } else { str(supplied_output) },
-        stderr: str(try args.stderr catch ""),
-        exit_code: try args.exit_code catch nil,
-        status: if supplied_output == nil { "planned" } else { "recorded" },
+        executed: executed, sandboxed: sandboxed, duration_ms: duration_ms,
+        stdout: stdout, stderr: stderr, exit_code: exit_code,
+        process_group_terminated: process_group_terminated,
+        status: if executed { "executed" } else { "recorded" }, bounded: true,
     };
-    _append_trace(row);
+    _append_trace(row, args);
     return row;
 }
+fn debug_trace_run(args) { return debug_trace_run_with(args, nil); }
 
-fn _find_trace(id) {
-    let rows = _traces();
+fn _find_trace(id, args = nil) {
+    let rows = _find_traces(id, args); if len(rows) == 0 { return nil; } return rows[0];
+}
+
+fn _find_traces(id, args = nil) {
+    let rows = _traces(args); let out = [];
+    for i len(rows) { if str(try rows[i].id catch "") == id { out[len(out)] = rows[i]; } }
+    return out;
+}
+
+fn debug_replay_run_with(args, exec_fn = nil) {
+    args = _strict(args, ["trace_id", "id", "dry_run", "timeout_secs", "max_output_bytes", "memory_mb", "_trace_path"], "debug_replay_run");
+    if map_has(args, "trace_id") and map_has(args, "id") { throw "trace_id and id are mutually exclusive"; }
+    let id = _trace_name(try args.trace_id catch try args.id catch nil);
+    let rows = _find_traces(id, args);
+    if len(rows) == 0 { return map{ ok: false, error: "trace not found", trace_id: id }; }
+    let dry = try args.dry_run catch true; if type(dry) != "bool" { throw "dry_run must be boolean"; }
+    let results = [];
     for i len(rows) {
-        if str(try rows[i].id catch "") == id { return rows[i]; }
+        let row = rows[i];
+        if dry { results[len(results)] = map{ step: try row.step catch i, program: row.program, argv: try row.argv catch [], executed: false }; }
+        else {
+            if exec_fn == nil { exec_fn = SANDBOX.run; }
+            let ran = exec_fn(map{ program: row.program, argv: try row.argv catch [], cwd: ".",
+                timeout_secs: try args.timeout_secs catch 10, max_output_bytes: try args.max_output_bytes catch 8192,
+                memory_mb: try args.memory_mb catch 128 });
+            if not (try ran.ok catch false) or not (try ran.executed catch false) { throw "sandboxed debug replay failed"; }
+            results[len(results)] = map{ step: try row.step catch i, executed: true,
+                exit_code: ran.exit_code, original_exit_code: try row.exit_code catch nil,
+                exit_match: ran.exit_code == (try row.exit_code catch nil),
+                stdout_match: str(try ran.stdout catch "") == str(try row.stdout catch ""),
+                process_group_terminated: try ran.process_group_terminated catch false };
+        }
     }
-    return nil;
+    return map{ ok: true, format: "pb_mcp.debug_replay_run.v1", trace_id: id,
+        dry_run: dry, steps: results, step_count: len(results), sandboxed: not dry, bounded: true };
 }
-
-fn debug_replay_run(args) {
-    if args == nil { args = map{}; }
-    let id = str(try args.trace_id catch try args.id catch "");
-    let row = _find_trace(id);
-    if row == nil { return map{ ok: false, error: "trace not found", trace_id: id }; }
-    return map{ ok: true, trace: row, dry_run: true, replay_plan: [row.program, try row.argv catch []], message: "pblang replay is a dry-run plan; it does not re-execute commands" };
-}
+fn debug_replay_run(args) { return debug_replay_run_with(args, nil); }
 
 fn _failure_key(text) {
     let s = str_lower(str(text));
@@ -105,8 +181,11 @@ fn _failure_key(text) {
 }
 
 fn debug_failure_cluster(args) {
-    if args == nil { args = map{}; }
-    let rows = try args.traces catch _traces();
+    args = _strict(args, ["traces", "min_cluster_size", "_trace_path"], "debug_failure_cluster");
+    let rows = try args.traces catch _traces(args);
+    if type(rows) != "array" or len(rows) > 10000 { throw "traces must contain at most 10000 records"; }
+    let minimum = try args.min_cluster_size catch 1;
+    if type(minimum) != "number" or num_floor(minimum) != minimum or minimum < 1 or minimum > 10000 { throw "min_cluster_size must be an integer in 1..10000"; }
     let groups = map{};
     for i len(rows) {
         let txt = str(try rows[i].stderr catch "") + "\n" + str(try rows[i].stdout catch "") + "\n" + str(try rows[i].error catch "");
@@ -117,14 +196,24 @@ fn debug_failure_cluster(args) {
     }
     let keys = map_keys(groups);
     let out = [];
-    for i len(keys) { out[len(out)] = map{ cluster: keys[i], trace_ids: groups[keys[i]], count: len(groups[keys[i]]) }; }
+    for i len(keys) { if len(groups[keys[i]]) >= minimum { out[len(out)] = map{ cluster: keys[i], trace_ids: groups[keys[i]], count: len(groups[keys[i]]) }; } }
     return out;
 }
 
 fn debug_root_cause_report(args) {
-    if args == nil { args = map{}; }
+    args = _strict(args, ["trace_id", "id", "trace", "text", "_trace_path"], "debug_root_cause_report");
+    if map_has(args, "trace_id") and map_has(args, "id") { throw "trace_id and id are mutually exclusive"; }
     let id = str(try args.trace_id catch try args.id catch "");
-    let row = if id == "" { try args.trace catch nil } else { _find_trace(id) };
+    let row = try args.trace catch nil;
+    if id != "" {
+        let rows = _find_traces(id, args);
+        if len(rows) > 0 { row = rows[0]; }
+        for i len(rows) {
+            if (try rows[i].exit_code catch 0) != 0 {
+                row = rows[i]; break;
+            }
+        }
+    }
     let text = "";
     if row != nil { text = str(try row.stderr catch "") + "\n" + str(try row.stdout catch ""); }
     else { text = str(try args.text catch ""); }
@@ -151,5 +240,6 @@ fn implemented_tools() {
 }
 
 export implemented_tools, call_debug,
-       debug_trace_run, debug_replay_run, debug_failure_cluster,
+       debug_trace_run, debug_trace_run_with, debug_replay_run, debug_replay_run_with,
+       debug_failure_cluster,
        debug_root_cause_report;

@@ -1,0 +1,22 @@
+let SERIAL=import("stdlib:linux_serial.sapp");
+let BENCH=import("stdlib:benchmark.sapp");
+
+let pair=SERIAL.test_pty_pair();if not pair.ok{throw "serial benchmark PTY unavailable";}
+let serial=SERIAL.open_port(pair.path,115200);if not serial.ok{SERIAL.close_test_pty(pair);throw "serial benchmark slave unavailable";}
+let payload=[];for i 64{array_push(payload,num_mod(i*37,256));}
+fn roundtrip(){
+    let sent=SERIAL.test_write_master(pair,payload,500);
+    let read=SERIAL.read_bytes(serial,64,500);
+    let wrote=SERIAL.write_bytes(serial,payload,500);
+    let received=SERIAL.test_read_master(pair,64,500);
+    if not sent.ok or not read.ok or read.bytes!=payload or not wrote.ok
+        or not received.ok or received.bytes!=payload {throw "serial benchmark correctness failure";}
+    return read.bytes_read+received.count;
+}
+BENCH.warmup(roundtrip,3);
+let result=BENCH.run("pblang-native-serial-64-byte-roundtrip",roundtrip,20);
+let closed=SERIAL.close(serial);SERIAL.close_test_pty(pair);
+if not closed.termios_restored{throw "serial benchmark did not restore termios";}
+print json_stringify(map{format:"pb_mcp.serial-roundtrip-benchmark.v1",bytes_each_direction:64,
+    samples:20,median_ms:result.median_ms,p95_ms:result.p95_ms,
+    native_pty:true,external_process:false});

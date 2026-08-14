@@ -1,23 +1,50 @@
 let coordination = import("src/agent_coordination_tools.sapp");
 let agent_bus = import("src/agent_tools.sapp");
+let DIRFS = import("stdlib:linux_dirfs.sapp");
 
 fn expect(condition, message) { if not condition { throw message; } }
 
 fn main() {
-    if platform() != "linux" { print("pb_mcp_agent_sync_concurrency_skipped_non_linux"); return; }
+    if (try env_get("PB_AGENT_SYNC_CONCURRENCY_TEST_CHILD") catch "") != "1" {
+        let child = proc_spawn_wait("/usr/bin/env", [
+            "PB_AGENT_SYNC_CONCURRENCY_TEST_CHILD=1", "PB_NETWORK_PROFILE=local",
+            "PB_AGENT_SYNC_ENABLE=1", "PB_AGENT_BUS_WRITE_ENABLE=1",
+            "../pblang/target/release/pblang", "run",
+            "tests/semantics/pb_mcp_agent_sync_concurrency_test.sapp", "--allow-all"
+        ]);
+        expect(child.exit_code == 0 and
+            str_contains(child.stdout, "pb_mcp_agent_sync_concurrency_pass"),
+            "isolated concurrent-agent capability contract failed: " + child.stderr);
+        print "pb_mcp_agent_sync_concurrency_pass";
+        return;
+    }
+    if platform() != "linux" { print "pb_mcp_agent_sync_concurrency_skipped_non_linux"; return; }
     let suffix = str_slice(sha256(str(now_ms()) + str(random_bytes(8))), 0, 10);
     let a = "parallel-a-" + suffix; let b = "parallel-b-" + suffix;
+    let keyring_root = "/tmp/pb-mcp-agent-sync-keyring-" + suffix;
+    let keyring_path = "keyring.json";
+    let keys = map{}; keys[a] = sha256("key-a:" + suffix); keys[b] = sha256("key-b:" + suffix);
+    let private_root = DIRFS.open_absolute(keyring_root, true, true);
+    expect(private_root.ok, "private sync root must open");
+    expect(DIRFS.write_atomic(private_root, keyring_path, str_to_bytes(json_stringify(keys)), true).ok,
+        "private keyring must publish atomically");
+    expect(DIRFS.protect_file(private_root, keyring_path).ok, "private keyring must have mode 0600");
+    DIRFS.close(private_root);
     let sync = coordination.agent_sync_all_tool(map{
         from_agent: "parallel-init-" + suffix, participants: [a, b],
-        state_snapshot: "{\"parallel\":true}", timeout_ms: 30000
+        state_snapshot: "{\"parallel\":true}", timeout_ms: 30000,
+        _identity_key_root: keyring_root, _identity_key_path: keyring_path
     });
     let result_a = ".mint-mcp/agent-sync/result-a-" + suffix + ".json";
     let result_b = ".mint-mcp/agent-sync/result-b-" + suffix + ".json";
     let executable = "../pblang/target/release/pblang";
     let fixture = "tests/fixtures/agent_sync_confirm_worker.sapp";
+    let transcript = str_replace_all(json_stringify(map{
+        snapshot_sha256: sync.snapshot_sha256, deadline_ms: sync.deadline_ms
+    }), "'", "");
     let command = "'" + executable + "' '" + fixture + "' --allow-all -- '" + sync.sync_id +
-        "' '" + a + "' '" + result_a + "' & p1=$!; '" + executable + "' '" + fixture +
-        "' --allow-all -- '" + sync.sync_id + "' '" + b + "' '" + result_b +
+        "' '" + a + "' '" + result_a + "' '" + keyring_root + "' '" + keyring_path + "' '" + transcript + "' & p1=$!; '" + executable + "' '" + fixture +
+        "' --allow-all -- '" + sync.sync_id + "' '" + b + "' '" + result_b + "' '" + keyring_root + "' '" + keyring_path + "' '" + transcript +
         "' & p2=$!; wait $p1; r1=$?; wait $p2; r2=$?; test $r1 -eq 0 -a $r2 -eq 0";
     let raced = proc_spawn_wait("/bin/sh", ["-c", command]);
     expect(raced.exit_code == 0, "both bounded confirmation workers must finish successfully");
@@ -36,5 +63,10 @@ fn main() {
     expect(confirmations == 2,
         "locked atomic bus publication must retain both simultaneous confirmation records");
     fs_remove(result_a); fs_remove(result_b); fs_remove(state_path);
-    print("pb_mcp_agent_sync_concurrency_pass");
+    let cleanup_root = DIRFS.open_absolute(keyring_root, false, true);
+    if cleanup_root.ok { DIRFS.remove(cleanup_root, keyring_path); DIRFS.close(cleanup_root); }
+    try fs_remove(keyring_root) catch nil;
+    print "pb_mcp_agent_sync_concurrency_pass";
 }
+
+main();

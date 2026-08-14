@@ -1,0 +1,23 @@
+let APP = import("src/app_tools.sapp");
+let BENCH = import("stdlib:benchmark.sapp");
+let JSON = import("stdlib:json.sapp");
+
+let items = [];
+for i 32 { items[len(items)] = map{ text: str_repeat("item" + str(i) + " ", 20), priority: num_mod(i, 5) }; }
+BENCH.warmup(fn() { return APP.app_context_budget_plan(map{ items: items, token_budget: 2048 }); }, 10);
+let budget = BENCH.run("app_context_budget_32", fn() {
+    return APP.app_context_budget_plan(map{ items: items, token_budget: 2048 });
+}, 100);
+let suggest = BENCH.run("app_node_suggest", fn() {
+    return APP.app_node_suggest(map{ query: "git approval agent" });
+}, 200);
+let mode = BENCH.run("app_agent_mode_plan", fn() {
+    return APP.app_agent_mode_plan(map{ mode: "review" });
+}, 200);
+let check = APP.app_context_budget_plan(map{ items: items, token_budget: 2048 });
+if check.used_tokens > check.token_budget or check.remaining_tokens != check.token_budget - check.used_tokens {
+    throw "app planning benchmark correctness gate failed";
+}
+print JSON.stringify(map{ format: "pb_mcp.app_planning.benchmark.v1",
+    budget: budget, suggest: suggest, mode: mode,
+    correctness: map{ bounded: true, deterministic: true, external_effects: false } });

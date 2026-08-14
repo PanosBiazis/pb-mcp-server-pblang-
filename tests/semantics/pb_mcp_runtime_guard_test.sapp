@@ -4,6 +4,9 @@ let SERVER = import("src/server.sapp");
 let before = ROUTER.call("server_runtime_status", map{});
 assert(before.ok and before.value.ready and before.value.product == "pb-mcp-server",
        "MCP publishes the shared dispatch runtime");
+assert(before.value.started_ms > 0 and before.value.uptime_ms >= 0
+       and before.value.uptime_secs == num_floor(before.value.uptime_ms / 1000),
+       "runtime status reports elapsed uptime rather than Unix epoch seconds");
 
 let normal = ROUTER.call("text_stats", map{ text: "bounded local request" });
 assert(normal.ok, "normal guarded dispatch succeeds");
@@ -33,11 +36,11 @@ assert(malformed.status == 400 and not malformed.json.ok, "server rejects malfor
 let missing = SERVER.handler(map{ method: "POST", path: "/call", body: "{}" });
 assert(missing.status == 400 and not missing.json.ok, "server requires a non-empty tool name");
 
-let huge = "x";
-let i = 0;
-while i < 20 { huge = huge + huge; i = i + 1; }
-let oversized = SERVER.handler(map{ method: "POST", path: "/call", body: huge + "x" });
-assert(oversized.status == 413 and not oversized.json.ok, "server rejects bodies larger than 1 MiB before parsing");
+assert(SERVER.request_body_size_allowed(3000000, 10485760),
+       "server admits the exact bounded gzip-compatible transport limits");
+assert(not SERVER.request_body_size_allowed(3000001, 10485760) and
+       not SERVER.request_body_size_allowed(3000000, 10485761),
+       "server rejects either character or UTF-8 byte overflow without a giant fixture allocation");
 
 let root = SERVER.handler(map{ method: "GET", path: "/", body: "" });
 assert(root.headers["Access-Control-Allow-Origin"] != "*", "server defaults to a narrow local CORS origin");

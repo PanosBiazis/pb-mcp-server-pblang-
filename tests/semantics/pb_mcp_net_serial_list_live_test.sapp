@@ -1,0 +1,16 @@
+let NET = import("src/net_iot_tools.sapp");
+fn expect(value, message) { if not value { throw "FAIL live serial list: " + message; } }
+let result = NET.net_tool("net_serial_list", map{});
+expect(result.ok and result.executed and result.count == len(result.ports) and
+       result.descriptor_bound_directory and not result.shell_used,
+    "live serial inventory uses the held directory backend");
+let paths = [];
+for i len(result.ports) {
+    array_push(paths, result.ports[i].path);
+    expect(str_starts_with(result.ports[i].path, "/dev/") and
+           NET._serial_name(str_slice(result.ports[i].path, 5, len(result.ports[i].path))),
+        "every returned path passed the serial-device filter");
+}
+let sorted = array_sort(paths);
+for i len(paths) { expect(paths[i] == sorted[i], "returned paths use deterministic lexical order"); }
+print "pb_mcp_net_serial_list_live_pass";

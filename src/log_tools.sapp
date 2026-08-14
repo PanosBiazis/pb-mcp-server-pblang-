@@ -1,250 +1,612 @@
-// Native pblang translations for deterministic log tools.
+// Bounded, descriptor-confined log inspection and export tools.
 
-let FS = import("stdlib:fs.sapp");
 let JSON = import("stdlib:json.sapp");
 let sec = import("src/security.sapp");
-let core = import("src/core_tools.sapp");
 
-fn _read(args) {
-    sec.require_trusted("log tool");
-    return core.read_file(try args.path catch try args.file catch "", nil, nil, try args.max_chars catch sec.MAX_READ_CHARS);
+let MAX_SOURCE_CHARS = 200000;
+let MAX_LINES = 20000;
+let MAX_RESULTS = 1000;
+let MAX_LINE_OUTPUT = 1024;
+let MAX_EXPORT_ENTRIES = 5000;
+let MAX_EXPORT_CHARS = 4000000;
+let AUDIT_PATH = ".mint-mcp/audit/audit-log.jsonl";
+let EXPORT_ROOT = ".pb-mcp-private/log-exports/";
+
+fn _has_control(value) {
+    for i len(value) {
+        let code = strcharcodeat(value, i);
+        if code < 32 or code == 127 { return true; }
+    }
+    return false;
+}
+
+fn _text(value, label, maximum, fallback = nil) {
+    if value == nil {
+        if fallback != nil { return fallback; }
+        throw label + " is required";
+    }
+    if type(value) != "string" or len(value) > maximum or _has_control(value) {
+        throw label + " must be a string of at most " + str(maximum) + " characters without controls";
+    }
+    return value;
+}
+
+fn _integer(value, label, low, high, fallback) {
+    if value == nil { return fallback; }
+    if type(value) != "number" or value != num_floor(value) or value < low or value > high {
+        throw label + " must be an integer between " + str(low) + " and " + str(high);
+    }
+    return value;
+}
+
+fn _strict(args, allowed) {
+    if type(args) != "map" { throw "arguments must be an object"; }
+    let keys = map_keys(args);
+    for i len(keys) {
+        let found = false;
+        for j len(allowed) { if keys[i] == allowed[j] { found = true; break; } }
+        if not found { throw "unknown log argument: " + str(keys[i]); }
+    }
+}
+
+fn _path(args) {
+    let present = (if map_has(args, "path") { 1 } else { 0 }) + (if map_has(args, "file") { 1 } else { 0 });
+    if present != 1 { throw "exactly one of path or file is required"; }
+    return sec.safe_rel_path(_text(try args.path catch args.file, "path", 4096), "");
+}
+
+fn _clip(value, maximum = nil) {
+    if maximum == nil { maximum = MAX_LINE_OUTPUT; }
+    value = str(value);
+    if len(value) <= maximum { return value; }
+    return str_slice(value, 0, maximum - 14) + "...[truncated]";
 }
 
 fn _lines(text) {
-    return str_split(str(text), "\n");
+    if text == "" { return []; }
+    let split = str_split(text, "\n");
+    let count = len(split);
+    if count > 0 and split[count - 1] == "" { count = count - 1; }
+    let out = [];
+    for i count { out[len(out)] = split[i]; }
+    return out;
+}
+
+fn _snapshot(args, capability = "PB_LOG_ACCESS_ENABLE", fixed_path = nil) {
+    sec.require_trusted("log read", capability);
+    let path = if fixed_path == nil { _path(args) } else { fixed_path };
+    let max_chars = _integer(try args.max_chars catch nil, "max_chars", 1, MAX_SOURCE_CHARS, MAX_SOURCE_CHARS);
+    let loaded = sec.read_project_text_info(path, max_chars);
+    let all_lines = _lines(loaded.text);
+    return map{
+        path: path, lines: all_lines, source_chars: len(loaded.text),
+        source_bytes: loaded.returned_bytes, source_size_bytes: loaded.size_bytes,
+        source_truncated: loaded.truncated, line_budget_truncated: len(all_lines) > MAX_LINES,
+        visible_line_count: len(all_lines), process_line_count: _min(len(all_lines), MAX_LINES),
+        race_resistant: loaded.race_resistant, bounded_prefix: loaded.bounded_prefix
+    };
+}
+
+fn _min(a, b) { if a < b { return a; } return b; }
+fn _max(a, b) { if a > b { return a; } return b; }
+
+fn _ascii_letter(code) { return code >= 65 and code <= 90; }
+
+fn _word_at(value, start, stop, expected) {
+    if stop - start != len(expected) { return false; }
+    for i len(expected) {
+        if strcharcodeat(value, start + i) != strcharcodeat(expected, i) { return false; }
+    }
+    return true;
 }
 
 fn _level(line) {
-    let s = str_upper(str(line));
-    if str_contains(s, "ERROR") or str_contains(s, " ERR ") { return "ERROR"; }
-    if str_contains(s, "WARN") or str_contains(s, "WARNING") { return "WARN"; }
-    if str_contains(s, "DEBUG") or str_contains(s, "TRACE") { return "DEBUG"; }
-    if str_contains(s, "INFO") { return "INFO"; }
+    // Level recognition is a hot path. Scan ASCII words once instead of
+    // compiling/running up to four regular expressions per log line.
+    let value = str_upper(str(line));
+    let best = 0;
+    let start = -1;
+    let i = 0;
+    while i <= len(value) {
+        let letter = i < len(value) and _ascii_letter(strcharcodeat(value, i));
+        if letter and start < 0 { start = i; }
+        elif not letter and start >= 0 {
+            let size = i - start;
+            if (size == 5 and _word_at(value, start, i, "ERROR")) or
+               (size == 3 and _word_at(value, start, i, "ERR")) or
+               (size == 5 and _word_at(value, start, i, "FATAL")) or
+               (size == 8 and _word_at(value, start, i, "CRITICAL")) { return "ERROR"; }
+            if best < 3 and ((size == 4 and _word_at(value, start, i, "WARN")) or
+               (size == 7 and _word_at(value, start, i, "WARNING"))) { best = 3; }
+            elif best < 2 and ((size == 5 and _word_at(value, start, i, "DEBUG")) or
+                 (size == 5 and _word_at(value, start, i, "TRACE"))) { best = 2; }
+            elif best < 1 and size == 4 and _word_at(value, start, i, "INFO") { best = 1; }
+            start = -1;
+        }
+        i = i + 1;
+    }
+    if best == 3 { return "WARN"; }
+    if best == 2 { return "DEBUG"; }
+    if best == 1 { return "INFO"; }
     return "UNKNOWN";
 }
 
-fn _inc(counts, key) {
-    let cur = try counts[key] catch 0;
-    counts[key] = cur + 1;
-    return counts;
+fn _line(number, content) {
+    return map{ line_number: number, line: number, content: _clip(content), text: _clip(content), level: _level(content) };
+}
+
+fn _meta(snapshot, rows, matched_total, limit) {
+    return map{
+        rows: rows, count: len(rows), matched_total: matched_total,
+        result_truncated: matched_total > len(rows), result_limit: limit,
+        source_path: snapshot.path, total_lines: snapshot.visible_line_count,
+        processed_lines: snapshot.process_line_count,
+        source_chars: snapshot.source_chars, source_size_bytes: snapshot.source_size_bytes,
+        source_truncated: snapshot.source_truncated,
+        line_budget_truncated: snapshot.line_budget_truncated,
+        race_resistant: snapshot.race_resistant, bounded_prefix: snapshot.bounded_prefix
+    };
 }
 
 fn log_level_summary(args) {
-    let lines = _lines(_read(args));
+    _strict(args, ["path", "file", "max_chars"]);
+    let snapshot = _snapshot(args);
     let counts = map{ DEBUG: 0, INFO: 0, WARN: 0, ERROR: 0, UNKNOWN: 0 };
-    for i len(lines) {
-        if str_trim(lines[i]) != "" { _inc(counts, _level(lines[i])); }
+    let recognized = 0; let nonempty = 0;
+    for i snapshot.process_line_count {
+        if str_trim(snapshot.lines[i]) != "" {
+            nonempty = nonempty + 1;
+            let level = _level(snapshot.lines[i]);
+            counts[level] = counts[level] + 1;
+            if level != "UNKNOWN" { recognized = recognized + 1; }
+        }
     }
-    return map{ total_lines: len(lines), counts: counts };
+    return map{
+        format: "pb_mcp.log_level_summary.v1",
+        DEBUG: counts.DEBUG, INFO: counts.INFO, WARN: counts.WARN, ERROR: counts.ERROR,
+        total: recognized, counts: counts, nonempty_lines: nonempty,
+        total_lines: snapshot.visible_line_count, processed_lines: snapshot.process_line_count,
+        source_path: snapshot.path, source_truncated: snapshot.source_truncated,
+        line_budget_truncated: snapshot.line_budget_truncated,
+        race_resistant: snapshot.race_resistant
+    };
 }
 
 fn log_search(args) {
-    let pattern = str(try args.pattern catch try args.query catch "");
-    let lines = _lines(_read(args));
-    let out = [];
-    let max_results = sec.clamp(try args.max_results catch 100, 1, 1000);
-    for i len(lines) {
-        if len(out) >= max_results { return out; }
-        if pattern == "" or str_contains(lines[i], pattern) {
-            out[len(out)] = map{ line: i + 1, level: _level(lines[i]), text: lines[i] };
+    _strict(args, ["path", "file", "pattern", "query", "max_results", "max_chars"]);
+    let alias_count = (if map_has(args, "pattern") { 1 } else { 0 }) + (if map_has(args, "query") { 1 } else { 0 });
+    if alias_count != 1 { throw "exactly one of pattern or query is required"; }
+    let pattern = _text(try args.pattern catch args.query, "pattern", 512);
+    if pattern == "" { throw "pattern must not be empty"; }
+    if (try regex_match("", pattern) catch nil) == nil { throw "pattern must be a valid regular expression"; }
+    let limit = _integer(try args.max_results catch nil, "max_results", 1, MAX_RESULTS, 50);
+    let snapshot = _snapshot(args);
+    let rows = []; let matched = 0;
+    for i snapshot.process_line_count {
+        let found = regex_find(snapshot.lines[i], pattern);
+        if found != nil {
+            matched = matched + 1;
+            if len(rows) < limit {
+                let row = _line(i + 1, snapshot.lines[i]);
+                row.matched_text = _clip(found, 512);
+                rows[len(rows)] = row;
+            }
         }
     }
+    let out = _meta(snapshot, rows, matched, limit);
+    out.format = "pb_mcp.log_search.v1"; out.matches = rows; out.total_matches = matched;
     return out;
 }
 
 fn log_tail(args) {
-    let lines = _lines(_read(args));
-    let n = sec.clamp(try args.lines catch try args.n catch 100, 1, 2000);
-    let filter_level = str_upper(str(try args.level catch ""));
-    let out = [];
-    let start = len(lines) - n;
-    if start < 0 { start = 0; }
-    for i in start to len(lines) - 1 {
-        let lvl = _level(lines[i]);
-        if filter_level == "" or lvl == filter_level {
-            out[len(out)] = map{ line: i + 1, level: lvl, text: lines[i] };
+    _strict(args, ["path", "file", "n", "lines", "filter_level", "level", "max_chars"]);
+    let n_count = (if map_has(args, "n") { 1 } else { 0 }) + (if map_has(args, "lines") { 1 } else { 0 });
+    if n_count > 1 { throw "n and lines are mutually exclusive"; }
+    let level_count = (if map_has(args, "filter_level") { 1 } else { 0 }) + (if map_has(args, "level") { 1 } else { 0 });
+    if level_count > 1 { throw "filter_level and level are mutually exclusive"; }
+    let n = _integer(try args.n catch try args.lines catch nil, "n", 1, MAX_RESULTS, 100);
+    let filter = str_upper(_text(try args.filter_level catch try args.level catch nil, "filter_level", 16, ""));
+    if filter != "" and filter != "DEBUG" and filter != "INFO" and filter != "WARN" and filter != "ERROR" {
+        throw "filter_level must be DEBUG, INFO, WARN, or ERROR";
+    }
+    let snapshot = _snapshot(args);
+    let rows_reverse = []; let matched = 0;
+    let i = snapshot.visible_line_count - 1;
+    let floor = _max(0, snapshot.visible_line_count - MAX_LINES);
+    while i >= floor {
+        let level = _level(snapshot.lines[i]);
+        if filter == "" or level == filter {
+            matched = matched + 1;
+            if len(rows_reverse) < n { rows_reverse[len(rows_reverse)] = _line(i + 1, snapshot.lines[i]); }
+        }
+        i = i - 1;
+    }
+    let rows = [];
+    i = len(rows_reverse) - 1;
+    while i >= 0 { rows[len(rows)] = rows_reverse[i]; i = i - 1; }
+    let out = _meta(snapshot, rows, matched, n);
+    out.format = "pb_mcp.log_tail.v1"; out.lines = rows;
+    out.processed_lines = snapshot.visible_line_count - floor;
+    out.line_budget_truncated = snapshot.visible_line_count > MAX_LINES;
+    return out;
+}
+
+fn _filter_map(value) {
+    if value == nil { return map{}; }
+    if type(value) != "map" or len(map_keys(value)) > 32 or len(json_stringify(value)) > 8192 {
+        throw "filter must be an object with at most 32 fields and 8192 serialized characters";
+    }
+    let keys = map_keys(value);
+    for i len(keys) {
+        if len(str(keys[i])) == 0 or len(str(keys[i])) > 128 or _has_control(str(keys[i])) {
+            throw "filter keys must be 1..128 characters without controls";
         }
     }
+    return value;
+}
+
+fn _parse_json_snapshot(snapshot, filter, limit) {
+    let rows = []; let matched = 0; let invalid = 0; let non_objects = 0;
+    let keys = map_keys(filter);
+    for i snapshot.process_line_count {
+        let text = str_trim(snapshot.lines[i]);
+        if text != "" {
+            let value = try JSON.parse(text) catch nil;
+            if value == nil { invalid = invalid + 1; }
+            else {
+                let accepted = true;
+                if len(keys) > 0 and type(value) != "map" { accepted = false; non_objects = non_objects + 1; }
+                if accepted {
+                    for k len(keys) {
+                        if not map_has(value, keys[k]) or value[keys[k]] != filter[keys[k]] { accepted = false; break; }
+                    }
+                }
+                if accepted {
+                    matched = matched + 1;
+                    if len(rows) < limit { rows[len(rows)] = value; }
+                }
+            }
+        }
+    }
+    let out = _meta(snapshot, rows, matched, limit);
+    out.entries = rows; out.total = len(rows); out.invalid_lines = invalid; out.filtered_non_objects = non_objects;
     return out;
 }
 
 fn log_parse_json(args) {
-    let lines = _lines(_read(args));
-    let filter = try args.filter catch map{};
-    let fkeys = map_keys(filter);
-    let out = [];
-    let max_entries = sec.clamp(try args.max_entries catch 500, 1, 5000);
-    for i len(lines) {
-        if len(out) >= max_entries { return out; }
-        let t = str_trim(lines[i]);
-        if t != "" {
-            let v = try JSON.parse(t) catch nil;
-            if v != nil {
-                let ok = true;
-                for k len(fkeys) {
-                    if (try v[fkeys[k]] catch nil) != filter[fkeys[k]] { ok = false; }
-                }
-                if ok == true { out[len(out)] = v; }
-            }
-        }
-    }
+    _strict(args, ["path", "file", "limit", "max_entries", "filter", "max_chars"]);
+    let count = (if map_has(args, "limit") { 1 } else { 0 }) + (if map_has(args, "max_entries") { 1 } else { 0 });
+    if count > 1 { throw "limit and max_entries are mutually exclusive"; }
+    let limit = _integer(try args.limit catch try args.max_entries catch nil, "limit", 1, MAX_RESULTS, 100);
+    let out = _parse_json_snapshot(_snapshot(args), _filter_map(try args.filter catch nil), limit);
+    out.format = "pb_mcp.log_jsonl.v1";
     return out;
 }
 
 fn log_parse_nginx(args) {
-    let lines = _lines(_read(args));
-    let out = [];
-    let max_entries = sec.clamp(try args.max_entries catch 500, 1, 5000);
-    for i len(lines) {
-        if len(out) >= max_entries { return out; }
-        let line = str_trim(lines[i]);
-        if line != "" {
-            let parts = str_split(line, " ");
-            let req = "";
-            let q = str_split(line, "\"");
-            if len(q) > 1 { req = q[1]; }
-            let rparts = str_split(req, " ");
-            out[len(out)] = map{
-                line: i + 1,
-                ip: try parts[0] catch "",
-                method: try rparts[0] catch "",
-                path: try rparts[1] catch "",
-                protocol: try rparts[2] catch "",
-                status: try parse_number(try parts[8] catch "0") catch 0,
-                bytes: try parse_number(try parts[9] catch "0") catch 0,
-                raw: line
-            };
+    _strict(args, ["path", "file", "limit", "max_entries", "max_chars"]);
+    let count = (if map_has(args, "limit") { 1 } else { 0 }) + (if map_has(args, "max_entries") { 1 } else { 0 });
+    if count > 1 { throw "limit and max_entries are mutually exclusive"; }
+    let limit = _integer(try args.limit catch try args.max_entries catch nil, "limit", 1, MAX_RESULTS, 100);
+    let snapshot = _snapshot(args);
+    let rows = []; let matched = 0; let invalid = 0;
+    let pattern = "^(\\S+) \\S+ \\S+ \\[([^\\]]+)\\] \"(\\S+) (\\S+) (\\S+)\" ([0-9]{3}) ([0-9]+|-)";
+    for i snapshot.process_line_count {
+        let caps = try regex_capture(snapshot.lines[i], pattern) catch nil;
+        if caps == nil or len(caps) < 8 { if str_trim(snapshot.lines[i]) != "" { invalid = invalid + 1; } }
+        else {
+            matched = matched + 1;
+            if len(rows) < limit {
+                rows[len(rows)] = map{
+                    line_number: i + 1, ip: caps[1], timestamp: caps[2], method: caps[3],
+                    path: _clip(caps[4]), protocol: caps[5], status: parse_number(caps[6]),
+                    size: if caps[7] == "-" { 0 } else { parse_number(caps[7]) }, raw: _clip(snapshot.lines[i])
+                };
+            }
         }
     }
+    let out = _meta(snapshot, rows, matched, limit);
+    out.format = "pb_mcp.log_nginx.v1"; out.entries = rows; out.invalid_lines = invalid;
     return out;
 }
 
 fn log_parse_syslog(args) {
-    let lines = _lines(_read(args));
-    let out = [];
-    let max_entries = sec.clamp(try args.max_entries catch 500, 1, 5000);
-    for i len(lines) {
-        if len(out) >= max_entries { return out; }
-        let line = str_trim(lines[i]);
-        if line != "" {
-            let parts = str_split(line, " ");
-            out[len(out)] = map{
-                line: i + 1,
-                timestamp: (try parts[0] catch "") + " " + (try parts[1] catch "") + " " + (try parts[2] catch ""),
-                host: try parts[3] catch "",
-                level: _level(line),
-                message: line,
-            };
+    _strict(args, ["path", "file", "limit", "max_entries", "max_chars"]);
+    let count = (if map_has(args, "limit") { 1 } else { 0 }) + (if map_has(args, "max_entries") { 1 } else { 0 });
+    if count > 1 { throw "limit and max_entries are mutually exclusive"; }
+    let limit = _integer(try args.limit catch try args.max_entries catch nil, "limit", 1, MAX_RESULTS, 100);
+    let snapshot = _snapshot(args);
+    let rows = []; let matched = 0; let invalid = 0;
+    let pattern = "^([A-Z][a-z]{2}[ ]+[0-9]{1,2}[ ]+[0-9]{2}:[0-9]{2}:[0-9]{2})[ ]+(\\S+)[ ]+([^ :\\[]+)(?:\\[[0-9]+\\])?:[ ]*(.*)$";
+    for i snapshot.process_line_count {
+        let caps = try regex_capture(snapshot.lines[i], pattern) catch nil;
+        if caps == nil or len(caps) < 5 { if str_trim(snapshot.lines[i]) != "" { invalid = invalid + 1; } }
+        else {
+            matched = matched + 1;
+            if len(rows) < limit {
+                rows[len(rows)] = map{
+                    line_number: i + 1, timestamp: caps[1], host: caps[2], facility: caps[3],
+                    message: _clip(caps[4]), level: _level(caps[4])
+                };
+            }
         }
     }
+    let out = _meta(snapshot, rows, matched, limit);
+    out.format = "pb_mcp.log_syslog.v1"; out.entries = rows; out.invalid_lines = invalid;
     return out;
 }
 
 fn _normalize_error(line) {
-    let s = str_lower(str(line));
-    let out = "";
-    let last_space = false;
-    for i len(s) {
-        let ch = str_slice(s, i, i + 1);
-        if str_contains("0123456789abcdefABCDEF", ch) {
-            if last_space != true { out = out + "#"; last_space = false; }
-        } else if ch == " " or ch == "\t" {
-            if last_space != true { out = out + " "; }
-            last_space = true;
-        } else {
-            out = out + ch;
-            last_space = false;
-        }
+    let out = str_lower(str(line));
+    out = regex_replace_all(out, "0x[0-9a-f]+", "#");
+    out = regex_replace_all(out, "[0-9]+", "#");
+    out = regex_replace_all(out, "[ \\t]+", " ");
+    return _clip(str_trim(out), 512);
+}
+
+fn _cluster_before(a, b) {
+    if a.count != b.count { return a.count > b.count; }
+    let n = _min(len(a.pattern), len(b.pattern));
+    for i n {
+        let ac = strcharcodeat(a.pattern, i); let bc = strcharcodeat(b.pattern, i);
+        if ac != bc { return ac < bc; }
     }
-    return str_trim(out);
+    return len(a.pattern) < len(b.pattern);
+}
+
+fn _merge_clusters(a, b) {
+    let out = []; let i = 0; let j = 0;
+    while i < len(a) and j < len(b) {
+        if _cluster_before(a[i], b[j]) { out[len(out)] = a[i]; i = i + 1; }
+        else { out[len(out)] = b[j]; j = j + 1; }
+    }
+    while i < len(a) { out[len(out)] = a[i]; i = i + 1; }
+    while j < len(b) { out[len(out)] = b[j]; j = j + 1; }
+    return out;
+}
+
+fn _sort_clusters(rows) {
+    if len(rows) <= 1 { return rows; }
+    let middle = num_floor(len(rows) / 2); let left = []; let right = [];
+    for i middle { left[len(left)] = rows[i]; }
+    let i = middle;
+    while i < len(rows) { right[len(right)] = rows[i]; i = i + 1; }
+    return _merge_clusters(_sort_clusters(left), _sort_clusters(right));
 }
 
 fn log_error_cluster(args) {
-    let lines = _lines(_read(args));
-    let counts = map{};
-    for i len(lines) {
-        let lvl = _level(lines[i]);
-        if lvl == "ERROR" or str_contains(str_lower(lines[i]), "exception") or str_contains(str_lower(lines[i]), "failed") {
-            _inc(counts, _normalize_error(lines[i]));
+    _strict(args, ["path", "file", "max_clusters", "limit", "max_chars"]);
+    let count = (if map_has(args, "max_clusters") { 1 } else { 0 }) + (if map_has(args, "limit") { 1 } else { 0 });
+    if count > 1 { throw "max_clusters and limit are mutually exclusive"; }
+    let limit = _integer(try args.max_clusters catch try args.limit catch nil, "max_clusters", 1, 200, 10);
+    let snapshot = _snapshot(args);
+    let groups = map{}; let error_lines = 0;
+    for i snapshot.process_line_count {
+        if _level(snapshot.lines[i]) == "ERROR" {
+            error_lines = error_lines + 1;
+            let pattern = _normalize_error(snapshot.lines[i]);
+            if not map_has(groups, pattern) {
+                groups[pattern] = map{ pattern: pattern, count: 1, example_line: _clip(snapshot.lines[i]), first_line_number: i + 1 };
+            } else { groups[pattern].count = groups[pattern].count + 1; }
         }
     }
-    return _top_counts(counts, try args.limit catch 25);
+    let rows = []; let keys = map_keys(groups);
+    for i len(keys) { rows[len(rows)] = groups[keys[i]]; }
+    let sorted = _sort_clusters(rows); let selected = [];
+    for i _min(limit, len(sorted)) { selected[len(selected)] = sorted[i]; }
+    let out = _meta(snapshot, selected, len(sorted), limit);
+    out.format = "pb_mcp.log_error_clusters.v1"; out.clusters = selected;
+    out.error_lines = error_lines; out.cluster_count = len(sorted);
+    return out;
 }
 
-fn _top_counts(counts, limit) {
-    let keys = map_keys(counts);
-    let used = map{};
-    let out = [];
-    let n = sec.clamp(limit, 1, 200);
-    for rank n {
-        let best = nil;
-        let best_count = -1;
-        for i len(keys) {
-            let k = keys[i];
-            if (try used[k] catch false) != true and counts[k] > best_count {
-                best = k;
-                best_count = counts[k];
-            }
-        }
-        if best != nil {
-            used[best] = true;
-            out[len(out)] = map{ pattern: best, count: best_count };
-        }
+fn _timestamp_bound(value, label, fallback) {
+    if value == nil or value == "" { return fallback; }
+    value = _text(value, label, 32);
+    let normalized = str_replace_all(value, " ", "T");
+    if regex_match(normalized, "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}$") { normalized = normalized + ":00"; }
+    if not regex_match(normalized, "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}$") {
+        throw label + " must be YYYY-MM-DDTHH:MM[:SS] without timezone offset";
     }
-    return out;
+    return normalized;
+}
+
+fn _timestamp_key(value) {
+    let compact = str_replace_all(value, "-", "");
+    compact = str_replace_all(compact, "T", "");
+    compact = str_replace_all(compact, ":", "");
+    return parse_number(compact);
 }
 
 fn log_time_range_filter(args) {
-    let since = str(try args.since catch "");
-    let until = str(try args.until catch "");
-    let lines = _lines(_read(args));
-    let out = [];
-    let max_results = sec.clamp(try args.max_results catch 500, 1, 5000);
-    for i len(lines) {
-        if len(out) >= max_results { return out; }
-        let line = lines[i];
-        let ok = true;
-        if since != "" and line < since { ok = false; }
-        if until != "" and line > until { ok = false; }
-        if ok == true { out[len(out)] = map{ line: i + 1, text: line, level: _level(line) }; }
+    _strict(args, ["path", "file", "since", "until", "limit", "max_results", "max_chars"]);
+    let count = (if map_has(args, "limit") { 1 } else { 0 }) + (if map_has(args, "max_results") { 1 } else { 0 });
+    if count > 1 { throw "limit and max_results are mutually exclusive"; }
+    let limit = _integer(try args.limit catch try args.max_results catch nil, "limit", 1, MAX_RESULTS, 1000);
+    let since = _timestamp_bound(try args.since catch nil, "since", "0000-00-00T00:00:00");
+    let until = _timestamp_bound(try args.until catch nil, "until", "9999-99-99T99:99:99");
+    let since_key = _timestamp_key(since); let until_key = _timestamp_key(until);
+    if since_key > until_key { throw "since must not be after until"; }
+    let snapshot = _snapshot(args); let rows = []; let matched = 0; let no_timestamp = 0;
+    let pattern = "[0-9]{4}-[0-9]{2}-[0-9]{2}[T ][0-9]{2}:[0-9]{2}(?::[0-9]{2})?";
+    for i snapshot.process_line_count {
+        let timestamp = regex_find(snapshot.lines[i], pattern);
+        if timestamp == nil { no_timestamp = no_timestamp + 1; }
+        else {
+            let normalized = _timestamp_bound(timestamp, "line timestamp", "");
+            let key = _timestamp_key(normalized);
+            if key >= since_key and key <= until_key {
+                matched = matched + 1;
+                if len(rows) < limit {
+                    let row = _line(i + 1, snapshot.lines[i]); row.timestamp = normalized; rows[len(rows)] = row;
+                }
+            }
+        }
+    }
+    let out = _meta(snapshot, rows, matched, limit);
+    out.format = "pb_mcp.log_time_range.v1"; out.entries = rows; out.count = len(rows);
+    out.since = since; out.until = until; out.lines_without_timestamp = no_timestamp;
+    return out;
+}
+
+fn _cell(value) {
+    if value == nil { return ""; }
+    if type(value) == "string" { return value; }
+    return json_stringify(value);
+}
+
+fn _spreadsheet_safe(value) {
+    let trimmed = str_trim(value);
+    if len(trimmed) > 0 {
+        let first = str_slice(trimmed, 0, 1);
+        if first == "=" or first == "+" or first == "-" or first == "@" { return "'" + value; }
+    }
+    return value;
+}
+
+fn _csv_cell(value) {
+    let string_value = type(value) == "string";
+    value = _cell(value);
+    if string_value { value = _spreadsheet_safe(value); }
+    return "\"" + str_replace_all(value, "\"", "\"\"") + "\"";
+}
+
+fn _md_cell(value) {
+    let out = _cell(value);
+    out = str_replace_all(out, "&", "&amp;"); out = str_replace_all(out, "<", "&lt;");
+    out = str_replace_all(out, ">", "&gt;"); out = str_replace_all(out, "\\", "\\\\");
+    out = str_replace_all(out, "|", "\\|"); out = str_replace_all(out, "\r", " ");
+    return str_replace_all(out, "\n", "<br>");
+}
+
+fn _export_keys(entries) {
+    let seen = map{};
+    for i len(entries) {
+        if type(entries[i]) != "map" { throw "export entries must contain only objects"; }
+        let keys = map_keys(entries[i]);
+        if len(keys) > 64 { throw "export entries may contain at most 64 fields"; }
+        for k len(keys) {
+            let key = _text(str(keys[k]), "export field", 128);
+            seen[key] = true;
+        }
+    }
+    return array_sort(map_keys(seen));
+}
+
+fn _export_csv(entries, keys) {
+    let out = "";
+    for k len(keys) { if k > 0 { out = out + ","; } out = out + _csv_cell(keys[k]); }
+    out = out + "\r\n";
+    for i len(entries) {
+        for k len(keys) {
+            if k > 0 { out = out + ","; }
+            out = out + _csv_cell(try entries[i][keys[k]] catch nil);
+        }
+        out = out + "\r\n";
+        if len(out) > MAX_EXPORT_CHARS { throw "CSV export exceeds the 4000000-character output budget"; }
     }
     return out;
 }
 
-fn _export_csv(entries) {
-    let out = "index,level,text\n";
+fn _export_markdown(entries, keys) {
+    let out = "| ";
+    for k len(keys) { if k > 0 { out = out + " | "; } out = out + _md_cell(keys[k]); }
+    out = out + " |\n| ";
+    for k len(keys) { if k > 0 { out = out + " | "; } out = out + "---"; }
+    out = out + " |\n";
     for i len(entries) {
-        let text = str_replace_all(str(try entries[i].text catch try entries[i].message catch entries[i]), "\"", "\"\"");
-        out = out + str(i) + ",\"" + str(try entries[i].level catch "") + "\",\"" + text + "\"\n";
-    }
-    return out;
-}
-
-fn _export_markdown(entries) {
-    let out = "| index | level | text |\n|---:|---|---|\n";
-    for i len(entries) {
-        let text = str_replace_all(str(try entries[i].text catch try entries[i].message catch entries[i]), "|", "\\|");
-        out = out + "| " + str(i) + " | " + str(try entries[i].level catch "") + " | " + text + " |\n";
+        out = out + "| ";
+        for k len(keys) {
+            if k > 0 { out = out + " | "; }
+            out = out + _md_cell(try entries[i][keys[k]] catch nil);
+        }
+        out = out + " |\n";
+        if len(out) > MAX_EXPORT_CHARS { throw "Markdown export exceeds the 4000000-character output budget"; }
     }
     return out;
 }
 
 fn log_export(args) {
-    sec.require_trusted("log export");
-    let entries = try args.entries catch [];
-    let format = str_lower(str(try args.format catch "json"));
-    let body = "";
-    if format == "csv" { body = _export_csv(entries); }
-    else if format == "md" or format == "markdown" { body = _export_markdown(entries); }
-    else { body = JSON.stringify(entries); }
-    let path = sec.safe_rel_path(try args.output_path catch "logs-export.json", "logs-export.json");
-    FS.write(path, body);
-    return map{ output_path: path, format: format, entries: len(entries), chars: len(body) };
+    _strict(args, ["entries", "format", "output_path", "overwrite"]);
+    sec.require_trusted("log export", "PB_LOG_EXPORT_ENABLE");
+    let entries = try args.entries catch nil;
+    if type(entries) != "array" or len(entries) > MAX_EXPORT_ENTRIES { throw "entries must be an array with at most 5000 objects"; }
+    let serialized = json_stringify(entries);
+    if len(serialized) > 2000000 { throw "entries exceed the 2000000-character input budget"; }
+    let format = str_lower(_text(try args.format catch nil, "format", 16, "json"));
+    if format == "md" { format = "markdown"; }
+    if format != "json" and format != "csv" and format != "markdown" { throw "format must be json, csv, or markdown"; }
+    let path = sec.safe_rel_path(_text(try args.output_path catch nil, "output_path", 4096), "");
+    if not str_starts_with(path, EXPORT_ROOT) or len(path) <= len(EXPORT_ROOT) {
+        throw "output_path must be inside " + EXPORT_ROOT;
+    }
+    if (format == "json" and not str_ends_with(str_lower(path), ".json")) or
+       (format == "csv" and not str_ends_with(str_lower(path), ".csv")) or
+       (format == "markdown" and not str_ends_with(str_lower(path), ".md")) {
+        throw "output_path extension must match the export format";
+    }
+    let overwrite = try args.overwrite catch false;
+    if type(overwrite) != "bool" { throw "overwrite must be boolean"; }
+    let keys = _export_keys(entries);
+    let body = JSON.stringify(entries);
+    if format == "csv" { body = _export_csv(entries, keys); }
+    elif format == "markdown" { body = _export_markdown(entries, keys); }
+    if len(body) > MAX_EXPORT_CHARS or len(str_to_bytes(body)) > MAX_EXPORT_CHARS * 4 {
+        throw "export exceeds the bounded output budget";
+    }
+    let wrote = nil;
+    if overwrite { wrote = sec.write_project_text_atomic(path, body); }
+    else { wrote = sec.write_project_text_new_exclusive(path, body); }
+    return map{
+        format: format, path: path, output_path: path, entry_count: len(entries), entries: len(entries),
+        fields: keys, chars: len(body), bytes: len(str_to_bytes(body)), sha256: sha256(body),
+        overwrite: overwrite, no_replace: not overwrite,
+        atomic_visibility: try wrote.atomic catch try wrote.atomic_visibility catch false,
+        race_resistant: true, private_mode_verified: false,
+        spreadsheet_formula_hardened: format == "csv",
+        markdown_html_escaped: format == "markdown"
+    };
+}
+
+fn _optional_filter(value, label) {
+    if value == nil { return ""; }
+    return _text(value, label, 256);
 }
 
 fn log_audit_query(args) {
-    args.path = try args.path catch ".mint-mcp/audit/audit-log.jsonl";
-    return log_parse_json(args);
+    _strict(args, ["agent_id", "tool_name", "since_ms", "limit", "max_chars"]);
+    let agent = _optional_filter(try args.agent_id catch nil, "agent_id");
+    let tool = _optional_filter(try args.tool_name catch nil, "tool_name");
+    let since = _integer(try args.since_ms catch nil, "since_ms", 0, 9007199254740991, 0);
+    let limit = _integer(try args.limit catch nil, "limit", 1, MAX_RESULTS, 100);
+    let audit_path = AUDIT_PATH;
+    if sec.bool_env("PB_PROJECT_TEST_ENABLE", false) {
+        let test_path = try env_get("PB_LOG_AUDIT_TEST_PATH") catch nil;
+        if test_path != nil and str_trim(str(test_path)) != "" {
+            audit_path = sec.safe_rel_path(str(test_path), "");
+        }
+    }
+    let snapshot = _snapshot(args, "PB_LOG_AUDIT_READ_ENABLE", audit_path);
+    let rows = []; let matched = 0; let invalid = 0;
+    for i snapshot.process_line_count {
+        let entry = try JSON.parse(str_trim(snapshot.lines[i])) catch nil;
+        if type(entry) != "map" { if str_trim(snapshot.lines[i]) != "" { invalid = invalid + 1; } }
+        else {
+            let entry_agent = str(try entry.agent_id catch try entry.agent catch "");
+            let entry_tool = str(try entry.tool_name catch try entry.tool catch "");
+            let timestamp = try entry.timestamp_ms catch try entry.ts_ms catch 0;
+            let accepted = (agent == "" or entry_agent == agent) and (tool == "" or entry_tool == tool) and
+                type(timestamp) == "number" and timestamp >= since;
+            if accepted {
+                matched = matched + 1;
+                if len(rows) < limit { rows[len(rows)] = entry; }
+            }
+        }
+    }
+    let out = _meta(snapshot, rows, matched, limit);
+    out.format = "pb_mcp.log_audit_query.v1"; out.entries = rows; out.total = len(rows);
+    out.invalid_lines = invalid; out.fixed_audit_path = audit_path == AUDIT_PATH;
+    return out;
 }
 
 fn call_log(tool, args) {
@@ -264,16 +626,9 @@ fn call_log(tool, args) {
 
 fn implemented_tools() {
     return [
-        "log_level_summary",
-        "log_search",
-        "log_tail",
-        "log_parse_json",
-        "log_parse_nginx",
-        "log_parse_syslog",
-        "log_error_cluster",
-        "log_time_range_filter",
-        "log_export",
-        "log_audit_query",
+        "log_level_summary", "log_search", "log_tail", "log_parse_json",
+        "log_parse_nginx", "log_parse_syslog", "log_error_cluster",
+        "log_time_range_filter", "log_export", "log_audit_query"
     ];
 }
 

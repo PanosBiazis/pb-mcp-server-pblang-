@@ -1,0 +1,38 @@
+let PIPELINE = import("stdlib:image_pipeline.sapp");
+let BENCH = import("stdlib:benchmark.sapp");
+
+let SOURCE = [];
+for y 64 {
+    let row = [];
+    for x 128 {
+        let value = num_mod(x * 7 + y * 11, 256);
+        array_push(row, [value, num_mod(value + 37, 256), num_mod(value + 83, 256), 255]);
+    }
+    array_push(SOURCE, row);
+}
+
+fn preprocess_batch() {
+    let result = nil;
+    for _i 3 { result = PIPELINE.preprocess(SOURCE, "threshold"); }
+    if len(result) != 64 or len(result[0]) != 128 { throw "OCR preprocess benchmark correctness failure"; }
+    return result;
+}
+
+fn despeckle_once() {
+    let result = PIPELINE.preprocess(SOURCE, "despeckle");
+    if len(result) != 64 or len(result[0]) != 128 { throw "OCR despeckle benchmark correctness failure"; }
+    return result;
+}
+
+BENCH.warmup(preprocess_batch, 1); BENCH.warmup(despeckle_once, 1);
+let threshold = BENCH.run("pblang-ocr-threshold-3", preprocess_batch, 9);
+let despeckle = BENCH.run("pblang-ocr-despeckle", despeckle_once, 9);
+print json_stringify(map{
+    format: "pb_mcp.ocr_pipeline_benchmark.v1", pixels: 8192,
+    threshold_operations_per_sample: 3,
+    threshold_median_ms_per_operation: threshold.median_ms / 3.0,
+    threshold_p95_ms_per_operation: threshold.p95_ms / 3.0,
+    despeckle_median_ms: despeckle.median_ms,
+    despeckle_p95_ms: despeckle.p95_ms,
+    external_process: false
+});

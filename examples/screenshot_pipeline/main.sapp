@@ -1,0 +1,26 @@
+let MEDIA = import("src/media_tools.sapp");
+let PIPELINE = import("stdlib:image_pipeline.sapp");
+
+let root = ".pb-mcp-screenshot-example";
+let source = root + "/source.png";
+let output = root + "/annotated.png";
+fs_mkdirs(root);
+fs_write_bytes(source, PIPELINE.encode_png([
+    [[20,30,40,255], [50,60,70,255], [80,90,100,255], [110,120,130,255]],
+    [[30,40,50,255], [60,70,80,255], [90,100,110,255], [120,130,140,255]],
+    [[40,50,60,255], [70,80,90,255], [100,110,120,255], [130,140,150,255]],
+    [[50,60,70,255], [80,90,100,255], [110,120,130,255], [140,150,160,255]]
+]));
+
+// Run with PB_NETWORK_PROFILE=local PB_MEDIA_READ_ENABLE=1 PB_MEDIA_WRITE_ENABLE=1.
+// Live capture additionally requires PB_SCREEN_CAPTURE_ENABLE=1.
+let result = MEDIA.screenshot_tool("screenshot_annotate", map{
+    path: source, output: output,
+    annotations: [map{ text: "", x: 0, y: 0, width: 4, height: 4, color: "blue" }]
+});
+let compared = MEDIA.screenshot_tool("screenshot_compare", map{
+    path_a: source, path_b: output, threshold: 0
+});
+print json_stringify(map{ output: result.output_path, output_bytes: result.output_bytes,
+    annotations: result.details.annotation_count, verdict: compared.verdict,
+    differing_pixels: compared.differing_pixels, shell_used: result.shell_used });

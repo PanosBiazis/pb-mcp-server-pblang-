@@ -5,7 +5,7 @@ let FIXTURE = "tests/fixtures/agent_bus_query.jsonl";
 
 fn wait_batch() {
     let result = nil;
-    for i 100 {
+    for _i 100 {
         result = coordination.agent_inbox_wait(map{
             _bus_path: FIXTURE, for_agent: "beta", since_ts_ms: 100,
             topic: "build", timeout_ms: 0, poll_interval_ms: 50
@@ -17,12 +17,17 @@ fn wait_batch() {
 fn sync_round() {
     let suffix = str_slice(sha256(str(now_ms()) + str(random_bytes(8))), 0, 12);
     let worker = "bench-worker-" + suffix;
+    let key = sha256("bench-key:" + suffix);
+    let keys = map{}; keys[worker] = key;
     let created = coordination.agent_sync_all_tool(map{
         from_agent: "bench-coordinator-" + suffix, participants: [worker],
-        state_snapshot: "{\"benchmark\":true}", timeout_ms: 30000
+        state_snapshot: "{\"benchmark\":true}", timeout_ms: 30000,
+        _identity_keys: keys
     });
     let confirmed = coordination.agent_sync_confirm_tool(map{
-        sync_id: created.sync_id, agent: worker
+        sync_id: created.sync_id, agent: worker, _identity_keys: keys,
+        confirmation_mac: coordination.confirmation_mac(created.sync_id, worker,
+            created.snapshot_sha256, created.deadline_ms, key)
     });
     try fs_remove(".mint-mcp/agent-sync/" + created.sync_id + ".json") catch nil;
     return confirmed;

@@ -1,0 +1,37 @@
+let READINESS = import("src/dual_readiness.sapp");
+
+fn expect(condition, message) { if not condition { throw message; } }
+
+let report = READINESS.generate();
+expect(report.format == "pb_mcp.dual-implementation-readiness.v1",
+    "dual readiness report is versioned");
+expect(report.pblang.generated_reference_total == 556
+    and report.pblang.functionally_complete + report.pblang.remaining == 556,
+    "PBLang functional partition covers every generated reference tool");
+expect(report.rust_reference.vendor_file_count == 58
+    and report.rust_reference.vendor_content_integrity_ready,
+    "optional Rust reference vendor provenance is byte-exact");
+expect(report.rust_reference.dependency_policy_ready
+    and report.rust_reference.clean_checkout_dependency_ready
+    and not report.rust_reference.vendor_required,
+    "current Rust dependencies do not require the untracked historical vendor tree");
+expect(not report.filesystem_boundary.global_handle_backend_complete,
+    "global readiness preserves the fail-closed physical Windows verification blocker");
+expect(report.filesystem_boundary.windows_handle_backend_implemented
+    and not report.filesystem_boundary.windows_handle_backend_pending
+    and report.filesystem_boundary.windows_physical_verification_pending
+    and len(report.filesystem_boundary.windows_generated_bridge_sha256) == 64,
+    "Windows root-handle implementation is distinct from missing physical evidence");
+expect(report.production_ready == (report.blocker_count == 0),
+    "production readiness is derived only from an empty blocker set");
+let ids = map{};
+for i len(report.blockers) {
+    expect(report.blockers[i].id != "" and report.blockers[i].reason != ""
+        and report.blockers[i].action != "", "every blocker is actionable");
+    expect(not map_has(ids, report.blockers[i].id), "blocker IDs are unique");
+    ids[report.blockers[i].id] = true;
+}
+expect(map_has(ids, "filesystem-handle-backends")
+    and str_contains(report.blockers[len(report.blockers) - 1].action, "physical Windows"),
+    "remaining filesystem blocker requests physical Windows evidence rather than implementation");
+print "pb_mcp_dual_readiness_contract_pass";

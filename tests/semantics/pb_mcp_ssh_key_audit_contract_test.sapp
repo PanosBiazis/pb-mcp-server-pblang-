@@ -1,0 +1,105 @@
+let SSH = import("src/ssh_key_audit_tools.sapp");
+let PROTECT = import("src/protect_tools.sapp");
+let REGISTRY = import("src/functional_registry.sapp");
+let CATALOG = import("src/catalog.sapp");
+
+fn fail(message) { throw "FAIL pb_mcp_ssh_key_audit_contract: " + message; }
+fn expect(value, message) { if value != true { fail(message); } }
+fn rejected(action) { return (try { action(); false } catch true); }
+fn u32(value) {
+    return [bit_and(bit_shr(value, 24), 255), bit_and(bit_shr(value, 16), 255),
+        bit_and(bit_shr(value, 8), 255), bit_and(value, 255)];
+}
+fn joined(left, right) { let out = []; for i len(left) { out[len(out)] = left[i]; } for i len(right) { out[len(out)] = right[i]; } return out; }
+fn field(bytes) { return joined(u32(len(bytes)), bytes); }
+fn blob(key_type, body) { return joined(field(str_to_bytes(key_type)), body); }
+fn repeated(count, value) { let out = []; for i count { out[len(out)] = value; } return out; }
+
+let secret_comment = "owner-secret-comment-764c";
+let ed = blob("ssh-ed25519", field(repeated(32, 7)));
+let dss = blob("ssh-dss", field([1]));
+let modulus = [0, 128];
+for i 127 { modulus[len(modulus)] = 0; }
+let rsa = blob("ssh-rsa", joined(field([1, 0, 1]), field(modulus)));
+expect(SSH.rsa_bits(rsa) == 1024, "RSA modulus bit length is decoded from the SSH wire mpint");
+
+let encoded_ed = base64_encode_bytes(ed); let encoded_dss = base64_encode_bytes(dss);
+let encoded_rsa = base64_encode_bytes(rsa);
+let parsed = SSH.analyze_authorized_keys(
+    "restrict ssh-ed25519 " + encoded_ed + " " + secret_comment + "\n" +
+    "ssh-ed25519 " + encoded_ed + " duplicate-" + secret_comment + "\n" +
+    "ssh-dss " + encoded_dss + " old-" + secret_comment + "\n" +
+    "ssh-rsa " + encoded_rsa + " weak-" + secret_comment + "\n" +
+    "not-a-key " + secret_comment + "\n",
+    map{ max_keys: 20, max_issues: 20 });
+expect(parsed.parse_complete and parsed.key_entries == 5 and parsed.valid_keys == 4
+       and parsed.unique_valid_keys == 3 and parsed.issue_count == 4,
+    "options, duplicates, DSA, exact weak RSA, and malformed entries are classified");
+let encoded = json_stringify(parsed);
+expect(not str_contains(encoded, secret_comment) and not str_contains(encoded, encoded_ed)
+       and not parsed.key_material_exposed and not parsed.comments_exposed
+       and not parsed.raw_lines_exposed,
+    "authorized-key output exposes neither key material, comments, nor raw lines");
+for i len(parsed.issues) {
+    expect(not parsed.issues[i].key_material_exposed and not parsed.issues[i].comment_exposed,
+        "each issue carries explicit redaction semantics");
+}
+expect(rejected(fn() { SSH.analyze_authorized_keys([], map{}); })
+       and rejected(fn() { SSH.analyze_authorized_keys("x", map{ typo: 1 }); })
+       and rejected(fn() { PROTECT.protect_ssh_key_audit(map{ path: "/tmp/not-home" }); }),
+    "invalid text, unknown options, and arbitrary SSH paths fail closed");
+
+let token = str_slice(sha256(str(now_ms()) + base64_encode_bytes(random_bytes(16))), 0, 20);
+let root = "/tmp/pb-mcp-ssh-home-" + token; let home = root + "/home";
+fs_mkdirs(home + "/.ssh");
+fs_write(home + "/.ssh/authorized_keys", "ssh-ed25519 " + encoded_ed + " fixture\n");
+fs_write(home + "/.ssh/id_fixture", "private-material-not-read\n");
+let chmod = proc_spawn_wait("/bin/chmod", ["700", home + "/.ssh"]);
+expect(chmod.exit_code == 0, "isolated SSH directory permissions configured");
+chmod = proc_spawn_wait("/bin/chmod", ["600", home + "/.ssh/authorized_keys"]);
+expect(chmod.exit_code == 0, "isolated authorized-key permissions configured");
+chmod = proc_spawn_wait("/bin/chmod", ["640", home + "/.ssh/id_fixture"]);
+expect(chmod.exit_code == 0, "isolated weak private-key permission fixture configured");
+let runner = "../pblang/target/release/pblang";
+let live = proc_spawn_wait("/usr/bin/env", [
+    "HOME=" + home, "PB_NETWORK_PROFILE=local",
+    "PB_PROTECT_INSPECT_ENABLE=1", runner,
+    "tests/fixtures/pb_mcp_ssh_key_audit_home_fixture.sapp", "--allow-all"
+]);
+expect(live.exit_code == 0 and str_contains(live.stdout, "pb_mcp_ssh_key_audit_home_fixture_pass"),
+    "isolated HOME live descriptor audit passes: " + live.stderr);
+
+let symlink_root = "/tmp/pb-mcp-ssh-symlink-" + token; let symlink_home = symlink_root + "/home";
+fs_mkdirs(symlink_home); fs_mkdirs(symlink_root + "/target");
+let linked = proc_spawn_wait("/bin/ln", ["-s", symlink_root + "/target", symlink_home + "/.ssh"]);
+expect(linked.exit_code == 0, "isolated SSH symlink fixture created");
+let denied = proc_spawn_wait("/usr/bin/env", [
+    "HOME=" + symlink_home, "PB_NETWORK_PROFILE=local",
+    "PB_PROTECT_INSPECT_ENABLE=1", runner,
+    "tests/fixtures/pb_mcp_ssh_key_audit_symlink_fixture.sapp", "--allow-all"
+]);
+expect(denied.exit_code == 0 and str_contains(denied.stdout, "pb_mcp_ssh_key_audit_symlink_fixture_pass"),
+    "symlinked HOME/.ssh fails closed: " + denied.stderr);
+
+let record = REGISTRY.classify("protect_ssh_key_audit", true);
+expect(record.status == "complete" and not record.public_mcp
+       and len(record.evidence_ids) == 4,
+    "SSH key audit has exact private completion evidence");
+let discovered = CATALOG.find_tool("protect_ssh_key_audit");
+expect(discovered != nil and discovered.functional_status == "complete"
+       and not discovered.public_mcp and discovered.read_only
+       and not discovered.destructive and not discovered.open_world,
+    "SSH key audit is honestly discoverable as private and read-only");
+expect(REGISTRY.validate_arguments("protect_ssh_key_audit", map{
+    max_files: 100, max_keys: 1000, max_issues: 100, max_authorized_key_bytes: 262144
+}).ok and not REGISTRY.validate_arguments("protect_ssh_key_audit", map{
+    max_files: 501
+}).ok, "registry schema enforces exact SSH audit bounds");
+
+try fs_remove(home + "/.ssh/authorized_keys") catch nil;
+try fs_remove(home + "/.ssh/id_fixture") catch nil;
+try fs_remove(home + "/.ssh") catch nil; try fs_remove(home) catch nil; try fs_remove(root) catch nil;
+try fs_remove(symlink_home + "/.ssh") catch nil; try fs_remove(symlink_home) catch nil;
+try fs_remove(symlink_root + "/target") catch nil; try fs_remove(symlink_root) catch nil;
+
+print "pb_mcp_ssh_key_audit_contract_pass";

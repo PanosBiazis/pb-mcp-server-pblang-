@@ -1,0 +1,17 @@
+let NET=import("src/net_iot_tools.sapp");
+let BENCH=import("stdlib:benchmark.sapp");
+
+let fixture=";; ->>HEADER<<- opcode: QUERY, status: NOERROR, id: 1\n"+
+    "example.test. 3600 IN SOA ns.example.test. hostmaster.example.test. 1 2 3 4 5\n";
+for i 498 {fixture=fixture+"host"+str(i)+".example.test. 300 IN A 192.0.2.1\n";}
+fixture=fixture+"example.test. 3600 IN SOA ns.example.test. hostmaster.example.test. 1 2 3 4 5\n";
+fn parse_fixture(){
+    let result=NET._parse_axfr_output(fixture);
+    if not result.transferred or result.record_count!=500 {throw "AXFR parser benchmark correctness failure";}
+    return result.record_count;
+}
+BENCH.warmup(parse_fixture,3);
+let result=BENCH.run("pblang-axfr-parser-500",parse_fixture,15);
+print json_stringify(map{format:"pb_mcp.axfr-parser-benchmark.v1",records_per_sample:500,
+    samples:15,median_ms:result.median_ms,p95_ms:result.p95_ms,
+    external_process:false,network_io:false});

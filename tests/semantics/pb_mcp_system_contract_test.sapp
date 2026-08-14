@@ -1,0 +1,19 @@
+fn expect(value, message) { if not value { throw "FAIL " + message; } }
+
+let executable = "../pblang/target/release/pblang";
+let fixture = "tests/fixtures/pb_mcp_system_enabled_fixture.sapp";
+let live = proc_spawn_wait("/usr/bin/env", [
+    "PB_NETWORK_PROFILE=local",
+    "PB_SYSTEM_INSPECT_ENABLE=1",
+    "PB_TERMINAL_ENABLE=1", "PB_TERMINAL_ALLOW=ps,df,uname,lscpu,free,ip,crontab",
+    executable, fixture, "--allow-all"
+]);
+expect(live.exit_code == 0 and str_contains(live.stdout, "pb_mcp_system_enabled_fixture_pass"),
+       "trusted system probes pass their live bounded contract: " + live.stderr);
+
+let SYSTEM = import("src/system_tools.sapp");
+let denied = try { SYSTEM.system_process_list(map{}); "accepted" } catch "blocked";
+expect(denied == "blocked",
+       "system probes remain disabled without explicit inspect capability");
+
+print "pb_mcp_system_contract_pass";

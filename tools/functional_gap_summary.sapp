@@ -1,0 +1,39 @@
+let CATALOG = import("src/catalog.sapp");
+
+let report = CATALOG.functional_registry();
+let categories = map{};
+let examples = map{};
+let blocked = [];
+
+for i len(report.records) {
+    let record = report.records[i];
+    let name = record.name;
+    let category = str_split(name, "_")[0];
+    let key = record.status + ":" + category;
+    categories[key] = (try categories[key] catch 0) + 1;
+    if not map_has(examples, key) { examples[key] = []; }
+    if len(examples[key]) < 8 { array_push(examples[key], name); }
+    if record.status == "blocked" { array_push(blocked, name); }
+}
+
+let rows = [];
+let keys = map_keys(categories);
+for i len(keys) {
+    array_push(rows, map{ key: keys[i], count: categories[keys[i]], examples: examples[keys[i]] });
+}
+let sorted = rows;
+for i len(sorted) {
+    let best = i;
+    let j = i + 1;
+    while j < len(sorted) {
+        if sorted[j].count > sorted[best].count {
+            best = j;
+        }
+        j = j + 1;
+    }
+    if best != i {
+        let swap = sorted[i]; sorted[i] = sorted[best]; sorted[best] = swap;
+    }
+}
+
+print json_stringify(map{ counts: report.counts, blocked: blocked, groups: sorted });

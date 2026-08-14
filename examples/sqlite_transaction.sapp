@@ -1,0 +1,22 @@
+let SQLITE = import("src/sqlite_tools.sapp");
+
+let path = "example-transaction.sqlite";
+try fs_remove(path) catch nil;
+let db = sqlite_open(path);
+sqlite_exec(db, "CREATE TABLE notes(id INTEGER PRIMARY KEY, title TEXT UNIQUE); INSERT INTO notes(title) VALUES ('first');", nil);
+sqlite_close(db);
+
+let before = SQLITE.db_sqlite_query(map{
+    db_path: path, query: "SELECT id,title FROM notes ORDER BY id"
+});
+let committed = SQLITE.db_sqlite_exec(map{
+    db_path: path, statement: "INSERT INTO notes(title) VALUES (?)",
+    params: ["second"], expected_sha256: before.database_sha256
+});
+let after = SQLITE.db_sqlite_query(map{
+    db_path: path, query: "SELECT id,title FROM notes ORDER BY id"
+});
+
+print committed;
+print after;
+fs_remove(path);

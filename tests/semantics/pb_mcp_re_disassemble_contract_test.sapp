@@ -1,0 +1,19 @@
+let RE=import("src/re_tools.sapp");let SEC=import("src/security.sapp");let F=import("src/functional_registry.sapp");
+let X64=".pb-mcp-dis-x64.bin";let ARM=".pb-mcp-dis-arm64.bin";
+fn fail(m){throw "FAIL "+m;}fn expect(v,m){if not v{fail(m);}}fn cleanup(){try SEC.remove_project_file(X64) catch nil;try SEC.remove_project_file(ARM) catch nil;}
+fn main(){
+ if (try env_get("PB_MCP_RE_DIS_CHILD") catch "")!="1"{let c=proc_spawn_wait("/usr/bin/env",["PB_MCP_RE_DIS_CHILD=1","PB_NETWORK_PROFILE=local","PB_RE_INSPECT_ENABLE=1","../pblang/target/release/pblang","run","tests/semantics/pb_mcp_re_disassemble_contract_test.sapp","--allow-all"]);expect(c.exit_code==0 and str_contains(c.stdout,"pb_mcp_re_disassemble_contract_pass"),"isolated disassembly contract failed: "+c.stderr);print "pb_mcp_re_disassemble_contract_pass";return;}
+ cleanup();SEC.write_project_bytes_new_atomic(X64,[85,72,137,229,72,49,192,144,232,1,0,0,0,204,195,98],1048576);
+ let x=RE.re_disassemble(map{path:X64,architecture:"x86_64",start_addr:"0x400000",count:20,max_bytes:64});
+ expect(x.instructions[0].mnemonic=="push rbp" and x.instructions[1].mnemonic=="mov rbp, rsp" and x.instructions[2].mnemonic=="xor rax, rax","x86-64 prologue decoded");
+ expect(str_starts_with(x.instructions[4].mnemonic,"call 0x") and x.instructions[5].mnemonic=="int3" and x.instructions[6].mnemonic=="ret","relative call and control instructions decoded");
+ expect(not x.instructions[7].known and x.instructions[7].mnemonic==".byte 0x62" and x.byte_exact_unknown_fallback,"unknown x86 byte preserved exactly");
+ SEC.write_project_bytes_new_atomic(ARM,[31,32,3,213,192,3,95,214,0,0,0,0],1048576);
+ let a=RE.re_disassemble(map{path:ARM,architecture:"arm64",count:3});
+ expect(a.instructions[0].mnemonic=="nop" and a.instructions[1].mnemonic=="ret","AArch64 fixed instructions decoded");
+ expect(not a.instructions[2].known and str_starts_with(a.instructions[2].mnemonic,".word 0x"),"unknown AArch64 word preserved");
+ let limited=RE.re_disassemble(map{path:X64,architecture:"amd64",count:2});expect(limited.instruction_count==2 and limited.count_truncated,"instruction bound explicit");
+ expect(x.descriptor_bound and not x.shell_used and not x.external_objdump_used,"disassembly is descriptor-confined PBLang");
+ let state=F.classify("re_disassemble",true);expect(state.status=="complete" and not state.public_mcp,"disassembly has private evidence");cleanup();print "pb_mcp_re_disassemble_contract_pass";
+}
+main();

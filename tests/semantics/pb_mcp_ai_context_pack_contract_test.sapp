@@ -1,0 +1,60 @@
+let AI = import("src/ai_tools.sapp");
+let F = import("src/functional_registry.sapp");
+let SEC = import("src/security.sapp");
+
+let SMALL = ".pb-mcp-context-small.txt";
+let MEDIUM = ".pb-mcp-context-medium.txt";
+let LARGE = ".pb-mcp-context-large.txt";
+
+fn fail(message) { throw "FAIL " + message; }
+fn assert_true(value, message) { if not value { fail(message); } }
+fn cleanup() {
+    try SEC.remove_project_file(SMALL) catch nil;
+    try SEC.remove_project_file(MEDIUM) catch nil;
+    try SEC.remove_project_file(LARGE) catch nil;
+}
+
+fn main() {
+    if (try env_get("PB_MCP_AI_CONTEXT_CHILD") catch "") != "1" {
+        let child = proc_spawn_wait("/usr/bin/env", [
+            "PB_MCP_AI_CONTEXT_CHILD=1", "PB_NETWORK_PROFILE=local",
+            "PB_AI_CONTEXT_READ_ENABLE=1", "../pblang/target/release/pblang", "run",
+            "tests/semantics/pb_mcp_ai_context_pack_contract_test.sapp", "--allow-all"
+        ]);
+        assert_true(child.exit_code == 0 and str_contains(child.stdout, "pb_mcp_ai_context_pack_contract_pass"),
+            "isolated context-pack contract failed: " + child.stderr);
+        print "pb_mcp_ai_context_pack_contract_pass";
+        return;
+    }
+
+    cleanup();
+    SEC.write_project_text_atomic(SMALL, "small");
+    SEC.write_project_text_atomic(MEDIUM, "medium content");
+    SEC.write_project_text_atomic(LARGE, "this content cannot fit in the selected budget");
+    let packed = AI.ai_context_pack_smart(map{
+        paths: [LARGE, MEDIUM, SMALL], max_tokens: 27, model: "local-context"
+    });
+    assert_true(packed.format == "pb_mcp.ai_context_pack_smart.v1" and packed.race_resistant,
+        "context pack publishes its confined boundary");
+    assert_true(packed.files_included[0] == SMALL and packed.files_included[1] == MEDIUM,
+        "smallest complete files are packed first deterministically");
+    assert_true(len(packed.files_excluded) == 1 and packed.files_excluded[0] == LARGE and
+        not str_contains(packed.packed_content, "cannot fit"),
+        "over-budget files are excluded without partial content");
+
+    let traversal = try AI.ai_context_pack_smart(map{ paths: ["../secret"], max_tokens: 10 }) catch "refused";
+    assert_true(traversal == "refused", "path traversal fails closed");
+    let duplicate = try AI.ai_context_pack_smart(map{ paths: [SMALL, SMALL], max_tokens: 10 }) catch "refused";
+    assert_true(duplicate == "refused", "duplicate paths fail closed");
+
+    let record = F.classify("ai_context_pack_smart", true);
+    assert_true(record.status == "complete" and not record.public_mcp,
+        "context pack is evidence-backed and private");
+    assert_true(not F.validate_arguments("ai_context_pack_smart", map{
+        paths: [SMALL], max_tokens: 50001
+    }).ok, "registry enforces the token ceiling");
+    cleanup();
+    print "pb_mcp_ai_context_pack_contract_pass";
+}
+
+main();

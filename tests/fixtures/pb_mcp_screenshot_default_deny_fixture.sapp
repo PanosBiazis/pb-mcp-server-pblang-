@@ -1,0 +1,26 @@
+let MEDIA = import("src/media_tools.sapp");
+let PIPELINE = import("stdlib:image_pipeline.sapp");
+let ROOT = ".pb-mcp-screenshot-deny";
+fs_mkdirs(ROOT); fs_write_bytes(ROOT + "/source.png", PIPELINE.encode_png([[[1,2,3,255]]]));
+let mode = try env_get("PB_MCP_SCREENSHOT_DENY_MODE") catch "capture";
+let denied = false;
+if mode == "capture" or mode == "public" {
+    denied = try { MEDIA.screenshot_tool("screenshot_capture", map{
+        output: ROOT + "/out.png"
+    }); false } catch true;
+} elif mode == "write" {
+    denied = try { MEDIA.screenshot_tool("screenshot_annotate", map{
+        path: ROOT + "/source.png", annotations: [map{ x: 0, y: 0, width: 1, height: 1 }],
+        output: ROOT + "/out.png"
+    }); false } catch true;
+} elif mode == "record" {
+    denied = try { MEDIA.screenshot_tool("screenshot_record", map{
+        duration_secs: 1, fps: 1, output: ROOT + "/out.mp4"
+    }); false } catch true;
+} elif mode == "ocr" {
+    denied = try { MEDIA.screenshot_tool("screenshot_ocr", map{}); false } catch true;
+} else { throw "unknown deny mode"; }
+try fs_remove(ROOT + "/source.png") catch nil; try fs_remove(ROOT + "/out.png") catch nil;
+try fs_remove(ROOT + "/out.mp4") catch nil; try fs_remove(ROOT) catch nil;
+if not denied { throw "screenshot " + mode + " policy must fail closed"; }
+print "default_deny_pass:" + mode;

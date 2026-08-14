@@ -1,0 +1,24 @@
+let NET = import("src/net_iot_tools.sapp");
+let FUNCTIONAL = import("src/functional_registry.sapp");
+
+fn expect(value, message) { if not value { throw "FAIL serial list: " + message; } }
+fn rejected(work) { return try { work(); false } catch true; }
+
+let accepted = ["ttyUSB0", "ttyACM12", "ttyS255", "ttyAMA1", "ttyAP9", "rfcomm0"];
+for i len(accepted) { expect(NET._serial_name(accepted[i]), "expected serial candidate " + accepted[i]); }
+let denied = ["tty0", "ttyUSB", "ttyUSB9999", "ttyUSB0/../../x", "console", "random", "serial0"];
+for i len(denied) { expect(not NET._serial_name(denied[i]), "reject unrelated or malformed device " + denied[i]); }
+
+expect(rejected(fn() { NET.net_tool("net_serial_list", map{}); }),
+    "serial inventory is default-deny");
+expect(rejected(fn() { NET.net_tool("net_serial_list", map{ typo: true }); }),
+    "serial inventory rejects unknown arguments before capability admission");
+let record = FUNCTIONAL.classify("net_serial_list", true);
+expect(record.status == "complete" and not record.public_mcp and
+       len(record.evidence_ids) == 3 and not record.input_schema.additionalProperties,
+    "serial inventory has a strict private complete contract");
+expect(FUNCTIONAL.validate_arguments("net_serial_list", map{}).ok and
+       not FUNCTIONAL.validate_arguments("net_serial_list", map{ limit: 1 }).ok,
+    "empty Rust-compatible schema is exact");
+
+print "pb_mcp_net_serial_list_contract_pass";

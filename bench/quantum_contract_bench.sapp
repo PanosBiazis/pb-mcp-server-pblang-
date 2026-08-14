@@ -1,0 +1,29 @@
+let BENCH = import("stdlib:benchmark.sapp");
+let QUANTUM = import("src/quantum_tools.sapp");
+
+let BELL = map{
+    circuit_qasm: "OPENQASM 2.0;\nqreg q[8];\nh q[0];\ncx q[0],q[1];\nh q[2];\nx q[7];",
+    shots: 4096
+};
+let ITERATIONS = 11;
+
+BENCH.warmup(fn() { return QUANTUM.quantum_circuit_simulate(BELL); }, 2);
+let circuit = BENCH.run("quantum_state_vector_8q", fn() {
+    return QUANTUM.quantum_circuit_simulate(BELL);
+}, ITERATIONS);
+let grover = BENCH.run("quantum_grover_1024", fn() {
+    return QUANTUM.quantum_grover_search(map{ space_size: 1024, target_value: 777 });
+}, ITERATIONS);
+let factoring = BENCH.run("quantum_factor_999983", fn() {
+    return QUANTUM.quantum_shor_factor(map{ n: 999983 });
+}, ITERATIONS);
+let check = QUANTUM.quantum_circuit_simulate(BELL);
+if not check.phase_accurate or check.gate_count != 4 or len(check.probabilities) != 256 {
+    throw "quantum benchmark correctness gate failed";
+}
+print json_stringify(map{
+    format: "pb_mcp.quantum_contract.benchmark.v1", iterations: ITERATIONS,
+    state_vector_8q: circuit, grover_1024: grover, factor_prime_near_limit: factoring,
+    correctness: map{ states: len(check.probabilities), shots: check.shots,
+        count_states: len(map_keys(check.results)), deterministic: check.deterministic_counts }
+});

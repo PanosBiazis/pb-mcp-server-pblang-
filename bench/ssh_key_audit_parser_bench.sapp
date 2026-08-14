@@ -1,0 +1,37 @@
+let SSH = import("src/ssh_key_audit_tools.sapp");
+let BENCH = import("stdlib:benchmark.sapp");
+
+fn joined(left, right) {
+    let out = [];
+    for i len(left) { out[len(out)] = left[i]; }
+    for i len(right) { out[len(out)] = right[i]; }
+    return out;
+}
+fn u32(value) {
+    return [bit_and(bit_shr(value, 24), 255), bit_and(bit_shr(value, 16), 255),
+        bit_and(bit_shr(value, 8), 255), bit_and(value, 255)];
+}
+fn field(bytes) { return joined(u32(len(bytes)), bytes); }
+fn repeated(count, value) { let out = []; for i count { out[len(out)] = value; } return out; }
+
+let key = joined(field(str_to_bytes("ssh-ed25519")), field(repeated(32, 9)));
+let encoded = base64_encode_bytes(key); let ROWS = 500; let fixture = "";
+for i ROWS { fixture = fixture + "ssh-ed25519 " + encoded + " key-" + str(i) + "\n"; }
+
+fn parse_fixture() {
+    let parsed = SSH.analyze_authorized_keys(fixture, map{ max_keys: ROWS, max_issues: ROWS });
+    if not parsed.parse_complete or parsed.key_entries != ROWS or parsed.valid_keys != ROWS
+       or parsed.unique_valid_keys != 1 or parsed.issue_count != ROWS - 1
+       or parsed.key_material_exposed or parsed.comments_exposed or parsed.raw_lines_exposed {
+        throw "SSH key audit parser benchmark correctness failure";
+    }
+    return parsed.issue_count;
+}
+
+BENCH.warmup(parse_fixture, 1);
+let measured = BENCH.run("ssh-key-audit-500-entry-parse", parse_fixture, 7);
+print json_stringify(map{
+    format: "pb_mcp.ssh-key-audit.benchmark.v1", fixture_entries: ROWS,
+    expected_duplicate_issues: ROWS - 1, warm_samples: 7,
+    live_filesystem_operations: 0, result: measured
+});

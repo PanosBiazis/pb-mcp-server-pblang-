@@ -1,0 +1,89 @@
+let U = import("src/computer_use_tools.sapp");
+let F = import("src/functional_registry.sapp");
+let C = import("src/catalog.sapp");
+let R = import("src/router.sapp");
+
+fn expect(value, message) { if not value { throw "FAIL computer-use tools: " + message; } }
+let rect_a = map{ x: 0, y: 0, width: 100, height: 100 };
+let rect_b = map{ x: 50, y: 25, width: 100, height: 100 };
+let cases = map{
+    computer_use_profile: map{ target: "windows" },
+    computer_capability_pack: map{ workload: "desktop-navigation" },
+    computer_display_layout_validate: map{ displays: [
+        map{ id: "main", x: 0, y: 0, width: 1920, height: 1080, scale: 1, primary: true },
+        map{ id: "side", x: 1920, y: 0, width: 1280, height: 1024, scale: 1.25, primary: false }
+    ] },
+    computer_region_normalize: map{ region: rect_b, display: rect_a },
+    computer_region_intersection: map{ a: rect_a, b: rect_b },
+    computer_click_validate: map{ x: 40, y: 30, width: 100, height: 100, button: "left", clicks: 2 },
+    computer_move_validate: map{ x: 99, y: 99, width: 100, height: 100, duration_ms: 50 },
+    computer_drag_plan: map{ start_x: 0, start_y: 0, end_x: 99, end_y: 99, width: 100, height: 100, steps: 5, duration_ms: 250 },
+    computer_scroll_normalize: map{ dx: 0, dy: 3, unit: "line", line_px: 40 },
+    computer_type_validate: map{ text: "Hello PBLang", allow_controls: false },
+    computer_shortcut_validate: map{ keys: ["Ctrl", "Shift", "P"] },
+    computer_wait_for_policy: map{ condition: "element", timeout_ms: 1000, poll_ms: 100 },
+    computer_ui_query_validate: map{ role: "button", name: "Save", limit: 10 },
+    computer_ui_snapshot_budget: map{ nodes: 500, depth: 12, text_bytes: 4096 },
+    computer_screenshot_budget: map{ width: 1920, height: 1080, displays: 1, fps: 30, pixel_format: "bgra8" },
+    computer_frame_pacing_plan: map{ refresh_hz: 120, latency_ms: 20, changed_ratio: 0.5, battery_saver: false },
+    computer_action_batch_validate: map{ actions: [map{ kind: "query" }, map{ kind: "click" }], attended: true },
+    computer_permission_intersection: map{ requested: ["screen", "input"], granted: ["screen"] },
+    computer_sensitive_action_policy: map{ action: "input-actuation", attended: true, explicit_consent: true, trusted_target: true, contains_secret: false },
+    computer_tool_pack_select: map{ workload: "desktop-navigation", available: ["computer_click_validate", "computer_move_validate", "computer_drag_plan", "computer_scroll_normalize", "computer_wait_for_policy"] }
+};
+
+let names = U.implemented_tools();
+expect(len(names) == 20, "exact new tool count");
+for i len(names) {
+    let name = names[i]; expect(map_has(cases, name), "fixture for " + name);
+    let direct = U.call_computer_use(name, cases[name]);
+    expect(direct.ok and direct.executed and direct.native_pblang and
+        not direct.effect_performed and not direct.external_process and
+        not direct.content_captured, "bounded native result " + name);
+    let record = F.classify(name, true);
+    expect(record.status == "complete" and record.public_mcp and len(record.evidence_ids) == 3,
+        "functional evidence " + name);
+    expect(F.validate_arguments(name, cases[name]).ok, "schema accepts fixture " + name);
+    let discovered = C.find_tool(name);
+    expect(discovered != nil and discovered.functional_status == "complete" and discovered.native_pblang,
+        "catalog entry " + name);
+    let routed = R.call(name, cases[name]);
+    expect(routed.ok and routed.value.tool == name, "router dispatch " + name);
+}
+
+expect(len(C.tool_catalog()) >= 635, "expanded 600+ catalog");
+expect(U.call_computer_use("computer_region_intersection", cases.computer_region_intersection).intersection.area == 3750,
+    "rectangle intersection");
+let layout = U.call_computer_use("computer_display_layout_validate", cases.computer_display_layout_validate);
+expect(layout.display_count == 2 and layout.bounds.width == 3200 and layout.bounds.height == 1080,
+    "virtual display bounds");
+let drag = U.call_computer_use("computer_drag_plan", cases.computer_drag_plan);
+expect(len(drag.points) == 5 and drag.points[0].x == 0 and drag.points[4].x == 99,
+    "stable drag endpoints");
+expect(U.call_computer_use("computer_scroll_normalize", cases.computer_scroll_normalize).dy_px == 120,
+    "line scroll normalization");
+expect(U.call_computer_use("computer_tool_pack_select", cases.computer_tool_pack_select).complete,
+    "least-capability pack selection");
+expect(not U.call_computer_use("computer_permission_intersection", cases.computer_permission_intersection).all_granted,
+    "permission intersection cannot broaden grants");
+expect((try U.call_computer_use("computer_click_validate", map{ x: 100, y: 0, width: 100, height: 100 }) catch "denied") == "denied",
+    "out-of-bounds click denied");
+expect((try U.call_computer_use("computer_type_validate", map{ text: "a\x01b" }) catch "denied") == "denied",
+    "control character denied");
+expect((try U.call_computer_use("computer_ui_query_validate", map{}) catch "denied") == "denied",
+    "empty UI query denied");
+expect((try U.call_computer_use("computer_shortcut_validate", map{ keys: ["Ctrl", "ctrl"] }) catch "denied") == "denied",
+    "case-normalized duplicate shortcut denied");
+expect((try U.call_computer_use("computer_display_layout_validate", map{ displays: [
+    map{ id: "a", x: 0, y: 0, width: 10, height: 10, primary: true },
+    map{ id: "b", x: 10, y: 0, width: 10, height: 10, primary: true }
+] }) catch "denied") == "denied", "multiple primary displays denied");
+expect((try U.call_computer_use("computer_use_profile", map{ extra: true }) catch "denied") == "denied",
+    "unknown argument denied");
+expect(not F.validate_arguments("computer_use_profile", map{ extra: true }).ok,
+    "schema unknown argument denial");
+expect(not U.call_computer_use("computer_sensitive_action_policy", map{
+    action: "screen-capture", attended: true, explicit_consent: false, trusted_target: true
+}).allowed, "sensitive action explicit consent");
+
+print "pb_mcp_computer_use_contract_pass";

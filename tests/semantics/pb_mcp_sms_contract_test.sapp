@@ -1,0 +1,37 @@
+let NET=import("src/net_iot_tools.sapp");
+let REGISTRY=import("src/functional_registry.sapp");
+fn expect(value,message){if not value{throw "FAIL MCP SMS: "+message;}}
+fn rejected(work){return try { work(); false } catch true;}
+
+let writes=[];let replies=["OK","OK","OK","OK","OK",">","+CMGS: 4\r\nOK"];
+let reply_index=0;
+let backend=map{
+    open:fn(port,baud){return map{ok:true};},
+    write:fn(handle,bytes,timeout){array_push(writes,bytes);return map{ok:true};},
+    read:fn(handle,maximum,timeout){let value=replies[reply_index];reply_index=reply_index+1;
+        return map{ok:true,bytes:str_to_bytes(value)};},
+    close:fn(handle){return map{ok:true,closed:true};}
+};
+let result=NET._iot_sms_send_with_backend(map{port:"/dev/ttyUSB0",baud:115200,
+    to:"+306900000000",message:"hello",timeout_ms:5000,confirm:true},backend);
+expect(result.ok and result.executed and result.confirmed and result.accepted_by_modem
+    and result.descriptor_closed and not result.shell_used and not result.message_exposed,
+    "confirmed bounded native modem dialogue completes without exposing message content");
+expect(len(writes)==7 and writes[6][len(writes[6])-1]==26,
+    "AT sequence ends with the SMS Ctrl-Z terminator");
+expect(rejected(fn(){NET._iot_sms_send_with_backend(map{port:"/dev/ttyUSB0",
+    to:"+306900000000",message:"hello"},backend);})
+    and rejected(fn(){NET._iot_sms_send_with_backend(map{port:"/dev/ttyUSB0",
+    to:"not-a-number",message:"hello",confirm:true},backend);}),
+    "confirmation and E.164 recipient are mandatory");
+let record=REGISTRY.classify("iot_sms_send",true);
+expect(record.status=="complete" and not record.public_mcp
+    and REGISTRY.validate_arguments("iot_sms_send",map{port:"/dev/ttyUSB0",
+        to:"+306900000000",message:"hello",confirm:true}).ok
+    and not REGISTRY.validate_arguments("iot_sms_send",map{port:"/dev/ttyUSB0",
+        to:"6900000000",message:"hello",confirm:true}).ok,
+    "registry publishes the exact private SMS contract");
+expect(rejected(fn(){NET.iot_tool("iot_sms_send",map{port:"/dev/ttyUSB0",
+    to:"+306900000000",message:"hello",confirm:true});}),
+    "live SMS remains default deny before serial access");
+print "pb_mcp_sms_contract_pass";

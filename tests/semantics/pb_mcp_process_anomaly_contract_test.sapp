@@ -1,0 +1,90 @@
+let PROCESS_ANOMALY = import("src/process_anomaly_tools.sapp");
+let PROTECT = import("src/protect_tools.sapp");
+let REGISTRY = import("src/functional_registry.sapp");
+let CATALOG = import("src/catalog.sapp");
+let SEC = import("src/security.sapp");
+
+fn fail(message) { throw "FAIL pb_mcp_process_anomaly_contract: " + message; }
+fn expect(value, message) { if value != true { fail(message); } }
+fn rejected(action) { return (try { action(); false } catch true); }
+
+let fixture =
+    "101 0 1000 S 95.0 1.0 120 /tmp/runner\n" +
+    "102 1 1000 Z 0.0 0.1 20 /usr/bin/dead\n" +
+    "103 1 1000 S 0.0 60.0 120 /usr/bin/memory\n" +
+    "104 1 1000 S 0.0 1.0 120 /opt/app (deleted)\n" +
+    "105 1 1000 S 0.0 1.0 120 /home/test/My App/worker\n";
+let parsed = PROCESS_ANOMALY.parse_snapshot(fixture, map{
+    max_processes: 20, max_findings: 20, cpu_percent: 90,
+    memory_percent: 50, min_elapsed_seconds: 30
+});
+expect(parsed.ok and parsed.processes_scanned == 5 and parsed.malformed_rows == 0
+       and parsed.anomaly_count == 5 and parsed.returned_anomalies == 5,
+    "fixed process fields and executable paths with spaces parse completely");
+expect(parsed.processes[0].ppid == 0 and parsed.processes[4].name == "worker",
+    "kernel PPID zero is valid and only an executable basename is retained");
+let encoded = json_stringify(parsed);
+expect(not str_contains(encoded, "/tmp/runner")
+       and not str_contains(encoded, "/home/test/My App/worker")
+       and not parsed.command_lines_exposed and not parsed.environments_exposed
+       and not parsed.executable_paths_exposed and not parsed.malware_confirmed,
+    "parser output does not expose paths, argv, environments, or malware claims");
+for i len(parsed.anomalies) {
+    expect(parsed.anomalies[i].heuristic and not parsed.anomalies[i].malware_confirmed,
+        "every anomaly is explicitly heuristic");
+}
+
+let visibility = PROCESS_ANOMALY.visibility_candidates(
+    map{ "101": true, "102": true, "103": true },
+    map{ "101": true, "102": true, "104": true },
+    map{ "101": true }, 10);
+expect(visibility.candidate_count == 1 and len(visibility.candidates) == 1
+       and visibility.candidates[0].pid == 102
+       and not visibility.candidates[0].hidden_process_confirmed
+       and visibility.hidden_processes_confirmed == 0,
+    "only stable double-proc mismatches become unconfirmed candidates");
+let suppressed = PROCESS_ANOMALY.visibility_candidates(
+    map{ "101": true, "102": true }, map{ "101": true, "102": true },
+    map{ "101": true }, 0);
+expect(suppressed.candidate_count == 1 and len(suppressed.candidates) == 0
+       and suppressed.truncated and suppressed.hidden_processes_confirmed == 0,
+    "a full finding budget suppresses details without suppressing totals or inventing proof");
+
+expect(rejected(fn() { PROCESS_ANOMALY.parse_snapshot(fixture, map{ unknown: true }); }),
+    "pure parser rejects unknown options");
+expect(rejected(fn() { PROTECT.protect_process_anomaly(map{ unknown: true }); }),
+    "live tool rejects unknown options");
+
+let record = REGISTRY.classify("protect_process_anomaly", true);
+expect(record.status == "complete" and not record.public_mcp
+       and len(record.evidence_ids) == 3,
+    "process anomaly inspection has exact private completion evidence");
+let discovered = CATALOG.find_tool("protect_process_anomaly");
+expect(discovered != nil and discovered.functional_status == "complete"
+       and not discovered.public_mcp and discovered.read_only
+       and not discovered.destructive and not discovered.open_world,
+    "process inspection is honestly discoverable as a private read-only tool");
+expect(REGISTRY.validate_arguments("protect_process_anomaly", map{
+    max_processes: 1000, max_findings: 100, cpu_percent: 90,
+    memory_percent: 50, min_elapsed_seconds: 30,
+    timeout_seconds: 5, max_output_bytes: 524288
+}).ok and not REGISTRY.validate_arguments("protect_process_anomaly", map{
+    max_processes: 4001
+}).ok, "registry schema enforces exact process-inspection bounds");
+
+if SEC.bool_env("PB_MCP_PROCESS_LIVE", false) {
+    let live = PROTECT.protect_process_anomaly(map{
+        max_processes: 1000, max_findings: 100, timeout_seconds: 5,
+        max_output_bytes: 524288
+    });
+    expect(live.format == "pb_mcp.protect_process_anomaly.v2"
+           and live.processes_scanned > 0 and live.bounded_output
+           and live.bounded_runtime and live.descriptor_bound_executable
+           and not live.raw_output_exposed and not live.shell_used
+           and not live.command_lines_exposed and not live.environments_exposed
+           and not live.executable_paths_exposed and not live.malware_confirmed
+           and live.hidden_processes_confirmed == 0,
+        "live adapter is bounded, descriptor-held, privacy-minimized, and honest");
+}
+
+print "pb_mcp_process_anomaly_contract_pass";
