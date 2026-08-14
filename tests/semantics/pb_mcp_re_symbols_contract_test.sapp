@@ -1,0 +1,36 @@
+let RE=import("src/re_tools.sapp");let SEC=import("src/security.sapp");let F=import("src/functional_registry.sapp");
+let FILE=".pb-mcp-symbols-fixture.elf";
+let PE_FILE=".pb-mcp-symbols-fixture.exe";let MACHO_FILE=".pb-mcp-symbols-fixture.macho";
+fn fail(m){throw "FAIL "+m;} fn expect(v,m){if not v{fail(m);}}
+fn put16(b,a,v){b[a]=v%256;b[a+1]=num_floor(v/256)%256;} fn put32(b,a,v){let n=v;for i 4{b[a+i]=n%256;n=num_floor(n/256);}}
+fn put64(b,a,v){let n=v;for i 8{b[a+i]=n%256;n=num_floor(n/256);}} fn put_text(b,a,v){let x=str_to_bytes(v);for i len(x){b[a+i]=x[i];}}
+fn cleanup(){try SEC.remove_project_file(FILE) catch nil;try SEC.remove_project_file(PE_FILE) catch nil;try SEC.remove_project_file(MACHO_FILE) catch nil;}
+fn main(){
+ if (try env_get("PB_MCP_RE_SYMBOLS_CHILD") catch "")!="1"{
+  let c=proc_spawn_wait("/usr/bin/env",["PB_MCP_RE_SYMBOLS_CHILD=1","PB_NETWORK_PROFILE=local","PB_RE_INSPECT_ENABLE=1","../pblang/target/release/pblang","run","tests/semantics/pb_mcp_re_symbols_contract_test.sapp","--allow-all"]);
+  expect(c.exit_code==0 and str_contains(c.stdout,"pb_mcp_re_symbols_contract_pass"),"isolated symbols contract failed: "+c.stderr);print "pb_mcp_re_symbols_contract_pass";return;
+ }
+ cleanup();let b=[];for i 768{b[i]=0;}b[0]=127;b[1]=69;b[2]=76;b[3]=70;b[4]=2;b[5]=1;b[6]=1;
+ put16(b,16,1);put16(b,18,62);put64(b,40,64);put16(b,52,64);put16(b,58,64);put16(b,60,3);put16(b,62,0);
+ put32(b,132,2);put64(b,152,320);put64(b,160,72);put32(b,168,2);put64(b,184,24);
+ put32(b,196,3);put64(b,216,480);put64(b,224,32);put64(b,240,1);
+ // null, global function `main`, undefined global `puts`
+ put32(b,344,1);b[348]=18;put16(b,350,1);put64(b,352,4096);put64(b,360,12);
+ put32(b,368,6);b[372]=16;put16(b,374,0);put64(b,376,0);put64(b,384,0);
+ put_text(b,480,"\x00main\x00puts\x00");SEC.write_project_bytes_new_atomic(FILE,b,4194304);
+ let all=RE.re_symbols(map{path:FILE});expect(all.symbol_count==2 and all.symbols[0].name=="main" and all.symbols[1].name=="puts","ELF symbols parsed");
+ let funcs=RE.re_symbols(map{path:FILE,symbol_type:"function"});expect(funcs.symbol_count==1 and funcs.symbols[0].name=="main" and funcs.symbols[0].exported,"function filter exact");
+ let imports=RE.re_symbols(map{path:FILE,symbol_type:"imports"});expect(imports.symbol_count==1 and imports.symbols[0].name=="puts" and imports.symbols[0].undefined,"legacy imports alias exact");
+ let pe=[];for i 320{pe[i]=0;}pe[0]=77;pe[1]=90;put32(pe,60,64);pe[64]=80;pe[65]=69;put16(pe,68,34404);put16(pe,70,1);put32(pe,76,200);put32(pe,80,2);
+ put_text(pe,200,"main");put32(pe,208,4096);put16(pe,212,1);put16(pe,214,32);pe[216]=2;
+ put_text(pe,218,"puts");put16(pe,230,0);pe[234]=2;put32(pe,236,4);SEC.write_project_bytes_new_atomic(PE_FILE,pe,4194304);
+ let pe_all=RE.re_symbols(map{path:PE_FILE});expect(pe_all.binary_format=="pe" and pe_all.symbol_count==2 and pe_all.symbols[0].name=="main" and pe_all.symbols[1].undefined,"PE COFF symbols parsed");
+ let macho=[];for i 224{macho[i]=0;}macho[0]=207;macho[1]=250;macho[2]=237;macho[3]=254;put32(macho,4,16777223);put32(macho,12,2);put32(macho,16,1);put32(macho,20,24);
+ put32(macho,32,2);put32(macho,36,24);put32(macho,40,128);put32(macho,44,2);put32(macho,48,160);put32(macho,52,32);
+ put32(macho,128,1);macho[132]=15;macho[133]=1;put64(macho,136,4096);put32(macho,144,7);macho[148]=1;put_text(macho,160,"\x00_main\x00_puts\x00");
+ SEC.write_project_bytes_new_atomic(MACHO_FILE,macho,4194304);let macho_all=RE.re_symbols(map{path:MACHO_FILE});
+ expect(macho_all.binary_format=="mach-o" and macho_all.symbol_count==2 and macho_all.symbols[0].exported and macho_all.symbols[1].undefined,"Mach-O LC_SYMTAB parsed");
+ expect(all.descriptor_bound and not all.shell_used,"symbols are descriptor-confined without nm");
+ let state=F.classify("re_symbols",true);expect(state.status=="complete" and not state.public_mcp,"symbols has private evidence");cleanup();print "pb_mcp_re_symbols_contract_pass";
+}
+main();

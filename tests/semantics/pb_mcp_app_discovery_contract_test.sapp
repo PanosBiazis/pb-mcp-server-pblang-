@@ -1,0 +1,71 @@
+let APP = import("src/app_tools.sapp");
+let FUNCTIONAL = import("src/functional_registry.sapp");
+let CATALOG = import("src/catalog.sapp");
+
+fn expect(condition, message) {
+    if not condition { throw "FAIL app discovery: " + message; }
+}
+
+let capabilities = APP.app_capability_catalog(map{});
+expect(capabilities.format == "pb-mcp.app.capability_catalog.v1" and
+       capabilities.count == len(capabilities.capabilities) and
+       capabilities.count == 8 and not capabilities.external_control and
+       str_contains(capabilities.boundary, "do not"),
+    "catalog must be versioned, counted, and explicit about no external control");
+let search = APP.app_capability_search(map{ query: "code", limit: 2 });
+expect(search.format == "pb-mcp.app.capability_search.v1" and search.matched >= 2 and
+       search.returned == 2 and search.count == 2 and search.limit == 2 and
+       not search.external_control,
+    "capability search must publish bounded result metadata");
+expect((try APP.app_capability_search(map{ query: "x", q: "x" }) catch "blocked") == "blocked" and
+       (try APP.app_capability_search(map{ limit: 51 }) catch "blocked") == "blocked",
+    "search aliases and excessive result limits must fail closed");
+
+let palette = APP.app_command_palette(map{ query: "review", limit: 10 });
+let all_palette = APP.app_command_palette(map{});
+let registry = APP.app_command_registry_generate(map{});
+expect(palette.count == 1 and palette.commands[0].command == "/review" and
+       all_palette.count == registry.count and
+       len(map_keys(registry.commands)) == registry.count and
+       not palette.external_control and not registry.external_control,
+    "palette search and generated registry must remain in exact deterministic parity");
+
+let known = APP.app_slash_command_expand(map{ command: "/review security" });
+let unknown = APP.app_slash_command_expand(map{ text: "/unknown task" });
+expect(known.known and known.command == "/review" and not known.executed and
+       len(known.steps) == 3 and not unknown.known and not unknown.executed and
+       unknown.steps[0] == "tool_search" and unknown.steps[1] == "plan_execution_checklist",
+    "slash expansion must distinguish known commands and safe unknown fallback plans");
+expect((try APP.app_slash_command_expand(map{ command: "review" }) catch "blocked") == "blocked" and
+       (try APP.app_slash_command_expand(map{}) catch "blocked") == "blocked",
+    "slash expansion requires exactly one bounded slash-prefixed command");
+
+let review = APP.app_tool_recipe(map{ intent: "review a bug" });
+let workflow = APP.app_tool_recipe(map{ query: "design n8n workflow" });
+let fallback = APP.app_tool_recipe(map{ intent: "explain code" });
+expect(review.sequence[0] == "git_diff" and workflow.sequence[0] == "workflow_template_generate" and
+       fallback.sequence[0] == "workspace_context" and not review.executed and
+       not workflow.executed and not fallback.executed,
+    "tool recipes must produce deterministic non-executing routes by intent");
+
+let names = ["app_capability_catalog", "app_capability_search", "app_command_palette",
+    "app_command_registry_generate", "app_slash_command_expand", "app_tool_recipe"];
+for i len(names) {
+    let state = FUNCTIONAL.classify(names[i], true);
+    let found = CATALOG.find_tool(names[i]);
+    expect(state.status == "complete" and len(state.evidence_ids) == 2 and
+           found != nil and found.public_mcp and found.functional_status == "complete",
+        names[i] + " must be evidence-backed and publicly discoverable");
+}
+expect(FUNCTIONAL.validate_arguments("app_capability_search", map{
+           query: "agent", limit: 10
+       }).ok and
+       not FUNCTIONAL.validate_arguments("app_capability_search", map{
+           query: "agent", q: "agent"
+       }).ok and
+       not FUNCTIONAL.validate_arguments("app_slash_command_expand", map{
+           command: "/review", typo: true
+       }).ok,
+    "public schemas must reject ambiguous aliases and unknown fields");
+
+print "pb_mcp_app_discovery_contract_pass";

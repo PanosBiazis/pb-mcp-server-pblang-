@@ -1,0 +1,53 @@
+let NET = import("src/net_iot_tools.sapp");
+let REGISTRY = import("src/functional_registry.sapp");
+
+fn expect(value, message) { if not value { throw "FAIL MCP GPIO: " + message; } }
+fn rejected(work) { return try { work(); false } catch true; }
+
+let store = map{ "/sys/class/gpio/gpio17/value": "1\n" };
+let writes = [];
+let backend = map{
+    read: fn(path) {
+        if not map_has(store, path) { throw "missing fixture path"; }
+        return store[path];
+    },
+    write: fn(path, value) {
+        writes[len(writes)] = map{ path: path, value: value };
+        store[path] = value;
+        return nil;
+    }
+};
+
+let read = NET._gpio_read_with_backend(map{ pin: 17 }, backend);
+expect(read.ok and read.executed and read.value == 1 and not read.mutation_performed,
+    "read returns the exact binary value without mutation");
+expect(len(writes) == 0, "read must not export or configure a pin");
+
+let write = NET._gpio_write_with_backend(map{ pin: 17, value: 0, confirm: true }, backend);
+expect(write.ok and write.executed and write.confirmed and not write.pin_exported_by_tool,
+    "confirmed write executes without implicit export");
+expect(len(writes) == 2 and writes[0].path == "/sys/class/gpio/gpio17/direction"
+    and writes[0].value == "out" and writes[1].path == "/sys/class/gpio/gpio17/value"
+    and writes[1].value == "0", "write follows the exact direction/value protocol");
+
+expect(rejected(fn() { NET._gpio_read_with_backend(map{ pin: 17, extra: true }, backend); })
+    and rejected(fn() { NET._gpio_write_with_backend(map{ pin: 17, value: 2, confirm: true }, backend); })
+    and rejected(fn() { NET._gpio_write_with_backend(map{ pin: 17, value: 1 }, backend); })
+    and rejected(fn() { NET._gpio_write_with_backend(map{ pin: 0 - 1, value: 1, confirm: true }, backend); }),
+    "unknown fields, non-binary values, missing confirmation, and bad pins fail closed");
+
+let read_record = REGISTRY.classify("iot_gpio_read", true);
+let write_record = REGISTRY.classify("iot_gpio_write", true);
+expect(read_record.status == "complete" and not read_record.public_mcp
+    and write_record.status == "complete" and not write_record.public_mcp,
+    "both GPIO tools are complete and private");
+expect(REGISTRY.validate_arguments("iot_gpio_read", map{ pin: 17 }).ok
+    and REGISTRY.validate_arguments("iot_gpio_write", map{ pin: 17, value: 1, confirm: true }).ok
+    and not REGISTRY.validate_arguments("iot_gpio_write", map{ pin: 17, value: 1, confirm: false }).ok,
+    "registry enforces the exact GPIO schemas");
+
+expect(rejected(fn() { NET.iot_tool("iot_gpio_read", map{ pin: 17 }); })
+    and rejected(fn() { NET.iot_tool("iot_gpio_write", map{ pin: 17, value: 1, confirm: true }); }),
+    "public/restricted execution is default deny before touching sysfs");
+
+print "pb_mcp_gpio_contract_pass";

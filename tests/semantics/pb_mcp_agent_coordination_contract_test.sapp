@@ -3,7 +3,35 @@ let registry = import("src/functional_registry.sapp");
 
 fn expect(condition, message) { if not condition { throw message; } }
 
+fn repeat(value, count) {
+    let out = "";
+    for _i count { out = out + value; }
+    return out;
+}
+
+fn auth_args(sync, agent, key) {
+    return map{
+        sync_id: sync.sync_id, agent: agent,
+        confirmation_mac: coordination.confirmation_mac(sync.sync_id, agent,
+            sync.snapshot_sha256, sync.deadline_ms, key),
+        _identity_keys: map{ }
+    };
+}
+
 fn main() {
+    if (try env_get("PB_AGENT_COORDINATION_TEST_CHILD") catch "") != "1" {
+        let child = proc_spawn_wait("/usr/bin/env", [
+            "PB_AGENT_COORDINATION_TEST_CHILD=1", "PB_NETWORK_PROFILE=local",
+            "PB_AGENT_SYNC_ENABLE=1", "PB_AGENT_BUS_WRITE_ENABLE=1",
+            "../pblang/target/release/pblang", "run",
+            "tests/semantics/pb_mcp_agent_coordination_contract_test.sapp", "--allow-all"
+        ]);
+        expect(child.exit_code == 0 and
+            str_contains(child.stdout, "pb_mcp_agent_coordination_contract_pass"),
+            "isolated agent capability contract failed: " + child.stderr);
+        print "pb_mcp_agent_coordination_contract_pass";
+        return;
+    }
     let fixture = "tests/fixtures/agent_bus_query.jsonl";
 
     let inbox = coordination.agent_inbox_wait(map{
@@ -46,9 +74,12 @@ fn main() {
     let suffix = str_slice(sha256(str(now_ms()) + str(random_bytes(8))), 0, 10);
     let initiator = "sync-init-" + suffix;
     let a = "sync-a-" + suffix; let b = "sync-b-" + suffix;
+    let key_a = sha256("key-a:" + suffix); let key_b = sha256("key-b:" + suffix);
+    let keys = map{}; keys[a] = key_a; keys[b] = key_b;
     let sync = coordination.agent_sync_all_tool(map{
         from_agent: initiator, participants: [b, a],
-        state_snapshot: "{\"revision\":1}", timeout_ms: 30000
+        state_snapshot: "{\"revision\":1}", timeout_ms: 30000,
+        _identity_keys: keys
     });
     expect(sync.ok and sync.status == "pending" and sync.participants == [a, b] and
            sync.confirmed_count == 0 and sync.participant_count == 2 and
@@ -57,20 +88,44 @@ fn main() {
         "sync all must persist deterministic bounded two-phase state");
 
     let outsider = try coordination.agent_sync_confirm_tool(map{
-        sync_id: sync.sync_id, agent: "outsider-" + suffix
+        sync_id: sync.sync_id, agent: "outsider-" + suffix,
+        confirmation_mac: repeat("0", 64), _identity_keys: keys
     }) catch "not-participant";
     expect(type(outsider) == "string",
         "sync confirmation must reject identities outside the participant set");
 
-    let first = coordination.agent_sync_confirm_tool(map{ sync_id: sync.sync_id, agent: a });
+    let missing_mac = try coordination.agent_sync_confirm_tool(map{
+        sync_id: sync.sync_id, agent: a, _identity_keys: keys
+    }) catch "missing-mac";
+    expect(type(missing_mac) == "string", "caller-asserted participant identity without a MAC fails closed");
+    let wrong_mac = try coordination.agent_sync_confirm_tool(map{
+        sync_id: sync.sync_id, agent: a, confirmation_mac: repeat("0", 64), _identity_keys: keys
+    }) catch "wrong-mac";
+    expect(type(wrong_mac) == "string", "an invalid confirmation MAC fails closed");
+    let cross_identity = try coordination.agent_sync_confirm_tool(map{
+        sync_id: sync.sync_id, agent: a,
+        confirmation_mac: coordination.confirmation_mac(sync.sync_id, b, sync.snapshot_sha256,
+            sync.deadline_ms, key_b), _identity_keys: keys
+    }) catch "cross-identity";
+    expect(type(cross_identity) == "string", "one participant cannot confirm for another");
+    let wrong_transcript = try coordination.agent_sync_confirm_tool(map{
+        sync_id: sync.sync_id, agent: a,
+        confirmation_mac: coordination.confirmation_mac(sync.sync_id, a, sha256("altered"),
+            sync.deadline_ms, key_a), _identity_keys: keys
+    }) catch "wrong-transcript";
+    expect(type(wrong_transcript) == "string", "confirmation MAC is bound to the state snapshot");
+
+    let first_args = auth_args(sync, a, key_a); first_args._identity_keys = keys;
+    let first = coordination.agent_sync_confirm_tool(first_args);
     expect(first.newly_recorded and first.status == "pending" and
            first.confirmations == [a] and first.confirmed_count == 1,
         "first participant confirmation must be persisted without premature commit");
-    let duplicate = coordination.agent_sync_confirm_tool(map{ sync_id: sync.sync_id, agent: a });
+    let duplicate = coordination.agent_sync_confirm_tool(first_args);
     expect(not duplicate.newly_recorded and duplicate.status == "pending" and
            duplicate.confirmations == [a],
         "duplicate confirmation must be idempotent");
-    let final = coordination.agent_sync_confirm_tool(map{ sync_id: sync.sync_id, agent: b });
+    let final_args = auth_args(sync, b, key_b); final_args._identity_keys = keys;
+    let final = coordination.agent_sync_confirm_tool(final_args);
     expect(final.newly_recorded and final.status == "confirmed" and
            final.confirmations == [a, b] and final.confirmed_count == 2,
         "last participant must atomically transition the sync to confirmed");
@@ -96,11 +151,14 @@ fn main() {
         "obvious secret-bearing snapshots must be rejected before durable publication");
 
     let expiring = coordination.agent_sync_all_tool(map{
-        from_agent: initiator, participants: [a], state_snapshot: "{}", timeout_ms: 1000
+        from_agent: initiator, participants: [a], state_snapshot: "{}", timeout_ms: 1000,
+        _identity_keys: keys
     });
     sleep_ms(1050);
     let expired = try coordination.agent_sync_confirm_tool(map{
-        sync_id: expiring.sync_id, agent: a
+        sync_id: expiring.sync_id, agent: a,
+        confirmation_mac: coordination.confirmation_mac(expiring.sync_id, a,
+            expiring.snapshot_sha256, expiring.deadline_ms, key_a), _identity_keys: keys
     }) catch "expired";
     expect(type(expired) == "string", "late confirmations must fail closed");
     let expired_path = ".mint-mcp/agent-sync/" + expiring.sync_id + ".json";
@@ -109,5 +167,7 @@ fn main() {
         "deadline failure must be persisted for deterministic recovery and audit");
     fs_remove(expired_path);
 
-    print("pb_mcp_agent_coordination_contract_pass");
+    print "pb_mcp_agent_coordination_contract_pass";
 }
+
+main();

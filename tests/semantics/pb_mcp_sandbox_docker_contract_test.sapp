@@ -1,0 +1,32 @@
+let SANDBOX = import("src/sandbox_tools.sapp");
+fn expect(value, message) { if not value { throw "FAIL sandbox docker: " + message; } }
+
+if (try env_get("PB_MCP_SANDBOX_DOCKER_CHILD") catch "") != "1" {
+    let child = proc_spawn_wait("/usr/bin/env", [
+        "PB_MCP_SANDBOX_DOCKER_CHILD=1", "PB_NETWORK_PROFILE=local",
+        "PB_SANDBOX_DOCKER_ENABLE=1", "PB_TERMINAL_ENABLE=1", "PB_TERMINAL_ALLOW=docker",
+        "../pblang/target/release/pblang", "run",
+        "tests/semantics/pb_mcp_sandbox_docker_contract_test.sapp", "--allow-all"
+    ]);
+    expect(child.exit_code == 0 and str_contains(child.stdout, "sandbox_docker_enabled_pass"),
+        "isolated Docker contract failed: " + child.stderr);
+    print "pb_mcp_sandbox_docker_contract_pass";
+    return;
+}
+
+// A guaranteed-missing, explicitly tagged image exercises the complete live
+// argv path without pulling from the network or starting a container.
+let result = SANDBOX.sandbox_docker_run(map{
+    image: "pb-mcp-contract-missing:0", argv: ["true"], confirm: true,
+    timeout_secs: 5, memory_mb: 64, cpus: 0.25, pids_limit: 8,
+    max_output_bytes: 4096
+});
+expect(result.ok and result.executed and not result.command_ok
+       and result.network_isolated and result.root_filesystem_read_only
+       and not result.workspace_mounted and result.capabilities_dropped
+       and result.no_new_privileges and result.pull_disabled
+       and result.literal_argv and not result.shell_used
+       and result.process_group_terminated and result.argument_count == 1,
+    "Docker execution uses complete hardened literal argv and bounded process lifecycle");
+
+print "sandbox_docker_enabled_pass";

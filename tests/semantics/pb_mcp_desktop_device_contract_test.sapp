@@ -1,0 +1,46 @@
+let D=import("src/desktop_device_tools.sapp");
+let F=import("src/functional_registry.sapp");
+let C=import("src/catalog.sapp");
+let R=import("src/router.sapp");
+fn expect(value,message){if not value{throw "FAIL desktop/device tools: "+message;}}
+let cases=map{
+    desktop_platform_profile:map{},desktop_backend_capabilities:map{},desktop_target_matrix:map{target:"linux"},
+    desktop_display_fit:map{source_width:1920,source_height:1080,target_width:1280,target_height:800},
+    desktop_display_scale:map{logical_width:1280,physical_width:2560},desktop_density_class:map{dpi:320},
+    desktop_responsive_mode:map{width:412,height:915},desktop_safe_area:map{width:412,height:915,left:0,top:24,right:0,bottom:24},
+    desktop_pointer_transform:map{x:960,y:540,source_width:1920,source_height:1080,target_width:1280,target_height:720},
+    desktop_pointer_clamp:map{x:-1,y:999,width:100,height:100},desktop_keyboard_event_validate:map{key:"Enter",action:"press",repeat:false},
+    desktop_unicode_scalar_validate:map{codepoint:128512},desktop_shortcut_normalize:map{key:"K",ctrl:true,alt:false,shift:false,meta:false},
+    desktop_input_rate_policy:map{events_per_second:120,latency_ms:20},desktop_clipboard_policy:map{bytes:1024,mime:"text/plain",contains_secret:false},
+    desktop_notification_policy:map{title_chars:8,body_chars:32,urgency:"normal"},desktop_screen_capture_policy:map{width:1920,height:1080,fps:60},
+    desktop_window_action_policy:map{action:"focus",attended:true},device_power_policy:map{battery_percent:42,plugged:false},
+    device_thermal_policy:map{temperature_c:51,pressure:"light"},device_resource_budget:map{memory_mib:512,storage_mib:1024,cpu_percent:40},
+    desktop_accessibility_profile:map{text_scale:1.25,contrast:"high",reduce_motion:true},
+    desktop_color_contrast:map{foreground_r:255,foreground_g:255,foreground_b:255,background_r:0,background_g:0,background_b:0,large_text:false},
+    desktop_responsive_breakpoint:map{width_dp:700},desktop_animation_policy:map{refresh_hz:120,battery_saver:false,reduce_motion:false},
+    remote_transport_policy:map{transport:"tor",encrypted:true,authenticated:true,peer_identity_verified:true,replay_protected:true},
+    remote_session_policy:map{trusted_device:true,attended:false,authenticated:true,encrypted:true,capability_count:8},
+    remote_file_transfer_policy:map{bytes:1048576,files:2,overwrite:false},remote_audio_stream_policy:map{sample_rate:48000,channels:2,bitrate_kbps:128},
+    remote_video_stream_policy:map{width:1920,height:1080,fps:60,bitrate_kbps:8000}
+};
+let names=D.implemented_tools();expect(len(names)==30,"exact tool count");
+for i len(names){let name=names[i];expect(map_has(cases,name),"fixture for "+name);let value=D.call_desktop_device(name,cases[name]);
+    expect(value.ok and value.executed and value.native_pblang and value.external_process==false
+        and value.content_captured==false,"native bounded result "+name);
+    let record=F.classify(name,true);expect(record.status=="complete" and record.public_mcp
+        and len(record.evidence_ids)==3,"functional record "+name);
+    expect(F.validate_arguments(name,cases[name]).ok,"schema accepts fixture "+name);
+    let discovered=C.find_tool(name);expect(discovered!=nil and discovered.functional_status=="complete"
+        and discovered.native_pblang,"catalog "+name);
+    let routed=R.call(name,cases[name]);expect(routed.ok and routed.value.tool==name,"route "+name);
+}
+expect(len(C.tool_catalog())>=600,"600+ discoverable tools");
+expect((try D.call_desktop_device("desktop_density_class",map{dpi:0}) catch "denied")=="denied","range denial");
+expect((try D.call_desktop_device("remote_transport_policy",map{transport:"plain",encrypted:true,authenticated:true,peer_identity_verified:true,replay_protected:true}) catch "denied")=="denied","enum denial");
+expect(not D.call_desktop_device("remote_transport_policy",map{transport:"lan",encrypted:true,authenticated:true,peer_identity_verified:false,replay_protected:true}).allowed,"unverified peer denial");
+expect((try D.call_desktop_device("desktop_pointer_transform",map{x:100,y:0,source_width:100,source_height:100,target_width:100,target_height:100}) catch "denied")=="denied","out-of-range pointer denial");
+expect((try D.call_desktop_device("desktop_platform_profile",map{extra:true}) catch "denied")=="denied","unknown argument denial");
+expect(not F.validate_arguments("desktop_platform_profile",map{extra:true}).ok,"schema unknown argument denial");
+expect(not D.call_desktop_device("desktop_unicode_scalar_validate",map{codepoint:55296}).valid,"surrogate denial");
+expect(D.call_desktop_device("desktop_color_contrast",cases.desktop_color_contrast).wcag_aa,"WCAG contrast");
+print "pb_mcp_desktop_device_contract_pass";

@@ -1,0 +1,77 @@
+let WAIT = import("src/wait_tools.sapp");
+let FUNCTIONAL = import("src/functional_registry.sapp");
+let CATALOG = import("src/catalog.sapp");
+
+fn expect(condition, message) {
+    if not condition { throw "FAIL wait contract: " + message; }
+}
+
+let slept = WAIT.server_sleep(map{
+    duration_ms: 1, jitter_ms_max: 0, reason: " test\nreason "
+});
+expect(slept.format == "pb_mcp.server_sleep.v1" and slept.requested_ms == 1 and
+       slept.base_ms == 1 and slept.jitter_applied_ms == 0 and
+       slept.slept_ms == 1 and slept.reason == "test reason" and
+       slept.profile_cap_ms >= slept.slept_ms,
+    "sleep must enforce profile bounds, normalize reason, and report exact timing fields");
+expect((try WAIT.server_sleep(map{
+    duration_ms: 1, ms: 1
+}) catch "blocked") == "blocked" and
+       (try WAIT.server_sleep(map{ duration_ms: -1 }) catch "blocked") == "blocked",
+    "sleep aliases and invalid durations must fail closed");
+
+let before = num_floor(now_ms());
+let past = WAIT.wait_until_timestamp(map{ target_ts_ms: before - 1, jitter_ms_max: 0 });
+let future = WAIT.wait_until_timestamp(map{ target_ts_ms: num_floor(now_ms()) + 2, jitter_ms_max: 0 });
+expect(past.slept_ms == 0 and past.remaining_ms == 0 and
+       future.slept_ms >= 0 and future.slept_ms <= future.profile_cap_ms and
+       future.remaining_ms >= 0 and future.format == "pb_mcp.wait_until_timestamp.v1",
+    "timestamp wait must skip past times and bound future slices");
+expect((try WAIT.wait_until_timestamp(map{}) catch "blocked") == "blocked" and
+       (try WAIT.wait_until_timestamp(map{
+           target_ts_ms: 1, unix_ms: 1
+       }) catch "blocked") == "blocked",
+    "timestamp helper requires exactly one canonical or legacy target field");
+
+let file = WAIT.wait_for_path(map{
+    path: "README.md", timeout_ms: 0, poll_interval_ms: 50, must_be_file: true
+});
+let directory = WAIT.wait_for_path(map{
+    path: "src", timeout_ms: 0, interval_ms: 50, must_be_file: false
+});
+let wrong_kind = WAIT.wait_for_path(map{
+    path: "src", timeout_ms: 0, poll_interval_ms: 50, must_be_file: true
+});
+let missing = WAIT.wait_for_path(map{
+    path: "tests/fixtures/definitely-not-present.wait", timeout_ms: 1,
+    poll_interval_ms: 50
+});
+expect(file.ok and file.kind == "file" and file.race_resistant and
+       directory.ok and directory.kind == "directory" and
+       not wrong_kind.ok and wrong_kind.timed_out and
+       not missing.ok and missing.timed_out and missing.waited_ms < 100,
+    "path wait must distinguish file/directory and bound missing-path latency");
+expect((try WAIT.wait_for_path(map{
+    path: "../outside", timeout_ms: 0
+}) catch "blocked") == "blocked", "path traversal must fail before polling");
+
+let names = ["server_sleep", "wait_until_timestamp", "wait_for_path"];
+for i len(names) {
+    let state = FUNCTIONAL.classify(names[i], true);
+    let found = CATALOG.find_tool(names[i]);
+    expect(state.status == "complete" and len(state.evidence_ids) == 2 and
+           found != nil and found.public_mcp and found.functional_status == "complete",
+        names[i] + " must be complete on the current verified Linux backend");
+}
+expect(FUNCTIONAL.validate_arguments("server_sleep", map{
+           duration_ms: 0, jitter_ms_max: 0
+       }).ok and
+       not FUNCTIONAL.validate_arguments("server_sleep", map{
+           duration_ms: 0, ms: 0
+       }).ok and
+       not FUNCTIONAL.validate_arguments("wait_for_path", map{
+           path: "README.md", poll_interval_ms: 49
+       }).ok,
+    "public schemas must enforce alias and polling limits before execution");
+
+print "pb_mcp_wait_contract_pass";

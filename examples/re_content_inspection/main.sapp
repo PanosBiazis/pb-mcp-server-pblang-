@@ -1,0 +1,25 @@
+// Binary string extraction, linear pattern search, and bounded SHA-256 diff.
+// Run from products/pb-mcp-server on Linux:
+//   PB_NETWORK_PROFILE=local PB_RE_INSPECT_ENABLE=1 \
+//     ../pblang/target/release/pblang run examples/re_content_inspection/main.sapp --allow-all
+
+let RE = import("src/re_tools.sapp");
+
+let a = ".pb-mcp-re-content-a.bin"; let b = ".pb-mcp-re-content-b.bin";
+let first = str_to_bytes("header\x00PBLang remote tools\x00AAAAA");
+let second = slice(first, 0, len(first)); second[1] = 69;
+fs_write_bytes(a, first); fs_write_bytes(b, second);
+
+let strings = RE.re_strings(map{ path: a, encoding: "ascii", min_length: 4 });
+let matches = RE.re_pattern_search(map{ path: a, pattern: "text:AAAA" });
+let diff = RE.re_diff_binary(map{ path_a: a, path_b: b });
+fs_remove(a); fs_remove(b);
+
+print json_stringify(map{
+    strings: strings.strings,
+    overlapping_match_offsets: matches.offsets,
+    differing_bytes: diff.differing_bytes,
+    first_difference: diff.first_difference,
+    complete_comparison: diff.complete_comparison,
+    shell_used: strings.shell_used or matches.shell_used or diff.shell_used
+});

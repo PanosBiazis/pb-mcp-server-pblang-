@@ -1,0 +1,52 @@
+let NET=import("src/net_iot_tools.sapp");
+let FUNCTIONAL=import("src/functional_registry.sapp");
+
+fn expect(value,message){if not value{throw "FAIL net traceroute: "+message;}}
+fn rejected(work) { return try { work(); false } catch true; }
+
+let parsed=NET._parse_tracepath_output(
+    " 1?: [LOCALHOST] pmtu 1500\n"+
+    " 1:  192.168.1.1  0.453ms\n"+
+    " 1:  192.168.1.1  0.229ms\n"+
+    " 2:  no reply\n"+
+    " 3:  2001:db8::1  12.750ms reached\n"+
+    " Resume: pmtu 1500 hops 3\n",3);
+expect(len(parsed)==3 and parsed[0].hop_number==1 and parsed[0].ip=="192.168.1.1"
+    and parsed[0].latency_ms==0.453 and parsed[1].hop_number==2
+    and not parsed[1].replied and parsed[1].latency_ms==nil
+    and parsed[2].ip=="2001:db8::1" and parsed[2].latency_ms==12.75,
+    "bounded parser handles diagnostics duplicate replies timeouts and IPv6");
+
+expect(rejected(fn(){NET.net_tool("net_traceroute",map{host:"127.0.0.1",max_hops:0});})
+    and rejected(fn(){NET.net_tool("net_traceroute",map{host:"127.0.0.1",max_hops:65});})
+    and rejected(fn(){NET.net_tool("net_traceroute",map{host:"127.0.0.1",max_hops:1.5});})
+    and rejected(fn(){NET.net_tool("net_traceroute",map{host:"127.0.0.1",typo:true});}),
+    "invalid hop bounds and unknown arguments fail before execution");
+
+let denied=proc_spawn_wait("/usr/bin/env",["-u","PB_NET_TRACEROUTE_ENABLE",
+    "-u","PB_NET_PRIVATE_ENABLE","../pblang/target/release/pblang","run",
+    "tests/fixtures/pb_mcp_net_traceroute_default_deny_fixture.sapp","--allow-all"]);
+expect(denied.exit_code==0 and str_contains(denied.stdout,
+    "pb_mcp_net_traceroute_default_deny_pass"),"explicit capability is default deny");
+let public=proc_spawn_wait("/usr/bin/env",["PB_NETWORK_PROFILE=public",
+    "PB_NET_TRACEROUTE_ENABLE=1","PB_NET_PRIVATE_ENABLE=1",
+    "../pblang/target/release/pblang","run",
+    "tests/fixtures/pb_mcp_net_traceroute_public_fixture.sapp","--allow-all"]);
+expect(public.exit_code==0 and str_contains(public.stdout,"pb_mcp_net_traceroute_public_pass"),
+    "public profile fails closed even with capabilities");
+
+let live=NET.net_tool("net_traceroute",map{host:"127.0.0.1",max_hops:2,allow_private:true});
+expect(live.ok and live.executed and live.dns_pinned and live.reverse_dns_disabled
+    and live.private_target and live.reached and live.hop_count==1
+    and live.hops[0].ip=="127.0.0.1" and live.hops[0].latency_ms!=nil
+    and not live.shell_used and live.output_ceiling_bytes==131072,
+    "real loopback trace uses pinned address and bounded fixed process");
+
+let record=FUNCTIONAL.classify("net_traceroute",true);
+expect(record.status=="complete" and not record.public_mcp and len(record.evidence_ids)==3
+    and not record.input_schema.additionalProperties,"strict private registry contract");
+expect(FUNCTIONAL.validate_arguments("net_traceroute",map{host:"example.com",max_hops:64}).ok
+    and not FUNCTIONAL.validate_arguments("net_traceroute",map{host:"example.com",max_hops:65}).ok,
+    "registry and runtime hop bounds agree");
+
+print "pb_mcp_net_traceroute_contract_pass";

@@ -1,0 +1,88 @@
+let NETWORK = import("src/network_anomaly_tools.sapp");
+let PROTECT = import("src/protect_tools.sapp");
+let REGISTRY = import("src/functional_registry.sapp");
+let CATALOG = import("src/catalog.sapp");
+let SEC = import("src/security.sapp");
+
+fn fail(message) { throw "FAIL pb_mcp_network_anomaly_contract: " + message; }
+fn expect(value, message) { if value != true { fail(message); } }
+fn rejected(action) { return (try { action(); false } catch true); }
+
+expect(NETWORK.address_scope("0100007F", "ipv4") == "loopback"
+       and NETWORK.address_scope("00000000", "ipv4") == "wildcard"
+       and NETWORK.address_scope("0100000A", "ipv4") == "private"
+       and NETWORK.address_scope("08080808", "ipv4") == "public"
+       and NETWORK.address_scope("00000000000000000000000001000000", "ipv6") == "loopback",
+    "procfs little-endian IPv4 and IPv6 address scopes decode correctly");
+
+let header = "sl local_address rem_address st tx_queue rx_queue tr tm->when retrnsmt uid timeout inode\n";
+let tcp = header +
+    "0: 00000000:1F90 00000000:0000 0A 0:0 00:0 0 1000 0 100\n" +
+    "1: 0100007F:13AD 00000000:0000 0A 0:0 00:0 0 1000 0 101\n" +
+    "2: 0802A8C0:C350 08080808:01BB 01 0:0 00:0 0 1000 0 102\n" +
+    "3: 0802A8C0:C351 08080808:C350 01 0:0 00:0 0 1000 0 103\n";
+let parsed = NETWORK.parse_proc_table(tcp, "tcp", "ipv4", map{
+    max_entries: 20, max_findings: 20, expected_listener_ports: [5005],
+    denied_remote_ports: [50000], flag_wildcard_listeners: true,
+    include_listeners: true
+});
+expect(parsed.parse_complete and parsed.socket_count == 4 and parsed.listener_count == 2
+       and parsed.established_count == 2 and parsed.finding_count == 3,
+    "TCP rows distinguish listeners, established sockets, expected-port policy, wildcard review, and denied remote port");
+expect(parsed.listeners[0].local_port == 8080 and parsed.listeners[0].local_scope == "wildcard"
+       and not parsed.listeners[0].address_exposed,
+    "listener inventory exposes only scope and port");
+let encoded = json_stringify(parsed);
+expect(not str_contains(encoded, "08080808") and not str_contains(encoded, "192.168")
+       and not parsed.local_addresses_exposed and not parsed.remote_addresses_exposed
+       and not parsed.process_identities_exposed and parsed.malicious_connections_confirmed == 0,
+    "socket output omits raw addresses and never confirms malicious traffic");
+
+let udp = NETWORK.parse_proc_table(header +
+    "0: 00000000:0035 00000000:0000 07 0:0 00:0 0 0 0 200\n",
+    "udp", "ipv4", map{ max_entries: 10, max_findings: 10,
+        expected_listener_ports: [53], flag_wildcard_listeners: false });
+expect(udp.listener_count == 1 and udp.finding_count == 0,
+    "unconnected UDP bind is an expected listener without a false TCP-state assumption");
+
+let high_remote = NETWORK.parse_proc_table(header +
+    "0: 0100007F:C350 08080808:C351 01 0:0 00:0 0 1000 0 300\n",
+    "tcp", "ipv4", map{ max_entries: 10, max_findings: 10 });
+expect(high_remote.established_count == 1 and high_remote.finding_count == 0,
+    "a high remote port alone is not mislabeled as command-and-control");
+expect(rejected(fn() { NETWORK.parse_proc_table(tcp, "raw", "ipv4", map{}); })
+       and rejected(fn() { NETWORK.parse_proc_table(tcp, "tcp", "ipv4", map{ typo: 1 }); })
+       and rejected(fn() { PROTECT.protect_network_anomaly(map{ expected_listener_ports: [0] }); }),
+    "invalid protocol, unknown options, and invalid policy ports fail closed");
+
+let record = REGISTRY.classify("protect_network_anomaly", true);
+expect(record.status == "complete" and not record.public_mcp
+       and len(record.evidence_ids) == 4,
+    "network anomaly inspection has exact private completion evidence");
+let discovered = CATALOG.find_tool("protect_network_anomaly");
+expect(discovered != nil and discovered.functional_status == "complete"
+       and not discovered.public_mcp and discovered.read_only
+       and not discovered.destructive and not discovered.open_world,
+    "network inspection is honestly discoverable as private and read-only");
+expect(REGISTRY.validate_arguments("protect_network_anomaly", map{
+    max_entries: 10000, max_findings: 100, max_file_bytes: 1048576,
+    expected_listener_ports: [22, 443], denied_remote_ports: [4444],
+    flag_wildcard_listeners: true, include_listeners: true
+}).ok and not REGISTRY.validate_arguments("protect_network_anomaly", map{
+    max_file_bytes: 100
+}).ok, "registry schema enforces exact socket-inspection bounds");
+
+if SEC.bool_env("PB_MCP_NETWORK_LIVE", false) {
+    let live = PROTECT.protect_network_anomaly(map{ max_entries: 10000,
+        max_findings: 100, include_listeners: true });
+    expect(live.format == "pb_mcp.protect_network_anomaly.v2"
+           and live.socket_count >= live.listener_count
+           and not live.local_addresses_exposed and not live.remote_addresses_exposed
+           and not live.process_identities_exposed and not live.raw_tables_exposed
+           and live.malicious_connections_confirmed == 0
+           and live.race_resistant and not live.symlinks_followed
+           and not live.external_process_used and not live.shell_used and live.bounded_reads,
+        "live procfs adapter is bounded, privacy-minimized, process-free, and honest");
+}
+
+print "pb_mcp_network_anomaly_contract_pass";

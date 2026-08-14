@@ -1,0 +1,23 @@
+let NET=import("src/net_iot_tools.sapp");
+let BENCH=import("stdlib:benchmark.sapp");
+
+let rows=[];
+for i 64 {
+    let transport_ok=i!=63;
+    let non_2xx=num_mod(i,10)==9;
+    let status=200;
+    if not transport_ok {status=0;} else {if non_2xx {status=503;}}
+    array_push(rows,map{transport_ok:transport_ok,http_ok:transport_ok and not non_2xx,
+        status:status,latency_ms:5+num_mod(i*17,91),response_bytes:1024+i});
+}
+fn summarize(){
+    let result=NET._http_benchmark_summary(rows,800,8);
+    if result.requests!=64 or result.errors!=7 or result.transport_failures!=1
+        or result.non_2xx_responses!=6 {throw "HTTP summary benchmark correctness failure";}
+    return result.p95_ms;
+}
+BENCH.warmup(summarize,5);
+let result=BENCH.run("pblang-http-benchmark-summary-64",summarize,30);
+print json_stringify(map{format:"pb_mcp.http-benchmark-summary-benchmark.v1",
+    rows_per_sample:64,samples:30,median_ms:result.median_ms,p95_ms:result.p95_ms,
+    external_process:false,network_io:false});

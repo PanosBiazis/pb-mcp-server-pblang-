@@ -1,0 +1,125 @@
+// Run the retained Rust reference release checks under PBLang supervision.
+
+let DIRFS = import("stdlib:linux_dirfs.sapp");
+let PROCESS = import("stdlib:linux_process.sapp");
+let SECURE = import("stdlib:secure_file.sapp");
+
+let REPORT = "release/PB-MCP-rust-reference-checks.json";
+let OUTPUT_LIMIT = 131072;
+let CARGO_MEMORY_LIMIT = 2147483648;
+// V8 reserves a large sparse virtual-address cage even though the measured
+// security suite peaks at about 81 MiB RSS. RLIMIT_AS therefore needs headroom
+// distinct from the physical-memory evidence retained by the release report.
+let NODE_MEMORY_LIMIT = 68719476736;
+let NODE_MEASURED_PEAK_RSS_KIB = 80948;
+
+fn _root() {
+    return path_join(path_dirname(path_dirname(cwd())), "library/tools/rust/pb-mcp-server");
+}
+
+fn _cargo_candidates() {
+    let home = try env_get("HOME") catch "";
+    let base = path_join(home, ".rustup/toolchains");
+    let candidates = [];
+    let names = try fs_listdir(base) catch [];
+    names = array_sort(names);
+    for i len(names) {
+        if regex_match(names[i], "^[A-Za-z0-9._-]{1,128}$") {
+            candidates[len(candidates)] = path_join(base, names[i] + "/bin/cargo");
+        }
+    }
+    if len(candidates) == 0 { throw "no bounded Rust toolchain cargo candidate was found"; }
+    return candidates;
+}
+
+fn _run(root, candidates, argv, timeout_secs, memory_limit) {
+    let cwd_handoff = DIRFS.child_descriptor(root);
+    if not cwd_handoff.ok { return map{ ok: false, command_ok: false,
+        error: "Rust reference cwd descriptor unavailable" }; }
+    let result = PROCESS.run_fixed(candidates, argv, map{
+        cwd_fd: cwd_handoff.fd,
+        timeout_secs: timeout_secs,
+        max_output_bytes: OUTPUT_LIMIT,
+        max_memory_bytes: memory_limit,
+        inherit_environment: true
+    });
+    let closed = DIRFS.close_child_descriptor(root, cwd_handoff);
+    if not closed { result.ok = false; result.command_ok = false; result.error = "cwd descriptor cleanup failed"; }
+    return result;
+}
+
+fn _evidence(id, result, memory_limit) {
+    let passed = result.ok and result.command_ok and (try result.exit_code catch -1) == 0
+        and not (try result.timed_out catch false);
+    let row = map{
+        id: id, passed: passed,
+        exit_code: try result.exit_code catch -1,
+        timed_out: try result.timed_out catch false,
+        output_truncated: try result.output_truncated catch false,
+        elapsed_ms: try result.elapsed_ms catch 0,
+        process_group_terminated: try result.process_group_terminated catch false,
+        fixed_executable: try result.fixed_candidate catch nil,
+        descriptor_cwd: true,
+        max_output_bytes: OUTPUT_LIMIT,
+        max_memory_bytes: memory_limit
+    };
+    if not passed {
+        row.error = try result.error catch "command failed";
+        row.stdout = try result.stdout catch "";
+        row.stderr = try result.stderr catch "";
+    }
+    return row;
+}
+
+fn run() {
+    if platform() != "linux" { throw "Rust reference checks require Linux process supervision"; }
+    let root_path = _root();
+    let root = DIRFS.open_absolute(root_path, false, false);
+    if not root.ok { throw "Rust reference root cannot be held"; }
+    let control_root = DIRFS.open_absolute(path_join(root_path, "mcp-control-plane"), false, false);
+    if not control_root.ok { DIRFS.close(root); throw "control-plane root cannot be held"; }
+    let cargo = _cargo_candidates();
+    let checks = [];
+    checks[len(checks)] = _evidence("cargo-check-pb-gateway",
+        _run(root, cargo, ["check", "-p", "pb-gateway"], 300, CARGO_MEMORY_LIMIT), CARGO_MEMORY_LIMIT);
+    checks[len(checks)] = _evidence("cargo-test-gateway",
+        _run(root, cargo, ["test", "--lib", "gateway::"], 300, CARGO_MEMORY_LIMIT), CARGO_MEMORY_LIMIT);
+    checks[len(checks)] = _evidence("control-plane-security-tests",
+        _run(control_root, ["/usr/bin/node", "/bin/node"],
+            ["--import", "tsx", "--test", "tests/security.test.ts"], 120, NODE_MEMORY_LIMIT), NODE_MEMORY_LIMIT);
+    checks[len(checks)] = _evidence("control-plane-typecheck",
+        _run(control_root, ["/usr/bin/node", "/bin/node"],
+            ["node_modules/typescript/bin/tsc", "--noEmit", "--project", "tsconfig.json"], 120, NODE_MEMORY_LIMIT), NODE_MEMORY_LIMIT);
+    DIRFS.close(control_root);
+    DIRFS.close(root);
+
+    let passed = 0;
+    for i len(checks) { if checks[i].passed { passed = passed + 1; } }
+    let report = map{
+        format: "pb_mcp.rust-reference-checks.v1",
+        generated_at_ms: now_ms(),
+        orchestrator_language: "pblang",
+        reference_language: "rust-and-typescript",
+        descriptor_cwd: true,
+        fixed_executables: true,
+        process_group_timeout: true,
+        bounded_output: true,
+        memory_limit: true,
+        node_measured_peak_rss_kib: NODE_MEASURED_PEAK_RSS_KIB,
+        node_virtual_address_limit_bytes: NODE_MEMORY_LIMIT,
+        total: len(checks), passed: passed, failed: len(checks) - passed,
+        production_gate_passed: passed == len(checks),
+        checks: checks
+    };
+    fs_mkdirs("release");
+    let wrote = SECURE.write_text_atomic(REPORT, json_stringify(report), true, false);
+    if not wrote.ok { throw "Rust reference check report cannot be published atomically"; }
+    return report;
+}
+
+let report = run();
+print json_stringify(map{ report: REPORT, total: report.total, passed: report.passed,
+    failed: report.failed, production_gate_passed: report.production_gate_passed });
+if not report.production_gate_passed { throw "one or more Rust reference checks failed"; }
+
+export run;

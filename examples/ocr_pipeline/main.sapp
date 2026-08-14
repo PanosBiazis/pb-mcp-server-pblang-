@@ -1,0 +1,30 @@
+let MEDIA = import("src/media_tools.sapp");
+let PIPELINE = import("stdlib:image_pipeline.sapp");
+
+let root = ".pb-mcp-ocr-example";
+let source = root + "/source.png";
+let output = root + "/threshold.png";
+fs_mkdirs(root);
+let image = [];
+for _y 48 {
+    let row = []; for _x 128 { array_push(row, [255,255,255,255]); }
+    array_push(image, row);
+}
+image = PIPELINE.watermark(image, "HELLO PB", "center").image;
+fs_write_bytes(source, PIPELINE.encode_png(image));
+
+// Run with PB_NETWORK_PROFILE=local PB_MEDIA_READ_ENABLE=1,
+// PB_MEDIA_WRITE_ENABLE=1, and PB_OCR_ENABLE=1.
+let recognized = MEDIA.ocr_tool("ocr_with_confidence", map{
+    path: source, language: "eng"
+});
+let preprocessed = MEDIA.ocr_tool("ocr_preprocess", map{
+    path: source, operation: "threshold", output: output
+});
+print json_stringify(map{
+    text: recognized.text, words: recognized.word_count,
+    average_confidence: recognized.average_confidence,
+    preprocessed_path: preprocessed.output_path,
+    output_bytes: preprocessed.output_bytes,
+    shell_used: recognized.shell_used
+});

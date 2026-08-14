@@ -1,0 +1,33 @@
+let NETWORK = import("src/network_anomaly_tools.sapp");
+let BENCH = import("stdlib:benchmark.sapp");
+
+let ROWS = 1000;
+let fixture = "sl local_address rem_address st tx_queue rx_queue tr tm->when retrnsmt uid timeout inode\n";
+for i ROWS {
+    let state = "01"; let local = "0802A8C0:C350"; let remote = "08080808:01BB";
+    if i % 100 == 0 { state = "0A"; local = "00000000:1F90"; remote = "00000000:0000"; }
+    fixture = fixture + str(i) + ": " + local + " " + remote + " " + state
+        + " 0:0 00:0 0 1000 0 " + str(1000 + i) + "\n";
+}
+
+fn parse_fixture() {
+    let parsed = NETWORK.parse_proc_table(fixture, "tcp", "ipv4", map{
+        max_entries: ROWS, max_findings: 100, expected_listener_ports: [8080],
+        flag_wildcard_listeners: true, include_listeners: true
+    });
+    if not parsed.parse_complete or parsed.socket_count != ROWS
+       or parsed.listener_count != 10 or parsed.established_count != 990
+       or parsed.finding_count != 10 or parsed.local_addresses_exposed
+       or parsed.remote_addresses_exposed or parsed.malicious_connections_confirmed != 0 {
+        throw "network anomaly parser benchmark correctness failure";
+    }
+    return parsed.socket_count;
+}
+
+BENCH.warmup(parse_fixture, 1);
+let measured = BENCH.run("proc-net-1000-socket-parse", parse_fixture, 7);
+print json_stringify(map{
+    format: "pb_mcp.network-anomaly.benchmark.v1", fixture_sockets: ROWS,
+    expected_listeners: 10, warm_samples: 7, external_processes: 0,
+    result: measured
+});

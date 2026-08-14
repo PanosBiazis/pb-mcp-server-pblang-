@@ -1,0 +1,83 @@
+let SQLITE = import("src/sqlite_tools.sapp");
+let OS = import("stdlib:os.sapp");
+
+fn expect(condition, message) {
+    if not condition { throw "FAIL pb_mcp_sqlite_exec fixture: " + message; }
+}
+
+let args = OS.script_args();
+if len(args) != 2 { throw "SQLite exec fixture requires database path and mode"; }
+let path = args[0]; let mode = args[1];
+
+if mode == "deny" {
+    let refused = try {
+        SQLITE.db_sqlite_exec(map{
+            db_path: path, statement: "INSERT INTO items(name) VALUES (?)", params: ["denied"]
+        });
+        false
+    } catch true;
+    expect(refused, "default policy must reject mutation");
+} elif mode == "allow" {
+    let before = SQLITE.db_sqlite_query(map{
+        db_path: path, query: "SELECT count(*) AS count FROM items"
+    });
+    let committed = SQLITE.db_sqlite_exec(map{
+        db_path: path, statement: "INSERT INTO items(name) VALUES (?)", params: ["committed"],
+        expected_sha256: before.database_sha256
+    });
+    expect(committed.transaction_committed and committed.atomic_publication
+        and committed.cooperative_writer_serialization
+        and committed.external_writer_conflict_rechecked
+        and not committed.arbitrary_external_writer_lock_enforced
+        and committed.statement_kind == "INSERT" and committed.changed_rows == 1,
+        "successful mutation publishes all transaction postconditions");
+    let rows = SQLITE.db_sqlite_query(map{
+        db_path: path, query: "SELECT name FROM items ORDER BY id"
+    });
+    expect(rows.row_count == 2 and rows.rows[1].name == "committed",
+        "committed row is visible through the read contract");
+
+    let conflict = try {
+        SQLITE.db_sqlite_exec(map{
+            db_path: path, statement: "INSERT INTO items(name) VALUES ('conflict')",
+            expected_sha256: before.database_sha256
+        });
+        false
+    } catch true;
+    expect(conflict, "stale expected digest must fail closed");
+
+    let current = SQLITE.db_sqlite_query(map{
+        db_path: path, query: "SELECT count(*) AS count FROM items"
+    });
+    let invalid = try {
+        SQLITE.db_sqlite_exec(map{
+            db_path: path, statement: "INSERT INTO missing_table(name) VALUES (?)",
+            params: ["rollback"], expected_sha256: current.database_sha256
+        });
+        false
+    } catch true;
+    expect(invalid, "failed statement must roll back and refuse publication");
+    let after = SQLITE.db_sqlite_query(map{
+        db_path: path, query: "SELECT count(*) AS count FROM items"
+    });
+    expect(after.rows[0].count == 2 and after.database_sha256 == current.database_sha256,
+        "failed transaction leaves the published database byte-exact");
+
+    for unsafe_sql in [
+        "CREATE VIRTUAL TABLE search USING fts5(value)",
+        "ATTACH DATABASE 'other.db' AS other",
+        "PRAGMA journal_mode=WAL",
+        "BEGIN IMMEDIATE",
+        "DROP TABLE items"
+    ] {
+        let refused = try {
+            SQLITE.db_sqlite_exec(map{ db_path: path, statement: unsafe_sql });
+            false
+        } catch true;
+        expect(refused, "unsafe SQL family must fail admission: " + unsafe_sql);
+    }
+} else {
+    throw "unknown SQLite exec fixture mode";
+}
+
+print "pb_mcp_sqlite_exec_fixture_pass";

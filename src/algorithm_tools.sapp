@@ -841,7 +841,7 @@ fn algo_ngram_similarity(args) {
         if map_has(b, keys_a[i]) { inter = inter + 1; }
     }
     let union_count = len(keys_a) + len(keys_b) - inter;
-    let similarity = if union_count == 0 { 1.0 } else { inter / union_count; };
+    let similarity = if union_count == 0 { 1.0 } else { inter / union_count };
     return map{
         similarity: similarity, n: n, ngram: n,
         ngrams_a: len(keys_a), ngrams_b: len(keys_b),
@@ -983,17 +983,20 @@ fn algo_is_prime(args) {
 
 fn algo_prime_factors(args) {
     let n = try args.n catch 1;
+    if type(n) != "number" or num_floor(n) != n or n < 2 or n > 2147483647 {
+        throw "n must be an integer in 2..2147483647";
+    }
     let original = n;
     let out = [];
     let d = 2;
     while n > 1 and d <= num_floor(n / d) {
         while n % d == 0 {
             out[len(out)] = d;
-            n = n / d;
+            n = num_floor(n / d);
         }
         if d == 2 { d = 3; } else { d = d + 2; }
     }
-    if n > 1 { out[len(out)] = n; }
+    if n > 1 { out[len(out)] = num_floor(n); }
     return map{ n: original, factors: out };
 }
 
@@ -1230,9 +1233,8 @@ fn algo_combinations_count(args) {
     let max_u128 = bigint("340282366920938463463374607431768211455");
     let res = bigint(1);
     for i in 1 to k {
-        res = res * bigint(n - k + i);
+        res = (res * bigint(n - k + i)) / bigint(i);
         if res > max_u128 { res = max_u128; }
-        res = res / bigint(i);
     }
     return map{
         n: n, k: k_original, combinations: str(res), count: str(res), saturating: true
@@ -1959,9 +1961,12 @@ fn _sort_split_records(records) {
 
 fn _split_hash(label, index, seed) {
     let prime = 16777213;
-    let hash = num_mod(_minhash_base(label) + seed * 65537 + index * 257, prime);
-    hash = num_mod(hash * 4099 + seed + index, prime);
-    return hash;
+    // A seeded universal hash changes the permutation itself. The previous
+    // affine offset changed values but usually preserved member ordering.
+    let coefficient = num_mod((seed + 1) * 2654435761, prime - 1) + 1;
+    let offset = num_mod((seed + 1) * 1013904223 + _minhash_base(label), prime);
+    let member = num_mod(_minhash_base(label) + (index + 1) * 131, prime);
+    return num_mod(coefficient * member + offset, prime);
 }
 
 fn algo_stratified_split(args) {
@@ -2053,12 +2058,16 @@ fn algo_bootstrap_mean_ci(args) {
     }
     let means = [];
     let prime = 16777213;
+    let trace_a = num_mod(seed + 1, prime);
+    let trace_b = num_mod(seed * 257 + 17, prime);
     for sample_index samples {
         let state = num_mod(seed + sample_index * 65537 + 1, prime);
         let sample_mean = 0.0;
         for draw_index len(values) {
             state = num_mod(state * 4099 + 131071, prime);
             let chosen = num_mod(state, len(values));
+            trace_a = num_mod(trace_a * 257 + chosen + 1, prime);
+            trace_b = num_mod(trace_b * 4099 + chosen + draw_index + 1, prime);
             sample_mean = sample_mean + (values[chosen] - sample_mean) / (draw_index + 1);
         }
         means[sample_index] = sample_mean;
@@ -2068,6 +2077,8 @@ fn algo_bootstrap_mean_ci(args) {
     return map{
         mean: observed_mean, confidence: confidence, samples: samples, seed: seed,
         draws: len(values) * samples,
+        sampling_fingerprint: sha256("pb_mcp.bootstrap.samples.v1:" + str(trace_a) + ":" +
+            str(trace_b) + ":" + str(samples) + ":" + str(len(values))),
         ci: map{
             lower: _percentile_sorted(sorted_means, tail * 100),
             upper: _percentile_sorted(sorted_means, (1 - tail) * 100)

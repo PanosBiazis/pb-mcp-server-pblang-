@@ -1,0 +1,25 @@
+let RE = import("src/re_tools.sapp");
+let BENCH = import("stdlib:benchmark.sapp");
+
+let path = ".pb-mcp-re-struct-bench.bin";
+let bytes = []; let format = "";
+for i 64 {
+    bytes[len(bytes)] = i; bytes[len(bytes)] = 0; bytes[len(bytes)] = 0; bytes[len(bytes)] = 0;
+    bytes[len(bytes)] = 65; bytes[len(bytes)] = 66; bytes[len(bytes)] = 67; bytes[len(bytes)] = 68;
+    if format != "" { format = format + ","; }
+    format = format + "u32le,bytes:4";
+}
+fs_write_bytes(path, bytes); bytes = [];
+
+let parse_case = fn() {
+    let result = RE.re_struct_parse(map{ path: path, format: format, require_complete: true });
+    if result.field_count != 128 or result.inspected_bytes != 512 or
+       result.fields[126].value != 63 or result.fields[127].ascii != "ABCD" {
+        throw "128-field structure benchmark gate failed";
+    }
+};
+BENCH.warmup(parse_case, 2);
+let result = BENCH.run("re-struct-parse-128-fields", parse_case, 11);
+fs_remove(path);
+print json_stringify(map{ format: "pb_mcp.re-struct.benchmark.v1",
+    fields: 128, input_bytes: 512, result: result });

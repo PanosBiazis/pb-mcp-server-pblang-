@@ -1,0 +1,59 @@
+let PROJECT = import("src/project_tools.sapp");
+let FUNCTIONAL = import("src/functional_registry.sapp");
+let CATALOG = import("src/catalog.sapp");
+
+fn expect(value, message) { if not value { throw "FAIL project analysis: " + message; } }
+
+let survey = PROJECT.project_safe_idea_survey(map{
+    project: "pb-mcp-server",
+    paths: ["products/pb-mcp-server", "/home/user/.ssh/id_ed25519", "products/pblang/stdlib"],
+    limit: 3
+});
+expect(survey.ok and survey.read_only and survey.report.scanned == 3
+       and survey.report.skipped_sensitive == 1,
+    "survey must stay metadata-only, bounded and secret-aware");
+expect(len(survey.portfolio.projects) == 6 and len(survey.ideas) == 1,
+    "survey must return deterministic portfolio/product ideas");
+
+let clean = PROJECT.project_gap_audit(map{
+    project: "sample", records: [map{ path: "src/main.sapp", text: "fn main() { print 1; }" }]
+});
+let risky = PROJECT.project_gap_audit(map{
+    project: "sample", records: [map{
+        path: "src/main.sapp", text: "// TODO placeholder\npanic!(\"bad\");\nlet token = \"ghp_1234567890abcdefghijklmnopqrstuvwx\";"
+    }]
+});
+expect(clean.ok and clean.read_only and clean.result.report.finding_count == 0,
+    "clean bounded audit must stay clean");
+expect(risky.result.report.finding_count >= 3 and risky.quality_gate.status == "blocked",
+    "risky audit must expose actionable findings and a blocked gate");
+
+let comparison = PROJECT.project_gap_compare(map{
+    project: "sample",
+    before_records: [map{ path: "src/main.sapp", text: "fn main() { print 1; }" }],
+    after_records: [map{ path: "src/main.sapp", text: "// TODO placeholder\npanic!(\"bad\");" }]
+});
+expect(comparison.ok and comparison.read_only and not comparison.progress_gate.passed,
+    "new findings must fail the deterministic progress gate");
+
+for tool in ["project_safe_idea_survey", "project_gap_audit", "project_gap_compare"] {
+    let state = FUNCTIONAL.classify(tool, true);
+    expect(state.status == "complete" and state.public_mcp and len(state.evidence_ids) == 3,
+        tool + " must be complete and publicly read-only");
+    expect(CATALOG.find_tool(tool) != nil, tool + " must be discoverable");
+    expect(not FUNCTIONAL.validate_arguments(tool, map{ typo: true }).ok,
+        tool + " must reject unknown fields");
+}
+expect(FUNCTIONAL.validate_arguments("project_gap_audit", map{
+    records: [map{ path: "src/main.sapp", text: "// TODO" }], max_findings: 10
+}).ok, "valid audit schema rejected");
+expect(not FUNCTIONAL.validate_arguments("project_gap_audit", map{
+    records: [map{ path: "x", text: "x", extra: true }]
+}).ok, "unknown record fields must fail schema validation");
+let oversized = str_repeat("x", 200001);
+let direct_bound = try {
+    PROJECT.project_gap_audit(map{ records: [map{ path: "x", text: oversized }] }); false
+} catch true;
+expect(direct_bound, "direct oversized records must fail before analysis");
+
+print "pb_mcp_project_analysis_contract_pass";

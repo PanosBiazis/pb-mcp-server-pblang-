@@ -1,0 +1,54 @@
+let NET = import("src/net_iot_tools.sapp");
+let FUNCTIONAL = import("src/functional_registry.sapp");
+let CATALOG = import("src/catalog.sapp");
+
+fn expect(value, message) { if not value { throw "FAIL net WHOIS: " + message; } }
+fn rejected(work) { return try { work(); false } catch true; }
+
+expect(NET._dns_name("WHOIS.IANA.ORG") == "whois.iana.org"
+    and NET._dns_name("-bad.example") == ""
+    and NET._dns_name("bad-.example") == ""
+    and NET._dns_name("bad..example") == ""
+    and NET._dns_name("localhost") == "",
+    "DNS names are normalized and label boundaries fail closed");
+expect(NET._whois_referral("domain: EXAMPLE\nrefer: whois.example.net\n")
+        == "whois.example.net"
+    and NET._whois_referral("refer: 127.0.0.1\n") == ""
+    and NET._whois_referral("refer: evil..example\n") == "",
+    "WHOIS referral parser accepts only a bounded valid DNS name");
+
+expect(rejected(fn() { NET.net_tool("net_whois", map{ domain: "example.com" }); })
+    and rejected(fn() { NET.net_tool("net_whois", map{
+        host: "example.com", domain: "example.net"
+    }); }) and rejected(fn() { NET.net_tool("net_whois", map{
+        domain: "example.com", timeout_ms: 99
+    }); }) and rejected(fn() { NET.net_tool("net_whois", map{
+        domain: "example.com", max_response_bytes: 263000
+    }); }), "capability, aliases, deadline and response bounds fail closed");
+
+let record = FUNCTIONAL.classify("net_whois", true);
+expect(record.status == "complete" and not record.public_mcp
+    and len(record.evidence_ids) == 3 and not record.input_schema.additionalProperties,
+    "net_whois has strict private complete evidence");
+expect(FUNCTIONAL.validate_arguments("net_whois", map{
+    domain: "example.com", timeout_ms: 100, max_response_bytes: 1024
+}).ok and not FUNCTIONAL.validate_arguments("net_whois", map{
+    host: "example.com", domain: "example.net"
+}).ok, "registry aliases and bounds match runtime");
+expect(CATALOG.find_tool("net_whois").functional_status == "complete",
+    "catalog publishes complete WHOIS status");
+
+let runtime = "../pblang/target/release/pblang";
+for profile in ["local", "public"] {
+    let environment = ["-u", "PB_NET_WHOIS_ENABLE", "PB_NETWORK_PROFILE=" + profile];
+    if profile == "public" { array_push(environment, "PB_NET_WHOIS_ENABLE=1"); }
+    array_push(environment, runtime); array_push(environment, "run");
+    array_push(environment, "tests/fixtures/pb_mcp_net_whois_default_deny_fixture.sapp");
+    array_push(environment, "--allow-all");
+    let denied = proc_spawn_wait("/usr/bin/env", environment);
+    expect(denied.exit_code == 0 and str_contains(denied.stdout,
+        "pb_mcp_net_whois_default_deny_pass"),
+        profile + " WHOIS admission must fail closed: " + denied.stderr);
+}
+
+print "pb_mcp_net_whois_contract_pass";

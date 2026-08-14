@@ -1,0 +1,26 @@
+// Native bounded ELF/PE/Mach-O inspection, random-access hex dump, and entropy.
+// Run from products/pb-mcp-server on Linux:
+//   PB_NETWORK_PROFILE=local PB_RE_INSPECT_ENABLE=1 \
+//     ../pblang/target/release/pblang run examples/re_binary_inspection/main.sapp --allow-all
+
+let RE = import("src/re_tools.sapp");
+
+let path = ".pb-mcp-re-example.bin";
+let bytes = [];
+for i 1024 { bytes[i] = i % 256; }
+fs_write_bytes(path, bytes);
+
+let info = RE.re_binary_info(map{ path: path });
+let dump = RE.re_hexdump(map{ path: path, offset: 248, length: 24, width: 8 });
+let entropy = RE.re_entropy(map{ path: path, block_size: 256, max_bytes: 1024 });
+fs_remove(path);
+
+print dump.text;
+print json_stringify(map{
+    format: info.format,
+    source_size: info.source_size,
+    entropy_bits_per_byte: entropy.entropy_bits_per_byte,
+    entropy_blocks: entropy.block_count,
+    descriptor_bound: info.descriptor_bound and dump.descriptor_bound and entropy.descriptor_bound,
+    shell_used: info.shell_used or dump.shell_used or entropy.shell_used
+});

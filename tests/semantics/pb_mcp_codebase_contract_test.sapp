@@ -1,0 +1,141 @@
+let CODEBASE = import("src/codebase_tools.sapp");
+let CODE_INDEX = import("src/code_index_tools.sapp");
+let SEC = import("src/security.sapp");
+let SHA256 = import("stdlib:sha256_pb.sapp");
+let FUNCTIONAL = import("src/functional_registry.sapp");
+let PROTOCOL = import("src/mcp_protocol.sapp");
+
+let ROOT = ".pb-mcp-codebase-contract";
+let MANIFEST = ROOT + "/manifest.jsonl";
+
+fn expect(condition, message) { if not condition { throw message; } }
+fn rejected(fn_) { return try { fn_(); false } catch true; }
+
+fn cleanup() {
+    let files = [
+        ROOT + "/a/shared.sapp", ROOT + "/b/shared.sapp", ROOT + "/binary.bin",
+        ROOT + "/large.txt", ROOT + "/Cargo.toml", ROOT + "/.env", MANIFEST,
+        ROOT + "/unsafe-link", ROOT + "/special-fifo"
+    ];
+    for i len(files) { try SEC.remove_project_file(files[i]) catch nil; }
+    try SEC.remove_project_path(ROOT + "/a") catch nil;
+    try SEC.remove_project_path(ROOT + "/b") catch nil;
+    try SEC.remove_project_path(ROOT) catch nil;
+}
+
+fn has_path(paths, wanted) {
+    for i len(paths) { if paths[i] == wanted { return true; } }
+    return false;
+}
+
+fn has_term(rows, wanted, count) {
+    for i len(rows) { if rows[i].term == wanted and rows[i].count == count { return true; } }
+    return false;
+}
+
+fn main() {
+    if platform() != "linux" { throw "codebase contract requires Linux descriptor confinement"; }
+    cleanup(); SEC.ensure_project_dir(ROOT + "/a"); SEC.ensure_project_dir(ROOT + "/b");
+    SEC.write_project_text_atomic(ROOT + "/a/shared.sapp", "fn alpha() { return 1; }\nalpha alpha\n");
+    SEC.write_project_text_atomic(ROOT + "/b/shared.sapp", "def beta():\n    return alpha\n");
+    fs_write_bytes(ROOT + "/binary.bin", [0, 255, 1, 2, 128, 10]);
+    SEC.write_project_text_atomic(ROOT + "/large.txt", "0123456789abcdefghijklmnopqrstuvwxyz");
+    SEC.write_project_text_atomic(ROOT + "/.env", "PASSWORD=must-not-be-indexed\n");
+    SEC.write_project_text_atomic(ROOT + "/Cargo.toml",
+        "[package]\nname = \"fixture\"\nversion = \"0.1.0\"\n" +
+        "[dependencies]\nserde = \"1\"\nanyhow = { version = \"1\" }\n" +
+        "[dev-dependencies]\nserde = \"1\"\ntempfile = \"3\"\n" +
+        "[build-dependencies]\ncc = \"1\"\n");
+    let linked = try proc_spawn_wait("/bin/ln", ["-s", "/etc/passwd", ROOT + "/unsafe-link"]) catch nil;
+    let fifo = try proc_spawn_wait("/usr/bin/mkfifo", [ROOT + "/special-fifo"]) catch nil;
+    let rejected_fixtures = (if linked != nil and linked.exit_code == 0 { 1 } else { 0 }) +
+        (if fifo != nil and fifo.exit_code == 0 { 1 } else { 0 });
+
+    let paths = CODEBASE.codebase_path_list(map{ dir: ROOT, max_entries: 30, max_depth: 3 });
+    expect(paths == array_sort(paths) and has_path(paths, ROOT + "/binary.bin") and
+           not has_path(paths, ROOT + "/.env") and not has_path(paths, ROOT + "/unsafe-link") and
+           not has_path(paths, ROOT + "/special-fifo"),
+        "path list is sorted, includes binary files, and refuses private/special/symlink entries: " + str(paths));
+
+    let report = CODEBASE.inventory_report(map{ dir: ROOT, max_entries: 30, max_depth: 3 });
+    expect(report.binary_files_included and report.descriptor_metadata and
+           report.error_count >= rejected_fixtures and
+           report.scan_complete == (rejected_fixtures == 0) and not report.truncated,
+        "inventory exposes exact fail-closed errors without following rejected entries: " + str(report));
+    let limited = CODEBASE.inventory_report(map{ dir: ROOT, max_entries: 2, max_depth: 3 });
+    expect(limited.truncated and not limited.scan_complete and limited.file_count == 2,
+        "inventory publishes deterministic max-entry truncation");
+
+    let largest = CODEBASE.codebase_largest_files(map{ dir: ROOT, limit: 2 });
+    expect(len(largest) == 2 and largest[0].bytes >= largest[1].bytes,
+        "largest-file ranking uses held regular-file sizes");
+    let duplicates = CODEBASE.codebase_duplicate_basenames(map{ dir: ROOT });
+    expect(len(duplicates) == 1 and duplicates[0].basename == "shared.sapp" and
+           duplicates[0].paths == array_sort(duplicates[0].paths),
+        "duplicate basename groups are deterministic");
+
+    let index = CODEBASE.codebase_index(map{ dir: ROOT, symbol_sketch: true, max_symbols: 20 });
+    expect(index.files == len(paths) and index.extensions.bin == 1 and index.bytes >= 6 and
+           index.binary_files_included and len(index.symbols) == 2 and
+           index.scan_complete == report.scan_complete,
+        "codebase index includes binary metadata while restricting symbol extraction to text: " + str(index));
+    let words = CODEBASE.codebase_word_index(map{ dir: ROOT, max_files: 20, sample_chars: 128, limit: 20 });
+    expect(words.files_skipped_nontext >= 1 and has_term(words.top_terms, "alpha", 4),
+        "word index reports non-text skips and deterministic token counts: " + str(words));
+
+    let dependencies = CODEBASE.codebase_cargo_dependency_names(map{ path: ROOT + "/Cargo.toml" });
+    expect(dependencies == ["anyhow", "cc", "serde", "tempfile"],
+        "native TOML parser returns sorted unique normal/dev/build dependencies: " + str(dependencies));
+
+    let shallow = CODEBASE.codebase_shallow_hash(map{
+        dir: ROOT, max_entries: 30, max_depth: 3, max_bytes_per_file: 16
+    });
+    let shallow_again = CODEBASE.codebase_shallow_hash(map{
+        dir: ROOT, max_entries: 30, max_depth: 3, max_bytes_per_file: 16
+    });
+    expect(shallow.binary_safe and len(shallow.hash) == 64 and shallow.hash == shallow_again.hash and
+           shallow.format == "pb_mcp.codebase.shallow-hash.v3" and
+           shallow.files == len(paths) and shallow.domain_separated and
+           shallow.aggregate_hash_passes == 1 and not shallow.security_guarantee,
+        "shallow hash is deterministic binary-safe SHA-256 without an integrity overclaim");
+    let found_binary = false;
+    for i len(shallow.samples) {
+        if shallow.samples[i].path == ROOT + "/binary.bin" and
+           shallow.samples[i].source_size == 6 and
+           shallow.samples[i].inspected_bytes == 6 { found_binary = true; }
+    }
+    expect(found_binary, "binary prefix is represented byte-exactly in the aggregate domain");
+
+    let manifest = CODE_INDEX.codebase_manifest_write(map{
+        dir: ROOT, max_entries: 30, max_depth: 3, output_path: MANIFEST
+    });
+    let manifest_bytes = fs_read_bytes(MANIFEST);
+    expect(manifest.ok and manifest.output_self_excluded and manifest.atomic_publication and
+           manifest.sha256 == SHA256.sha256_hex_bytes(manifest_bytes) and
+           not str_contains(bytes_to_str(manifest_bytes), MANIFEST),
+        "manifest is atomic, self-excluding, and binds its exact JSONL payload");
+
+    let names = ["codebase_path_list", "codebase_largest_files", "codebase_duplicate_basenames",
+        "codebase_index", "codebase_word_index", "codebase_cargo_dependency_names",
+        "codebase_shallow_hash", "codebase_manifest_write"];
+    for i len(names) {
+        let status = FUNCTIONAL.classify(names[i], true);
+        expect(status.status == "complete" and not status.public_mcp and len(status.evidence_ids) >= 2,
+            names[i] + " is private, complete, and evidenced");
+    }
+    expect(not FUNCTIONAL.validate_arguments("codebase_path_list", map{
+        dir: ROOT, path: ROOT
+    }).ok, "codebase schema rejects ambiguous roots");
+    let denied = PROTOCOL.handle(map{
+        jsonrpc: "2.0", id: 145, method: "tools/call",
+        params: map{ name: "codebase_path_list", arguments: map{ dir: ROOT } }
+    });
+    expect(denied.value.error.code == -32001,
+        "project inventory remains fail-closed on public MCP dispatch");
+    expect(rejected(fn() { CODEBASE.codebase_index(map{ dir: ROOT, unknown: true }); }),
+        "runtime rejects unknown arguments in addition to schema validation");
+
+    cleanup(); print "pb_mcp_codebase_contract_pass";
+}
+
+main();

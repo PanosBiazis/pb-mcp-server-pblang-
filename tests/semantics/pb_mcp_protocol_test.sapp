@@ -1,6 +1,7 @@
 let MCP = import("src/mcp_protocol.sapp");
 let SERVER = import("src/server.sapp");
 let HTTP = import("stdlib:http_server.sapp");
+let CATALOG = import("src/catalog.sapp");
 
 fn expect(value, message) { if not value { throw "FAIL " + message; } }
 
@@ -33,28 +34,116 @@ expect(bad_cursor.value.error.code == -32602, "non-canonical cursors fail closed
 let discover_names = map{};
 let discover_cursor = "0";
 let discover_pages = 0;
-while discover_pages < 10 {
+let discover_count = 0;
+let discovery_complete = false;
+while discover_pages < 10 and not discovery_complete {
     let discovered = MCP.handle(map{
         jsonrpc: "2.0", id: 40 + discover_pages, method: "tools/list",
         params: map{ cursor: discover_cursor }
     });
     for ti len(discovered.value.result.tools) {
-        discover_names[discovered.value.result.tools[ti].name] = true;
+        let discovered_name = discovered.value.result.tools[ti].name;
+        expect((try discover_names[discovered_name] catch false) == false,
+               "tools/list never publishes a duplicate tool across pages");
+        discover_names[discovered_name] = true;
+        discover_count = discover_count + 1;
     }
     let next = try discovered.value.result.nextCursor catch nil;
-    if next == nil { discover_pages = 10; }
-    else { discover_cursor = next; discover_pages = discover_pages + 1; }
+    if next == nil { discovery_complete = true; }
+    else {
+        expect(next != discover_cursor, "tools/list pagination always advances its cursor");
+        discover_cursor = next;
+    }
+    discover_pages = discover_pages + 1;
 }
+expect(discovery_complete, "public tools/list reaches its final page within the bounded traversal");
+expect(discover_count == len(discover_names) and discover_count >= 363,
+       "public tools/list publishes at least the current 363 public tools exactly once");
 expect((try discover_names.server_selftest catch false) == true,
        "tools/list includes callable router-native meta tools");
 expect((try discover_names.sec_entropy catch false) == true,
        "tools/list includes evidence-backed PBLang-native extension tools");
+expect((try discover_names.desktop_platform_profile catch false) == true and
+       (try discover_names.desktop_unicode_scalar_validate catch false) == true and
+       (try discover_names.remote_video_stream_policy catch false) == true,
+       "tools/list includes the cross-platform desktop, input, and remote policy family");
+expect((try discover_names.mcp_protocol_negotiate catch false) == true and
+       (try discover_names.mcp_catalog_merge catch false) == true and
+       (try discover_names.mcp_output_redact catch false) == true,
+       "tools/list includes the native MCP interoperability family");
+expect((try discover_names.computer_click_validate catch false) == true and
+       (try discover_names.computer_drag_plan catch false) == true and
+       (try discover_names.computer_permission_intersection catch false) == true,
+       "tools/list includes the portable computer-use family");
 expect((try discover_names.system_env_get catch false) == false,
        "tools/list excludes host environment inspection without a dedicated public policy");
 expect((try discover_names.git_push catch false) == false,
        "tools/list excludes blocked privileged tools");
 expect((try discover_names.pb_network_node_status catch false) == false,
        "tools/list excludes routed but unverified tools");
+
+let authenticated_names = map{};
+let authenticated_cursor = "0";
+let authenticated_pages = 0;
+let authenticated_count = 0;
+let authenticated_complete = false;
+while authenticated_pages < 10 and not authenticated_complete {
+    let discovered = MCP.handle_as(map{
+        jsonrpc: "2.0", id: 70 + authenticated_pages, method: "tools/list",
+        params: map{ cursor: authenticated_cursor }
+    }, "alice");
+    let page_tools = discovered.value.result.tools;
+    for ti len(page_tools) {
+        let discovered_name = page_tools[ti].name;
+        expect((try authenticated_names[discovered_name] catch false) == false,
+               "authenticated tools/list never publishes duplicate tools");
+        authenticated_names[discovered_name] = true;
+        authenticated_count = authenticated_count + 1;
+        if discovered_name == "system_env_get" {
+            expect(page_tools[ti]._meta["pblang/visibility"] == "authenticated",
+                   "private descriptors identify authenticated visibility");
+        }
+    }
+    let next = try discovered.value.result.nextCursor catch nil;
+    if next == nil { authenticated_complete = true; }
+    else {
+        expect(next != authenticated_cursor,
+               "authenticated tools/list pagination always advances its cursor");
+        authenticated_cursor = next;
+    }
+    authenticated_pages = authenticated_pages + 1;
+}
+expect(authenticated_complete,
+       "authenticated tools/list reaches its final page within the bounded traversal");
+expect(authenticated_count == len(authenticated_names) and authenticated_count >= 670,
+       "authenticated tools/list publishes at least the current 670 catalog and router-native tools exactly once; count=" +
+       str(authenticated_count) + " unique=" + str(len(authenticated_names)));
+let implemented_catalog = CATALOG.implemented_catalog();
+expect(len(implemented_catalog) >= 635,
+       "the native PBLang catalog retains the requested 600-plus tool surface");
+for ci len(implemented_catalog) {
+    expect((try authenticated_names[implemented_catalog[ci].name] catch false) == true,
+           "authenticated tools/list includes every native catalog entry");
+}
+expect((try authenticated_names.system_env_get catch false) == true,
+       "authenticated discovery includes private capability-gated tools");
+expect((try authenticated_names.desktop_platform_profile catch false) == true and
+       (try authenticated_names.desktop_unicode_scalar_validate catch false) == true and
+       (try authenticated_names.remote_video_stream_policy catch false) == true,
+       "authenticated discovery includes the cross-platform desktop, input, and remote family");
+
+let anonymous_private_call = MCP.handle(map{
+    jsonrpc: "2.0", id: "private-anonymous", method: "tools/call",
+    params: map{ name: "system_env_get", arguments: map{ name: "PATH" } }
+});
+expect(anonymous_private_call.value.error.code == -32001,
+       "anonymous callers cannot invoke a private tool by guessing its name");
+let authenticated_private_call = MCP.handle_as(map{
+    jsonrpc: "2.0", id: "private-authenticated", method: "tools/call",
+    params: map{ name: "system_env_get", arguments: map{ name: "PATH" } }
+}, "alice");
+expect(authenticated_private_call.value.result.isError == true,
+       "authenticated discovery does not bypass the private tool capability gate");
 
 let called = MCP.handle(map{
     jsonrpc: "2.0", id: "call-1", method: "tools/call",
@@ -105,12 +194,12 @@ let unknown_argument = MCP.handle(map{
 });
 expect(unknown_argument.value.error.code == -32602 and str_contains(unknown_argument.value.error.message, "not allowed"),
        "unknown arguments fail closed for complete tools");
-let plan_call = MCP.handle(map{
+let private_web_call = MCP.handle(map{
     jsonrpc: "2.0", id: 19, method: "tools/call",
     params: map{ name: "web_search", arguments: map{ query: "pblang" } }
 });
-expect(plan_call.value.result.isError == false and plan_call.value.result.structuredContent.executed == false,
-       "plan-only tools remain callable but honestly report no external effect");
+expect(private_web_call.value.error.code == -32001,
+       "real web search remains unavailable to public MCP callers");
 
 let invalid = MCP.handle([map{}]);
 expect(invalid.kind == "invalid" and invalid.value.error.code == -32600, "batch/non-object payloads are rejected");

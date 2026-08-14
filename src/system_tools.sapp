@@ -1,99 +1,1076 @@
-// Native pblang translations for read-only system/sys tools.
+// Trusted, bounded system introspection implemented in PBLang.
+// External probes share terminal_tools' held-executable/cwd, literal-argv,
+// output-limit and process-group lifecycle contract. No shell text is built.
 
 let sec = import("src/security.sapp");
+let TERMINAL = import("src/terminal_tools.sapp");
+let CRON_AUDIT = import("src/cron_audit_tools.sapp");
+let CRON = import("stdlib:cron.sapp");
+let DIRFS = import("stdlib:linux_dirfs.sapp");
+let COMMAND_ARGV = import("stdlib:command_argv.sapp");
+let TAR = import("stdlib:tar.sapp");
+let PIDFD = import("stdlib:linux_pidfd.sapp");
 
-fn _clip(s, max_chars) {
-    max_chars = sec.clamp(max_chars, 1, 200000);
-    s = str(s);
-    if len(s) <= max_chars { return s; }
-    return str_slice(s, 0, max_chars) + "\n... truncated at " + str(max_chars) + " chars";
-}
-
-fn _safe_word(value, fallback) {
-    if value == nil or value == "" { return fallback; }
-    let s = str(value);
-    let allowed = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-:/";
-    for i len(s) {
-        if not str_contains(allowed, str_slice(s, i, i + 1)) { throw "unsafe argument: " + s; }
+fn _integer(value, fallback, minimum, maximum, label) {
+    if value == nil { return fallback; }
+    if type(value) != "number" or value != num_floor(value)
+       or value < minimum or value > maximum {
+        throw label + " must be an integer in " + str(minimum) + ".." + str(maximum);
     }
-    return s;
+    return value;
 }
 
-fn _run(cmd, max_chars) {
-    sec.require_trusted("system read-only command");
-    let out = try exec(cmd) catch nil;
-    if out == nil { return map{ ok: false, command: cmd, stdout: "", error: "command failed or unavailable" }; }
-    return map{ ok: true, command: cmd, stdout: _clip(out, max_chars) };
+fn _run(program, argv, cwd, timeout_ms, max_output_bytes) {
+    let result = TERMINAL.terminal_run(map{
+        program: program, argv: argv, cwd: cwd,
+        timeout_ms: timeout_ms, max_output_bytes: max_output_bytes
+    });
+    result.system_probe = true;
+    result.data_minimized = true;
+    return result;
+}
+
+fn _first_lines(text, maximum) {
+    let lines = str_split(str(text), "\n"); let out = []; let count = 0;
+    for i len(lines) {
+        if count < maximum and str_trim(lines[i]) != "" {
+            array_push(out, str_trim(lines[i])); count = count + 1;
+        }
+    }
+    return map{ lines: out, returned_entries: len(out), truncated: count >= maximum and len(lines) > maximum };
 }
 
 fn system_env_get(args) {
-    sec.require_trusted("system_env_get");
+    sec.require_trusted("system_env_get", "PB_SYSTEM_INSPECT_ENABLE");
     let name = str(try args.name catch try args.key catch "");
-    if name == "" { return map{ ok: false, error: "name is required" }; }
+    if name == "" or len(name) > 128 { return map{ ok: false, error: "bounded name is required" }; }
+    let first = str_slice(name, 0, 1);
+    let alpha = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_";
+    let rest = alpha + "0123456789";
+    if not str_contains(alpha, first) { return map{ ok: false, error: "invalid environment name" }; }
+    for i len(name) {
+        if not str_contains(rest, str_slice(name, i, i + 1)) {
+            return map{ ok: false, error: "invalid environment name" };
+        }
+    }
     let v = try env_get(name) catch nil;
-    return map{ ok: v != nil, name: name, value: if v == nil { nil } else { sec.redact_env(name, v) } };
+    let redacted = v != nil and sec.redact_env(name, v) == "[redacted]";
+    if v == nil {
+        return map{ ok: true, found: false, name: name, redacted: false,
+            value: nil, value_length_exposed: false, public_mcp: false };
+    }
+    return map{ ok: true, found: v != nil, name: name, redacted: redacted,
+        value: if redacted { "[redacted]" } else { str(v) },
+        value_length_exposed: false, public_mcp: false };
 }
 
 fn system_process_list(args) {
-    return _run("ps -eo pid,ppid,stat,comm,args", try args.max_chars catch 120000);
+    sec.require_trusted("system_process_list", "PB_SYSTEM_INSPECT_ENABLE");
+    let max_entries = _integer(try args.max_entries catch try args.limit catch nil,
+        50, 1, 200, "max_entries");
+    // Deliberately omit full argv/environment because they frequently contain
+    // credentials. GNU ps' comm column is the executable name only.
+    let result = _run("ps", ["-eo", "pid=,ppid=,stat=,comm=", "--sort=-pcpu"],
+        ".", 5000, 65536);
+    if result.ok and result.command_ok and result.stdout_utf8 {
+        let rows = _first_lines(result.stdout, max_entries);
+        result.processes = rows.lines; result.returned_entries = rows.returned_entries;
+        result.entries_truncated = rows.truncated;
+    } else { result.processes = []; result.returned_entries = 0; result.entries_truncated = false; }
+    result.arguments_exposed = false;
+    return result;
 }
 
 fn system_disk_usage(args) {
-    let path = _safe_word(try args.path catch ".", ".");
-    return _run("df -h " + path, try args.max_chars catch 40000);
+    let path = sec.safe_rel_path(try args.path catch ".", ".");
+    let result = _run("df", ["-P", "-k", path], ".", 5000, 16384);
+    result.path = path; result.units = "KiB"; return result;
 }
 
 fn system_network_interfaces(args) {
-    let r = _run("ip addr", try args.max_chars catch 80000);
-    if r.ok == true { return r; }
-    return _run("ifconfig -a", try args.max_chars catch 80000);
+    let maximum = _integer(try args.max_entries catch try args.limit catch nil,
+        64, 1, 256, "max_entries");
+    let raw = _run("ip", ["-brief", "link"], ".", 5000, 32768);
+    if not raw.ok or not raw.command_ok or not raw.stdout_utf8 {
+        return map{ ok: false, executed: try raw.executed catch false,
+            blocked: try raw.blocked catch false,
+            error: try raw.error catch "network interface probe failed" };
+    }
+    let rows = str_split(raw.stdout, "\n"); let interfaces = [];
+    for i len(rows) {
+        let parts = str_split(str_trim(rows[i]), " "); let values = [];
+        for j len(parts) { if parts[j] != "" { array_push(values, parts[j]); } }
+        if len(values) >= 2 and len(interfaces) < maximum {
+            let name = values[0];
+            if str_ends_with(name, "@NONE") { name = str_slice(name, 0, len(name) - 5); }
+            array_push(interfaces, map{ name: name, state: values[1] });
+        }
+    }
+    return map{ ok: true, format: "pb_mcp.network-interfaces.v1", executed: true,
+        interfaces: interfaces, returned_entries: len(interfaces),
+        entries_truncated: len(interfaces) >= maximum and len(rows) > maximum,
+        addresses_exposed: false, mac_addresses_exposed: false,
+        raw_output_exposed: false, shell_used: false,
+        descriptor_bound_executable: raw.descriptor_bound_executable,
+        process_group_terminated: raw.process_group_terminated };
 }
 
 fn sys_hardware_info(args) {
-    let uname = _run("uname -a", 40000);
-    let cpu = _run("lscpu", 80000);
-    let mem = _run("free -h", 40000);
-    return map{ uname: uname, cpu: cpu, memory: mem };
+    let uname = _run("uname", ["-s", "-r", "-m"], ".", 5000, 8192);
+    let cpu = _run("lscpu", ["--json"], ".", 5000, 65536);
+    let memory = _run("free", ["--bytes", "--wide"], ".", 5000, 16384);
+    return map{ ok: uname.ok and cpu.ok and memory.ok,
+        format: "pb_mcp.hardware-info.v1", uname: uname, cpu: cpu, memory: memory,
+        shell_used: false, bounded_output: true, data_minimized: true };
 }
 
 fn sys_cron_list(args) {
-    return _run("crontab -l", try args.max_chars catch 80000);
+    let maximum = _integer(try args.max_entries catch try args.limit catch nil,
+        100, 1, 500, "max_entries");
+    let raw = _run("crontab", ["-l"], ".", 5000, 65536);
+    if not raw.ok { return raw; }
+    if not raw.command_ok {
+        if raw.exit_code == 1 and str_trim(raw.stdout) == "" {
+            return map{ ok: true, format: "pb_mcp.cron-inventory.v1", executed: true,
+                jobs: [], job_count: 0, returned_entries: 0, entries_truncated: false,
+                commands_exposed: false, environment_exposed: false,
+                parse_complete: true, shell_used: false };
+        }
+        return map{ ok: false, executed: true,
+            error: "crontab inventory failed without exposing command output" };
+    }
+    let parsed = _parse_crontab(raw.stdout, maximum);
+    parsed.executed = true; parsed.shell_used = false;
+    parsed.descriptor_bound_executable = raw.descriptor_bound_executable;
+    parsed.process_group_terminated = raw.process_group_terminated;
+    return parsed;
+}
+
+fn _words(line) {
+    let parts = str_split(str_trim(line), " "); let out = [];
+    for i len(parts) { if parts[i] != "" { array_push(out, parts[i]); } }
+    return out;
+}
+
+fn _parse_crontab(text, maximum = 100) {
+    maximum = _integer(maximum, 100, 1, 500, "max_entries");
+    let lines = str_split(str(text), "\n"); let jobs = [];
+    let total = 0; let malformed = 0;
+    for i len(lines) {
+        let line = str_trim(lines[i]);
+        if line != "" and not str_starts_with(line, "#") {
+            let words = _words(line);
+            if len(words) > 0 and str_contains(words[0], "=") {
+                // Cron environment assignments are intentionally omitted.
+            } else {
+                let schedule = ""; let valid = false;
+                if len(words) >= 2 and str_starts_with(words[0], "@") {
+                    schedule = words[0]; valid = true;
+                } elif len(words) >= 6 {
+                    schedule = str_join([words[0], words[1], words[2], words[3], words[4]], " ");
+                    valid = true;
+                }
+                if valid {
+                    total = total + 1;
+                    if len(jobs) < maximum {
+                        array_push(jobs, map{ index: total, schedule: schedule,
+                            command_redacted: true });
+                    }
+                } else { malformed = malformed + 1; }
+            }
+        }
+    }
+    return map{ ok: malformed == 0, format: "pb_mcp.cron-inventory.v1",
+        jobs: jobs, job_count: total, returned_entries: len(jobs),
+        entries_truncated: total > len(jobs), malformed_entries: malformed,
+        parse_complete: malformed == 0, commands_exposed: false,
+        environment_exposed: false };
+}
+
+fn _strict_args(args, allowed, label) {
+    if args == nil { args = map{}; }
+    if type(args) != "map" { throw label + " arguments must be a map"; }
+    let keys = map_keys(args);
+    for i len(keys) {
+        let known = false;
+        for j len(allowed) { if keys[i] == allowed[j] { known = true; break; } }
+        if not known { throw label + " unknown argument: " + str(keys[i]); }
+    }
+    return args;
+}
+
+fn _cron_schedule(value) {
+    if type(value) != "string" { throw "schedule must be a string"; }
+    let schedule = str_trim(value);
+    let macros = ["@reboot", "@yearly", "@annually", "@monthly", "@weekly", "@daily", "@midnight", "@hourly"];
+    for i len(macros) { if schedule == macros[i] { return schedule; } }
+    let validated = CRON.validate(schedule);
+    if not validated.ok { throw "invalid cron schedule: " + str(validated.reason); }
+    return validated.expression;
+}
+
+fn _cron_command(value, allow_risky) {
+    if type(value) != "string" { throw "command must be a string"; }
+    let command = str_trim(value);
+    if command == "" or len(str_to_bytes(command)) > 8192 { throw "command must contain 1..8192 UTF-8 bytes"; }
+    for i len(command) {
+        let code = strcharcodeat(command, i);
+        if code == 0 or code == 10 or code == 13 or code < 9 or (code > 13 and code < 32) or code == 127 {
+            throw "command contains a forbidden control character";
+        }
+    }
+    let reasons = CRON_AUDIT.command_reasons(command);
+    if len(reasons) > 0 and not allow_risky {
+        throw "command matches risky cron patterns; set allow_risky_command=true only after review";
+    }
+    return map{ text: command, risky: len(reasons) > 0, risk_reasons: reasons };
+}
+
+fn _cron_marker(schedule, command) {
+    return "# pb-mcp-server:" + sha256(schedule + "\n" + command);
+}
+
+fn _has_line(text, expected) {
+    let lines = str_split(str(text), "\n");
+    for i len(lines) { if str_trim(lines[i]) == expected { return true; } }
+    return false;
+}
+
+fn _cron_read_result(result) {
+    if not (try result.ok catch false) or not (try result.completed catch true)
+       or not (try result.process_group_terminated catch true)
+       or (try result.output_truncated catch false) {
+        return map{ ok: false, error: "bounded crontab read failed" };
+    }
+    if try result.command_ok catch false {
+        if not (try result.stdout_utf8 catch true) { return map{ ok: false, error: "crontab output is not UTF-8" }; }
+        let text = try result.stdout catch "";
+        if len(str_to_bytes(text)) > 524288 { return map{ ok: false, error: "crontab exceeds 524288 bytes" }; }
+        return map{ ok: true, exists: true, text: text };
+    }
+    let absent = (try result.exit_code catch -1) == 1 and
+        (str_contains(str_lower(try result.stderr catch ""), "no crontab for") or
+         (str_trim(try result.stdout catch "") == "" and str_trim(try result.stderr catch "") == ""));
+    if absent { return map{ ok: true, exists: false, text: "" }; }
+    return map{ ok: false, error: "crontab inventory failed" };
+}
+
+// Runner contract: runner(argv, stdin_text_or_nil) returns the bounded process
+// result. Kept injectable so transactional behavior is fully testable without
+// mutating a developer's real crontab.
+fn _cron_add_transaction(schedule, command, runner) {
+    let marker = _cron_marker(schedule, command.text);
+    let entry = schedule + " " + command.text;
+    let before = _cron_read_result(runner(["-l"], nil));
+    if not before.ok { throw before.error; }
+    if _has_line(before.text, marker) {
+        return map{ ok: true, added: false, duplicate: true, verified: true,
+            marker: marker, command_exposed: false, risk_reviewed: command.risky };
+    }
+    let separator = if before.text == "" or str_ends_with(before.text, "\n") { "" } else { "\n" };
+    let next = before.text + separator + marker + "\n" + entry + "\n";
+    if len(str_to_bytes(next)) > 524288 { throw "updated crontab would exceed 524288 bytes"; }
+    let installed = runner(["-"], next);
+    if not (try installed.ok catch false) or not (try installed.command_ok catch false)
+       or (try installed.output_truncated catch false)
+       or not (try installed.process_group_terminated catch true) {
+        return map{ ok: false, added: false, verified: false,
+            error: "crontab installation failed", command_exposed: false };
+    }
+    let after = _cron_read_result(runner(["-l"], nil));
+    let verified = after.ok and _has_line(after.text, marker) and _has_line(after.text, entry);
+    if not verified {
+        // Restore only through the same bounded literal-argv interface. The
+        // result is explicit because an external writer can race this legacy
+        // CLI and no portable compare-and-swap operation exists.
+        let rollback = if before.exists { runner(["-"], before.text) } else { runner(["-r"], nil) };
+        return map{ ok: false, added: false, verified: false,
+            rollback_attempted: true,
+            rollback_ok: (try rollback.ok catch false) and (try rollback.command_ok catch false),
+            error: "post-install verification failed", command_exposed: false,
+            external_writer_cas_available: false };
+    }
+    return map{ ok: true, added: true, duplicate: false, verified: true,
+        marker: marker, command_exposed: false, risk_reviewed: command.risky,
+        shell_wrapper_used: false, literal_argv: true, stdin_install: true,
+        external_writer_cas_available: false };
+}
+
+fn _live_crontab_runner(argv, stdin_text) {
+    let args = map{ program: "crontab", argv: argv, cwd: ".", timeout_ms: 10000,
+        max_output_bytes: 65536 };
+    if stdin_text == nil { return TERMINAL.terminal_run(args); }
+    args.stdin_text = stdin_text;
+    return TERMINAL.terminal_run_stdin(args);
+}
+
+fn sys_cron_add(args) {
+    args = _strict_args(args, ["schedule", "command", "allow_risky_command"], "sys_cron_add");
+    if not map_has(args, "schedule") or not map_has(args, "command") {
+        throw "sys_cron_add requires schedule and command";
+    }
+    let allow_risky = try args.allow_risky_command catch false;
+    if type(allow_risky) != "bool" { throw "allow_risky_command must be boolean"; }
+    sec.require_trusted("install a current-user cron job", "PB_CRON_WRITE_ENABLE");
+    if platform() != "linux" { throw "sys_cron_add currently requires the Linux crontab backend"; }
+    let schedule = _cron_schedule(args.schedule);
+    let command = _cron_command(args.command, allow_risky);
+    let root = DIRFS.open(".", false, false);
+    if not root.ok { throw "project root cannot be held for cron mutation serialization"; }
+    let lock = DIRFS.acquire_lock(root, ".pb-mcp-private/locks/current-user-crontab.lock", 5000, 10);
+    if not lock.ok { DIRFS.close(root); throw "current-user cron mutation remained busy"; }
+    let result = try _cron_add_transaction(schedule, command, _live_crontab_runner) catch nil;
+    let unlocked = DIRFS.release_lock(root, lock); let closed = DIRFS.close(root);
+    if not unlocked or not closed { throw "cron mutation lock cleanup failed"; }
+    if result == nil { throw "cron mutation failed"; }
+    result.format = "pb_mcp.cron-add.v1";
+    result.schedule = schedule;
+    result.command_sha256 = sha256(command.text);
+    result.command_length = len(command.text);
+    result.command_exposed = false;
+    result.capability = "PB_CRON_WRITE_ENABLE";
+    result.trusted_profile = true;
+    result.cooperating_writers_serialized = true;
+    return result;
+}
+
+fn _service_name(value) {
+    if type(value) != "string" { throw "service must be a string"; }
+    let service = str_trim(value);
+    if service == "" or len(service) > 256 or str_starts_with(service, "-") or
+       not regex_match(service, "^[A-Za-z0-9][A-Za-z0-9_.:@-]{0,255}$") {
+        throw "service must be a bounded systemd unit name";
+    }
+    return service;
+}
+
+fn _service_action(value) {
+    if type(value) != "string" { throw "action must be a string"; }
+    let action = str_lower(str_trim(value));
+    let allowed = ["start", "stop", "restart", "reload", "enable", "disable",
+        "status", "is-active", "is-enabled"];
+    for i len(allowed) { if action == allowed[i] { return action; } }
+    throw "action must be start, stop, restart, reload, enable, disable, status, is-active, or is-enabled";
+}
+
+fn _service_process_ok(result) {
+    return (try result.ok catch false) and (try result.command_ok catch false)
+       and not (try result.output_truncated catch false)
+       and (try result.process_group_terminated catch true)
+       and (try result.stdout_utf8 catch true);
+}
+
+fn _service_state(service, runner) {
+    let result = runner(["show", service, "--property=LoadState", "--property=ActiveState",
+        "--property=SubState", "--property=UnitFileState", "--no-pager"], nil);
+    if not _service_process_ok(result) { return map{ ok: false, error: "systemd unit state query failed" }; }
+    let values = map{}; let lines = str_split(try result.stdout catch "", "\n");
+    for i len(lines) {
+        let at = str_index_of(lines[i], "=");
+        if at > 0 {
+            let key = str_slice(lines[i], 0, at); let value = str_trim(str_slice(lines[i], at + 1, len(lines[i])));
+            if key == "LoadState" or key == "ActiveState" or key == "SubState" or key == "UnitFileState" {
+                if len(value) > 128 or not regex_match(value, "^[A-Za-z0-9_.@:-]*$") {
+                    return map{ ok: false, error: "systemd returned an invalid bounded state" };
+                }
+                values[key] = value;
+            }
+        }
+    }
+    if not map_has(values, "LoadState") or not map_has(values, "ActiveState") {
+        return map{ ok: false, error: "systemd state response is incomplete" };
+    }
+    return map{ ok: true, load_state: values.LoadState, active_state: values.ActiveState,
+        sub_state: try values.SubState catch "", unit_file_state: try values.UnitFileState catch "",
+        raw_output_exposed: false };
+}
+
+fn _service_expected(action, state) {
+    if not state.ok or state.load_state == "not-found" { return false; }
+    if action == "start" or action == "restart" or action == "reload" {
+        return state.active_state == "active" or state.active_state == "reloading";
+    }
+    if action == "stop" { return state.active_state == "inactive"; }
+    if action == "enable" {
+        return state.unit_file_state == "enabled" or state.unit_file_state == "enabled-runtime"
+            or state.unit_file_state == "linked" or state.unit_file_state == "linked-runtime";
+    }
+    if action == "disable" {
+        return state.unit_file_state == "disabled" or state.unit_file_state == "static"
+            or state.unit_file_state == "indirect" or state.unit_file_state == "generated"
+            or state.unit_file_state == "transient";
+    }
+    return true;
+}
+
+// Injectable transaction core. Read actions never invoke an effectful
+// systemctl subcommand; mutations are followed by a bounded state query.
+fn _service_control_transaction(service, action, runner) {
+    let before = _service_state(service, runner);
+    if not before.ok { return map{ ok: false, changed: false, verified: false, error: before.error }; }
+    if before.load_state == "not-found" {
+        return map{ ok: false, changed: false, verified: false, error: "systemd unit was not found" };
+    }
+    if action == "status" or action == "is-active" or action == "is-enabled" {
+        let predicate = true;
+        if action == "is-active" { predicate = before.active_state == "active"; }
+        if action == "is-enabled" { predicate = _service_expected("enable", before); }
+        return map{ ok: true, changed: false, verified: true, state: before,
+            predicate: predicate, raw_output_exposed: false };
+    }
+    let executed = runner([action, service], nil);
+    if not _service_process_ok(executed) {
+        return map{ ok: false, changed: false, verified: false,
+            error: "systemd service action failed", raw_output_exposed: false };
+    }
+    let after = _service_state(service, runner);
+    let verified = _service_expected(action, after);
+    return map{ ok: verified, changed: verified, verified: verified,
+        error: if verified { "" } else { "systemd post-state did not match the requested action" },
+        before: before, state: after, raw_output_exposed: false,
+        shell_used: false, literal_argv: true };
+}
+
+fn _live_systemctl_runner(argv, ignored_stdin) {
+    return TERMINAL.terminal_run(map{ program: "systemctl", argv: argv, cwd: ".",
+        timeout_ms: 30000, max_output_bytes: 32768 });
+}
+
+fn sys_service_control(args) {
+    args = _strict_args(args, ["service", "action"], "sys_service_control");
+    if not map_has(args, "service") or not map_has(args, "action") {
+        throw "sys_service_control requires service and action";
+    }
+    let service = _service_name(args.service); let action = _service_action(args.action);
+    let inspect_only = action == "status" or action == "is-active" or action == "is-enabled";
+    let capability = "PB_SERVICE_CONTROL_ENABLE";
+    if inspect_only { capability = "PB_SYSTEM_INSPECT_ENABLE"; }
+    sec.require_trusted("inspect or control a systemd service", capability);
+    if platform() != "linux" { throw "sys_service_control currently requires systemd on Linux"; }
+    if inspect_only {
+        let inspected = _service_control_transaction(service, action, _live_systemctl_runner);
+        inspected.format = "pb_mcp.systemd-service-control.v1";
+        inspected.service = service; inspected.action = action;
+        inspected.capability = capability;
+        inspected.cooperating_writers_serialized = false;
+        inspected.output_exposed = false;
+        return inspected;
+    }
+    let root = DIRFS.open(".", false, false);
+    if not root.ok { throw "project root cannot be held for service mutation serialization"; }
+    let lock = DIRFS.acquire_lock(root,
+        ".pb-mcp-private/locks/systemd-service-" + sha256(service) + ".lock", 5000, 10);
+    if not lock.ok { DIRFS.close(root); throw "service operation remained busy"; }
+    let result = try _service_control_transaction(service, action, _live_systemctl_runner) catch nil;
+    let unlocked = DIRFS.release_lock(root, lock); let closed = DIRFS.close(root);
+    if not unlocked or not closed { throw "service operation lock cleanup failed"; }
+    if result == nil { throw "service operation failed"; }
+    result.format = "pb_mcp.systemd-service-control.v1";
+    result.service = service; result.action = action;
+    result.capability = capability;
+    result.cooperating_writers_serialized = true;
+    result.output_exposed = false;
+    return result;
 }
 
 fn sys_docker_ps(args) {
-    return _run("docker ps --format json", try args.max_chars catch 120000);
+    args = _strict_args(args, ["all", "max_entries", "max_output_bytes"], "sys_docker_ps");
+    sec.require_trusted("inspect Docker containers", "PB_CONTAINER_INSPECT_ENABLE");
+    let all = false; if map_has(args, "all") { all = args.all; }
+    if type(all) != "bool" { throw "all must be boolean"; }
+    return _docker_ps_transaction(all,
+        _integer(try args.max_entries catch nil, 100, 1, 500, "max_entries"),
+        _integer(try args.max_output_bytes catch nil, 80000, 1024, 120000, "max_output_bytes"),
+        _live_docker_runner);
+}
+
+fn _docker_ps_transaction(all, maximum, output_limit, runner) {
+    let argv = ["ps"]; if all { array_push(argv, "--all"); }
+    array_push(argv, "--format"); array_push(argv, "{{json .}}");
+    let raw = runner(argv, 10000, output_limit);
+    if not _docker_result_ok(raw) { return map{ ok: false, executed: try raw.executed catch false,
+        error: "Docker inventory failed", containers: [], output_exposed: false }; }
+    let containers = []; let total = 0; let malformed = 0;
+    let lines = str_split(try raw.stdout catch "", "\n");
+    for i len(lines) {
+        let line = str_trim(lines[i]); if line == "" { continue; }
+        let item = try json_parse(line) catch nil;
+        if type(item) != "map" { malformed = malformed + 1; continue; }
+        total = total + 1;
+        if len(containers) < maximum {
+            array_push(containers, map{
+                id: str(try item.ID catch try item.Id catch ""),
+                name: str(try item.Names catch try item.Name catch ""),
+                image: str(try item.Image catch ""), state: str(try item.State catch ""),
+                status: str(try item.Status catch ""), ports: str(try item.Ports catch "")
+            });
+        }
+    }
+    return map{ ok: malformed == 0 and not (try raw.output_truncated catch false),
+        format: "pb_mcp.docker-inventory.v1", executed: true, show_all: all,
+        containers: containers, container_count: total, returned_entries: len(containers),
+        entries_truncated: total > len(containers), malformed_entries: malformed,
+        output_exposed: false, environment_exposed: false, shell_used: false,
+        process_group_terminated: try raw.process_group_terminated catch true };
+}
+
+fn _safe_name(value, label) {
+    let s = str(value); let allowed = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-";
+    if s == "" or len(s) > 128 { throw label + " is required"; }
+    for i len(s) { if not str_contains(allowed, str_slice(s, i, i + 1)) { throw "unsafe " + label; } }
+    return s;
+}
+
+fn _docker_exec_command(args) {
+    let has_argv = map_has(args, "argv"); let has_command = map_has(args, "command");
+    if has_argv == has_command { throw "provide exactly one of argv or command"; }
+    let parsed = if has_argv { COMMAND_ARGV.validate(args.argv) }
+        else { COMMAND_ARGV.parse(args.command) };
+    if not parsed.ok { throw "invalid literal command argv: " + parsed.error; }
+    let program = str_lower(parsed.argv[0]);
+    let shells = ["sh", "bash", "dash", "ash", "zsh", "fish", "ksh", "csh", "tcsh"];
+    for i len(shells) {
+        if program == shells[i] { throw "shell interpreters are not allowed by Docker exec policy"; }
+    }
+    return map{ argv: parsed.argv, source: if has_argv { "argv" } else { "compat-command" },
+        shell_used: false, command_hash: sha256(json_stringify(parsed.argv)) };
+}
+
+fn _docker_exec_program_allowed(program, allow_text) {
+    if type(allow_text) != "string" or str_trim(allow_text) == "" { return false; }
+    let values = str_split(allow_text, ",");
+    for i len(values) {
+        let candidate = str_trim(values[i]);
+        if candidate != "" and candidate == program { return true; }
+    }
+    return false;
+}
+
+fn _docker_result_ok(result) {
+    return (try result.ok catch false) and (try result.command_ok catch false)
+       and not (try result.output_truncated catch false)
+       and (try result.process_group_terminated catch true)
+       and (try result.stdout_utf8 catch true) and (try result.stderr_utf8 catch true);
+}
+
+// Injectable core. A timeout command inside the container bounds descendants
+// even if the host docker CLI is interrupted; the outer runner independently
+// owns and terminates the host-side process group.
+fn _docker_exec_transaction(container, command, timeout_ms, include_output, runner) {
+    let inspected = runner(["inspect", "--type=container", "--format={{.State.Running}}", container], 10000, 128);
+    if not _docker_result_ok(inspected) or str_trim(try inspected.stdout catch "") != "true" {
+        return map{ ok: false, executed: false, verified_running: false,
+            error: "container is unavailable or not running", output_exposed: false };
+    }
+    let seconds = num_floor((timeout_ms + 999) / 1000);
+    let argv = ["exec", container, "timeout", "--signal=TERM", "--kill-after=2s", str(seconds) + "s"];
+    for i len(command.argv) { array_push(argv, command.argv[i]); }
+    let ran = runner(argv, timeout_ms + 3000, 32768);
+    let succeeded = _docker_result_ok(ran);
+    let result = map{
+        ok: succeeded, executed: try ran.executed catch try ran.ok catch false,
+        command_ok: try ran.command_ok catch false,
+        exit_code: try ran.exit_code catch 0 - 1,
+        timed_out: (try ran.timed_out catch false) or (try ran.exit_code catch 0 - 1) == 124,
+        verified_running: true, literal_argv: true, shell_used: false,
+        in_container_timeout: true,
+        host_process_group_terminated: try ran.process_group_terminated catch true,
+        output_truncated: try ran.output_truncated catch false,
+        output_exposed: include_output,
+        returned_output_bytes: try ran.returned_output_bytes catch 0
+    };
+    if include_output {
+        result.stdout = try ran.stdout catch ""; result.stderr = try ran.stderr catch "";
+    }
+    if not succeeded {
+        result.error = if result.timed_out { "container command exceeded its deadline" }
+            else { "container command failed or its bounded output contract was violated" };
+        if not include_output { result.output_exposed = false; }
+    }
+    return result;
+}
+
+fn _live_docker_runner(argv, timeout_ms, max_output_bytes) {
+    return TERMINAL.terminal_run(map{ program: "docker", argv: argv, cwd: ".",
+        timeout_ms: timeout_ms, max_output_bytes: max_output_bytes });
+}
+
+fn sys_docker_exec(args) {
+    args = _strict_args(args, ["container", "argv", "command", "timeout_ms", "include_output"],
+        "sys_docker_exec");
+    if not map_has(args, "container") { throw "sys_docker_exec requires container"; }
+    let container = _safe_name(args.container, "container");
+    let command = _docker_exec_command(args);
+    let timeout_ms = _integer(try args.timeout_ms catch nil, 30000, 1000, 117000, "timeout_ms");
+    let include_output = try args.include_output catch false;
+    if type(include_output) != "bool" { throw "include_output must be boolean"; }
+    let allow = try env_get("PB_DOCKER_EXEC_ALLOW") catch "";
+    if not _docker_exec_program_allowed(command.argv[0], allow) {
+        throw "container program is not in PB_DOCKER_EXEC_ALLOW";
+    }
+    sec.require_trusted("execute a bounded literal command in a running container",
+        "PB_DOCKER_EXEC_ENABLE");
+    if platform() != "linux" { throw "sys_docker_exec currently requires the Linux Docker backend"; }
+    let result = _docker_exec_transaction(container, command, timeout_ms, include_output,
+        _live_docker_runner);
+    result.format = "pb_mcp.docker-exec.v1";
+    result.container = container; result.command_source = command.source;
+    result.command_sha256 = command.command_hash; result.command_exposed = false;
+    result.program = command.argv[0]; result.argument_count = len(command.argv);
+    result.capability = "PB_DOCKER_EXEC_ENABLE";
+    result.program_allowlisted = true;
+    return result;
+}
+
+fn _docker_tag(value) {
+    if type(value) != "string" { throw "tag must be a string"; }
+    let tag = str_lower(str_trim(value));
+    if len(tag) < 1 or len(tag) > 128 or str_starts_with(tag, ".") or str_starts_with(tag, "-")
+       or not regex_match(tag, "^[a-z0-9][a-z0-9_.-]*(/[a-z0-9][a-z0-9_.-]*)*(:[a-z0-9_][a-z0-9_.-]{0,127})?$") {
+        throw "tag must be a bounded lowercase Docker image reference without a registry digest";
+    }
+    return tag;
+}
+
+fn _docker_context_excluded(name) {
+    return name == ".git" or name == ".svn" or name == ".hg" or
+        name == ".pb-mcp-private" or name == ".mint-mcp" or name == ".ssh" or
+        name == ".gnupg" or name == "node_modules" or name == "target" or
+        name == "__pycache__" or name == ".env" or name == "secrets";
+}
+
+fn _docker_context_walk(root, relative, state, depth) {
+    if depth > state.max_depth { throw "Docker context exceeds max_depth"; }
+    let listed = DIRFS.list(root, if relative == "" { "root" } else { relative }, 1001);
+    if not listed.ok or listed.truncated { throw "Docker context directory exceeds 1000 entries"; }
+    let names = array_sort(listed.entries);
+    for i len(names) {
+        let name = names[i];
+        if _docker_context_excluded(name) { array_push(state.excluded, if relative == "" { name } else { relative + "/" + name }); }
+        else {
+            let path = if relative == "" { name } else { relative + "/" + name };
+            let info = DIRFS.metadata(root, path);
+            if not info.ok { throw "Docker context entry cannot be snapshotted safely"; }
+            state.entries = state.entries + 1;
+            if state.entries > state.max_entries { throw "Docker context exceeds max_entries"; }
+            if info.kind == "directory" {
+                array_push(state.files, map{ name: path + "/", data: nil, mode: 493, mtime: 0 });
+                _docker_context_walk(root, path, state, depth + 1);
+            } elif info.kind == "file" {
+                if info.size > state.max_bytes - state.bytes { throw "Docker context exceeds max_context_bytes"; }
+                let loaded = DIRFS.read_bytes(root, path, state.max_bytes - state.bytes);
+                if not loaded.ok { throw "Docker context file cannot be snapshotted safely"; }
+                state.bytes = state.bytes + len(loaded.bytes);
+                array_push(state.files, map{ name: path, data: loaded.bytes, mode: 420, mtime: 0 });
+            } else { throw "Docker context contains an unsupported special entry"; }
+        }
+    }
+}
+
+fn _docker_context_snapshot(path, max_context_bytes = 524288, max_entries = 512,
+                            max_depth = 12) {
+    path = sec.safe_rel_path(path, ".");
+    max_context_bytes = _integer(max_context_bytes, 524288, 1, 524288, "max_context_bytes");
+    max_entries = _integer(max_entries, 512, 1, 1000, "max_entries");
+    max_depth = _integer(max_depth, 12, 1, 32, "max_depth");
+    let root = DIRFS.open(path, false, false);
+    if not root.ok { throw "Docker context must be a confined real directory"; }
+    let state = map{ files: [], excluded: [], bytes: 0, entries: 0,
+        max_bytes: max_context_bytes, max_entries: max_entries, max_depth: max_depth };
+    let walked = try { _docker_context_walk(root, "", state, 0); true } catch false;
+    let closed = DIRFS.close(root);
+    if not walked or not closed { throw "Docker context snapshot failed"; }
+    let has_dockerfile = false;
+    for i len(state.files) { if state.files[i].name == "Dockerfile" { has_dockerfile = true; } }
+    if not has_dockerfile { throw "Docker context requires a regular root Dockerfile"; }
+    let archive = TAR.create(state.files);
+    if len(archive) > 524288 { throw "encoded Docker context exceeds the 524288-byte stdin bound"; }
+    return map{ ok: true, format: "pb_mcp.docker-context.v1", bytes: archive,
+        source_path: path, source_bytes: state.bytes, archive_bytes: len(archive),
+        entry_count: state.entries, excluded_paths: state.excluded,
+        deterministic_metadata: true, symlinks_followed: false,
+        descriptor_confined: true, complete: true };
+}
+
+fn _docker_build_transaction(tag, snapshot, timeout_ms, network_enabled, runner) {
+    let argv = ["build", "--quiet", "--force-rm", "--tag", tag,
+        "--network=" + if network_enabled { "default" } else { "none" }, "-"];
+    let built = runner(argv, snapshot.bytes, timeout_ms, 4096);
+    if not _docker_result_ok(built) {
+        return map{ ok: false, executed: try built.executed catch try built.ok catch false,
+            verified: false, error: "Docker build failed without exposing build output",
+            output_exposed: false };
+    }
+    let image_id = str_trim(try built.stdout catch "");
+    if not regex_match(image_id, "^sha256:[a-f0-9]{64}$") {
+        return map{ ok: false, executed: true, verified: false,
+            error: "Docker build returned an invalid image identifier", output_exposed: false };
+    }
+    let verified = runner(["image", "inspect", "--format={{.Id}}", tag], [], 10000, 128);
+    let post_id = str_trim(try verified.stdout catch "");
+    let matches = _docker_result_ok(verified) and post_id == image_id;
+    return map{ ok: matches, executed: true, verified: matches,
+        error: if matches { "" } else { "Docker image postcondition verification failed" },
+        image_id: if matches { image_id } else { "" }, image_id_exposed: matches,
+        output_exposed: false, literal_argv: true, shell_used: false,
+        network_enabled: network_enabled,
+        host_process_group_terminated: try built.process_group_terminated catch true,
+        output_truncated: try built.output_truncated catch false };
+}
+
+fn _live_docker_bytes_runner(argv, bytes, timeout_ms, max_output_bytes) {
+    return TERMINAL.private_run_bytes("docker", argv, bytes, ".", timeout_ms, max_output_bytes);
+}
+
+fn sys_docker_build(args) {
+    args = _strict_args(args, ["path", "tag", "timeout_ms", "max_context_bytes",
+        "max_entries", "max_depth", "allow_network"], "sys_docker_build");
+    if not map_has(args, "path") or not map_has(args, "tag") {
+        throw "sys_docker_build requires path and tag";
+    }
+    let network = try args.allow_network catch false;
+    if type(network) != "bool" { throw "allow_network must be boolean"; }
+    sec.require_trusted("build a Docker image from an immutable project snapshot",
+        "PB_DOCKER_BUILD_ENABLE");
+    if network and not sec.bool_env("PB_DOCKER_BUILD_NETWORK_ENABLE", false) {
+        throw "networked Docker builds require PB_DOCKER_BUILD_NETWORK_ENABLE=1";
+    }
+    if platform() != "linux" { throw "sys_docker_build currently requires the Linux Docker backend"; }
+    let tag = _docker_tag(args.tag);
+    let snapshot = _docker_context_snapshot(args.path,
+        try args.max_context_bytes catch 524288,
+        try args.max_entries catch 512, try args.max_depth catch 12);
+    let result = _docker_build_transaction(tag, snapshot,
+        _integer(try args.timeout_ms catch nil, 120000, 1000, 120000, "timeout_ms"),
+        network, _live_docker_bytes_runner);
+    result.format = "pb_mcp.docker-build.v1"; result.tag = tag;
+    result.context_sha256 = sha256(base64_encode_bytes(snapshot.bytes));
+    result.context_archive_bytes = snapshot.archive_bytes;
+    result.context_source_bytes = snapshot.source_bytes;
+    result.context_entries = snapshot.entry_count;
+    result.excluded_paths = snapshot.excluded_paths;
+    result.source_path_exposed = false;
+    result.capability = "PB_DOCKER_BUILD_ENABLE";
+    return result;
 }
 
 fn sys_docker_logs(args) {
-    let container = _safe_word(try args.container catch try args.name catch "", "");
-    if container == "" { return map{ ok: false, error: "container is required" }; }
-    let tail = sec.clamp(try args.tail catch 100, 1, 5000);
-    return _run("docker logs --tail " + str(tail) + " " + container, try args.max_chars catch 120000);
+    args = _strict_args(args, ["container", "name", "tail", "include_output", "max_output_bytes"], "sys_docker_logs");
+    if map_has(args, "container") == map_has(args, "name") { throw "provide exactly one of container or name"; }
+    sec.require_trusted("read Docker log metadata", "PB_CONTAINER_INSPECT_ENABLE");
+    let container = _safe_name(if map_has(args, "container") { args.container } else { args.name }, "container");
+    let tail = _integer(try args.tail catch nil, 100, 1, 5000, "tail");
+    let include = false; if map_has(args, "include_output") { include = args.include_output; }
+    if type(include) != "bool" { throw "include_output must be boolean"; }
+    if include { sec.require_trusted("expose redacted Docker log content", "PB_LOG_CONTENT_READ_ENABLE"); }
+    return _bounded_log_transaction("docker", container,
+        ["logs", "--tail", str(tail), container], include,
+        _integer(try args.max_output_bytes catch nil, 80000, 1024, 120000, "max_output_bytes"),
+        _live_docker_runner);
 }
 
 fn sys_journal_tail(args) {
-    let unit = _safe_word(try args.unit catch try args.service catch "", "");
-    let n = sec.clamp(try args.lines catch try args.n catch 100, 1, 5000);
-    let cmd = "journalctl -n " + str(n) + " --no-pager";
-    if unit != "" { cmd = cmd + " -u " + unit; }
-    return _run(cmd, try args.max_chars catch 120000);
+    args = _strict_args(args, ["unit", "service", "lines", "n", "include_output", "max_output_bytes"], "sys_journal_tail");
+    if map_has(args, "unit") and map_has(args, "service") { throw "unit and service are aliases"; }
+    if map_has(args, "lines") and map_has(args, "n") { throw "lines and n are aliases"; }
+    sec.require_trusted("read journal metadata", "PB_SYSTEM_LOG_READ_ENABLE");
+    let lines = _integer(if map_has(args, "lines") { args.lines } else { try args.n catch nil }, 100, 1, 5000, "lines");
+    let argv = ["-n", str(lines), "--no-pager", "--output=json"];
+    let unit: any = nil; if map_has(args, "unit") { unit = args.unit; } else if map_has(args, "service") { unit = args.service; }
+    let target = "journal"; if unit != nil and str_trim(str(unit)) != "" { target = _safe_name(unit, "unit"); array_push(argv, "-u"); array_push(argv, target); }
+    let include = false; if map_has(args, "include_output") { include = args.include_output; }
+    if type(include) != "bool" { throw "include_output must be boolean"; }
+    if include { sec.require_trusted("expose redacted journal content", "PB_LOG_CONTENT_READ_ENABLE"); }
+    return _journal_transaction(target, argv, include,
+        _integer(try args.max_output_bytes catch nil, 80000, 1024, 120000, "max_output_bytes"), _live_journal_runner);
 }
 
 fn sys_k8s_pods(args) {
-    let ns = _safe_word(try args.namespace catch "", "");
-    let cmd = "kubectl get pods";
-    if ns != "" { cmd = cmd + " -n " + ns; }
-    return _run(cmd, try args.max_chars catch 120000);
+    args = _strict_args(args, ["namespace", "max_entries", "max_output_bytes"], "sys_k8s_pods");
+    sec.require_trusted("inspect Kubernetes pods", "PB_K8S_INSPECT_ENABLE");
+    let argv = ["get", "pods", "-o", "json"];
+    let ns = if map_has(args, "namespace") { _safe_name(args.namespace, "namespace") } else { "default" };
+    array_push(argv, "-n"); array_push(argv, ns);
+    return _k8s_pods_transaction(ns, argv,
+        _integer(try args.max_entries catch nil, 100, 1, 500, "max_entries"),
+        _integer(try args.max_output_bytes catch nil, 80000, 1024, 120000, "max_output_bytes"), _live_kubectl_runner);
 }
 
 fn sys_k8s_logs(args) {
-    let pod = _safe_word(try args.pod catch "", "");
-    if pod == "" { return map{ ok: false, error: "pod is required" }; }
-    let ns = _safe_word(try args.namespace catch "", "");
-    let tail = sec.clamp(try args.tail catch 100, 1, 5000);
-    let cmd = "kubectl logs --tail " + str(tail) + " " + pod;
-    if ns != "" { cmd = cmd + " -n " + ns; }
-    return _run(cmd, try args.max_chars catch 120000);
+    args = _strict_args(args, ["pod", "namespace", "container", "tail", "include_output", "max_output_bytes"], "sys_k8s_logs");
+    sec.require_trusted("read Kubernetes log metadata", "PB_K8S_INSPECT_ENABLE");
+    let pod = _safe_name(try args.pod catch "", "pod");
+    let tail = _integer(try args.tail catch nil, 100, 1, 5000, "tail");
+    let argv = ["logs", "--tail", str(tail), pod];
+    let ns = if map_has(args, "namespace") { _safe_name(args.namespace, "namespace") } else { "default" };
+    array_push(argv, "-n"); array_push(argv, ns);
+    if map_has(args, "container") { array_push(argv, "-c"); array_push(argv, _safe_name(args.container, "container")); }
+    let include = false; if map_has(args, "include_output") { include = args.include_output; }
+    if type(include) != "bool" { throw "include_output must be boolean"; }
+    if include { sec.require_trusted("expose redacted Kubernetes log content", "PB_LOG_CONTENT_READ_ENABLE"); }
+    let result = _bounded_log_transaction("kubectl", pod, argv, include,
+        _integer(try args.max_output_bytes catch nil, 80000, 1024, 120000, "max_output_bytes"), _live_kubectl_runner);
+    result.namespace = ns; result.container = if map_has(args, "container") { args.container } else { nil };
+    result.format = "pb_mcp.k8s-logs.v1"; return result;
+}
+
+fn _pid(value) {
+    if type(value) != "number" or value != num_floor(value) or value <= 1 or value > PIDFD.MAX_PID {
+        throw "pid must be an integer in 2..4194304";
+    }
+    return value;
+}
+
+fn _process_identity_for_pid(pid) {
+    let loaded = try DIRFS.open_absolute("/proc/" + str(pid), false, false) catch nil;
+    if loaded == nil or not loaded.ok { return map{ ok: false, error: "process is unavailable" }; }
+    let comm = DIRFS.read_prefix_bytes(loaded, "comm", 256);
+    let stat = DIRFS.read_prefix_bytes(loaded, "stat", 4096); DIRFS.close(loaded);
+    if not comm.ok or not stat.ok { return map{ ok: false, error: "process identity cannot be read" }; }
+    let name = try str_trim(bytes_to_str(comm.bytes)) catch "";
+    let stat_text = try bytes_to_str(stat.bytes) catch "";
+    let close_at = str_find(stat_text, ") ");
+    if name == "" or len(name) > 128 or close_at < 0 { return map{ ok: false, error: "process identity is invalid" }; }
+    let fields = _words(str_slice(stat_text, close_at + 2, len(stat_text)));
+    if len(fields) < 20 or not regex_match(fields[19], "^[0-9]{1,32}$") {
+        return map{ ok: false, error: "process start identity is invalid" };
+    }
+    return map{ ok: true, name: name, start_ticks: fields[19] };
+}
+
+fn _resolve_unique_process_name(name) {
+    name = _safe_name(name, "name");
+    let root = DIRFS.open_absolute("/proc", false, false);
+    if not root.ok { return map{ ok: false, error: "procfs is unavailable" }; }
+    let listed = DIRFS.list(root, "root", 8192); let matches = [];
+    if listed.ok {
+        for i len(listed.entries) {
+            let text = listed.entries[i];
+            if regex_match(text, "^[0-9]{1,10}$") {
+                let pid = try parse_number(text) catch 0;
+                if pid > 1 and pid <= PIDFD.MAX_PID {
+                    let process = _process_identity_for_pid(pid);
+                    if process.ok and process.name == name { array_push(matches, map{ pid: pid, start_ticks: process.start_ticks }); }
+                }
+            }
+        }
+    }
+    DIRFS.close(root);
+    if not listed.ok or listed.truncated { return map{ ok: false, error: "process inventory was incomplete" }; }
+    if len(matches) != 1 { return map{ ok: false, error: if len(matches) == 0 { "process name was not found" } else { "process name is ambiguous; provide pid" }, match_count: len(matches) }; }
+    return map{ ok: true, pid: matches[0].pid, name: name, start_ticks: matches[0].start_ticks };
+}
+
+fn sys_process_kill(args) {
+    args = _strict_args(args, ["pid", "name", "signal", "confirm"], "sys_process_kill");
+    if map_has(args, "pid") == map_has(args, "name") { throw "provide exactly one of pid or name"; }
+    if not map_has(args, "confirm") or args.confirm != true { throw "confirm=true is required for process signalling"; }
+    sec.require_trusted("signal an identified Linux process", "PB_PROCESS_CONTROL_ENABLE");
+    if platform() != "linux" { throw "sys_process_kill requires Linux pidfd support"; }
+    let pid = 0; let expected_start: any = nil;
+    if map_has(args, "pid") { pid = _pid(args.pid); }
+    else { let resolved = _resolve_unique_process_name(args.name); if not resolved.ok { throw resolved.error; } pid = resolved.pid; expected_start = resolved.start_ticks; }
+    let self = PIDFD.current_pid(); if not self.ok or pid == self.pid { throw "refusing to signal the MCP server process"; }
+    let handle = PIDFD.open(pid); if not handle.ok { throw handle.error; }
+    let before = _process_identity_for_pid(pid);
+    if not before.ok or (map_has(args, "name") and
+       (before.name != args.name or before.start_ticks != expected_start)) {
+        PIDFD.close(handle); throw "process identity changed before signalling";
+    }
+    let signal = if map_has(args, "signal") { args.signal } else { "TERM" };
+    let result = try PIDFD.send(handle, signal) catch nil;
+    if result == nil { PIDFD.close(handle); throw "process signal was rejected"; }
+    result.process_still_exists = PIDFD.exists(handle); result.terminated = result.signal_sent and not result.process_still_exists;
+    result.handle_closed = PIDFD.close(handle);
+    result.format = "pb_mcp.process-signal.v1"; result.process_name = before.name;
+    result.confirmed = true; result.pidfd = true; result.pid_reuse_safe = true;
+    result.name_resolution = if map_has(args, "pid") { "pid" } else { "unique-exact-name" };
+    result.capability = "PB_PROCESS_CONTROL_ENABLE"; return result;
+}
+
+fn _live_journal_runner(argv, timeout_ms, max_output_bytes) { return _run("journalctl", argv, ".", timeout_ms, max_output_bytes); }
+fn _live_kubectl_runner(argv, timeout_ms, max_output_bytes) { return _run("kubectl", argv, ".", timeout_ms, max_output_bytes); }
+
+fn _redacted_log_lines(text, maximum = 5000) {
+    let out = []; let lines = str_split(str(text), "\n"); let total = 0;
+    for i len(lines) { if lines[i] != "" { total = total + 1; if len(out) < maximum {
+        array_push(out, if sec.looks_like_secret(lines[i]) { "[redacted]" } else { lines[i] });
+    } } }
+    return map{ lines: out, total: total, truncated: total > len(out) };
+}
+
+fn _bounded_log_transaction(program, target, argv, include, output_limit, runner) {
+    let raw = runner(argv, 10000, output_limit);
+    let text = if str_trim(try raw.stdout catch "") != "" { raw.stdout } else { try raw.stderr catch "" };
+    let parsed = _redacted_log_lines(text);
+    let result = map{ ok: _docker_result_ok(raw), format: "pb_mcp.container-logs.v1",
+        executed: try raw.executed catch false, program: program, target: target,
+        line_count: parsed.total, content_sha256: sha256(str_join(parsed.lines, "\n")),
+        output_exposed: include, secrets_redacted: true, shell_used: false,
+        output_truncated: (try raw.output_truncated catch false) or parsed.truncated,
+        process_group_terminated: try raw.process_group_terminated catch true };
+    if include { result.lines = parsed.lines; }
+    if not result.ok { result.error = "bounded log request failed"; }
+    return result;
+}
+
+fn _journal_transaction(target, argv, include, output_limit, runner) {
+    let raw = runner(argv, 10000, output_limit);
+    if not _docker_result_ok(raw) { return map{ ok: false, executed: try raw.executed catch false,
+        format: "pb_mcp.journal.v1", target: target, entries: [], output_exposed: false,
+        error: "journal query failed" }; }
+    let entries = []; let total = 0; let malformed = 0; let lines = str_split(raw.stdout, "\n");
+    for i len(lines) { let line = str_trim(lines[i]); if line == "" { continue; }
+        let item = try json_parse(line) catch nil; if type(item) != "map" { malformed = malformed + 1; continue; }
+        total = total + 1; let message = str(try item.MESSAGE catch "");
+        let entry = map{ timestamp_us: str(try item.__REALTIME_TIMESTAMP catch ""),
+            priority: str(try item.PRIORITY catch ""), message_sha256: sha256(message),
+            message_redacted: sec.looks_like_secret(message) };
+        if include { entry.message = if entry.message_redacted { "[redacted]" } else { message }; }
+        array_push(entries, entry);
+    }
+    return map{ ok: malformed == 0, format: "pb_mcp.journal.v1", executed: true,
+        target: target, entries: entries, entry_count: total, malformed_entries: malformed,
+        output_exposed: include, secrets_redacted: true, shell_used: false,
+        output_truncated: try raw.output_truncated catch false,
+        process_group_terminated: try raw.process_group_terminated catch true };
+}
+
+fn _k8s_pods_transaction(namespace, argv, maximum, output_limit, runner) {
+    let raw = runner(argv, 10000, output_limit);
+    if not _docker_result_ok(raw) { return map{ ok: false, executed: try raw.executed catch false,
+        format: "pb_mcp.k8s-pods.v1", namespace: namespace, pods: [], error: "pod inventory failed" }; }
+    let document = try json_parse(raw.stdout) catch nil; let items = try document.items catch nil;
+    if type(items) != "array" { throw "kubectl returned an invalid pod document"; }
+    let pods = [];
+    for i len(items) { if len(pods) < maximum {
+        let item = items[i]; let statuses = try item.status.containerStatuses catch [];
+        let ready = len(statuses) > 0; let restarts = 0;
+        for j len(statuses) { if not (try statuses[j].ready catch false) { ready = false; } restarts = restarts + (try statuses[j].restartCount catch 0); }
+        array_push(pods, map{ name: str(try item.metadata.name catch ""),
+            phase: str(try item.status.phase catch "Unknown"), ready: ready,
+            restarts: restarts, node: str(try item.spec.nodeName catch ""),
+            start_time: str(try item.status.startTime catch "") });
+    } }
+    return map{ ok: not (try raw.output_truncated catch false), format: "pb_mcp.k8s-pods.v1",
+        executed: true, namespace: namespace, pods: pods, pod_count: len(items),
+        returned_entries: len(pods), entries_truncated: len(items) > len(pods),
+        raw_output_exposed: false, shell_used: false,
+        process_group_terminated: try raw.process_group_terminated catch true };
+}
+
+fn _k8s_manifest_snapshot(path, max_bytes = 524288, max_documents = 64) {
+    path = sec.safe_rel_path(path, "");
+    if path == "" or (not str_ends_with(str_lower(path), ".yaml") and
+       not str_ends_with(str_lower(path), ".yml") and not str_ends_with(str_lower(path), ".json")) {
+        throw "manifest path must end in .yaml, .yml, or .json";
+    }
+    max_bytes = _integer(max_bytes, 524288, 1, 524288, "max_bytes");
+    max_documents = _integer(max_documents, 64, 1, 64, "max_documents");
+    let loaded = sec.read_project_bytes_info(path, max_bytes);
+    if loaded.truncated { throw "Kubernetes manifest exceeds max_bytes"; }
+    let text = try bytes_to_str(loaded.bytes) catch nil;
+    if text == nil or str_trim(text) == "" or str_contains(text, strfromcharcode(0)) {
+        throw "Kubernetes manifest must be non-empty valid UTF-8 without NUL";
+    }
+    let documents = 1; let lines = str_split(text, "\n");
+    for i len(lines) { if str_trim(lines[i]) == "---" { documents = documents + 1; } }
+    if documents > max_documents { throw "Kubernetes manifest exceeds max_documents"; }
+    return map{ ok: true, format: "pb_mcp.k8s-manifest-snapshot.v1",
+        bytes: loaded.bytes, path: path, size: loaded.source_size,
+        documents: documents, descriptor_confined: loaded.race_resistant,
+        immutable_for_operation: true, source_path_exposed: false };
+}
+
+fn _k8s_resources(text, maximum = 256) {
+    let out = []; let seen = map{}; let lines = str_split(str(text), "\n");
+    for i len(lines) {
+        let value = str_trim(lines[i]);
+        if value != "" {
+            if len(value) > 320 or not regex_match(value,
+               "^[a-z0-9][a-z0-9.:-]*/[A-Za-z0-9][A-Za-z0-9_.:-]{0,252}$") {
+                return map{ ok: false, error: "kubectl returned a non-resource-name line" };
+            }
+            if not map_has(seen, value) {
+                if len(out) >= maximum { return map{ ok: false, error: "resource result exceeds limit" }; }
+                seen[value] = true; array_push(out, value);
+            }
+        }
+    }
+    return map{ ok: len(out) > 0, resources: array_sort(out), count: len(out),
+        error: if len(out) > 0 { "" } else { "kubectl returned no resource names" } };
+}
+
+fn _k8s_apply_transaction(snapshot, field_manager, timeout_ms, runner) {
+    let dry = runner(["apply", "--dry-run=client", "--validate=false",
+        "--field-manager=" + field_manager, "-f", "-", "-o", "name"],
+        snapshot.bytes, timeout_ms, 32768);
+    if not _docker_result_ok(dry) {
+        return map{ ok: false, executed: false, validated: false, verified: false,
+            error: "Kubernetes client dry-run failed", output_exposed: false };
+    }
+    let planned = _k8s_resources(try dry.stdout catch "", 256);
+    if not planned.ok {
+        return map{ ok: false, executed: false, validated: false, verified: false,
+            error: planned.error, output_exposed: false };
+    }
+    let applied = runner(["apply", "--field-manager=" + field_manager,
+        "-f", "-", "-o", "name"], snapshot.bytes, timeout_ms, 32768);
+    if not _docker_result_ok(applied) {
+        return map{ ok: false, executed: true, validated: true, verified: false,
+            partial_apply_possible: true, error: "Kubernetes apply failed",
+            output_exposed: false };
+    }
+    let changed = _k8s_resources(try applied.stdout catch "", 256);
+    if not changed.ok or changed.resources != planned.resources {
+        return map{ ok: false, executed: true, validated: true, verified: false,
+            partial_apply_possible: true, error: "Kubernetes apply resource set differed from dry-run",
+            output_exposed: false };
+    }
+    let fetched = runner(["get", "-f", "-", "-o", "name"],
+        snapshot.bytes, 30000, 32768);
+    let observed = if _docker_result_ok(fetched) {
+        _k8s_resources(try fetched.stdout catch "", 256)
+    } else { map{ ok: false, resources: [], error: "Kubernetes post-apply query failed" } };
+    let verified = observed.ok and observed.resources == changed.resources;
+    return map{ ok: verified, executed: true, validated: true, verified: verified,
+        resources: if verified { observed.resources } else { [] },
+        resource_count: if verified { len(observed.resources) } else { 0 },
+        partial_apply_possible: not verified,
+        error: if verified { "" } else { "Kubernetes postcondition verification failed" },
+        output_exposed: false, manifest_exposed: false, literal_argv: true,
+        shell_used: false, process_groups_terminated: true,
+        transactional: false };
+}
+
+fn _live_kubectl_bytes_runner(argv, bytes, timeout_ms, max_output_bytes) {
+    return TERMINAL.private_run_bytes("kubectl", argv, bytes, ".", timeout_ms, max_output_bytes);
+}
+
+fn sys_k8s_apply(args) {
+    args = _strict_args(args, ["manifest_path", "path", "field_manager", "timeout_ms",
+        "max_bytes", "max_documents"], "sys_k8s_apply");
+    let has_manifest = map_has(args, "manifest_path"); let has_path = map_has(args, "path");
+    if has_manifest == has_path { throw "provide exactly one of manifest_path or path"; }
+    let field_manager = try args.field_manager catch "pb-mcp-server";
+    if type(field_manager) != "string" or len(field_manager) < 1 or len(field_manager) > 128
+       or not regex_match(field_manager, "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$") {
+        throw "field_manager must be a bounded Kubernetes manager name";
+    }
+    sec.require_trusted("apply a bounded immutable Kubernetes manifest",
+        "PB_K8S_APPLY_ENABLE");
+    if platform() != "linux" { throw "sys_k8s_apply currently requires the Linux kubectl backend"; }
+    let snapshot = _k8s_manifest_snapshot(if has_manifest { args.manifest_path } else { args.path },
+        try args.max_bytes catch 524288, try args.max_documents catch 64);
+    let result = _k8s_apply_transaction(snapshot, field_manager,
+        _integer(try args.timeout_ms catch nil, 60000, 1000, 120000, "timeout_ms"),
+        _live_kubectl_bytes_runner);
+    result.format = "pb_mcp.k8s-apply.v1";
+    result.manifest_sha256 = sha256(base64_encode_bytes(snapshot.bytes));
+    result.manifest_bytes = snapshot.size; result.document_count = snapshot.documents;
+    result.manifest_path_exposed = false; result.field_manager = field_manager;
+    result.capability = "PB_K8S_APPLY_ENABLE";
+    return result;
 }
 
 fn call_system(tool, args) {
@@ -104,32 +1081,36 @@ fn call_system(tool, args) {
     if tool == "system_network_interfaces" { return system_network_interfaces(args); }
     if tool == "sys_hardware_info" { return sys_hardware_info(args); }
     if tool == "sys_cron_list" { return sys_cron_list(args); }
+    if tool == "sys_cron_add" { return sys_cron_add(args); }
+    if tool == "sys_service_control" { return sys_service_control(args); }
+    if tool == "sys_docker_exec" { return sys_docker_exec(args); }
+    if tool == "sys_docker_build" { return sys_docker_build(args); }
     if tool == "sys_docker_ps" { return sys_docker_ps(args); }
     if tool == "sys_docker_logs" { return sys_docker_logs(args); }
     if tool == "sys_journal_tail" { return sys_journal_tail(args); }
     if tool == "sys_k8s_pods" { return sys_k8s_pods(args); }
     if tool == "sys_k8s_logs" { return sys_k8s_logs(args); }
+    if tool == "sys_process_kill" { return sys_process_kill(args); }
+    if tool == "sys_k8s_apply" { return sys_k8s_apply(args); }
     return nil;
 }
 
 fn implemented_tools() {
-    return [
-        "system_env_get",
-        "system_process_list",
-        "system_disk_usage",
-        "system_network_interfaces",
-        "sys_hardware_info",
-        "sys_cron_list",
-        "sys_docker_ps",
-        "sys_docker_logs",
-        "sys_journal_tail",
-        "sys_k8s_pods",
-        "sys_k8s_logs",
-    ];
+    return ["system_env_get", "system_process_list", "system_disk_usage",
+        "system_network_interfaces", "sys_hardware_info", "sys_cron_list", "sys_cron_add",
+        "sys_service_control", "sys_docker_exec", "sys_docker_build",
+        "sys_docker_ps", "sys_docker_logs", "sys_journal_tail",
+        "sys_k8s_pods", "sys_k8s_logs", "sys_k8s_apply", "sys_process_kill"];
 }
 
-export implemented_tools, call_system,
-       system_env_get, system_process_list, system_disk_usage,
-       system_network_interfaces, sys_hardware_info, sys_cron_list,
+export implemented_tools, call_system, system_env_get, system_process_list,
+       system_disk_usage, system_network_interfaces, sys_hardware_info,
+       sys_cron_list, sys_cron_add, sys_service_control, sys_docker_exec, sys_docker_build,
        sys_docker_ps, sys_docker_logs, sys_journal_tail,
-       sys_k8s_pods, sys_k8s_logs;
+       sys_k8s_pods, sys_k8s_logs, sys_k8s_apply, sys_process_kill, _parse_crontab, _cron_schedule,
+       _cron_command, _cron_add_transaction, _service_name, _service_action,
+       _service_control_transaction, _docker_exec_command, _docker_exec_program_allowed,
+       _docker_exec_transaction, _docker_tag, _docker_context_snapshot,
+       _docker_build_transaction, _k8s_manifest_snapshot, _k8s_resources,
+       _k8s_apply_transaction, _docker_ps_transaction, _bounded_log_transaction,
+       _journal_transaction, _k8s_pods_transaction, _resolve_unique_process_name;

@@ -1,0 +1,101 @@
+let IDE = import("src/ide_tools.sapp");
+let FUNCTIONAL = import("src/functional_registry.sapp");
+let CATALOG = import("src/catalog.sapp");
+let SECURITY = import("src/security.sapp");
+
+fn expect(value, message) { if not value { throw "FAIL IDE quality: " + message; } }
+
+let ROOT = ".pb-mcp-ide-quality-test";
+let FORMAT_PATH = ROOT + "/format.sapp";
+let DIAG_PATH = ROOT + "/diagnostics.sapp";
+let runtime = "../pblang/target/release/pblang";
+let fixture = "tests/fixtures/pb_mcp_ide_format_fixture.sapp";
+
+fn cleanup() {
+    try fs_remove(FORMAT_PATH + ".update.lock") catch nil;
+    try fs_remove(DIAG_PATH + ".update.lock") catch nil;
+    try fs_remove(FORMAT_PATH) catch nil;
+    try fs_remove(DIAG_PATH) catch nil;
+    try fs_remove(ROOT) catch nil;
+}
+
+fn run_format(environment, label) {
+    let argv = environment;
+    argv[len(argv)] = "PB_IDE_FORMAT_PATH=" + FORMAT_PATH;
+    argv[len(argv)] = runtime; argv[len(argv)] = "run";
+    argv[len(argv)] = fixture; argv[len(argv)] = "--allow-all";
+    let result = proc_spawn_wait("/usr/bin/env", argv);
+    expect(result.exit_code == 0 and str_contains(result.stdout, "pb_mcp_ide_format_fixture_pass"),
+        label + ": " + result.stderr);
+}
+
+cleanup();
+fs_mkdirs(ROOT);
+fs_write_bytes(FORMAT_PATH, str_to_bytes("fn sample(){\nlet value=1+2;\nreturn value;\n}\n"));
+fs_write_bytes(DIAG_PATH, str_to_bytes("fn sample() {\n    print missing_name;\n}\n"));
+
+let preview = IDE.pblang_format_preview(map{
+    path: FORMAT_PATH, preview_chars: 30, max_chars: 20000, max_line_length: 120
+});
+expect(preview.ok and preview.executed and preview.changed and preview.preview_truncated,
+    "format preview must execute without mutating and expose bounded state");
+expect(str_contains(preview.preview, "fn sample()") and len(preview.original_sha256) == 64
+       and len(preview.formatted_sha256) == 64 and preview.original_sha256 != preview.formatted_sha256,
+    "format preview must return useful deterministic metadata");
+expect(SECURITY.read_project_text(FORMAT_PATH, 20000) ==
+    "fn sample(){\nlet value=1+2;\nreturn value;\n}\n",
+    "preview must not modify the source file");
+
+let native_dx = IDE.pblang_source_diagnostics(map{
+    path: DIAG_PATH, severity: "error", max_diagnostics: 1, max_chars: 20000
+});
+expect(native_dx.ok and not native_dx.analysis_ok and native_dx.returned == 1
+       and native_dx.counts.error >= 1 and native_dx.engine == "pblang-selfhost-ast-semantic-diagnostics",
+    "native diagnostics must report semantic errors with stable metadata");
+let vscode_dx = IDE.vscode_get_diagnostics(map{ path: DIAG_PATH, severity: "error", max_diagnostics: 1 });
+let zed_dx = IDE.zed_get_diagnostics(map{ path: DIAG_PATH, severity: "error", max_diagnostics: 1 });
+expect(vscode_dx.client == "vscode" and zed_dx.client == "zed"
+       and vscode_dx.returned == 1 and zed_dx.returned == 1,
+    "editor adapters must expose real shared diagnostics instead of placeholders");
+
+run_format(["-u", "PB_IDE_WRITE_ENABLE", "PB_NETWORK_PROFILE=local", "PB_IDE_FORMAT_EXPECTED=deny"],
+    "format is disabled by default");
+run_format(["PB_NETWORK_PROFILE=public", "PB_IDE_WRITE_ENABLE=1", "PB_IDE_FORMAT_EXPECTED=deny"],
+    "public profile remains denied");
+run_format(["PB_NETWORK_PROFILE=local", "PB_IDE_WRITE_ENABLE=1", "PB_IDE_FORMAT_EXPECTED=allow"],
+    "explicit trusted formatter capability");
+let formatted = SECURITY.read_project_text(FORMAT_PATH, 20000);
+expect(formatted == "fn sample(){\n    let value=1 + 2;\n    return value;\n}\n",
+    "formatter must publish the native deterministic result");
+run_format(["PB_NETWORK_PROFILE=local", "PB_IDE_WRITE_ENABLE=1", "PB_IDE_FORMAT_EXPECTED=allow"],
+    "idempotent second format");
+expect(SECURITY.read_project_text(FORMAT_PATH, 20000) == formatted,
+    "second format must be idempotent");
+
+for tool in ["pblang_format_preview", "pblang_source_diagnostics",
+             "vscode_get_diagnostics", "zed_get_diagnostics", "ide_format_document"] {
+    let state = FUNCTIONAL.classify(tool, true);
+    expect(state.status == "complete" and len(state.evidence_ids) == 3,
+        tool + " must be complete with exact evidence");
+    expect(FUNCTIONAL.validate_arguments(tool, map{ path: FORMAT_PATH }).ok,
+        tool + " valid schema rejected");
+    expect(not FUNCTIONAL.validate_arguments(tool, map{ path: "../outside" }).ok,
+        tool + " traversal must fail schema validation");
+    expect(not FUNCTIONAL.validate_arguments(tool, map{ path: FORMAT_PATH, typo: true }).ok,
+        tool + " unknown arguments must be rejected");
+}
+expect(not FUNCTIONAL.classify("ide_format_document", true).public_mcp,
+    "in-place formatting must remain private");
+expect(CATALOG.find_tool("pblang_format_preview") != nil
+       and CATALOG.find_tool("pblang_source_diagnostics") != nil,
+    "new native tools must be discoverable");
+
+let escaped = try { IDE.pblang_source_diagnostics(map{ path: "../outside" }); false } catch true;
+expect(escaped, "direct diagnostics traversal must fail closed");
+let invalid_severity = try {
+    IDE.pblang_source_diagnostics(map{ path: DIAG_PATH, severity: "fatal" }); false
+} catch true;
+expect(invalid_severity, "unknown severity must fail closed");
+
+cleanup();
+print "pb_mcp_ide_quality_contract_pass";

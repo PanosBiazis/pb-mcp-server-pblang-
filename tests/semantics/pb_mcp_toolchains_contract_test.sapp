@@ -1,0 +1,71 @@
+let APP = import("src/app_tools.sapp");
+let REGISTRY = import("src/functional_registry.sapp");
+let PROTOCOL = import("src/mcp_protocol.sapp");
+
+fn expect(condition, message) { if not condition { throw "FAIL pb_mcp_toolchains: " + message; } }
+fn expect_throw(callable, message) {
+    let failed = try { callable(); false } catch true;
+    expect(failed, message);
+}
+fn call(arguments) {
+    return PROTOCOL.handle(map{ jsonrpc: "2.0", id: 1, method: "tools/call",
+        params: map{ name: "coding_agent_toolchains_catalog", arguments: arguments } });
+}
+
+let full = APP.coding_agent_toolchains_catalog(map{});
+expect(full.format == "pb-mcp.coding_agent_toolchains.v1" and full.version == "0.3.0"
+    and full.total_toolchains == 8 and full.matched_toolchains == 8
+    and full.returned_toolchains == 8 and not full.truncated,
+    "empty arguments preserve a complete deterministic catalog");
+expect(full.available_toolchains == full.toolchains
+    and full.toolchains[0].id == "codex" and full.toolchains[7].id == "pb-mcp",
+    "Rust-compatible and PBLang-native fields share one stable ordering");
+expect(not full.external_control and not full.execution_performed
+    and not full.installation_detection_performed and full.pairings_are_templates,
+    "catalog cannot be mistaken for installation, authentication, or execution evidence");
+for i len(full.toolchains) {
+    let item = full.toolchains[i];
+    expect(item.id == item.name and item.capabilities == item.tools
+        and item.availability == "integration-reference"
+        and not item.installed_or_authenticated and not item.external_control,
+        "every item exposes compatibility fields and a fail-closed availability boundary");
+}
+for i len(full.pairings) {
+    expect(full.pairings[i].workflow_template_only,
+        "pairings are templates rather than successful tool execution");
+}
+
+let agents = APP.coding_agent_toolchains_catalog(map{ kind: "coding-agent", limit: 2 });
+expect(agents.matched_toolchains == 4 and agents.returned_toolchains == 2 and agents.truncated
+    and agents.toolchains[0].kind == "coding-agent" and agents.toolchains[1].kind == "coding-agent",
+    "kind filtering reports exact match and truncation counts");
+let search = APP.coding_agent_toolchains_catalog(map{ q: "consensus" });
+expect(search.matched_toolchains == 1 and search.toolchains[0].id == "hermes",
+    "case-insensitive bounded search covers commands, tools, and descriptions");
+expect_throw(fn() { APP.coding_agent_toolchains_catalog(map{ query: "a", q: "b" }); },
+    "query aliases are mutually exclusive");
+expect_throw(fn() { APP.coding_agent_toolchains_catalog(map{ kind: "unknown" }); },
+    "unknown kinds fail closed");
+expect_throw(fn() { APP.coding_agent_toolchains_catalog(map{ query: "bad\nquery" }); },
+    "control characters fail closed");
+expect_throw(fn() { APP.coding_agent_toolchains_catalog(map{ limit: 0 }); },
+    "invalid limits fail closed");
+expect_throw(fn() { APP.coding_agent_toolchains_catalog(map{ execute: true }); },
+    "effect-like unknown arguments fail closed");
+
+let status = REGISTRY.classify("coding_agent_toolchains_catalog", true);
+expect(status.status == "complete" and status.public_mcp and len(status.evidence_ids) == 3,
+    "catalog is complete only with strict schema and named evidence");
+expect(not REGISTRY.validate_arguments("coding_agent_toolchains_catalog", map{
+    query: "x", q: "y"
+}).ok, "public registry enforces alias exclusivity");
+let public_result = call(map{ kind: "mcp-server" });
+expect(not public_result.value.result.isError
+    and public_result.value.result.structuredContent.returned_toolchains == 1
+    and public_result.value.result.structuredContent.toolchains[0].id == "pb-mcp",
+    "strict filtered catalog is available through public MCP");
+let public_extra = call(map{ execute: true });
+expect(public_extra.value.error.code == -32602,
+    "public MCP rejects any effect-like extension before dispatch");
+
+print "pb_mcp_toolchains_contract_pass";

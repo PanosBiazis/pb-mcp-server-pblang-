@@ -1,43 +1,113 @@
 // Native pblang translations for context packing helpers.
 
 let sec = import("src/security.sapp");
-let texttools = import("src/text_tools.sapp");
+let completion = import("src/completion_tools.sapp");
 
-fn _clip(s, max_chars) {
-    s = str(s);
-    max_chars = sec.clamp(max_chars, 1, sec.MAX_READ_CHARS);
-    if len(s) <= max_chars { return s; }
-    return str_slice(s, 0, max_chars) + "\n... truncated at " + str(max_chars) + " chars";
+fn _has_control(value) {
+    for i len(value) {
+        let code = strcharcodeat(value, i);
+        if code < 32 or code == 127 { return true; }
+    }
+    return false;
+}
+
+fn _strict(args, allowed) {
+    if args == nil { args = map{}; }
+    if type(args) != "map" { throw "pack_context arguments must be an object"; }
+    let keys = map_keys(args);
+    for i len(keys) {
+        let found = false;
+        for j len(allowed) { if keys[i] == allowed[j] { found = true; break; } }
+        if not found { throw "unknown pack_context argument: " + str(keys[i]); }
+    }
+    return args;
+}
+
+fn _integer(value, label, low, high, fallback) {
+    if value == nil { return fallback; }
+    if type(value) != "number" or value != num_floor(value) or value < low or value > high {
+        throw label + " must be an integer between " + str(low) + " and " + str(high);
+    }
+    return value;
+}
+
+fn _arrays(args) {
+    if map_has(args, "segments") and map_has(args, "items") { throw "segments and items are mutually exclusive"; }
+    if map_has(args, "segment_labels") and map_has(args, "labels") { throw "segment_labels and labels are mutually exclusive"; }
+    let segments = try args.segments catch try args.items catch nil;
+    let labels = try args.segment_labels catch try args.labels catch [];
+    if type(segments) != "array" or len(segments) < 1 or len(segments) > 256 {
+        throw "segments must contain 1 to 256 strings";
+    }
+    if type(labels) != "array" or (len(labels) != 0 and len(labels) != len(segments)) {
+        throw "segment_labels must be empty or have exactly one label per segment";
+    }
+    let clean_segments = []; let clean_labels = []; let total = 0;
+    for i len(segments) {
+        if type(segments[i]) != "string" or len(segments[i]) > sec.MAX_READ_CHARS {
+            throw "each segment must be a string of at most 200000 characters";
+        }
+        let label = if len(labels) == 0 { "segment-" + str(i + 1) } else { labels[i] };
+        if type(label) != "string" or len(label) < 1 or len(label) > 128 or _has_control(label) {
+            throw "each segment label must contain 1 to 128 characters without controls";
+        }
+        total = total + len(segments[i]) + len(label) + 5;
+        if total > sec.MAX_READ_CHARS { throw "combined labeled context exceeds 200000 characters"; }
+        clean_segments[len(clean_segments)] = segments[i];
+        clean_labels[len(clean_labels)] = label;
+    }
+    return map{ segments: clean_segments, labels: clean_labels, original_chars: total };
+}
+
+fn _mode(args) {
+    let mode = try args.mode catch nil;
+    let legacy = try args.compress catch nil;
+    if legacy != nil and type(legacy) != "bool" { throw "compress must be boolean"; }
+    if mode == nil { mode = if legacy == true { "dense" } else { "head_tail" }; }
+    if type(mode) != "string" or (mode != "truncate" and mode != "head_tail" and
+       mode != "lines_only" and mode != "dense") {
+        throw "mode must be truncate, head_tail, lines_only, or dense";
+    }
+    return mode;
 }
 
 fn pack_context(args) {
-    if args == nil { args = map{}; }
-    let segments = try args.segments catch try args.items catch [];
-    let labels = try args.segment_labels catch try args.labels catch [];
-    let max_chars = sec.clamp(try args.max_chars catch 12000, 256, sec.MAX_READ_CHARS);
-    let out = "";
-    let used = 0;
-    let packed = 0;
-    for i len(segments) {
-        let label = if i < len(labels) { str(labels[i]) } else { "segment-" + str(i + 1) };
-        let body = str(segments[i]);
-        let block = "## " + label + "\n" + body + "\n";
-        if used + len(block) > max_chars {
-            let remaining = max_chars - used;
-            if remaining > 32 {
-                out = out + _clip(block, remaining);
-                packed = packed + 1;
-                used = max_chars;
-            }
-            break;
-        }
-        out = out + block;
-        used = used + len(block);
-        packed = packed + 1;
+    args = _strict(args, ["segments", "items", "segment_labels", "labels", "max_chars",
+                          "mode", "dedupe_lines", "collapse_whitespace", "compress"]);
+    let data = _arrays(args);
+    let max_chars = _integer(try args.max_chars catch nil, "max_chars", 1, sec.MAX_READ_CHARS, 12000);
+    let mode = _mode(args);
+    let dedupe = try args.dedupe_lines catch false;
+    let collapse = try args.collapse_whitespace catch false;
+    if type(dedupe) != "bool" or type(collapse) != "bool" {
+        throw "dedupe_lines and collapse_whitespace must be boolean";
     }
-    let compressed = try args.compress catch false;
-    if compressed == true { out = texttools.compress_simplify_whitespace(out, max_chars); }
-    return map{ text: out, chars: len(out), packed_segments: packed, total_segments: len(segments), truncated: packed < len(segments) };
+    let raw = "";
+    for i len(data.segments) {
+        if i > 0 { raw = raw + "\n"; }
+        raw = raw + "## " + data.labels[i] + "\n" + data.segments[i];
+    }
+    let compressed = completion.call_completion("compress_context", map{
+        text: raw, max_chars: max_chars, mode: mode,
+        dedupe_lines: dedupe, collapse_whitespace: collapse
+    });
+    if compressed == nil or not (try compressed.ok catch false) { throw "context compression failed"; }
+    let represented = [];
+    for i len(data.labels) {
+        if str_contains(compressed.text, "## " + data.labels[i] + "\n") {
+            represented[len(represented)] = data.labels[i];
+        }
+    }
+    return map{
+        ok: true, format: "pb_mcp.pack_context.v2", text: compressed.text,
+        chars: len(compressed.text), output_chars: len(compressed.text), max_chars: max_chars,
+        total_segments: len(data.segments), packed_segments: len(represented),
+        represented_labels: represented, truncated: compressed.truncated,
+        mode: mode, dedupe_lines: dedupe,
+        collapse_whitespace: collapse or mode == "dense",
+        original_chars: len(raw), processed_chars: compressed.processed_chars,
+        executes: false, method: "labeled-bounded-context-v2"
+    };
 }
 
 fn call_context(tool, args) {

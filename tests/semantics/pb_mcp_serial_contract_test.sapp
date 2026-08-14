@@ -1,0 +1,42 @@
+let NET=import("src/net_iot_tools.sapp");let SERIAL=import("stdlib:linux_serial.sapp");
+let F=import("src/functional_registry.sapp");
+fn expect(v,m){if not v{throw "FAIL MCP serial: "+m;}}
+fn rejected(w) { return try { w(); false } catch true; }
+let pair=SERIAL.test_pty_pair();expect(pair.ok,"test PTY");
+// A PTY master reports EIO when no slave descriptor remains open. Physical
+// serial devices do not have that lifecycle, so retain one test-only slave.
+let keeper=SERIAL.open_port(pair.path,115200);expect(keeper.ok,"test PTY keeper");
+let incoming=[0,65,128,255];expect(SERIAL.test_write_master(pair,incoming,500).ok,"fixture write");
+let read=NET.net_tool("net_serial_read",map{port:pair.path,baud_rate:115200,bytes:16,timeout_ms:500});
+expect(read.ok and read.bytes_read==4 and read.data_base64==base64_encode_bytes(incoming)
+ and read.termios_restored and read.descriptor_bound,"net binary read");
+let payload=[255,0,10,66];let write=NET.iot_tool("iot_serial_write",map{port:pair.path,
+ data:base64_encode_bytes(payload),encoding:"base64",baud:115200,timeout_ms:500,confirm:true});
+expect(write.ok and write.bytes_sent==4 and write.termios_restored,"IoT binary write");
+let received=SERIAL.test_read_master(pair,16,500);expect(received.ok and received.bytes==payload,
+ "fixture receives exact bytes: "+json_stringify(received));
+let iot_in=[7,0,200,10];expect(SERIAL.test_write_master(pair,iot_in,500).ok,"second fixture write");
+let iot_read=NET.iot_tool("iot_serial_read",map{port:pair.path,baud:115200,max_bytes:16,timeout_ms:500});
+expect(iot_read.ok and iot_read.data_base64==base64_encode_bytes(iot_in),"IoT binary read alias");
+let net_out=[9,8,0,255];let net_write=NET.net_tool("net_serial_send",map{port:pair.path,
+ data:base64_encode_bytes(net_out),encoding:"base64",baud_rate:115200,timeout_ms:500,confirm:true});
+let net_received=SERIAL.test_read_master(pair,16,500);
+expect(net_write.ok and net_received.ok and net_received.bytes==net_out,"net binary write alias");
+SERIAL.close(keeper);
+SERIAL.close_test_pty(pair);
+let outside=NET.iot_tool("iot_serial_read",map{port:"/tmp/x"});
+expect(rejected(fn(){NET.net_tool("net_serial_send",map{port:"/dev/ttyUSB0",data:"x"});})
+ and not outside.ok and not outside.executed,"confirm and namespace deny");
+let denied=proc_spawn_wait("/usr/bin/env",["-u","PB_NET_SERIAL_READ_ENABLE","-u","PB_IOT_SERIAL_WRITE_ENABLE",
+ "../pblang/target/release/pblang","run","tests/fixtures/pb_mcp_serial_default_deny_fixture.sapp","--allow-all"]);
+expect(denied.exit_code==0 and str_contains(denied.stdout,"pb_mcp_serial_default_deny_pass"),"default deny child");
+let names=["net_serial_read","net_serial_send","iot_serial_read","iot_serial_write"];
+for i len(names) {
+ let record=F.classify(names[i],true);
+ expect(record.status=="complete" and not record.public_mcp,"complete private "+names[i]);
+}
+let bad_baud=F.validate_arguments("net_serial_read",map{port:"/dev/ttyUSB0",baud:12345});
+let bad_confirm=F.validate_arguments("net_serial_send",map{port:"/dev/ttyUSB0",data:"x",confirm:false});
+expect(not bad_baud.ok and not bad_confirm.ok,
+ "registry rejects unsupported baud and missing confirmation: "+json_stringify([bad_baud,bad_confirm]));
+print "pb_mcp_serial_contract_pass";

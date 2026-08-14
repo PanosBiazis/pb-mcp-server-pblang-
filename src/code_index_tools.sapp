@@ -1,12 +1,45 @@
 // Native pblang translation for lightweight persisted code index tools.
 
-let FS = import("stdlib:fs.sapp");
 let sec = import("src/security.sapp");
 let core = import("src/core_tools.sapp");
 let codebase = import("src/codebase_tools.sapp");
+let SHA256 = import("stdlib:sha256_pb.sapp");
 
 let INDEX_PATH = ".mint-mcp/code-index.json";
 let MANIFEST_PATH = ".mint-mcp/file-manifest.jsonl";
+let MAX_INDEX_BYTES = 8388608;
+let MAX_INDEX_FILES = 2000;
+let MAX_SYMBOLS_PER_FILE = 500;
+
+fn _strict(args, allowed, tool) {
+    if args == nil { args = map{}; }
+    if type(args) != "map" { throw tool + " arguments must be an object"; }
+    let keys = map_keys(args);
+    for i len(keys) {
+        let known = false;
+        for j len(allowed) { if keys[i] == allowed[j] { known = true; } }
+        if not known { throw tool + " received unknown argument: " + str(keys[i]); }
+    }
+    return args;
+}
+
+fn _integer(value, fallback, minimum, maximum, name) {
+    if value == nil { return fallback; }
+    if type(value) != "number" or value != num_floor(value) or value < minimum or value > maximum {
+        throw name + " must be an integer in " + str(minimum) + ".." + str(maximum);
+    }
+    return value;
+}
+
+fn _index_path() {
+    let namespace = try env_get("PB_CODE_INDEX_NAMESPACE") catch nil;
+    if namespace == nil or str_trim(str(namespace)) == "" { return INDEX_PATH; }
+    namespace = str_trim(str(namespace));
+    if len(namespace) > 64 or not regex_match(namespace, "^[A-Za-z0-9][A-Za-z0-9._-]*$") {
+        throw "PB_CODE_INDEX_NAMESPACE must contain 1..64 safe characters";
+    }
+    return ".mint-mcp/code-index-" + namespace + ".json";
+}
 
 fn _now_ms() { return try now_ms() catch num_floor(clock() * 1000.0); }
 
@@ -23,11 +56,32 @@ fn _extension(path) {
     return str_lower(parts[len(parts) - 1]);
 }
 
+fn _allowed_extension(path) {
+    let ext = _extension(path);
+    let allowed = ["sapp", "sap", "bpx", "rs", "py", "js", "jsx", "ts", "tsx",
+        "go", "java", "kt", "kts", "c", "h", "cc", "cpp", "hh", "hpp", "rb",
+        "cs", "fs", "fsx", "swift", "php", "html", "css", "sql", "sh", "toml",
+        "json", "yaml", "yml", "xml", "md"];
+    for i len(allowed) { if ext == allowed[i] { return true; } }
+    return false;
+}
+
 fn _clip(s, max_chars) {
     s = str(s);
     max_chars = sec.clamp(max_chars, 0, sec.MAX_READ_CHARS);
     if len(s) <= max_chars { return s; }
     return str_slice(s, 0, max_chars);
+}
+
+fn _str_before(a, b) {
+    a = str(a); b = str(b);
+    let count = len(a); if len(b) < count { count = len(b); }
+    for i count {
+        let ac = strcharcodeat(a, i); let bc = strcharcodeat(b, i);
+        if ac < bc { return true; }
+        if ac > bc { return false; }
+    }
+    return len(a) < len(b);
 }
 
 fn _clean_name(s) {
@@ -46,38 +100,58 @@ fn _after_prefix(t, prefix) {
 }
 
 fn _symbol_from_line(t) {
-    let rest = _after_prefix(t, "fn ");
+    let clean = t;
+    let prefixes = ["pub(crate) ", "pub(super) ", "pub ", "export ", "async ", "static "];
+    let changed = true;
+    while changed {
+        changed = false;
+        for i len(prefixes) {
+            if str_starts_with(clean, prefixes[i]) {
+                clean = str_trim(str_slice(clean, len(prefixes[i]), len(clean)));
+                changed = true;
+            }
+        }
+    }
+    let rest = _after_prefix(clean, "fn ");
     if rest != nil { return map{ name: _clean_name(rest), kind: "fn" }; }
-    rest = _after_prefix(t, "def ");
+    rest = _after_prefix(clean, "def ");
     if rest != nil { return map{ name: _clean_name(rest), kind: "def" }; }
-    rest = _after_prefix(t, "class ");
+    rest = _after_prefix(clean, "class ");
     if rest != nil { return map{ name: _clean_name(rest), kind: "class" }; }
-    rest = _after_prefix(t, "struct ");
+    rest = _after_prefix(clean, "struct ");
     if rest != nil { return map{ name: _clean_name(rest), kind: "struct" }; }
-    rest = _after_prefix(t, "enum ");
+    rest = _after_prefix(clean, "enum ");
     if rest != nil { return map{ name: _clean_name(rest), kind: "enum" }; }
-    rest = _after_prefix(t, "trait ");
+    rest = _after_prefix(clean, "trait ");
     if rest != nil { return map{ name: _clean_name(rest), kind: "trait" }; }
-    rest = _after_prefix(t, "impl ");
+    rest = _after_prefix(clean, "impl ");
     if rest != nil { return map{ name: _clean_name(rest), kind: "impl" }; }
-    rest = _after_prefix(t, "function ");
+    rest = _after_prefix(clean, "function ");
     if rest != nil { return map{ name: _clean_name(rest), kind: "function" }; }
-    rest = _after_prefix(t, "export function ");
-    if rest != nil { return map{ name: _clean_name(rest), kind: "function" }; }
-    rest = _after_prefix(t, "const ");
+    rest = _after_prefix(clean, "interface ");
+    if rest != nil { return map{ name: _clean_name(rest), kind: "interface" }; }
+    rest = _after_prefix(clean, "func ");
+    if rest != nil { return map{ name: _clean_name(rest), kind: "func" }; }
+    rest = _after_prefix(clean, "type ");
+    if rest != nil { return map{ name: _clean_name(rest), kind: "type" }; }
+    rest = _after_prefix(clean, "mod ");
+    if rest != nil { return map{ name: _clean_name(rest), kind: "module" }; }
+    rest = _after_prefix(clean, "const ");
     if rest != nil and str_contains(rest, "=>") { return map{ name: _clean_name(rest), kind: "const-fn" }; }
     return nil;
 }
 
 fn _extract_symbols(path, raw, max_symbols_per_file) {
     let lines = str_split(str(raw), "\n");
-    let out = [];
-    max_symbols_per_file = sec.clamp(max_symbols_per_file, 1, 1000);
+    let out = []; let seen = map{};
+    max_symbols_per_file = sec.clamp(max_symbols_per_file, 1, MAX_SYMBOLS_PER_FILE);
     for i len(lines) {
         if len(out) >= max_symbols_per_file { return out; }
         let t = str_trim(lines[i]);
         let sym = _symbol_from_line(t);
-        if sym != nil and sym.name != "" {
+        if sym != nil and sym.name != "" and len(sym.name) <= 128
+           and not map_has(seen, sym.name) {
+            seen[sym.name] = true;
             out[len(out)] = map{ name: sym.name, kind: sym.kind, path: path, line: i + 1, text: _clip(t, 240) };
         }
     }
@@ -85,61 +159,139 @@ fn _extract_symbols(path, raw, max_symbols_per_file) {
 }
 
 fn _ensure_dir() {
-    sec.require_trusted("code index write");
-    FS.mkdirs(".mint-mcp");
+    sec.require_trusted("code index write", "PB_CODE_INDEX_WRITE_ENABLE");
+    sec.ensure_project_dir(".mint-mcp");
     return true;
 }
 
+fn _require_read() {
+    sec.require_trusted("code index read", "PB_CODE_INDEX_READ_ENABLE");
+}
+
+fn _valid_symbol(symbol, path) {
+    return type(symbol) == "map"
+        and type(try symbol.name catch nil) == "string" and len(symbol.name) >= 1 and len(symbol.name) <= 128
+        and type(try symbol.kind catch nil) == "string" and len(symbol.kind) >= 1 and len(symbol.kind) <= 32
+        and type(try symbol.path catch nil) == "string" and symbol.path == path
+        and type(try symbol.line catch nil) == "number" and symbol.line == num_floor(symbol.line)
+        and symbol.line >= 1 and symbol.line <= 10000000
+        and type(try symbol.text catch nil) == "string" and len(symbol.text) <= 240;
+}
+
 fn _load_index() {
-    let raw = try FS.read(INDEX_PATH) catch nil;
+    _require_read();
+    let path = _index_path();
+    let loaded = try sec.read_project_bytes_info(path, MAX_INDEX_BYTES) catch nil;
+    if loaded == nil or loaded.truncated { return nil; }
+    let raw = try bytes_to_str(loaded.bytes) catch nil;
     if type(raw) != "string" { return nil; }
-    return try json_parse(raw) catch nil;
+    let idx = try json_parse(raw) catch nil;
+    if type(idx) != "map" or (try idx.format catch "") != "pb-mcp.code-index.pblang.v2"
+       or type(try idx.files catch nil) != "array" or len(idx.files) > MAX_INDEX_FILES {
+        return nil;
+    }
+    let symbol_total = 0; let previous = ""; let seen_paths = map{};
+    for i len(idx.files) {
+        let file = idx.files[i];
+        if type(file) != "map" or type(try file.path catch nil) != "string"
+           or type(try file.symbols catch nil) != "array"
+           or len(file.symbols) > MAX_SYMBOLS_PER_FILE
+           or type(try file.bytes catch nil) != "number" or file.bytes < 0
+           or file.bytes != num_floor(file.bytes) or file.bytes > 1099511627776
+           or type(try file.ext catch nil) != "string" or len(file.ext) > 32 { return nil; }
+        let safe = try sec.safe_rel_path(file.path, "") catch nil;
+        if safe == nil or safe == "" or safe != file.path or map_has(seen_paths, safe)
+           or file.ext != _extension(safe)
+           or (previous != "" and _str_before(safe, previous)) { return nil; }
+        seen_paths[safe] = true; previous = safe;
+        let seen_symbols = map{};
+        for j len(file.symbols) {
+            if not _valid_symbol(file.symbols[j], safe)
+               or map_has(seen_symbols, file.symbols[j].name) { return nil; }
+            seen_symbols[file.symbols[j].name] = true;
+        }
+        symbol_total = symbol_total + len(file.symbols);
+        if symbol_total > MAX_INDEX_FILES * MAX_SYMBOLS_PER_FILE { return nil; }
+    }
+    if type(try idx.file_count catch nil) != "number" or idx.file_count != len(idx.files)
+       or type(try idx.symbol_count catch nil) != "number" or idx.symbol_count != symbol_total
+       or type(try idx.generated_ms catch nil) != "number" or idx.generated_ms < 0
+       or (try idx.root catch nil) != "."
+       or type(try idx.source_dir catch nil) != "string"
+       or (try sec.safe_rel_path(idx.source_dir, ".") catch nil) != idx.source_dir
+       or (try idx.path_disclosure catch nil) != "project-relative-only" { return nil; }
+    return idx;
 }
 
 fn _save_index(idx) {
     _ensure_dir();
-    FS.write(INDEX_PATH, json_stringify(idx));
+    let encoded = json_stringify(idx);
+    if len(str_to_bytes(encoded)) > MAX_INDEX_BYTES { throw "code index exceeds the 8 MiB persistence bound"; }
+    sec.write_project_text_atomic(_index_path(), encoded);
     return idx;
 }
 
 fn code_index_build(args) {
-    if args == nil { args = map{}; }
+    args = _strict(args, ["dir", "path", "max_files", "max_entries", "max_depth",
+        "sample_chars", "max_symbols_per_file", "respect_gitignore"], "code_index_build");
+    if map_has(args, "dir") and map_has(args, "path") { throw "dir and path are mutually exclusive"; }
+    if map_has(args, "max_files") and map_has(args, "max_entries") { throw "max_files and max_entries are mutually exclusive"; }
     _ensure_dir();
     let dir = sec.safe_rel_path(try args.dir catch try args.path catch ".", ".");
-    let max_files = sec.clamp(try args.max_files catch try args.max_entries catch 500, 1, sec.MAX_LIST_ENTRIES);
-    let max_depth = sec.clamp(try args.max_depth catch 8, 0, sec.MAX_DEPTH);
-    let sample_chars = sec.clamp(try args.sample_chars catch 80000, 128, sec.MAX_READ_CHARS);
-    let paths = codebase.codebase_path_list(map{ dir: dir, max_entries: max_files, max_depth: max_depth });
+    let max_files = _integer(try args.max_files catch try args.max_entries catch nil,
+        500, 1, MAX_INDEX_FILES, "max_files");
+    let max_depth = _integer(try args.max_depth catch nil, 8, 0, sec.MAX_DEPTH, "max_depth");
+    let sample_chars = _integer(try args.sample_chars catch nil, 80000, 128, sec.MAX_READ_CHARS, "sample_chars");
+    let max_symbols = _integer(try args.max_symbols_per_file catch nil, 200, 1,
+        MAX_SYMBOLS_PER_FILE, "max_symbols_per_file");
+    let respect_gitignore = try args.respect_gitignore catch true;
+    if type(respect_gitignore) != "bool" { throw "respect_gitignore must be a boolean"; }
+    let inventory = codebase.inventory_report(map{ dir: dir, max_entries: max_files, max_depth: max_depth });
+    let paths = inventory.paths;
     let files = [];
-    let symbol_count = 0;
+    let symbol_count = 0; let skipped_unsupported = 0; let skipped_nontext = 0;
     for i len(paths) {
         let path = paths[i];
-        let raw = try FS.read(path) catch "";
-        let bytes = try FS.size(path) catch len(raw);
-        let sample = _clip(raw, sample_chars);
-        let syms = _extract_symbols(path, sample, try args.max_symbols_per_file catch 200);
+        if not _allowed_extension(path) { skipped_unsupported = skipped_unsupported + 1; continue; }
+        let loaded = try sec.read_project_text_info(path, sample_chars) catch nil;
+        if loaded == nil { skipped_nontext = skipped_nontext + 1; continue; }
+        let bytes = try loaded.source_size catch try loaded.size_bytes catch len(str_to_bytes(loaded.text));
+        let syms = _extract_symbols(path, loaded.text, max_symbols);
         symbol_count = symbol_count + len(syms);
         files[len(files)] = map{ path: path, bytes: bytes, ext: _extension(path), symbols: syms };
     }
+    let ordered_paths = []; let by_path = map{};
+    for i len(files) { ordered_paths[len(ordered_paths)] = files[i].path; by_path[files[i].path] = files[i]; }
+    array_sort(ordered_paths); let ordered = [];
+    for i len(ordered_paths) { ordered[len(ordered)] = by_path[ordered_paths[i]]; }
     let idx = map{
-        format: "pb-mcp.code-index.pblang.v1",
+        format: "pb-mcp.code-index.pblang.v2",
         generated_ms: _now_ms(),
-        root: try cwd() catch ".",
+        root: ".",
         source_dir: dir,
-        file_count: len(files),
+        file_count: len(ordered),
         symbol_count: symbol_count,
-        files: files,
+        files: ordered, respect_gitignore: respect_gitignore,
+        path_disclosure: "project-relative-only",
+        scan_complete: inventory.scan_complete, scan_truncated: inventory.truncated,
+        scan_errors: inventory.errors, skipped_unsupported: skipped_unsupported,
+        skipped_nontext: skipped_nontext,
     };
     _save_index(idx);
-    return map{ ok: true, path: INDEX_PATH, file_count: idx.file_count, symbol_count: idx.symbol_count };
+    return map{ ok: true, path: _index_path(), file_count: idx.file_count,
+        symbol_count: idx.symbol_count, format: idx.format,
+        bounded: true, atomic_publication: true, project_relative_paths: true };
 }
 
 fn code_index_status(args) {
-    let exists = try FS.exists(INDEX_PATH) catch false;
-    if exists != true { return map{ exists: false, path: INDEX_PATH }; }
+    _strict(args, [], "code_index_status"); let path = _index_path();
+    let exists = try sec.project_path_exists(path) catch false;
+    if exists != true { return map{ exists: false, path: path }; }
     let idx = _load_index();
-    if idx == nil { return map{ exists: true, path: INDEX_PATH, ok: false, error: "index exists but cannot be parsed" }; }
-    return map{ exists: true, path: INDEX_PATH, ok: true, format: try idx.format catch "", file_count: try idx.file_count catch len(try idx.files catch []), symbol_count: try idx.symbol_count catch 0, generated_ms: try idx.generated_ms catch nil };
+    if idx == nil { return map{ exists: true, path: path, ok: false, error: "index is malformed or exceeds its bound" }; }
+    return map{ exists: true, path: path, ok: true, format: idx.format,
+        file_count: idx.file_count, symbol_count: idx.symbol_count,
+        generated_ms: idx.generated_ms, project_relative_paths: true };
 }
 
 fn _files(idx) {
@@ -152,33 +304,67 @@ fn _match_symbol(sym, q) {
     return q == "" or str_contains(hay, q);
 }
 
+fn _index_error() {
+    let exists = try sec.project_path_exists(_index_path()) catch false;
+    return map{ ok: false, path: _index_path(),
+        error: if exists { "index is malformed or exceeds its bound" } else { "run code_index_build first" } };
+}
+
 fn code_index_search(args) {
-    if args == nil { args = map{}; }
+    args = _strict(args, ["needle", "query", "q", "case_sensitive", "limit",
+        "max_results", "path_prefix", "use_regex"], "code_index_search");
+    let supplied = (if map_has(args,"needle") { 1 } else { 0 })
+        + (if map_has(args,"query") { 1 } else { 0 }) + (if map_has(args,"q") { 1 } else { 0 });
+    if supplied != 1 { throw "code_index_search requires exactly one of needle, query, or q"; }
+    if map_has(args, "limit") and map_has(args, "max_results") { throw "limit and max_results are mutually exclusive"; }
     let idx = _load_index();
-    if idx == nil { return map{ ok: false, error: "run code_index_build first", path: INDEX_PATH }; }
-    let q = str_lower(str(try args.query catch try args.q catch ""));
-    let limit = sec.clamp(try args.limit catch try args.max_results catch 50, 1, 1000);
+    if idx == nil { return _index_error(); }
+    let needle = str(try args.needle catch try args.query catch try args.q catch "");
+    if len(needle) < 1 or len(needle) > 4096 { throw "search needle must contain 1..4096 characters"; }
+    let case_sensitive = try args.case_sensitive catch false;
+    let use_regex = try args.use_regex catch false;
+    if type(case_sensitive) != "bool" or type(use_regex) != "bool" { throw "search flags must be booleans"; }
+    let q = if case_sensitive { needle } else { str_lower(needle) };
+    if use_regex {
+        let valid_regex = try { regex_match("", needle); true } catch false;
+        if not valid_regex { throw "search regex is invalid"; }
+    }
+    let limit = _integer(try args.limit catch try args.max_results catch nil, 50, 1, 200, "limit");
+    let prefix = str_replace_all(str_trim(str(try args.path_prefix catch "")), "\\", "/");
+    if len(prefix) > 4096 or str_contains(prefix, "..") { throw "path_prefix is invalid"; }
     let out = [];
     let files = _files(idx);
     for i len(files) {
-        if len(out) >= limit { return map{ ok: true, query: q, matches: out }; }
+        if len(out) >= limit { break; }
         let f = files[i];
-        if q == "" or str_contains(str_lower(f.path), q) {
-            out[len(out)] = map{ kind: "path", path: f.path, bytes: f.bytes, ext: f.ext };
-        }
+        if prefix != "" and not str_starts_with(f.path, prefix) { continue; }
+        let path_hay = if case_sensitive { f.path } else { str_lower(f.path) };
+        let path_hit = if use_regex { regex_match(f.path, needle) } else { str_contains(path_hay, q) };
         let syms = try f.symbols catch [];
+        let hits = [];
         for j len(syms) {
-            if len(out) >= limit { return map{ ok: true, query: q, matches: out }; }
-            if _match_symbol(syms[j], q) { out[len(out)] = map{ kind: "symbol", path: f.path, symbol: syms[j] }; }
+            let hay = if case_sensitive { syms[j].name } else { str_lower(syms[j].name) };
+            let hit = if use_regex { regex_match(syms[j].name, needle) } else { str_contains(hay, q) };
+            if hit and len(hits) < 24 { hits[len(hits)] = syms[j]; }
+        }
+        if path_hit or len(hits) > 0 {
+            out[len(out)] = map{ path: f.path, path_match: path_hit,
+                symbols: hits, bytes: f.bytes, ext: f.ext };
         }
     }
-    return map{ ok: true, query: q, matches: out };
+    return map{ ok: true, needle: needle, case_sensitive: case_sensitive,
+        use_regex: use_regex, path_prefix: prefix, matches: out,
+        match_count: len(out), limit: limit };
 }
 
 fn code_index_file_symbols(args) {
+    args = _strict(args, ["path"], "code_index_file_symbols");
+    if not map_has(args, "path") or type(args.path) != "string" or args.path == "" {
+        throw "code_index_file_symbols requires path";
+    }
     let idx = _load_index();
-    if idx == nil { return map{ ok: false, error: "run code_index_build first" }; }
-    let path = sec.safe_rel_path(try args.path catch "", "");
+    if idx == nil { return _index_error(); }
+    let path = sec.safe_rel_path(args.path, "");
     let files = _files(idx);
     for i len(files) {
         if files[i].path == path { return map{ ok: true, path: path, symbols: try files[i].symbols catch [] }; }
@@ -187,10 +373,12 @@ fn code_index_file_symbols(args) {
 }
 
 fn code_index_paths_prefix(args) {
+    args = _strict(args, ["prefix", "limit"], "code_index_paths_prefix");
     let idx = _load_index();
-    if idx == nil { return map{ ok: false, error: "run code_index_build first" }; }
-    let prefix = str(try args.prefix catch "");
-    let limit = sec.clamp(try args.limit catch 200, 1, 2000);
+    if idx == nil { return _index_error(); }
+    let prefix = str_replace_all(str(try args.prefix catch ""), "\\", "/");
+    if len(prefix) > 4096 or str_contains(prefix, "..") { throw "prefix is invalid"; }
+    let limit = _integer(try args.limit catch nil, 200, 1, 500, "limit");
     let out = [];
     let files = _files(idx);
     for i len(files) {
@@ -201,24 +389,39 @@ fn code_index_paths_prefix(args) {
 }
 
 fn code_index_path_substring(args) {
+    args = _strict(args, ["needle", "substring", "query", "limit", "case_sensitive"],
+        "code_index_path_substring");
+    let supplied = (if map_has(args,"needle") { 1 } else { 0 })
+        + (if map_has(args,"substring") { 1 } else { 0 }) + (if map_has(args,"query") { 1 } else { 0 });
+    if supplied != 1 { throw "code_index_path_substring requires exactly one needle, substring, or query"; }
     let idx = _load_index();
-    if idx == nil { return map{ ok: false, error: "run code_index_build first" }; }
-    let q = str_lower(str(try args.substring catch try args.query catch ""));
-    let limit = sec.clamp(try args.limit catch 200, 1, 2000);
+    if idx == nil { return _index_error(); }
+    let needle = str(try args.needle catch try args.substring catch try args.query catch "");
+    if len(needle) < 1 or len(needle) > 4096 { throw "needle must contain 1..4096 characters"; }
+    let case_sensitive = try args.case_sensitive catch false;
+    if type(case_sensitive) != "bool" { throw "case_sensitive must be a boolean"; }
+    let q = if case_sensitive { needle } else { str_lower(needle) };
+    let limit = _integer(try args.limit catch nil, 200, 1, 500, "limit");
     let out = [];
     let files = _files(idx);
     for i len(files) {
         if len(out) >= limit { return out; }
-        if q == "" or str_contains(str_lower(files[i].path), q) { out[len(out)] = files[i].path; }
+        let hay = if case_sensitive { files[i].path } else { str_lower(files[i].path) };
+        if str_contains(hay, q) { out[len(out)] = files[i].path; }
     }
     return out;
 }
 
 fn code_index_symbol_prefix(args) {
+    args = _strict(args, ["prefix", "case_sensitive", "limit"], "code_index_symbol_prefix");
+    if not map_has(args, "prefix") or type(args.prefix) != "string"
+       or len(args.prefix) < 1 or len(args.prefix) > 256 { throw "prefix must contain 1..256 characters"; }
     let idx = _load_index();
-    if idx == nil { return map{ ok: false, error: "run code_index_build first" }; }
-    let prefix = str(try args.prefix catch "");
+    if idx == nil { return _index_error(); }
+    let prefix = args.prefix;
     let case_sensitive = try args.case_sensitive catch false;
+    if type(case_sensitive) != "bool" { throw "case_sensitive must be a boolean"; }
+    let limit = _integer(try args.limit catch nil, 200, 1, 500, "limit");
     let cmp_prefix = if case_sensitive == true { prefix } else { str_lower(prefix) };
     let seen = map{};
     let out = [];
@@ -234,23 +437,31 @@ fn code_index_symbol_prefix(args) {
             }
         }
     }
+    array_sort(out);
+    if len(out) > limit { out = slice(out, 0, limit); }
     return out;
 }
 
 fn code_index_paths_without_symbols(args) {
+    args = _strict(args, ["limit"], "code_index_paths_without_symbols");
     let idx = _load_index();
-    if idx == nil { return map{ ok: false, error: "run code_index_build first" }; }
+    if idx == nil { return _index_error(); }
+    let limit = _integer(try args.limit catch nil, 200, 1, 500, "limit");
     let out = [];
     let files = _files(idx);
     for i len(files) {
         if len(try files[i].symbols catch []) == 0 { out[len(out)] = files[i].path; }
     }
+    array_sort(out);
+    if len(out) > limit { out = slice(out, 0, limit); }
     return out;
 }
 
 fn code_index_extension_histogram(args) {
+    args = _strict(args, ["limit"], "code_index_extension_histogram");
     let idx = _load_index();
-    if idx == nil { return map{ ok: false, error: "run code_index_build first" }; }
+    if idx == nil { return _index_error(); }
+    let limit = _integer(try args.limit catch nil, 80, 1, 80, "limit");
     let hist = map{};
     let files = _files(idx);
     for i len(files) {
@@ -259,12 +470,15 @@ fn code_index_extension_histogram(args) {
         let cur = try hist[ext] catch 0;
         hist[ext] = cur + 1;
     }
-    return hist;
+    let ranked = _top_counts(hist, limit); let out = map{};
+    for i len(ranked) { out[ranked[i].name] = ranked[i].count; }
+    return out;
 }
 
 fn code_index_symbol_frequency(args) {
+    args = _strict(args, ["limit"], "code_index_symbol_frequency");
     let idx = _load_index();
-    if idx == nil { return map{ ok: false, error: "run code_index_build first" }; }
+    if idx == nil { return _index_error(); }
     let freq = map{};
     let files = _files(idx);
     for i len(files) {
@@ -275,16 +489,16 @@ fn code_index_symbol_frequency(args) {
             freq[name] = cur + 1;
         }
     }
-    return _top_counts(freq, try args.limit catch 50);
+    return _top_counts(freq, _integer(try args.limit catch nil, 50, 1, 200, "limit"));
 }
 
 fn _top_counts(counts, limit) {
-    let keys = map_keys(counts);
+    let keys = map_keys(counts); array_sort(keys);
     let used = map{};
     let out = [];
     let n = sec.clamp(limit, 1, 500);
     for rank n {
-        let best = nil;
+        let best = "";
         let best_count = -1;
         for i len(keys) {
             let k = keys[i];
@@ -293,7 +507,7 @@ fn _top_counts(counts, limit) {
                 best_count = counts[k];
             }
         }
-        if best != nil {
+        if best != "" {
             used[best] = true;
             out[len(out)] = map{ name: best, count: best_count };
         }
@@ -308,9 +522,11 @@ fn _unique_push(arr, value) {
 }
 
 fn code_index_duplicate_symbols(args) {
+    args = _strict(args, ["min_files", "limit"], "code_index_duplicate_symbols");
     let idx = _load_index();
-    if idx == nil { return map{ ok: false, error: "run code_index_build first" }; }
-    let min_files = sec.clamp(try args.min_files catch 2, 2, 1000);
+    if idx == nil { return _index_error(); }
+    let min_files = _integer(try args.min_files catch nil, 2, 2, 50, "min_files");
+    let limit = _integer(try args.limit catch nil, 200, 1, 200, "limit");
     let paths_by_symbol = map{};
     let files = _files(idx);
     for i len(files) {
@@ -326,14 +542,27 @@ fn code_index_duplicate_symbols(args) {
     let keys = map_keys(paths_by_symbol);
     for i len(keys) {
         let arr = paths_by_symbol[keys[i]];
-        if len(arr) >= min_files { out[len(out)] = map{ symbol: keys[i], files: arr, file_count: len(arr) }; }
+        if len(arr) >= min_files {
+            array_sort(arr); out[len(out)] = map{ symbol: keys[i], files: arr, file_count: len(arr) };
+        }
     }
-    return out;
+    let ordered = [];
+    while len(ordered) < limit and len(ordered) < len(out) {
+        let best = -1;
+        for i len(out) {
+            let used = false; for j len(ordered) { if ordered[j].symbol == out[i].symbol { used = true; } }
+            if not used and (best < 0 or out[i].file_count > out[best].file_count
+               or (out[i].file_count == out[best].file_count and _str_before(out[i].symbol, out[best].symbol))) { best = i; }
+        }
+        if best >= 0 { ordered[len(ordered)] = out[best]; }
+    }
+    return ordered;
 }
 
 fn code_index_aggregate_stats(args) {
+    args = _strict(args, ["limit"], "code_index_aggregate_stats");
     let idx = _load_index();
-    if idx == nil { return map{ ok: false, error: "run code_index_build first" }; }
+    if idx == nil { return _index_error(); }
     let files = _files(idx);
     let rows = [];
     let total_symbols = 0;
@@ -342,7 +571,9 @@ fn code_index_aggregate_stats(args) {
         total_symbols = total_symbols + len(syms);
         rows[len(rows)] = map{ path: files[i].path, symbol_count: len(syms), bytes: try files[i].bytes catch 0 };
     }
-    return map{ ok: true, files: len(files), symbols: total_symbols, top_files: _top_symbol_files(rows, try args.limit catch 20) };
+    let limit = _integer(try args.limit catch nil, 20, 1, 200, "limit");
+    return map{ ok: true, files: len(files), symbols: total_symbols,
+        top_files: _top_symbol_files(rows, limit), generated_ms: idx.generated_ms };
 }
 
 fn _top_symbol_files(rows, limit) {
@@ -353,7 +584,9 @@ fn _top_symbol_files(rows, limit) {
         let best = -1;
         let best_i = -1;
         for i len(rows) {
-            if (try used[str(i)] catch false) != true and rows[i].symbol_count > best {
+            if (try used[str(i)] catch false) != true and
+               (rows[i].symbol_count > best or (rows[i].symbol_count == best
+                and (best_i < 0 or _str_before(rows[i].path, rows[best_i].path)))) {
                 best = rows[i].symbol_count;
                 best_i = i;
             }
@@ -368,17 +601,50 @@ fn _top_symbol_files(rows, limit) {
 
 fn codebase_manifest_write(args) {
     if args == nil { args = map{}; }
+    let allowed = ["dir", "path", "max_entries", "max_depth", "output_path"];
+    let keys = map_keys(args);
+    for i len(keys) {
+        let known = false;
+        for j len(allowed) { if keys[i] == allowed[j] { known = true; break; } }
+        if not known { throw "unknown codebase_manifest_write argument: " + str(keys[i]); }
+    }
+    if map_has(args, "dir") and map_has(args, "path") { throw "dir and path are mutually exclusive"; }
     _ensure_dir();
     let dir = sec.safe_rel_path(try args.dir catch try args.path catch ".", ".");
-    let paths = codebase.codebase_path_list(map{ dir: dir, max_entries: try args.max_entries catch 1000, max_depth: try args.max_depth catch 8 });
-    let out = "";
-    for i len(paths) {
-        let row = map{ path: paths[i], bytes: try FS.size(paths[i]) catch 0, mtime_ms: nil };
-        out = out + json_stringify(row) + "\n";
-    }
     let out_path = sec.safe_rel_path(try args.output_path catch MANIFEST_PATH, MANIFEST_PATH);
-    FS.write(out_path, out);
-    return map{ ok: true, path: out_path, files: len(paths), format: "jsonl" };
+    let inventory = codebase.inventory_report(map{
+        dir: dir, max_entries: try args.max_entries catch 1000,
+        max_depth: try args.max_depth catch 8
+    });
+    let out = "";
+    let files = 0;
+    let metadata_errors = [];
+    for i len(inventory.files) {
+        if inventory.files[i].path == out_path { continue; }
+        let info = try sec.project_path_info(inventory.files[i].path) catch nil;
+        if info == nil or not (try info.ok catch false) or info.kind != "file" {
+            metadata_errors[len(metadata_errors)] = map{
+                path: inventory.files[i].path, error: "descriptor metadata unavailable"
+            };
+            continue;
+        }
+        let row = map{ path: inventory.files[i].path, bytes: info.size,
+            mtime_ms: info.mtime_ms };
+        out = out + json_stringify(row) + "\n";
+        files = files + 1;
+    }
+    sec.write_project_text_atomic(out_path, out);
+    return map{
+        ok: inventory.scan_complete and len(metadata_errors) == 0,
+        path: out_path, files: files, format: "jsonl",
+        contract: "pb_mcp.codebase.manifest.v2",
+        sha256: SHA256.sha256_hex_bytes(str_to_bytes(out)), bytes: len(str_to_bytes(out)),
+        scan_complete: inventory.scan_complete and len(metadata_errors) == 0,
+        truncated: inventory.truncated, inventory_errors: inventory.errors,
+        metadata_errors: metadata_errors, output_self_excluded: true,
+        atomic_publication: true, descriptor_metadata: true,
+        partial_manifest: not inventory.scan_complete or len(metadata_errors) > 0
+    };
 }
 
 fn call_code_index(tool, args) {

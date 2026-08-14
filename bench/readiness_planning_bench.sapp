@@ -1,0 +1,52 @@
+let CATALOG = import("src/catalog.sapp");
+let THINKING = import("src/thinking_tools.sapp");
+let BENCH = import("stdlib:benchmark.sapp");
+
+fn dashboard_batch() {
+    let result = nil;
+    for _i 25 {
+        result = CATALOG.readiness_dashboard(map{
+            status: "complete", category: "plan", limit: 20
+        });
+    }
+    if result == nil or not result.ok or result.matched != 7 or
+       result.returned != 7 or result.truncated {
+        throw "readiness dashboard benchmark correctness failure";
+    }
+    return result;
+}
+
+fn planning_batch() {
+    let result = nil;
+    for _i 500 {
+        result = THINKING.plan_work_buckets(
+            ["inspect", "implement", "negative tests", "benchmark", "document", "release"],
+            3, 4000);
+    }
+    if result == nil or not str_contains(result, "buckets=3 items_assigned=6") or
+       not str_contains(result, "--- bucket_2 (2 items) ---") {
+        throw "planning benchmark correctness failure";
+    }
+    return result;
+}
+
+fn main() {
+    // Populate immutable catalog/registry caches before measuring steady-state queries.
+    CATALOG.readiness_dashboard(map{ limit: 1 });
+    BENCH.warmup(dashboard_batch, 2);
+    BENCH.warmup(planning_batch, 2);
+    let dashboard = BENCH.run("pb-mcp-readiness-dashboard-25", dashboard_batch, 20);
+    let planning = BENCH.run("pb-mcp-plan-work-buckets-500", planning_batch, 20);
+    print json_stringify(map{
+        format: "pb_mcp.readiness_planning_benchmark.v1",
+        dashboard_operations_per_sample: 25,
+        dashboard_median_us_per_operation: dashboard.median_ms * 40,
+        dashboard_p95_us_per_operation: dashboard.p95_ms * 40,
+        planning_operations_per_sample: 500,
+        planning_median_us_per_operation: planning.median_ms * 2,
+        planning_p95_us_per_operation: planning.p95_ms * 2,
+        dashboard: dashboard, planning: planning
+    });
+}
+
+main();

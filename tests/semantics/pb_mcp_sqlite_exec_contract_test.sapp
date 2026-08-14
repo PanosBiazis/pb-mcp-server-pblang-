@@ -1,0 +1,51 @@
+let REGISTRY = import("src/functional_registry.sapp");
+let PROTOCOL = import("src/mcp_protocol.sapp");
+
+fn expect(condition, message) { if not condition { throw "FAIL pb_mcp_sqlite_exec: " + message; } }
+
+let root = ".pb-mcp-sqlite-exec-contract";
+let path = root + "/catalog.db";
+try proc_spawn_wait("/bin/rm", ["-rf", "--", root]) catch nil;
+fs_mkdirs(root);
+let db = sqlite_open(path);
+sqlite_exec(db, "CREATE TABLE items(id INTEGER PRIMARY KEY, name TEXT UNIQUE); INSERT INTO items(name) VALUES ('initial');", nil);
+sqlite_close(db);
+
+fn run(environment, mode) {
+    let argv = environment;
+    argv[len(argv)] = "../pblang/target/release/pblang";
+    argv[len(argv)] = "run";
+    argv[len(argv)] = "tests/fixtures/pb_mcp_sqlite_exec_fixture.sapp";
+    argv[len(argv)] = "--allow-all"; argv[len(argv)] = "--";
+    argv[len(argv)] = path; argv[len(argv)] = mode;
+    let result = proc_spawn_wait("/usr/bin/env", argv);
+    expect(result.exit_code == 0 and str_contains(result.stdout, "pb_mcp_sqlite_exec_fixture_pass"),
+        mode + " capability lane failed: " + result.stderr);
+}
+
+run(["-u", "PB_DB_WRITE_ENABLE", "PB_NETWORK_PROFILE=local"], "deny");
+run(["PB_NETWORK_PROFILE=local", "PB_DB_WRITE_ENABLE=1"], "allow");
+
+let state = REGISTRY.classify("db_sqlite_exec", true);
+expect(state.status == "complete" and not state.public_mcp and len(state.evidence_ids) == 3,
+    "mutation is complete but private with exact evidence");
+expect(REGISTRY.validate_arguments("db_sqlite_exec", map{
+    db_path: path, statement: "UPDATE items SET name=? WHERE id=?", params: ["updated", 1]
+}).ok, "strict registry accepts canonical bound mutation");
+expect(not REGISTRY.validate_arguments("db_sqlite_exec", map{
+    db_path: path, path: path, statement: "DELETE FROM items"
+}).ok, "strict registry rejects duplicate path aliases");
+expect(not REGISTRY.validate_arguments("db_sqlite_exec", map{
+    db_path: path, statement: "DELETE FROM items", unknown: true
+}).ok, "strict registry rejects unknown fields");
+let remote = PROTOCOL.handle(map{
+    jsonrpc: "2.0", id: 1, method: "tools/call",
+    params: map{ name: "db_sqlite_exec", arguments: map{
+        db_path: path, statement: "DELETE FROM items"
+    } }
+});
+expect(remote.value.error.code == -32001,
+    "private SQLite mutation cannot be invoked through public MCP dispatch");
+
+try proc_spawn_wait("/bin/rm", ["-rf", "--", root]) catch nil;
+print "pb_mcp_sqlite_exec_contract_pass";

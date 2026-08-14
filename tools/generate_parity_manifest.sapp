@@ -1,0 +1,121 @@
+// Publish exact Rust-reference to PBLang functional parity evidence.
+
+let GENERATED = import("src/generated_catalog.sapp");
+let CATALOG = import("src/catalog.sapp");
+let FUNCTIONAL = import("src/functional_registry.sapp");
+let SECURE = import("stdlib:secure_file.sapp");
+
+let OUTPUT = "release/PB-MCP-rust-pblang-parity.json";
+
+fn _contains(values, wanted) {
+    for i len(values) { if values[i] == wanted { return true; } }
+    return false;
+}
+
+fn _work_required(status) {
+    if status == "complete" { return "none"; }
+    if status == "plan-only" { return "replace bounded plan with tested native effect and exact schema"; }
+    if status == "blocked" { return "implement least-privilege capability backend and negative security evidence"; }
+    return "implement native PBLang route, strict schema, bounds, security policy, and regression evidence";
+}
+
+fn generate() {
+    let raw = GENERATED.generated_tool_catalog();
+    let routed = CATALOG.implemented_tool_names();
+    let seen = map{};
+    let counts = map{ complete: 0, "plan-only": 0, blocked: 0, missing: 0 };
+    let by_category = map{};
+    let remaining = [];
+    let records = [];
+    for i len(raw) {
+        let source = raw[i];
+        if map_has(seen, source.name) { throw "duplicate generated tool: " + source.name; }
+        seen[source.name] = true;
+        let routed_here = _contains(routed, source.name);
+        let state = FUNCTIONAL.classify(source.name, routed_here);
+        if not _contains(FUNCTIONAL.states(), state.status) {
+            throw "invalid functional state for " + source.name;
+        }
+        counts[state.status] = counts[state.status] + 1;
+        let category = try source.category catch "uncategorized";
+        let category_counts = try by_category[category] catch
+            map{ total: 0, complete: 0, "plan-only": 0, blocked: 0, missing: 0 };
+        category_counts.total = category_counts.total + 1;
+        category_counts[state.status] = category_counts[state.status] + 1;
+        by_category[category] = category_counts;
+        let record = map{
+            name: source.name, category: category,
+            rust_source: try source.source catch "unknown",
+            profile: try source.profile catch "unknown",
+            read_only: try source.read_only catch false,
+            destructive: try source.destructive catch false,
+            open_world: try source.open_world catch false,
+            native_pblang_route: routed_here,
+            functional_status: state.status,
+            public_mcp: state.public_mcp,
+            input_schema: state.input_schema,
+            evidence_ids: state.evidence_ids,
+            reason: state.reason,
+            parity_ready: state.status == "complete",
+            work_required: _work_required(state.status)
+        };
+        records[len(records)] = record;
+        if state.status != "complete" {
+            remaining[len(remaining)] = map{
+                name: source.name, category: category, status: state.status,
+                native_pblang_route: routed_here,
+                work_required: record.work_required
+            };
+        }
+    }
+    let total = len(raw);
+    if total != GENERATED.generated_tool_count() or len(map_keys(seen)) != total {
+        throw "generated tool catalog count is inconsistent";
+    }
+    let classified = counts.complete + counts["plan-only"] + counts.blocked + counts.missing;
+    if classified != total { throw "functional classification does not cover every generated tool"; }
+    return map{
+        format: "pb_mcp.rust-pblang-parity.v1",
+        generated_at_ms: now_ms(),
+        source_project: "library/tools/rust/pb-mcp-server",
+        target_project: "products/pb-mcp-server",
+        implementation_language: "pblang",
+        rust_retained_as_reference_only: true,
+        generated_tool_count: total,
+        unique_tool_count: len(map_keys(seen)),
+        classification_coverage_percent: 100,
+        counts: counts,
+        functional_completion_percent: if total == 0 { 0 } else { counts.complete * 100 / total },
+        remaining_count: len(remaining),
+        generated_parity_ready: len(remaining) == 0 and counts.complete == total,
+        // Tool parity is necessary but not sufficient for retiring the Rust
+        // reference or publishing a production release. The consolidated
+        // readiness report owns those cross-project decisions.
+        retirement_ready: false,
+        production_ready: false,
+        by_category: by_category,
+        remaining_tools: remaining,
+        records: records
+    };
+}
+
+fn publish_to(path) {
+    let report = generate();
+    fs_mkdirs(path_dirname(path));
+    let wrote = SECURE.write_text_atomic(path, json_stringify(report), true, false);
+    if not wrote.ok {
+        throw "parity manifest cannot be published atomically: "
+            + str(try wrote.error catch "unknown secure-file failure");
+    }
+    return report;
+}
+
+fn publish() { return publish_to(OUTPUT); }
+
+let report = publish();
+print json_stringify(map{ path: OUTPUT, generated_tool_count: report.generated_tool_count,
+    counts: report.counts, remaining_count: report.remaining_count,
+    generated_parity_ready: report.generated_parity_ready,
+    retirement_ready: report.retirement_ready });
+
+export generate, publish, publish_to;

@@ -1,151 +1,429 @@
-// Native pblang translations for deterministic review helpers.
+// Deterministic bounded review helpers implemented in PBLang.
+// Findings are heuristic leads with file/line evidence, never vulnerability
+// confirmations. Direct diff input and the hardened read-only Git bridge share
+// one parser so their semantics cannot drift.
 
 let git = import("src/git_tools.sapp");
-let text = import("src/text_tools.sapp");
 let sec = import("src/security.sapp");
 
-fn _diff(args) {
-    let d = try args.diff catch try args.text catch nil;
-    if d != nil { return str(d); }
-    let r = git.git_diff(args);
-    if r.ok == true { return r.stdout; }
-    return "";
+let MAX_DIFF_CHARS = 500000;
+let MAX_FILES = 400;
+let MAX_FINDINGS = 200;
+
+fn _args(args, allowed) {
+    if args == nil { args = map{}; }
+    if type(args) != "map" { throw "review arguments must be an object"; }
+    let keys = map_keys(args);
+    for i len(keys) {
+        let accepted = false;
+        for j len(allowed) { if keys[i] == allowed[j] { accepted = true; } }
+        if not accepted { throw "unknown review argument: " + str(keys[i]); }
+    }
+    return args;
 }
 
-fn _lines(s) { return str_split(str(s), "\n"); }
-
-fn _contains(hay, needle) { return str_contains(str_lower(str(hay)), str_lower(str(needle))); }
-
-fn _push_unique(arr, value) {
-    if value == nil or value == "" { return arr; }
-    for i len(arr) { if arr[i] == value { return arr; } }
-    arr[len(arr)] = value;
-    return arr;
+fn _integer(value, label, fallback, minimum, maximum) {
+    if value == nil { value = fallback; }
+    if type(value) != "number" or value != num_floor(value) or value < minimum or value > maximum {
+        throw label + " must be an integer in " + str(minimum) + ".." + str(maximum);
+    }
+    return value;
 }
 
-fn _risk_files(files) {
-    let out = [];
-    for i len(files) {
-        let f = str_lower(files[i]);
-        if str_contains(f, "security") or str_contains(f, "auth") or str_contains(f, "crypto") or
-           str_ends_with(f, ".sh") or str_ends_with(f, ".ps1") or str_ends_with(f, ".yml") or
-           str_ends_with(f, ".yaml") or f == "cargo.toml" or f == "cargo.lock" {
-            out = _push_unique(out, files[i]);
+fn _text(value, label, maximum, required = false) {
+    if value == nil { value = ""; }
+    if type(value) != "string" { throw label + " must be a string"; }
+    if required and str_trim(value) == "" { throw label + " must not be empty"; }
+    if len(value) > maximum { throw label + " exceeds " + str(maximum) + " characters"; }
+    if str_contains(value, strfromcharcode(0)) { throw label + " must not contain NUL"; }
+    return value;
+}
+
+fn _push_unique(values, value) {
+    for i len(values) { if values[i] == value { return; } }
+    values[len(values)] = value;
+}
+
+fn _source(args) {
+    if map_has(args, "diff") and map_has(args, "text") { throw "diff aliases are mutually exclusive"; }
+    if (try args.staged catch false) and map_has(args, "revision_range") {
+        throw "staged and revision_range are mutually exclusive";
+    }
+    let direct = try args.diff catch try args.text catch nil;
+    if direct != nil {
+        return map{ text: _text(direct, "diff", MAX_DIFF_CHARS), source: "direct",
+            source_truncated: false, git_contract: nil };
+    }
+    let request = map{ staged: try args.staged catch false, max_chars: MAX_DIFF_CHARS };
+    if map_has(args, "revision_range") { request.revision_range = args.revision_range; }
+    let result = git.git_diff(request);
+    if not result.ok or not result.command_ok { throw "read-only Git diff failed"; }
+    return map{ text: result.stdout, source: "git", source_truncated: result.output_truncated,
+        git_contract: map{ descriptor_bound_cwd: result.descriptor_bound_cwd,
+            descriptor_bound_executable: result.descriptor_bound_executable,
+            shell_used: result.shell_used, environment_inherited: result.environment_inherited } };
+}
+
+fn _hunk_line(header) {
+    let plus = str_index_of(header, " +");
+    if plus < 0 { return 0; }
+    let rest = str_slice(header, plus + 2, len(header));
+    let comma = str_index_of(rest, ","); let space = str_index_of(rest, " ");
+    let end = len(rest);
+    if comma >= 0 and comma < end { end = comma; }
+    if space >= 0 and space < end { end = space; }
+    return try parse_number(str_slice(rest, 0, end)) catch 0;
+}
+
+fn _clean_file(header) {
+    let file = str_trim(str_slice(header, 4, len(header)));
+    if str_contains(file, "\t") { file = str_split(file, "\t")[0]; }
+    if str_starts_with(file, "b/") { file = str_slice(file, 2, len(file)); }
+    return file;
+}
+
+fn _parse(diff, max_files, max_added) {
+    let lines = str_split(diff, "\n"); let files = []; let added_rows = [];
+    let current_file = "(unknown)"; let new_line = 0;
+    let added = 0; let removed = 0; let hunks = 0;
+    let added_truncated = false; let files_truncated = false;
+    for i len(lines) {
+        let line = lines[i];
+        if str_starts_with(line, "+++ ") and not str_starts_with(line, "+++ /dev/null") {
+            current_file = _clean_file(line);
+            if current_file != "" {
+                if len(files) < max_files { _push_unique(files, current_file); }
+                else { files_truncated = true; }
+            }
+        } else if str_starts_with(line, "@@") {
+            hunks = hunks + 1; new_line = _hunk_line(line);
+        } else if str_starts_with(line, "+") and not str_starts_with(line, "+++") {
+            added = added + 1;
+            if len(added_rows) < max_added {
+                added_rows[len(added_rows)] = map{
+                    file: current_file, line: new_line,
+                    content: str_slice(line, 1, len(line)), diff_line: i + 1
+                };
+            } else { added_truncated = true; }
+            new_line = new_line + 1;
+        } else if str_starts_with(line, "-") and not str_starts_with(line, "---") {
+            removed = removed + 1;
+        } else if not str_starts_with(line, "\\") { new_line = new_line + 1; }
+    }
+    return map{ files: files, added_rows: added_rows,
+        stats: map{ lines: len(lines), added: added, removed: removed, hunks: hunks },
+        files_truncated: files_truncated, added_rows_truncated: added_truncated };
+}
+
+fn _severity_rank(value) {
+    if value == "critical" { return 4; }
+    if value == "high" { return 3; }
+    if value == "medium" { return 2; }
+    if value == "low" { return 1; }
+    return 0;
+}
+
+fn _safe_snippet(content) {
+    if sec.looks_like_secret(content) or str_contains(content, "BEGIN PRIVATE KEY") {
+        return "[secret-shaped added line redacted]";
+    }
+    let clean = str_trim(content);
+    if len(clean) > 240 { return str_slice(clean, 0, 240) + "..."; }
+    return clean;
+}
+
+fn _finding(id, severity, category, row, rationale) {
+    return map{ id: id, severity: severity, category: category,
+        file: row.file, line: row.line, diff_line: row.diff_line,
+        evidence: _safe_snippet(row.content), evidence_sha256: sha256(row.content),
+        rationale: rationale, heuristic: true, confirmed_vulnerability: false };
+}
+
+fn _risky_file(path) {
+    let p = str_lower(path);
+    return str_contains(p, "auth") or str_contains(p, "security") or str_contains(p, "crypto") or
+        str_contains(p, "permission") or str_contains(p, "secret") or str_contains(p, "network") or
+        str_contains(p, "process") or str_contains(p, "ffi") or str_contains(p, "runtime") or
+        str_ends_with(p, ".sh") or str_ends_with(p, ".ps1") or str_ends_with(p, ".yml") or
+        str_ends_with(p, ".yaml") or str_ends_with(p, "lock") or str_ends_with(p, "toml");
+}
+
+fn _scan(parsed, focus, maximum) {
+    let findings = [];
+    for i len(parsed.added_rows) {
+        if len(findings) >= maximum { break; }
+        let row = parsed.added_rows[i]; let lower = str_lower(row.content);
+        if focus == "security" or focus == "all" {
+            if sec.looks_like_secret(row.content) or str_contains(row.content, "BEGIN PRIVATE KEY") {
+                findings[len(findings)] = _finding("SEC001", "critical", "security", row,
+                    "added line has a known credential or private-key shape");
+            } else if str_contains(lower, "http://") and not str_contains(lower, "localhost") and
+                      not str_contains(lower, "127.0.0.1") {
+                findings[len(findings)] = _finding("SEC002", "high", "security", row,
+                    "plaintext non-loopback HTTP may expose transport data");
+            } else if str_contains(lower, "--allow-all") or str_contains(lower, "allow_all=true") {
+                findings[len(findings)] = _finding("SEC003", "high", "security", row,
+                    "broad capability bypass requires explicit trust-boundary review");
+            } else if str_contains(lower, "eval(") or str_contains(lower, "system(") or
+                      str_contains(lower, "shell=true") or str_contains(lower, "sh -c") {
+                findings[len(findings)] = _finding("SEC004", "high", "security", row,
+                    "dynamic command or code execution may cross a trust boundary");
+            } else if str_contains(lower, "../") and
+                      (str_contains(lower, "read") or str_contains(lower, "write") or str_contains(lower, "open")) {
+                findings[len(findings)] = _finding("SEC005", "medium", "security", row,
+                    "path traversal-shaped input needs descriptor-relative confinement");
+            } else if str_contains(lower, "unsafe") or str_contains(lower, "ffi_call") {
+                findings[len(findings)] = _finding("SEC006", "medium", "security", row,
+                    "native boundary requires input and lifetime validation");
+            } else if (str_contains(lower, "token") or str_contains(lower, "password") or
+                       str_contains(lower, "api_key") or str_contains(lower, "secret")) and
+                      str_contains(lower, "=") {
+                findings[len(findings)] = _finding("SEC007", "medium", "security", row,
+                    "credential-like assignment requires secret-source and redaction review");
+            }
         }
+        if len(findings) >= maximum { break; }
+        if focus == "correctness" or focus == "all" {
+            if str_contains(lower, "unwrap()") or str_contains(lower, "panic!") or
+               str_contains(lower, "not implemented") or str_contains(lower, "unimplemented!") {
+                findings[len(findings)] = _finding("COR001", "medium", "correctness", row,
+                    "added crash or incomplete path may be reachable");
+            } else if str_contains(lower, "todo") or str_contains(lower, "fixme") {
+                findings[len(findings)] = _finding("COR002", "low", "correctness", row,
+                    "added incomplete-work marker needs release triage");
+            }
+        }
+        if len(findings) >= maximum { break; }
+        if focus == "performance" or focus == "all" {
+            if (str_contains(lower, "for ") or str_contains(lower, "while ")) and
+               (str_contains(lower, "fs_read") or str_contains(lower, "json_parse") or
+                str_contains(lower, "regex_") or str_contains(lower, "proc_spawn")) {
+                findings[len(findings)] = _finding("PERF001", "medium", "performance", row,
+                    "potential expensive operation in an added loop needs measurement");
+            } else if str_contains(lower, "fs_" + "read(") and str_contains(lower, "max") == false {
+                findings[len(findings)] = _finding("PERF002", "low", "performance", row,
+                    "whole-file read should have an explicit input bound");
+            }
+        }
+        if len(findings) >= maximum { break; }
+        if focus == "maintainability" or focus == "style" or focus == "all" {
+            if len(row.content) > 240 {
+                findings[len(findings)] = _finding("MAINT001", "low", "maintainability", row,
+                    "very long added line reduces reviewability");
+            } else if str_contains(row.content, "\t") {
+                findings[len(findings)] = _finding("STYLE001", "low", "style", row,
+                    "tab indentation may conflict with repository formatting");
+            }
+        }
+    }
+    return findings;
+}
+
+fn _risk_report(args) {
+    let source = _source(args);
+    let max_files = _integer(try args.max_files catch nil, "max_files", 200, 1, MAX_FILES);
+    let max_findings = _integer(try args.max_findings catch nil, "max_findings", 100, 1, MAX_FINDINGS);
+    let parsed = _parse(source.text, max_files, max_findings * 20);
+    let findings = _scan(parsed, "all", max_findings);
+    let risky_files = [];
+    for i len(parsed.files) { if _risky_file(parsed.files[i]) { risky_files[len(risky_files)] = parsed.files[i]; } }
+    let highest = 0;
+    for i len(findings) { let rank = _severity_rank(findings[i].severity); if rank > highest { highest = rank; } }
+    let score = parsed.stats.added + parsed.stats.removed + len(risky_files) * 25;
+    for i len(findings) { score = score + _severity_rank(findings[i].severity) * 20; }
+    let risk = "minimal";
+    if highest >= 4 or score >= 800 { risk = "critical"; }
+    else if highest >= 3 or score >= 400 { risk = "high"; }
+    else if highest >= 2 or score >= 120 { risk = "medium"; }
+    else if score > 0 { risk = "low"; }
+    return map{ ok: true, format: "pb_mcp.review_diff_risk.v2", risk: risk, score: score,
+        stats: parsed.stats, files: parsed.files, risky_files: risky_files,
+        findings: findings, risk_items: findings, source: source.source,
+        source_truncated: source.source_truncated, files_truncated: parsed.files_truncated,
+        findings_truncated: parsed.added_rows_truncated or len(findings) >= max_findings,
+        analysis_complete: not source.source_truncated and not parsed.files_truncated and
+            not parsed.added_rows_truncated, heuristic: true, confirmed_vulnerability_count: 0 };
+}
+
+fn review_diff_risk(args) {
+    args = _args(args, ["diff", "text", "staged", "revision_range", "max_files", "max_findings"]);
+    return _risk_report(args);
+}
+
+fn review_focused_review(args) {
+    args = _args(args, ["diff", "text", "staged", "revision_range", "focus", "concern", "max_findings"]);
+    if map_has(args, "focus") and map_has(args, "concern") { throw "focus aliases are mutually exclusive"; }
+    let focus = str_lower(str_trim(_text(try args.focus catch try args.concern catch "correctness",
+        "focus", 32, true)));
+    let allowed = ["security", "performance", "correctness", "maintainability", "style"];
+    if not _contains_value(allowed, focus) { throw "unsupported review focus"; }
+    let maximum = _integer(try args.max_findings catch nil, "max_findings", 100, 1, MAX_FINDINGS);
+    let source = _source(args); let parsed = _parse(source.text, MAX_FILES, maximum * 20);
+    let findings = _scan(parsed, focus, maximum);
+    return map{ ok: true, format: "pb_mcp.review_focused.v2", focus: focus, concern: focus,
+        findings: findings, finding_count: len(findings), stats: parsed.stats, files: parsed.files,
+        source: source.source, source_truncated: source.source_truncated,
+        findings_truncated: parsed.added_rows_truncated or len(findings) >= maximum,
+        analysis_complete: not source.source_truncated and not parsed.files_truncated and
+            not parsed.added_rows_truncated, heuristic: true };
+}
+
+fn _contains_value(values, wanted) {
+    for i len(values) { if values[i] == wanted { return true; } }
+    return false;
+}
+
+fn _stem(path) {
+    let base = path_basename(path); let dot = -1;
+    for i len(base) { if str_slice(base, i, i + 1) == "." { dot = i; } }
+    if dot <= 0 { return str_lower(base); }
+    return str_lower(str_slice(base, 0, dot));
+}
+
+fn _is_test(path) {
+    let p = str_lower(path);
+    return str_contains(p, "/tests/") or str_contains(p, "/test/") or
+        str_contains(p, "__tests__") or str_contains(path_basename(p), "test") or
+        str_contains(path_basename(p), "spec");
+}
+
+fn _is_code(path) {
+    let p = str_lower(path);
+    let extensions = [".sapp", ".sap", ".bpx", ".rs", ".c", ".h", ".cpp", ".cc",
+        ".py", ".js", ".ts", ".go", ".java", ".kt", ".swift", ".cs", ".zig"];
+    for i len(extensions) { if str_ends_with(p, extensions[i]) { return true; } }
+    return false;
+}
+
+fn review_missing_tests(args) {
+    args = _args(args, ["diff", "text", "staged", "revision_range", "max_files"]);
+    let maximum = _integer(try args.max_files catch nil, "max_files", 400, 1, MAX_FILES);
+    let source = _source(args); let parsed = _parse(source.text, maximum, 1);
+    let code = []; let tests = [];
+    for i len(parsed.files) {
+        if _is_test(parsed.files[i]) { tests[len(tests)] = parsed.files[i]; }
+        else if _is_code(parsed.files[i]) { code[len(code)] = parsed.files[i]; }
+    }
+    let coverage = []; let uncovered = [];
+    for i len(code) {
+        let stem = _stem(code[i]); let matches = [];
+        for j len(tests) {
+            if stem != "" and str_contains(_stem(tests[j]), stem) { matches[len(matches)] = tests[j]; }
+        }
+        coverage[len(coverage)] = map{ source: code[i], matching_changed_tests: matches,
+            changed_test_evidence: len(matches) > 0 };
+        if len(matches) == 0 { uncovered[len(uncovered)] = code[i]; }
+    }
+    return map{ ok: true, format: "pb_mcp.review_missing_tests.v2",
+        missing_tests_likely: len(uncovered) > 0, code_changed: code, test_changed: tests,
+        coverage: coverage, uncovered: uncovered, changed_source_count: len(code),
+        changed_test_count: len(tests), source: source.source,
+        analysis_scope: "changed-file-name-correlation; existing and runtime coverage not inferred",
+        source_truncated: source.source_truncated, files_truncated: parsed.files_truncated,
+        analysis_complete: not source.source_truncated and not parsed.files_truncated };
+}
+
+fn review_pr_packet(args) {
+    args = _args(args, ["diff", "text", "staged", "revision_range", "max_files", "max_findings"]);
+    let risk = _risk_report(args); let test_args = map{};
+    let transferable = ["diff", "text", "staged", "revision_range", "max_files"];
+    for i len(transferable) {
+        if map_has(args, transferable[i]) { test_args[transferable[i]] = args[transferable[i]]; }
+    }
+    let tests = review_missing_tests(test_args);
+    let verification = ["run focused tests for each uncovered changed module",
+        "run formatter and diagnostics for every changed language",
+        "manually verify every high or critical heuristic finding",
+        "confirm rollout and rollback behavior for risky boundaries"];
+    return map{ ok: true, format: "pb_mcp.review_pr_packet.v2",
+        summary: map{ changed_files: len(risk.files), added: risk.stats.added,
+            removed: risk.stats.removed, risk: risk.risk, heuristic_findings: len(risk.findings),
+            uncovered_changed_modules: len(tests.uncovered) },
+        changed_files: risk.files, findings: risk.findings, risk_items: risk.risk_items,
+        missing_tests: tests, suggested_verification: verification,
+        analysis_complete: risk.analysis_complete and tests.analysis_complete,
+        manual_sections_required: ["behavioral summary", "deployment impact", "rollback plan"],
+        generated_claims_are_review_inputs: true };
+}
+
+fn _rules(value) {
+    if type(value) == "string" {
+        let parsed = try json_parse(value) catch nil;
+        if parsed != nil { value = parsed; }
+        else { value = str_split(value, "\n"); }
+    }
+    if type(value) != "array" or len(value) < 1 or len(value) > 100 {
+        throw "rules must contain 1 to 100 literal rules";
+    }
+    let out = [];
+    for i len(value) {
+        let row = value[i]; let name = "rule-" + str(i + 1); let pattern = "";
+        if type(row) == "string" { pattern = str_trim(row); }
+        else if type(row) == "map" {
+            name = _text(try row.name catch name, "rule name", 128, true);
+            pattern = _text(try row.pattern catch try row.match catch "", "rule pattern", 256, true);
+        } else { throw "each rule must be a string or object"; }
+        pattern = _text(pattern, "rule pattern", 256, true);
+        out[len(out)] = map{ name: name, pattern: pattern };
     }
     return out;
 }
 
-fn _stats(diff) {
-    let lines = _lines(diff);
-    let added = 0;
-    let removed = 0;
-    let hunks = 0;
+fn _markdown_rules(text) {
+    let lines = str_split(text, "\n"); let out = [];
+    let name = "";
     for i len(lines) {
-        let l = lines[i];
-        if str_starts_with(l, "@@") { hunks = hunks + 1; }
-        else if str_starts_with(l, "+") and not str_starts_with(l, "+++") { added = added + 1; }
-        else if str_starts_with(l, "-") and not str_starts_with(l, "---") { removed = removed + 1; }
-    }
-    return map{ lines: len(lines), added: added, removed: removed, hunks: hunks };
-}
-
-fn review_diff_risk(args) {
-    let diff = _diff(args);
-    let st = _stats(diff);
-    let files = text.summarize_diff_file_list(diff, try args.max_files catch 200);
-    let risky = _risk_files(files);
-    let risk_items = [];
-    if st.added + st.removed > 500 { risk_items[len(risk_items)] = "large diff"; }
-    if len(risky) > 0 { risk_items[len(risk_items)] = "risky file areas changed"; }
-    if _contains(diff, "unsafe") { risk_items[len(risk_items)] = "unsafe keyword present"; }
-    if _contains(diff, "unwrap()") or _contains(diff, "panic!") { risk_items[len(risk_items)] = "panic-prone Rust pattern present"; }
-    if _contains(diff, "password") or _contains(diff, "token") or _contains(diff, "secret") { risk_items[len(risk_items)] = "secret-like words present"; }
-    let score = st.added + st.removed + len(risky) * 50 + len(risk_items) * 20;
-    let level = "low";
-    if score > 800 { level = "high"; }
-    else if score > 220 { level = "medium"; }
-    else if len(risk_items) > 0 { level = "medium"; }
-    return map{ risk: level, score: score, stats: st, files: files, risky_files: risky, risk_items: risk_items };
-}
-
-fn review_focused_review(args) {
-    let concern = str_lower(str(try args.concern catch "correctness"));
-    let diff = _diff(args);
-    let checks = [];
-    if concern == "security" {
-        if _contains(diff, "token") or _contains(diff, "secret") or _contains(diff, "password") { checks[len(checks)] = "secret-like terms changed"; }
-        if _contains(diff, "http://") { checks[len(checks)] = "plaintext HTTP appears"; }
-        if _contains(diff, "allow-all") or _contains(diff, "allow_all") { checks[len(checks)] = "broad allow flag appears"; }
-    } else if concern == "performance" {
-        if _contains(diff, "for ") and _contains(diff, "for ") { checks[len(checks)] = "loop-heavy diff; inspect nested work"; }
-        if _contains(diff, "regex") { checks[len(checks)] = "regex use changed; ensure compilation is not inside hot loops"; }
-    } else if concern == "maintainability" {
-        if _stats(diff).added > 300 { checks[len(checks)] = "large addition; consider module boundary/tests"; }
-        if _contains(diff, "todo") { checks[len(checks)] = "TODO marker present"; }
-    } else {
-        if _contains(diff, "unwrap()") or _contains(diff, "panic!") { checks[len(checks)] = "panic path may be reachable"; }
-        if _contains(diff, "not implemented") { checks[len(checks)] = "placeholder text present"; }
-    }
-    return map{ concern: concern, findings: checks, risk: review_diff_risk(map{ diff: diff }) };
-}
-
-fn review_missing_tests(args) {
-    let diff = _diff(args);
-    let files = text.summarize_diff_file_list(diff, try args.max_files catch 400);
-    let code_changed = [];
-    let test_changed = [];
-    for i len(files) {
-        let f = files[i];
-        let lf = str_lower(f);
-        if str_contains(lf, "test") or str_contains(lf, "/tests/") { test_changed = _push_unique(test_changed, f); }
-        else if str_ends_with(lf, ".rs") or str_ends_with(lf, ".sapp") or str_ends_with(lf, ".js") or str_ends_with(lf, ".py") {
-            code_changed = _push_unique(code_changed, f);
+        let line = str_trim(lines[i]);
+        if str_starts_with(line, "### Rule:") {
+            name = _text(str_trim(str_slice(line, 9, len(line))), "rule name", 128, true);
+        } else if name != "" and str_starts_with(str_lower(line), "pattern:") {
+            let pattern = _text(str_trim(str_slice(line, 8, len(line))), "rule pattern", 256, true);
+            out[len(out)] = map{ name: name, pattern: pattern }; name = "";
+            if len(out) > 100 { throw "rulebook contains more than 100 rules"; }
         }
     }
-    let missing = len(code_changed) > 0 and len(test_changed) == 0;
-    let message = "test coverage change detected or no code file changed";
-    if missing { message = "code changed but no obvious test file changed"; }
-    return map{ missing_tests_likely: missing, code_changed: code_changed, test_changed: test_changed, message: message };
-}
-
-fn review_pr_packet(args) {
-    let diff = _diff(args);
-    let risk = review_diff_risk(map{ diff: diff });
-    let tests = review_missing_tests(map{ diff: diff });
-    return map{
-        summary: map{ changed_files: len(risk.files), added: risk.stats.added, removed: risk.stats.removed, risk: risk.risk },
-        changed_files: risk.files,
-        risk_items: risk.risk_items,
-        missing_tests: tests,
-        suggested_verification: ["run focused tests for changed modules", "run lint/check for touched language", "review high-risk files manually"],
-    };
-}
-
-fn _rule_matches(diff, rules) {
-    let out = [];
-    for i len(rules) {
-        let r = rules[i];
-        let pattern = if type(r) == "map" { str(try r.pattern catch try r.match catch "") } else { str(r) };
-        let name = if type(r) == "map" { str(try r.name catch pattern) } else { pattern };
-        if pattern != "" and _contains(diff, pattern) {
-            out[len(out)] = map{ rule: name, pattern: pattern };
-        }
-    }
+    if len(out) < 1 { throw "rulebook needs at least one '### Rule:' plus 'Pattern:' pair"; }
     return out;
 }
 
 fn review_rulebook_check(args) {
-    let diff = _diff(args);
-    let rules = try args.rules catch [];
-    if type(rules) == "string" {
-        let parsed = try json_parse(rules) catch nil;
-        if parsed != nil { rules = parsed; }
-        else { rules = str_split(rules, "\n"); }
+    args = _args(args, ["diff", "text", "staged", "revision_range", "rules",
+        "rulebook_path", "max_findings"]);
+    if map_has(args, "rules") == map_has(args, "rulebook_path") {
+        throw "exactly one rules or rulebook_path source is required";
     }
-    rules = if type(rules) == "array" { rules } else { [] };
-    let matches = _rule_matches(diff, rules);
-    return map{ ok: len(matches) == 0, matches: matches, rules_checked: len(rules) };
+    let rules = nil; let rulebook = map{ source: "inline", race_resistant: true, truncated: false };
+    if map_has(args, "rules") { rules = _rules(args.rules); }
+    else {
+        let path = sec.safe_rel_path(_text(args.rulebook_path, "rulebook_path", 4096, true), "");
+        let loaded = sec.read_project_text_info(path, 200000);
+        if loaded.truncated { throw "rulebook exceeds 200000 characters"; }
+        rules = _markdown_rules(loaded.text);
+        rulebook = map{ source: "project-file", path: path,
+            race_resistant: loaded.race_resistant, truncated: loaded.truncated };
+    }
+    let maximum = _integer(try args.max_findings catch nil, "max_findings", 100, 1, MAX_FINDINGS);
+    let source = _source(args); let parsed = _parse(source.text, MAX_FILES, maximum * 20);
+    let matches = [];
+    for i len(parsed.added_rows) {
+        for j len(rules) {
+            if len(matches) < maximum and str_contains(str_lower(parsed.added_rows[i].content),
+                                                       str_lower(rules[j].pattern)) {
+                let found = _finding("RULE", "medium", "policy", parsed.added_rows[i],
+                    "added line contains literal rule pattern: " + rules[j].name);
+                found.rule = rules[j].name; found.pattern = rules[j].pattern;
+                matches[len(matches)] = found;
+            }
+        }
+    }
+    return map{ ok: len(matches) == 0, format: "pb_mcp.review_rulebook.v2",
+        matches: matches, violations: matches, rules_checked: len(rules),
+        rulebook: rulebook,
+        literal_matching_only: true, regex_execution: false,
+        source: source.source, source_truncated: source.source_truncated,
+        matches_truncated: parsed.added_rows_truncated or len(matches) >= maximum,
+        analysis_complete: not source.source_truncated and not parsed.files_truncated and
+            not parsed.added_rows_truncated };
 }
 
 fn call_review(tool, args) {
@@ -159,15 +437,9 @@ fn call_review(tool, args) {
 }
 
 fn implemented_tools() {
-    return [
-        "review_diff_risk",
-        "review_focused_review",
-        "review_missing_tests",
-        "review_pr_packet",
-        "review_rulebook_check",
-    ];
+    return ["review_diff_risk", "review_focused_review", "review_missing_tests",
+        "review_pr_packet", "review_rulebook_check"];
 }
 
-export implemented_tools, call_review,
-       review_diff_risk, review_focused_review, review_missing_tests,
-       review_pr_packet, review_rulebook_check;
+export implemented_tools, call_review, review_diff_risk, review_focused_review,
+       review_missing_tests, review_pr_packet, review_rulebook_check;

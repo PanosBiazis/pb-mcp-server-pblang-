@@ -1,0 +1,24 @@
+let NET = import("src/net_iot_tools.sapp");
+
+fn expect(value, message) { if not value { throw "FAIL live ping: " + message; } }
+
+let target = try env_get("PB_NET_PING_TEST_TARGET") catch nil;
+if target == nil or str_trim(str(target)) == "" { target = "1.1.1.1"; }
+let allow_private = (try env_get("PB_NET_PING_TEST_PRIVATE") catch "0") == "1";
+let result = NET.net_tool("net_ping", map{ host: target, count: 1,
+    allow_private: allow_private });
+let attempts = 1;
+if not (result.executed and result.sent == 1 and result.dns_pinned and
+        result.process_group_terminated) {
+    let pause = channel(); recv_timeout(pause.receiver, 250);
+    result = NET.net_tool("net_ping", map{ host: target, count: 1,
+        allow_private: allow_private });
+    attempts = 2;
+}
+expect(result.executed and result.sent == 1 and result.target_address != "" and
+       result.dns_pinned and result.mixed_trust_zone_rejected and
+       result.process_group_terminated and not result.shell_used,
+    "single-packet live path remains pinned, bounded and supervised: " + json_stringify(result));
+if allow_private { expect(result.private_target, "private target is identified"); }
+else { expect(not result.private_target, "public target is identified"); }
+print "pb_mcp_net_ping_live_pass attempts=" + str(attempts);

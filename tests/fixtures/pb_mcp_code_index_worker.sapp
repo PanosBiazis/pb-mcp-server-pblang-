@@ -1,0 +1,58 @@
+let INDEX = import("src/code_index_tools.sapp");
+
+fn expect(condition, message) { if not condition { throw message; } }
+
+let root = env_get("PB_CODE_INDEX_FIXTURE_ROOT");
+let built = INDEX.code_index_build(map{
+    path: root, max_files: 20, max_depth: 4, sample_chars: 4096,
+    max_symbols_per_file: 50, respect_gitignore: true
+});
+expect(built.ok and built.file_count == 4 and built.symbol_count >= 5
+    and built.project_relative_paths and built.atomic_publication,
+    "isolated code index build");
+
+let status = INDEX.code_index_status(map{});
+expect(status.ok and status.format == "pb-mcp.code-index.pblang.v2"
+    and status.file_count == built.file_count and status.project_relative_paths,
+    "validated status");
+
+let search = INDEX.code_index_search(map{
+    needle: "shared", case_sensitive: false, path_prefix: root, limit: 10
+});
+expect(search.ok and search.match_count == 2 and not search.use_regex,
+    "bounded substring search");
+let regex = INDEX.code_index_search(map{
+    needle: "^(alpha|Beta)$", use_regex: true, case_sensitive: true, limit: 10
+});
+expect(regex.ok and regex.match_count == 2, "bounded regex search");
+let file = INDEX.code_index_file_symbols(map{ path: root + "/a.sapp" });
+expect(file.ok and len(file.symbols) == 2, "per-file symbols");
+let paths = INDEX.code_index_paths_prefix(map{ prefix: root + "/", limit: 10 });
+expect(len(paths) == 4 and paths == array_sort(paths), "path prefix ordering");
+let substring = INDEX.code_index_path_substring(map{
+    needle: "EMPTY", case_sensitive: false, limit: 10
+});
+expect(substring == [root + "/empty.md"], "case-insensitive path substring");
+let symbols = INDEX.code_index_symbol_prefix(map{ prefix: "sh", limit: 10 });
+expect(symbols == ["shared"], "unique sorted symbol prefix");
+let empty = INDEX.code_index_paths_without_symbols(map{ limit: 10 });
+expect(empty == [root + "/empty.md"], "empty symbol paths retained");
+let extensions = INDEX.code_index_extension_histogram(map{ limit: 10 });
+expect(extensions.sapp == 3 and extensions.md == 1, "extension histogram");
+let frequency = INDEX.code_index_symbol_frequency(map{ limit: 10 });
+expect(frequency[0].name == "shared" and frequency[0].count == 2,
+    "frequency rank and stable tie order");
+let duplicate = INDEX.code_index_duplicate_symbols(map{ min_files: 2, limit: 10 });
+expect(len(duplicate) == 1 and duplicate[0].symbol == "shared"
+    and duplicate[0].files == array_sort(duplicate[0].files), "duplicate symbols");
+let aggregate = INDEX.code_index_aggregate_stats(map{ limit: 4 });
+expect(aggregate.ok and aggregate.files == 4 and aggregate.symbols == built.symbol_count
+    and len(aggregate.top_files) == 4, "aggregate stats");
+
+expect(try { INDEX.code_index_search(map{ needle: "[", use_regex: true }); false } catch true,
+    "invalid regex fails closed");
+expect(try { INDEX.code_index_build(map{ path: root, unknown: true }); false } catch true,
+    "unknown build arguments fail closed");
+expect(try { INDEX.code_index_path_substring(map{ needle: "x", query: "x" }); false } catch true,
+    "ambiguous query aliases fail closed");
+print "pb_mcp_code_index_worker_pass";

@@ -1,0 +1,158 @@
+let DATA = import("src/data_tools.sapp");
+let SEC = import("src/security.sapp");
+let FUNCTIONAL = import("src/functional_registry.sapp");
+
+let FILE = ".pb-mcp-parquet-fixture.parquet";
+
+fn fail(message) { throw "FAIL parquet: " + message; }
+fn expect(value, message) { if not value { fail(message); } }
+fn append(out, values) { for i len(values) { out[len(out)] = values[i]; } }
+fn byte(value) { return value % 256; }
+
+fn varuint(value) {
+    let out = []; let n = value;
+    while n >= 128 { out[len(out)] = (n % 128) + 128; n = num_floor(n / 128); }
+    out[len(out)] = n; return out;
+}
+fn zigzag(value) { if value >= 0 { return value * 2; } return (0 - value) * 2 - 1; }
+fn integer(value) { return varuint(zigzag(value)); }
+fn binary(value) { let raw = str_to_bytes(value); let out = varuint(len(raw)); append(out, raw); return out; }
+fn field(out, delta, compact_type, encoded) {
+    let header = delta * 16 + compact_type;
+    if delta < 1 or delta > 15 or header > 255 {
+        throw "fixture invalid compact field delta=" + str(delta) + " type=" + str(compact_type);
+    }
+    out[len(out)] = header; append(out, encoded);
+}
+fn stop(out) { out[len(out)] = 0; }
+fn u32le(value) { let out = []; let n = value; for i 4 { out[i] = byte(n); n = num_floor(n / 256); } return out; }
+
+fn page(payload, count) {
+    let header = [];
+    field(header, 1, 5, integer(0));                 // PageType.DATA_PAGE
+    field(header, 1, 5, integer(len(payload)));
+    field(header, 1, 5, integer(len(payload)));
+    let data_header = [];
+    field(data_header, 1, 5, integer(count));
+    field(data_header, 1, 5, integer(0));            // Encoding.PLAIN
+    field(data_header, 1, 5, integer(3));            // RLE levels (unused for REQUIRED)
+    field(data_header, 1, 5, integer(3));
+    stop(data_header);
+    field(header, 2, 12, data_header);
+    stop(header);
+    let out = []; append(out, header); append(out, payload); return out;
+}
+
+fn schema_element(name, physical_type, converted_type, children) {
+    let out = []; let last = 0;
+    if physical_type != nil { field(out, 1, 5, integer(physical_type)); last = 1; }
+    if name != nil { field(out, 4 - last, 8, binary(name)); last = 4; }
+    if children != nil { field(out, 5 - last, 5, integer(children)); last = 5; }
+    if physical_type != nil {
+        // REQUIRED repetition type at field 3 must precede name in field order.
+        let rebuilt = [];
+        field(rebuilt, 1, 5, integer(physical_type));
+        field(rebuilt, 2, 5, integer(0));
+        field(rebuilt, 1, 8, binary(name));
+        if converted_type != nil { field(rebuilt, 2, 5, integer(converted_type)); }
+        stop(rebuilt); return rebuilt;
+    }
+    stop(out); return out;
+}
+
+fn column_chunk(name, physical_type, count, page_offset, payload_bytes, converted_type, codec = 0) {
+    let meta = [];
+    field(meta, 1, 5, integer(physical_type));
+    field(meta, 1, 9, [21, 0]);                     // list<i32> [PLAIN]
+    let path = [24]; append(path, binary(name));     // list<binary> [name]
+    field(meta, 1, 9, path);
+    field(meta, 1, 5, integer(codec));              // CompressionCodec
+    field(meta, 1, 6, integer(count));
+    field(meta, 1, 6, integer(payload_bytes));
+    field(meta, 1, 6, integer(payload_bytes));
+    field(meta, 2, 6, integer(page_offset));
+    stop(meta);
+    let chunk = []; field(chunk, 3, 12, meta); stop(chunk); return chunk;
+}
+
+fn make_fixture(codec_override = nil) {
+    let ints = [];
+    for value in [7, -2, 42] { append(ints, u32le(if value < 0 { value + 4294967296 } else { value })); }
+    let names = [];
+    for value in ["Ada", "Lin", "PBLang"] { let raw = str_to_bytes(value); append(names, u32le(len(raw))); append(names, raw); }
+    let page_a = page(ints, 3); let offset_a = 4;
+    let page_b = page(names, 3); let offset_b = offset_a + len(page_a);
+    let file = str_to_bytes("PAR1"); append(file, page_a); append(file, page_b);
+
+    let footer = [];
+    field(footer, 1, 5, integer(1));
+    let schema = [60];                              // list<struct>, three entries
+    append(schema, schema_element("schema", nil, nil, 2));
+    append(schema, schema_element("id", 1, nil, nil));
+    append(schema, schema_element("name", 6, 0, nil));
+    field(footer, 1, 9, schema);
+    field(footer, 1, 6, integer(3));
+    let row_group = [];
+    let chunks = [44];
+    append(chunks, column_chunk("id", 1, 3, offset_a, len(ints), nil,
+        if codec_override == nil { 0 } else { codec_override }));
+    append(chunks, column_chunk("name", 6, 3, offset_b, len(names), 0, 0));
+    field(row_group, 1, 9, chunks);
+    field(row_group, 1, 6, integer(len(page_a) + len(page_b)));
+    field(row_group, 1, 6, integer(3)); stop(row_group);
+    let groups = [28]; append(groups, row_group);
+    field(footer, 1, 9, groups); stop(footer);
+    append(file, footer); append(file, u32le(len(footer))); append(file, str_to_bytes("PAR1"));
+    for i len(file) {
+        if type(file[i]) != "number" or num_floor(file[i]) != file[i] or file[i] < 0 or file[i] > 255 {
+            throw "fixture emitted a non-byte at offset " + str(i) + ": " + str(file[i]) + " (" + type(file[i]) + ")";
+        }
+    }
+    return file;
+}
+
+fn cleanup() { try SEC.remove_project_file(FILE) catch nil; }
+
+fn main() {
+    if (try env_get("PB_MCP_PARQUET_CHILD") catch "") != "1" {
+        let child = proc_spawn_wait("/usr/bin/env", ["PB_MCP_PARQUET_CHILD=1", "PB_NETWORK_PROFILE=local",
+            "PB_DATA_READ_ENABLE=1", "../pblang/target/release/pblang", "run",
+            "tests/semantics/pb_mcp_parquet_contract_test.sapp", "--allow-all"]);
+        expect(child.exit_code == 0 and str_contains(child.stdout, "pb_mcp_parquet_contract_pass"),
+            "isolated Parquet contract failed: " + child.stderr + child.stdout);
+        print "pb_mcp_parquet_contract_pass"; return;
+    }
+    cleanup(); SEC.write_project_bytes_new_atomic(FILE, make_fixture(), 4194304);
+    let report = DATA.data_parquet_read(map{ path: FILE, limit: 100 });
+    expect(report.format == "pblang.parquet.rows.v1" and report.total_rows == 3 and report.returned_rows == 3,
+        "real footer and pages must produce all rows");
+    expect(report.rows[0].id == 7 and report.rows[1].id == -2 and report.rows[2].id == 42,
+        "PLAIN INT32 values must preserve signed values");
+    expect(report.rows[0].name == "Ada" and report.rows[2].name == "PBLang",
+        "UTF8 BYTE_ARRAY values must decode exactly");
+    expect(report.race_resistant and report.bounded_snapshot and report.reader == "pblang-native-thrift-compact/plain-v1",
+        "reader must publish its descriptor and native-parser boundary");
+    let limited = DATA.data_parquet_read(map{ path: FILE, limit: 2 });
+    expect(limited.returned_rows == 2 and limited.truncated and limited.rows[1].name == "Lin",
+        "row publication limit must be exact");
+    let compressed = ".pb-mcp-parquet-compressed-fixture.parquet";
+    SEC.write_project_bytes_new_atomic(compressed, make_fixture(1), 4194304);
+    expect((try DATA.data_parquet_read(map{ path: compressed }) catch "blocked") == "blocked",
+        "unsupported compressed codecs must fail closed without a subprocess fallback");
+    SEC.remove_project_file(compressed);
+    let malformed = make_fixture(); malformed[0] = 0;
+    let malformed_path = ".pb-mcp-parquet-malformed-fixture.parquet";
+    SEC.write_project_bytes_new_atomic(malformed_path, malformed, 4194304);
+    expect((try DATA.data_parquet_read(map{ path: malformed_path }) catch "blocked") == "blocked",
+        "invalid magic must fail closed");
+    SEC.remove_project_file(malformed_path);
+    expect((try DATA.data_parquet_read(map{ path: "../escape.parquet" }) catch "blocked") == "blocked" and
+           (try DATA.data_parquet_read(map{ path: FILE, typo: true }) catch "blocked") == "blocked" and
+           (try DATA.data_parquet_read(map{ path: FILE, max_file_bytes: 20 }) catch "blocked") == "blocked",
+        "traversal, unknown arguments and file bounds must fail closed");
+    let state = FUNCTIONAL.classify("data_parquet_read", true);
+    expect(state.status == "complete" and not state.public_mcp and len(state.evidence_ids) == 4,
+        "registry must publish exact private completion evidence");
+    cleanup(); print "pb_mcp_parquet_contract_pass";
+}
+main();

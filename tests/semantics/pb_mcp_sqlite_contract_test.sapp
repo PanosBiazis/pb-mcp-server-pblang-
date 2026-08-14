@@ -1,0 +1,136 @@
+let SQLITE = import("src/sqlite_tools.sapp");
+let ROUTER = import("src/router.sapp");
+let REGISTRY = import("src/functional_registry.sapp");
+let PROTOCOL = import("src/mcp_protocol.sapp");
+let DIRFS = import("stdlib:linux_dirfs.sapp");
+
+fn expect(condition, message) { if not condition { throw "FAIL pb_mcp_sqlite: " + message; } }
+fn expect_throw(callable, message) {
+    let failed = try { callable(); false } catch true;
+    expect(failed, message);
+}
+fn mcp_call(id, name, arguments) {
+    return PROTOCOL.handle(map{ jsonrpc: "2.0", id: id, method: "tools/call",
+        params: map{ name: name, arguments: arguments } });
+}
+
+let root_path = ".pb-mcp-sqlite-contract";
+let db_path = root_path + "/catalog.db";
+let link_path = root_path + "/linked.db";
+try proc_spawn_wait("/bin/rm", ["-rf", "--", root_path]) catch nil;
+fs_mkdirs(root_path);
+let db = sqlite_open(db_path);
+sqlite_exec(db,
+    "CREATE TABLE items(id INTEGER PRIMARY KEY, name TEXT NOT NULL, payload BLOB);"
+    + "CREATE UNIQUE INDEX idx_items_name ON items(name);"
+    + "INSERT INTO items(name,payload) VALUES ('alpha',x'0001'),('beta',x'0203'),('gamma',x'04');",
+    nil);
+sqlite_close(db);
+let original = fs_read_bytes(db_path);
+
+let queried = SQLITE.db_sqlite_query(map{
+    db_path: db_path, query: "SELECT id,name,payload FROM items WHERE id>? ORDER BY id",
+    params: [0], max_rows: 2
+});
+expect(queried.format == "pb_mcp.sqlite-query.v1" and queried.read_only
+    and queried.query_only_enforced and queried.process_isolated
+    and queried.stable_double_snapshot and queried.source_nofollow
+    and not queried.source_aliased and queried.row_count == 2 and queried.truncated,
+    "query exposes bounded descriptor-confined execution postconditions");
+expect(queried.rows[0].name == "alpha" and queried.rows[0].payload == [0, 1]
+    and queried.rows[1].name == "beta", "parameterized rows and blobs remain exact");
+expect(fs_read_bytes(db_path) == original, "read query leaves the source database byte-exact");
+let reusable = map{ db_path: db_path, query: "SELECT name FROM items WHERE id>? ORDER BY id",
+    params: [0], max_rows: 2 };
+let reusable_first = SQLITE.db_sqlite_query(reusable);
+let reusable_second = SQLITE.db_sqlite_query(reusable);
+expect(reusable.params == [0] and reusable_first.rows == reusable_second.rows,
+    "repeated calls do not mutate caller-owned bind parameters");
+
+let alias = ROUTER.call("db_sqlite_query", map{
+    path: db_path, sql: "-- leading comment\nSELECT name FROM items ORDER BY id", max_rows: 10
+});
+expect(alias.ok and alias.value.row_count == 3 and alias.value.rows[2].name == "gamma",
+    "router supports bounded compatibility aliases");
+let literal = SQLITE.db_sqlite_query(map{
+    db_path: db_path, query: "SELECT ';' AS marker, 'it''s safe' AS quoted"
+});
+expect(literal.rows[0].marker == ";" and literal.rows[0].quoted == "it's safe",
+    "SQL tokenizer does not mistake quoted semicolons or escaped quotes for statements");
+
+let schema = SQLITE.db_sqlite_schema(map{ db_path: db_path });
+expect(schema.format == "pb_mcp.sqlite-schema.v1" and schema.read_only
+    and len(schema.tables) == 1 and schema.tables[0].name == "items"
+    and len(schema.tables[0].columns) == 3 and schema.tables[0].columns[1].name == "name"
+    and len(schema.tables[0].indexes) == 1 and schema.tables[0].indexes[0].name == "idx_items_name",
+    "schema reports tables, columns, and indexes through fixed read-only statements");
+let filtered = SQLITE.db_sqlite_schema(map{ path: db_path, table: "items" });
+expect(len(filtered.tables) == 1 and filtered.tables[0].name == "items",
+    "schema table filter is parameter-bound");
+
+expect_throw(fn() { SQLITE.db_sqlite_query(map{ db_path: db_path, query: "DELETE FROM items" }); },
+    "write statements fail lexical admission");
+expect_throw(fn() { SQLITE.db_sqlite_query(map{ db_path: db_path, query: "SELECT 1; SELECT 2" }); },
+    "multiple statements fail lexical admission");
+expect_throw(fn() { SQLITE.db_sqlite_query(map{ db_path: db_path, query: "SELECT 'unterminated" }); },
+    "unterminated quoted tokens fail closed");
+expect_throw(fn() { SQLITE.db_sqlite_query(map{ db_path: db_path, query: "SELECT 1", unknown: true }); },
+    "unknown arguments fail closed");
+expect_throw(fn() { SQLITE.db_sqlite_query(map{ db_path: db_path, path: db_path, query: "SELECT 1" }); },
+    "duplicate path aliases fail closed");
+expect_throw(fn() { SQLITE.db_sqlite_query(map{ db_path: "../escape.db", query: "SELECT 1" }); },
+    "parent traversal fails closed");
+
+let symlink = try proc_spawn_wait("/bin/ln", ["-s", "catalog.db", link_path]) catch nil;
+if symlink != nil and symlink.exit_code == 0 {
+    expect_throw(fn() { SQLITE.db_sqlite_query(map{ db_path: link_path, query: "SELECT 1" }); },
+        "final symlink cannot enter the snapshot boundary");
+}
+fs_write_bytes(db_path + "-wal", [1]);
+expect_throw(fn() { SQLITE.db_sqlite_query(map{ db_path: db_path, query: "SELECT 1" }); },
+    "active WAL sidecar fails closed");
+fs_remove(db_path + "-wal");
+let wal_bytes = fs_read_bytes(db_path); wal_bytes[18] = 2; wal_bytes[19] = 2;
+fs_write_bytes(root_path + "/wal-header.db", wal_bytes);
+expect_throw(fn() { SQLITE.db_sqlite_query(map{ db_path: root_path + "/wal-header.db", query: "SELECT 1" }); },
+    "WAL header without a consistent backup snapshot fails closed");
+
+let query_status = REGISTRY.classify("db_sqlite_query", true);
+let schema_status = REGISTRY.classify("db_sqlite_schema", true);
+let exec_status = REGISTRY.classify("db_sqlite_exec", true);
+expect(query_status.status == "complete" and schema_status.status == "complete"
+    and len(query_status.evidence_ids) >= 3 and len(schema_status.evidence_ids) >= 3,
+    "read tools are complete only with exact schemas and evidence");
+expect(exec_status.status == "complete" and not exec_status.public_mcp
+    and len(exec_status.evidence_ids) == 3,
+    "write execution remains private and capability-gated despite complete transaction support");
+expect(not REGISTRY.validate_arguments("db_sqlite_query", map{
+    db_path: db_path, path: db_path, query: "SELECT 1"
+}).ok, "registry enforces mutually exclusive aliases");
+
+let public_result = mcp_call(1, "db_sqlite_query", map{
+    db_path: db_path, query: "SELECT name FROM items ORDER BY id", max_rows: 2
+});
+expect(not public_result.value.result.isError
+    and public_result.value.result.structuredContent.row_count == 2
+    and public_result.value.result.structuredContent.truncated,
+    "verified read query executes through the MCP protocol");
+let rejected_public = mcp_call(2, "db_sqlite_query", map{
+    db_path: db_path, query: "UPDATE items SET name='bad'"
+});
+expect(rejected_public.value.result.isError,
+    "write attempt becomes a structured MCP error");
+
+expect(fs_read_bytes(db_path) == original, "all contract calls preserve source bytes");
+let tmp_root = DIRFS.open_absolute("/tmp", false, false);
+let tmp_entries = DIRFS.list(tmp_root, "root", 4096);
+DIRFS.close(tmp_root);
+let leaked = false;
+if tmp_entries.ok {
+    for i len(tmp_entries.entries) {
+        if str_starts_with(tmp_entries.entries[i], "pb-mcp-sqlite-worker-") { leaked = true; }
+    }
+}
+expect(not leaked, "worker workspaces are removed after success and refusal paths");
+try proc_spawn_wait("/bin/rm", ["-rf", "--", root_path]) catch nil;
+print "pb_mcp_sqlite_contract_pass";

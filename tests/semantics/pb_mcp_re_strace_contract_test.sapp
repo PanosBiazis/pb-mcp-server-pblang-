@@ -1,0 +1,14 @@
+let RE=import("src/re_tools.sapp");let SEC=import("src/security.sapp");let X=import("stdlib:codegen_x64.sapp");let F=import("src/functional_registry.sapp");
+let FILE=".pb-mcp-strace-fixture";fn fail(m){throw "FAIL "+m;}fn expect(v,m){if not v{fail(m);}}fn cleanup(){try SEC.remove_project_file(FILE) catch nil;}
+fn main(){
+ if (try env_get("PB_MCP_RE_STRACE_CHILD") catch "")!="1"{let c=proc_spawn_wait("/usr/bin/env",["PB_MCP_RE_STRACE_CHILD=1","PB_NETWORK_PROFILE=local","PB_RE_INSPECT_ENABLE=1","PB_RE_EXECUTE_ENABLE=1","../pblang/target/release/pblang","run","tests/semantics/pb_mcp_re_strace_contract_test.sapp","--allow-all"]);expect(c.exit_code==0 and str_contains(c.stdout,"pb_mcp_re_strace_contract_pass"),"isolated strace contract failed: "+c.stderr);print "pb_mcp_re_strace_contract_pass";return;}
+ cleanup();SEC.write_project_bytes_new_atomic(FILE,X.compile_program([["seti",0,0]]),4194304);
+ let r=RE.re_strace(map{path:FILE,timeout_secs:5,max_output_bytes:32768,memory_mb:64});
+ expect(r.executed and r.exit_code==0 and r.process_group_terminated,"traced target completes and descendants terminate");
+ expect(str_contains(r.trace,"execve") or str_contains(r.trace,"exit_group"),"real syscall trace returned");
+ expect(r.target_descriptor_held and r.target_nofollow and not r.target_path_reopened,"target identity remains descriptor-held");
+ expect(r.network_namespace=="private" and r.pid_namespace=="private" and r.capability_drop=="all","sandbox namespaces and capabilities enforced");
+ expect(r.memory_limit_enforced and r.max_output_bytes==32768 and r.bounded_process_supervisor and not r.shell_used,"resource and argv boundaries enforced");
+ let state=F.classify("re_strace",true);expect(state.status=="complete" and not state.public_mcp,"strace has private evidence on Linux");cleanup();print "pb_mcp_re_strace_contract_pass";
+}
+main();

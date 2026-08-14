@@ -1,0 +1,24 @@
+let INPUTS = import("src/release_inputs.sapp");
+
+fn expect(condition, message) { if not condition { throw message; } }
+
+let first = INPUTS.current();
+let second = INPUTS.current();
+expect(first.format == "pb_mcp.release-inputs.v1", "release-input identity is versioned");
+expect(first.file_count == len(first.paths) and first.file_count >= 300,
+    "release-input identity covers sources, semantic tests, and lock");
+expect(regex_match(first.sha256, "^[0-9a-f]{64}$") and first.sha256 == second.sha256,
+    "release-input identity is deterministic and content-addressed");
+expect(first.paths == array_sort(first.paths), "release-input paths are canonical and sorted");
+let present = map{};
+for i len(first.paths) {
+    expect(not map_has(present, first.paths[i]), "release-input paths are unique");
+    present[first.paths[i]] = true;
+}
+expect(map_has(present, "src/security.sapp")
+    and map_has(present, "src/windows_dirfs_evidence.sapp")
+    and map_has(present, "tests/semantics/pb_mcp_release_inputs_contract_test.sapp")
+    and map_has(present, "tests/fixtures/pb_mcp_net_nmap_client_fixture.sapp")
+    and map_has(present, "tools/run_release_semantic_matrix.sapp")
+    and map_has(present, "pblang.lock"), "critical release inputs are bound");
+print "pb_mcp_release_inputs_contract_pass";

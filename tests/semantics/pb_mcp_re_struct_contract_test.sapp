@@ -1,0 +1,54 @@
+let RE = import("src/re_tools.sapp");
+let REGISTRY = import("src/functional_registry.sapp");
+
+fn expect(condition, message) { if not condition { throw message; } }
+fn fails(callable) { return try { callable(); false } catch true; }
+
+let path = "tests/fixtures/.pb-mcp-re-struct.bin";
+// Prefix, u32le=0x04030201, i16be=-2, u64le=max, f32le=1.5,
+// f64be=-2.25, then raw ABCD.
+let bytes = [9, 9, 1, 2, 3, 4, 255, 254,
+    255, 255, 255, 255, 255, 255, 255, 255,
+    0, 0, 192, 63,
+    192, 2, 0, 0, 0, 0, 0, 0,
+    65, 66, 67, 68];
+fs_write_bytes(path, bytes);
+
+let result = RE.re_struct_parse(map{ path: path, offset: 2,
+    format: "u32le,i16be,u64le,f32le,f64be,bytes:4", require_complete: true });
+expect(result.complete and result.expected_bytes == 30 and result.inspected_bytes == 30 and
+       result.field_count == 6 and result.descriptor_bound and not result.shell_used,
+       "complete structure uses one exact descriptor-bound range");
+expect(result.fields[0].decimal == "67305985" and result.fields[0].value == 67305985 and
+       result.fields[0].hex == "0x04030201" and result.fields[0].numeric_value_exact,
+       "u32le decodes to exact decimal, number, and canonical hex");
+expect(result.fields[1].decimal == "-2" and result.fields[1].value == -2 and
+       result.fields[1].hex == "0xfffe", "signed big-endian integer uses two's complement");
+expect(result.fields[2].decimal == "18446744073709551615" and result.fields[2].value == nil and
+       not result.fields[2].numeric_value_exact and result.fields[2].hex == "0xffffffffffffffff",
+       "u64 maximum remains exact through bigint without unsafe f64 projection");
+expect(num_abs(result.fields[3].value - 1.5) < 0.0000001 and result.fields[3].ieee754,
+       "f32le decodes through shared floatn engine");
+expect(num_abs(result.fields[4].value + 2.25) < 0.000000000001 and result.fields[4].ieee754,
+       "f64be decodes through shared floatn engine");
+expect(result.fields[5].hex == "41 42 43 44" and result.fields[5].ascii == "ABCD",
+       "raw byte field publishes bounded hex and ASCII");
+
+let partial = RE.re_struct_parse(map{ path: path, offset: 30, format: "u32le,u64be" });
+expect(not partial.complete and partial.fields[0].decoded == false and
+       partial.fields[0].available_bytes == 2 and partial.fields[1].available_bytes == 0,
+       "short input returns explicit per-field availability without out-of-bounds access");
+expect(fails(fn() { RE.re_struct_parse(map{ path: path, offset: 30,
+    format: "u32le,u64be", require_complete: true }); }), "required complete structure rejects EOF truncation");
+expect(fails(fn() { RE.re_struct_parse(map{ path: path, format: "u16" }); }),
+       "integer endianness is mandatory");
+expect(fails(fn() { RE.re_struct_parse(map{ path: path, format: "bytes:0" }); }),
+       "zero-length byte field is rejected");
+expect(fails(fn() { RE.re_struct_parse(map{ path: path, format: "u8,,u8" }); }),
+       "empty format token is rejected");
+
+let state = REGISTRY.classify("re_struct_parse", true);
+expect(state.status == "complete" and not state.public_mcp and len(state.evidence_ids) == 3,
+       "re_struct_parse is evidence-backed and private capability-gated");
+fs_remove(path);
+print "pb_mcp_re_struct_contract_pass";

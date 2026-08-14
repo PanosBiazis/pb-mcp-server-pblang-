@@ -1,0 +1,62 @@
+let SYSTEM = import("src/system_tools.sapp");
+let FUNCTIONAL = import("src/functional_registry.sapp");
+
+fn expect(value, message) { if not value { throw "FAIL system observability: " + message; } }
+fn rejected(callable) { return try { callable(); false } catch true; }
+fn result(stdout, ok = true) { return map{ ok: true, executed: true, command_ok: ok,
+    stdout: stdout, stderr: "", output_truncated: false, process_group_terminated: true }; }
+fn runner_with(stdout) {
+    let state = map{ argv: [], calls: 0 };
+    let runner = fn(argv, timeout_ms, max_output) { state.argv = argv; state.calls = state.calls + 1; return result(stdout); };
+    return map{ state: state, runner: runner };
+}
+
+let docker = runner_with("{\"ID\":\"abc\",\"Names\":\"web\",\"Image\":\"app:v1\",\"State\":\"running\",\"Status\":\"Up\",\"Ports\":\"80/tcp\"}\n");
+let inventory = SYSTEM._docker_ps_transaction(true, 10, 4096, docker.runner);
+expect(inventory.ok and inventory.container_count == 1 and inventory.containers[0].name == "web"
+    and docker.state.argv == ["ps", "--all", "--format", "{{json .}}"]
+    and not inventory.output_exposed, "Docker inventory is parsed from one exact bounded JSONL request");
+let malformed = runner_with("not-json\n");
+expect(not SYSTEM._docker_ps_transaction(false, 10, 4096, malformed.runner).ok,
+    "malformed Docker output fails closed");
+
+let logs = runner_with("normal line\nghp_example_secret\n");
+let hidden = SYSTEM._bounded_log_transaction("docker", "web", ["logs", "--tail", "2", "web"], false, 4096, logs.runner);
+expect(hidden.ok and hidden.line_count == 2 and not hidden.output_exposed and not map_has(hidden, "lines")
+    and hidden.content_sha256 != "", "logs publish bounded metadata and digest by default");
+let visible = SYSTEM._bounded_log_transaction("docker", "web", ["logs", "--tail", "2", "web"], true, 4096, logs.runner);
+expect(visible.lines == ["normal line", "[redacted]"] and visible.secrets_redacted,
+    "explicit log output redacts secret-shaped lines");
+
+let journal_backend = runner_with("{\"__REALTIME_TIMESTAMP\":\"123\",\"PRIORITY\":\"6\",\"MESSAGE\":\"hello\"}\n");
+let journal = SYSTEM._journal_transaction("demo.service", ["-n", "1"], false, 4096, journal_backend.runner);
+expect(journal.ok and journal.entry_count == 1 and not map_has(journal.entries[0], "message")
+    and journal.entries[0].message_sha256 != "", "journal messages are minimized to metadata and hash by default");
+
+let pods_json = json_stringify(map{ items: [map{
+    metadata: map{ name: "api-1" }, spec: map{ nodeName: "node-a" },
+    status: map{ phase: "Running", startTime: "now", containerStatuses: [map{ ready: true, restartCount: 2 }] }
+}] });
+let pods_backend = runner_with(pods_json);
+let pods = SYSTEM._k8s_pods_transaction("default", ["get", "pods"], 10, 4096, pods_backend.runner);
+expect(pods.ok and pods.pod_count == 1 and pods.pods[0].ready and pods.pods[0].restarts == 2
+    and not pods.raw_output_exposed, "Kubernetes pod inventory exposes only bounded operational fields");
+
+for name in ["sys_docker_ps", "sys_docker_logs", "sys_journal_tail", "sys_k8s_pods", "sys_k8s_logs"] {
+    let record = FUNCTIONAL.classify(name, true);
+    expect(record.status == "complete" and not record.public_mcp and len(record.evidence_ids) == 3,
+        name + " is complete, private, and evidence-backed");
+}
+expect(FUNCTIONAL.validate_arguments("sys_docker_logs", map{ container: "web", tail: 20 }).ok
+    and not FUNCTIONAL.validate_arguments("sys_docker_logs", map{ container: "web", name: "web" }).ok
+    and FUNCTIONAL.validate_arguments("sys_journal_tail", map{ service: "demo.service", n: 20 }).ok
+    and not FUNCTIONAL.validate_arguments("sys_k8s_logs", map{ pod: "../escape" }).ok,
+    "published schemas enforce aliases and target bounds");
+expect(rejected(fn() { SYSTEM.sys_docker_ps(map{}); })
+    and rejected(fn() { SYSTEM.sys_docker_logs(map{ container: "web" }); })
+    and rejected(fn() { SYSTEM.sys_journal_tail(map{}); })
+    and rejected(fn() { SYSTEM.sys_k8s_pods(map{}); })
+    and rejected(fn() { SYSTEM.sys_k8s_logs(map{ pod: "api-1" }); }),
+    "all live system-observability tools remain default deny");
+
+print "pb_mcp_system_observability_contract_pass";

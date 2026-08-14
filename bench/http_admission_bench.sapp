@@ -1,0 +1,19 @@
+let ADMISSION = import("src/http_admission.sapp");
+let BENCH = import("stdlib:benchmark.sapp");
+
+fn sample() {
+    let gate = ADMISSION.create(map{ max_requests: 1001, window_ms: 60000, max_identities: 1 });
+    let result = nil;
+    for i 1000 { result = ADMISSION.check(gate, "authenticated-http", i); }
+    if not result.allowed or result.remaining != 1 { throw "HTTP admission benchmark correctness failure"; }
+    return result;
+}
+
+BENCH.warmup(sample, 3);
+let report = BENCH.run("pb-mcp-http-admission-1000", sample, 30);
+print json_stringify(map{
+    format: "pb_mcp.http_admission_benchmark.v1", operations_per_sample: 1000,
+    median_us_per_check: report.median_ms,
+    p95_us_per_check: report.p95_ms,
+    report: report
+});

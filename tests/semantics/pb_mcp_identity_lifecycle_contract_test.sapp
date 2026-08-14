@@ -1,0 +1,139 @@
+let IDENTITY = import("src/identity_tools.sapp");
+let FUNCTIONAL = import("src/functional_registry.sapp");
+let DIRFS = import("stdlib:linux_dirfs.sapp");
+
+fn expect(value, message) { if not value { throw "FAIL identity lifecycle: " + message; } }
+fn rejected(work) { return try { work(); false } catch true; }
+
+let suffix = str_slice(sha256(str(now_ms()) + base64_encode_bytes(random_bytes(16))), 0, 20);
+let base = "/tmp/pb-mcp-identity-lifecycle-" + suffix;
+let storage = IDENTITY.store(base + "/identity");
+
+fn cleanup() {
+    let root = DIRFS.open_absolute(storage.root, false, true);
+    if root.ok {
+        DIRFS.remove_file(root, "iam.json"); DIRFS.remove_file(root, "iam.lock");
+        DIRFS.close(root);
+    }
+    try fs_remove(storage.root) catch nil;
+    try fs_remove(base) catch nil;
+}
+
+cleanup();
+IDENTITY.call_with_store("identity_bootstrap", map{
+    display_name: "Alice", organization_id: "acme", organization_name: "Acme"
+}, "alice", storage);
+IDENTITY.call_with_store("user_create", map{ user_id: "bob", display_name: "Bob" }, "alice", storage);
+IDENTITY.call_with_store("user_create", map{ user_id: "carol", display_name: "Carol" }, "alice", storage);
+IDENTITY.call_with_store("organization_member_set", map{
+    organization_id: "acme", user_id: "bob", role: "owner"
+}, "alice", storage);
+IDENTITY.call_with_store("organization_create", map{
+    organization_id: "second_org", name: "Second Organization"
+}, "alice", storage);
+IDENTITY.call_with_store("organization_member_set", map{
+    organization_id: "second_org", user_id: "bob", role: "member"
+}, "alice", storage);
+
+let acme_key = IDENTITY.call_with_store("identity_credential_create", map{
+    organization_id: "acme", user_id: "bob", label: "Bob acme"
+}, "alice", storage).value.token;
+let second_key = IDENTITY.call_with_store("identity_credential_create", map{
+    organization_id: "second_org", user_id: "bob", label: "Bob second"
+}, "alice", storage).value.token;
+expect(IDENTITY.authenticate_token_with_store(acme_key, storage) != nil and
+       IDENTITY.authenticate_token_with_store(second_key, storage) != nil,
+    "both organization credentials authenticate before lifecycle changes");
+
+let promoted = IDENTITY.call_with_store("system_admin_set", map{
+    user_id: "carol", enabled: true
+}, "alice", storage);
+expect(promoted.value.system_admin and promoted.value.changed,
+    "system administrator explicitly promotes an active user");
+expect(rejected(fn() { IDENTITY.call_with_store("system_admin_set", map{
+    user_id: "alice", enabled: false
+}, "bob", storage); }), "non-system-admin cannot change global administrators");
+
+let disabled = IDENTITY.call_with_store("user_status_set", map{
+    user_id: "bob", status: "disabled"
+}, "alice", storage);
+expect(disabled.value.changed and disabled.value.user.status == "disabled" and
+       disabled.value.credentials_revoked == 2,
+    "disabling a user atomically revokes every active credential across organizations");
+expect(IDENTITY.authenticate_token_with_store(acme_key, storage) == nil and
+       IDENTITY.authenticate_token_with_store(second_key, storage) == nil,
+    "disabled user credentials immediately fail authentication");
+expect(rejected(fn() { IDENTITY.call_with_store("identity_self", map{}, "bob", storage); }),
+    "direct principal calls also reject a disabled user");
+
+let enabled = IDENTITY.call_with_store("user_status_set", map{
+    user_id: "bob", status: "active"
+}, "alice", storage);
+expect(enabled.value.changed and enabled.value.user.status == "active" and
+       IDENTITY.authenticate_token_with_store(acme_key, storage) == nil,
+    "reactivation never revives revoked credentials");
+let replacement = IDENTITY.call_with_store("identity_credential_create", map{
+    organization_id: "acme", user_id: "bob", label: "Bob replacement"
+}, "alice", storage).value.token;
+expect(IDENTITY.authenticate_token_with_store(replacement, storage) != nil,
+    "reactivated member may receive a new independently generated credential");
+
+let org_disabled = IDENTITY.call_with_store("organization_status_set", map{
+    organization_id: "acme", status: "disabled"
+}, "alice", storage);
+expect(org_disabled.value.changed and org_disabled.value.credentials_revoked == 1 and
+       IDENTITY.authenticate_token_with_store(replacement, storage) == nil,
+    "disabling an organization revokes its active credentials and closes authentication");
+expect(rejected(fn() { IDENTITY.call_with_store("organization_get", map{
+    organization_id: "acme"
+}, "alice", storage); }), "disabled organization rejects ordinary permission checks");
+IDENTITY.call_with_store("organization_status_set", map{
+    organization_id: "acme", status: "active"
+}, "alice", storage);
+expect(IDENTITY.authenticate_token_with_store(replacement, storage) == nil,
+    "organization reactivation does not revive revoked credentials");
+
+expect(rejected(fn() { IDENTITY.call_with_store("user_status_set", map{
+    user_id: "alice", status: "disabled"
+}, "alice", storage); }), "last active owner of second organization cannot be disabled");
+IDENTITY.call_with_store("organization_member_set", map{
+    organization_id: "second_org", user_id: "carol", role: "owner"
+}, "alice", storage);
+let alice_disabled = IDENTITY.call_with_store("user_status_set", map{
+    user_id: "alice", status: "disabled"
+}, "carol", storage);
+expect(alice_disabled.value.changed and alice_disabled.value.system_admin_removed,
+    "disabling a non-last administrator removes its global privilege atomically");
+expect(rejected(fn() { IDENTITY.call_with_store("user_status_set", map{
+    user_id: "carol", status: "disabled"
+}, "carol", storage); }), "last active system administrator cannot be disabled");
+expect(rejected(fn() { IDENTITY.call_with_store("system_admin_set", map{
+    user_id: "carol", enabled: false
+}, "carol", storage); }), "last active system administrator cannot be demoted");
+
+let state = IDENTITY.read_state(storage);
+expect((try state.users.alice.status catch "") == "disabled" and
+       not (try state.system_admins.alice catch false) and
+       (try state.system_admins.carol catch false),
+    "persisted lifecycle state preserves one active system administrator");
+
+let lifecycle_tools = ["user_status_set", "system_admin_set", "organization_status_set"];
+for i len(lifecycle_tools) {
+    let record = FUNCTIONAL.classify(lifecycle_tools[i], true);
+    expect(record.status == "complete" and record.public_mcp and
+           len(record.evidence_ids) == 3 and not record.input_schema.additionalProperties,
+        lifecycle_tools[i] + " has strict public schema and evidence");
+}
+expect(rejected(fn() { IDENTITY.call_with_store("organization_status_set", map{
+    organization_id: "acme", status: "disabled"
+}, "carol", storage, "acme"); }),
+    "organization-scoped credentials cannot perform global lifecycle changes");
+expect(not FUNCTIONAL.validate_arguments("user_status_set", map{
+    user_id: "bob", status: "deleted"
+}).ok, "unknown user lifecycle status fails schema validation");
+expect(not FUNCTIONAL.validate_arguments("system_admin_set", map{
+    user_id: "bob", enabled: "yes"
+}).ok, "system administrator flag must be boolean");
+
+cleanup();
+print "pb_mcp_identity_lifecycle_contract_pass";

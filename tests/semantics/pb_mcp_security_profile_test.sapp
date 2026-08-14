@@ -1,0 +1,36 @@
+fn expect(condition, message) { if not condition { throw "FAIL security profile: " + message; } }
+
+let runtime = "../pblang/target/release/pblang";
+let fixture = "tests/fixtures/pb_mcp_security_profile_fixture.sapp";
+
+fn run_case(environment, label) {
+    let argv = environment;
+    argv[len(argv)] = runtime; argv[len(argv)] = "run";
+    argv[len(argv)] = fixture; argv[len(argv)] = "--allow-all";
+    let result = proc_spawn_wait("/usr/bin/env", argv);
+    expect(result.exit_code == 0 and
+        str_contains(result.stdout, "pb_mcp_security_profile_fixture_pass"),
+        label + ": " + result.stderr);
+}
+
+run_case(["-u", "PB_NETWORK_PROFILE", "-u", "MINT_NETWORK_PROFILE",
+    "-u", "PB_TEST_EFFECT_ENABLE", "PB_EXPECTED_PROFILE=restricted",
+    "PB_EXPECTED_RESULT=deny"], "unset profile defaults to restricted");
+run_case(["PB_NETWORK_PROFILE=", "PB_EXPECTED_PROFILE=restricted",
+    "PB_EXPECTED_RESULT=deny"], "empty profile defaults to restricted");
+run_case(["PB_NETWORK_PROFILE=local", "PB_EXPECTED_PROFILE=local",
+    "PB_EXPECTED_RESULT=deny"], "local profile without capability is denied");
+run_case(["PB_NETWORK_PROFILE=local", "PB_TEST_EFFECT_ENABLE=1",
+    "PB_EXPECTED_PROFILE=local", "PB_EXPECTED_RESULT=allow"],
+    "local profile with explicit capability is allowed");
+run_case(["PB_NETWORK_PROFILE=lan", "PB_TEST_EFFECT_ENABLE=true",
+    "PB_EXPECTED_PROFILE=lan", "PB_EXPECTED_RESULT=allow"],
+    "LAN profile with explicit capability is allowed");
+run_case(["PB_NETWORK_PROFILE=public", "PB_TEST_EFFECT_ENABLE=1",
+    "PB_EXPECTED_PROFILE=public", "PB_EXPECTED_RESULT=deny"],
+    "public profile remains denied despite capability");
+run_case(["PB_NETWORK_PROFILE=locla", "PB_TEST_EFFECT_ENABLE=1",
+    "PB_EXPECTED_PROFILE=invalid", "PB_EXPECTED_RESULT=deny"],
+    "misspelled profile fails closed");
+
+print "pb_mcp_security_profile_pass";

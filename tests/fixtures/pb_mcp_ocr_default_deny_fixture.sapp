@@ -1,0 +1,26 @@
+let MEDIA = import("src/media_tools.sapp");
+let PIPELINE = import("stdlib:image_pipeline.sapp");
+
+let ROOT = ".pb-mcp-ocr-deny";
+fs_mkdirs(ROOT);
+fs_write_bytes(ROOT + "/source.png", PIPELINE.encode_png([[[255,255,255,255]]]));
+let mode = try env_get("PB_MCP_OCR_DENY_MODE") catch "ocr";
+let denied = false;
+if mode == "write" {
+    denied = try { MEDIA.ocr_tool("ocr_preprocess", map{
+        path: ROOT + "/source.png", operation: "grayscale", output: ROOT + "/out.png"
+    }); false } catch true;
+} elif mode == "clipboard" {
+    denied = try { MEDIA.ocr_tool("ocr_from_clipboard", map{}); false } catch true;
+} elif mode == "screen" {
+    denied = try { MEDIA.ocr_tool("ocr_screen_region", map{
+        x: 0, y: 0, width: 1, height: 1
+    }); false } catch true;
+} else {
+    denied = try { MEDIA.ocr_tool("ocr_file", map{ path: ROOT + "/source.png" }); false } catch true;
+}
+try fs_remove(ROOT + "/source.png") catch nil;
+try fs_remove(ROOT + "/out.png") catch nil;
+try fs_remove(ROOT) catch nil;
+if not denied { throw "OCR " + mode + " policy must fail closed"; }
+print "ocr_default_deny_pass:" + mode;

@@ -1,94 +1,259 @@
-// Native pblang translations for shell command intelligence.
-//
-// These tools never execute commands. They classify, translate, and template.
+// Pure PBLang shell assistance. These tools only describe or generate text;
+// they never start a process and never authorize terminal execution.
 
-fn _lower(v) { return str_lower(str(v)); }
+fn _lower(value) { return str_lower(str(value)); }
+fn _contains(haystack, needle) { return str_contains(_lower(haystack), _lower(needle)); }
 
-fn _contains(hay, needle) { return str_contains(_lower(hay), _lower(needle)); }
+fn _has_control(value) {
+    for i len(value) {
+        let code = strcharcodeat(value, i);
+        if code < 32 or code == 127 { return true; }
+    }
+    return false;
+}
 
-fn _catalog() {
+fn _strict(args, allowed) {
+    if args == nil { args = map{}; }
+    if type(args) != "map" { throw "arguments must be an object"; }
+    let keys = map_keys(args);
+    for i len(keys) {
+        let found = false;
+        for j len(allowed) { if keys[i] == allowed[j] { found = true; break; } }
+        if not found { throw "unknown shell argument: " + str(keys[i]); }
+    }
+    return args;
+}
+
+fn _text(value, label, maximum, fallback = nil) {
+    if value == nil {
+        if fallback != nil { return fallback; }
+        throw label + " is required";
+    }
+    if type(value) != "string" or len(value) > maximum or _has_control(value) {
+        throw label + " must be a string of at most " + str(maximum) + " characters without controls";
+    }
+    return value;
+}
+
+fn _integer(value, label, low, high, fallback) {
+    if value == nil { return fallback; }
+    if type(value) != "number" or value != num_floor(value) or value < low or value > high {
+        throw label + " must be an integer between " + str(low) + " and " + str(high);
+    }
+    return value;
+}
+
+fn _family(value, allow_all) {
+    let fallback = "bash";
+    if allow_all { fallback = "all"; }
+    value = _lower(_text(value, "shell family", 32, fallback));
+    if value == "pwsh" { value = "powershell"; }
+    if value == "cmd" or value == "windows" { value = "batch"; }
+    if value == "zsh" or value == "macos_zsh" { value = "macos"; }
+    if value == "bash" or value == "powershell" or value == "batch" or value == "macos" or
+       (allow_all and value == "all") { return value; }
+    throw "unsupported shell family";
+}
+
+fn _rows() {
     return [
-        map{ intent: "list files", bash: "ls -la", powershell: "Get-ChildItem -Force", batch: "dir /a", macos: "ls -la" },
-        map{ intent: "show current directory", bash: "pwd", powershell: "Get-Location", batch: "cd", macos: "pwd" },
-        map{ intent: "copy file", bash: "cp SOURCE DEST", powershell: "Copy-Item SOURCE DEST", batch: "copy SOURCE DEST", macos: "cp SOURCE DEST" },
-        map{ intent: "move file", bash: "mv SOURCE DEST", powershell: "Move-Item SOURCE DEST", batch: "move SOURCE DEST", macos: "mv SOURCE DEST" },
-        map{ intent: "remove file", bash: "rm FILE", powershell: "Remove-Item FILE", batch: "del FILE", macos: "rm FILE" },
-        map{ intent: "make directory", bash: "mkdir -p DIR", powershell: "New-Item -ItemType Directory DIR", batch: "mkdir DIR", macos: "mkdir -p DIR" },
-        map{ intent: "find text", bash: "rg PATTERN PATH", powershell: "Select-String -Path PATH -Pattern PATTERN", batch: "findstr /s PATTERN PATH", macos: "rg PATTERN PATH" },
-        map{ intent: "process list", bash: "ps aux", powershell: "Get-Process", batch: "tasklist", macos: "ps aux" },
-        map{ intent: "network interfaces", bash: "ip addr", powershell: "Get-NetIPConfiguration", batch: "ipconfig /all", macos: "ifconfig" },
-        map{ intent: "disk usage", bash: "df -h", powershell: "Get-PSDrive", batch: "wmic logicaldisk get size,freespace,caption", macos: "df -h" },
+        map{ intent: "list files", terms: ["list files", "list", "directory listing", "dir"], risk: "low",
+             bash: "ls -la", powershell: "Get-ChildItem -Force", batch: "dir /a", macos: "ls -la" },
+        map{ intent: "show current directory", terms: ["current directory", "working directory", "pwd"], risk: "low",
+             bash: "pwd", powershell: "Get-Location", batch: "cd", macos: "pwd" },
+        map{ intent: "copy file", terms: ["copy file", "copy", "cp"], risk: "medium",
+             bash: "cp -- SOURCE DEST", powershell: "Copy-Item -LiteralPath SOURCE -Destination DEST", batch: "copy SOURCE DEST", macos: "cp -- SOURCE DEST" },
+        map{ intent: "move or rename", terms: ["move", "rename", "mv"], risk: "medium",
+             bash: "mv -- SOURCE DEST", powershell: "Move-Item -LiteralPath SOURCE -Destination DEST", batch: "move SOURCE DEST", macos: "mv -- SOURCE DEST" },
+        map{ intent: "remove file", terms: ["remove file", "delete file", "remove", "delete", "rm"], risk: "high",
+             bash: "rm -- FILE", powershell: "Remove-Item -LiteralPath FILE", batch: "del FILE", macos: "rm -- FILE" },
+        map{ intent: "make directory", terms: ["make directory", "create directory", "mkdir"], risk: "medium",
+             bash: "mkdir -p -- DIR", powershell: "New-Item -ItemType Directory -Path DIR", batch: "mkdir DIR", macos: "mkdir -p -- DIR" },
+        map{ intent: "find text", terms: ["find text", "search text", "grep", "search"], risk: "low",
+             bash: "rg -- PATTERN PATH", powershell: "Select-String -LiteralPath PATH -Pattern PATTERN", batch: "findstr /s /i PATTERN PATH", macos: "rg -- PATTERN PATH" },
+        map{ intent: "list processes", terms: ["process list", "list processes", "processes"], risk: "low",
+             bash: "ps aux", powershell: "Get-Process", batch: "tasklist", macos: "ps aux" },
+        map{ intent: "show network interfaces", terms: ["network interfaces", "network configuration", "ip address"], risk: "low",
+             bash: "ip address show", powershell: "Get-NetIPConfiguration", batch: "ipconfig /all", macos: "ifconfig" },
+        map{ intent: "show disk usage", terms: ["disk usage", "free disk", "storage"], risk: "low",
+             bash: "df -h", powershell: "Get-PSDrive -PSProvider FileSystem", batch: "wmic logicaldisk get size,freespace,caption", macos: "df -h" },
+        map{ intent: "show environment", terms: ["environment", "environment variables", "env"], risk: "medium",
+             bash: "env", powershell: "Get-ChildItem Env:", batch: "set", macos: "env" }
     ];
 }
 
-fn shell_command_catalog(args) {
-    if args == nil { args = map{}; }
-    let q = _lower(try args.query catch "");
-    let rows = _catalog();
-    if q == "" { return map{ executes: false, commands: rows }; }
-    let out = [];
-    for i len(rows) {
-        let r = rows[i];
-        let hay = r.intent + " " + r.bash + " " + r.powershell + " " + r.batch + " " + r.macos;
-        if _contains(hay, q) { out[len(out)] = r; }
-    }
-    return map{ executes: false, query: q, commands: out };
+fn _command_for(row, family) {
+    if family == "powershell" { return row.powershell; }
+    if family == "batch" { return row.batch; }
+    if family == "macos" { return row.macos; }
+    return row.bash;
 }
 
-fn shell_command_safety_check(args) {
-    if args == nil { args = map{}; }
-    let cmd = str(try args.command catch "");
-    let c = _lower(cmd);
-    let issues = [];
-    let risk = "low";
-    if str_contains(cmd, ";") or str_contains(cmd, "&&") or str_contains(cmd, "|") {
-        issues[len(issues)] = "compound shell operator";
+fn _flat_entry(row, family) {
+    return map{
+        intent: row.intent, purpose: row.intent, shell: family,
+        command: _command_for(row, family), risk: row.risk,
+        placeholders_are_literal: true, executes: false
+    };
+}
+
+fn _intent_match(row, query) {
+    if _contains(row.intent, query) or _contains(query, row.intent) { return true; }
+    for i len(row.terms) {
+        if query == row.terms[i] or _contains(query, row.terms[i]) { return true; }
     }
-    if _contains(c, "rm -rf") or _contains(c, "format ") or _contains(c, "del /s") or _contains(c, "remove-item") {
-        issues[len(issues)] = "destructive delete/format pattern";
+    return false;
+}
+
+fn shell_command_catalog(args) {
+    args = _strict(args, ["family", "query", "risk", "limit"]);
+    let family = _family(try args.family catch nil, true);
+    let query = _lower(_text(try args.query catch nil, "query", 128, ""));
+    let risk = _lower(_text(try args.risk catch nil, "risk", 16, ""));
+    if risk != "" and risk != "low" and risk != "medium" and risk != "high" { throw "risk must be low, medium, or high"; }
+    let limit = _integer(try args.limit catch nil, "limit", 1, 100, 100);
+    let families = if family == "all" { ["bash", "powershell", "batch", "macos"] } else { [family] };
+    let commands = []; let matched = 0; let rows = _rows();
+    for i len(rows) {
+        if (query == "" or _intent_match(rows[i], query)) and (risk == "" or rows[i].risk == risk) {
+            for f len(families) {
+                matched = matched + 1;
+                if len(commands) < limit { commands[len(commands)] = _flat_entry(rows[i], families[f]); }
+            }
+        }
     }
-    if _contains(c, "curl ") or _contains(c, "wget ") or _contains(c, "invoke-webrequest") {
-        issues[len(issues)] = "network download/request pattern";
-    }
-    if _contains(c, "sudo ") or _contains(c, "runas") or _contains(c, "start-process -verb runas") {
-        issues[len(issues)] = "privilege escalation pattern";
-    }
-    if _contains(c, ">") or _contains(c, ">>") {
-        issues[len(issues)] = "redirection writes output to a file";
-    }
-    if len(issues) > 2 { risk = "high"; }
-    else if len(issues) > 0 { risk = "medium"; }
-    return map{ command: cmd, risk: risk, issues: issues, executes: false };
+    return map{
+        format: "pb-mcp-server.shell.command_catalog.v2", family: family,
+        query: query, risk: risk, commands: commands, total_matches: matched,
+        result_truncated: matched > len(commands), executes: false,
+        note: "catalog only; placeholders require caller-side literal argument binding"
+    };
+}
+
+fn _translation(row) {
+    return map{
+        intent: row.intent, risk: row.risk, bash: row.bash,
+        powershell: row.powershell, batch: row.batch, macos_zsh: row.macos
+    };
 }
 
 fn shell_command_translate(args) {
-    if args == nil { args = map{}; }
-    let intent = _lower(try args.intent catch try args.query catch "");
-    let target = _lower(try args.target catch try args.shell catch "bash");
-    let rows = _catalog();
+    args = _strict(args, ["intent", "command", "query", "target", "shell"]);
+    let count = (if map_has(args, "intent") { 1 } else { 0 }) +
+                (if map_has(args, "command") { 1 } else { 0 }) +
+                (if map_has(args, "query") { 1 } else { 0 });
+    if count != 1 { throw "exactly one of intent, command, or query is required"; }
+    if map_has(args, "target") and map_has(args, "shell") { throw "target and shell are mutually exclusive"; }
+    let query = _lower(_text(try args.intent catch try args.command catch args.query, "intent", 256));
+    if str_trim(query) == "" { throw "intent must not be empty"; }
+    let family = _family(try args.target catch try args.shell catch nil, false);
+    let translations = []; let selected = nil; let rows = _rows();
     for i len(rows) {
-        let r = rows[i];
-        if intent == "" or _contains(r.intent, intent) or _contains(intent, r.intent) {
-            if target == "powershell" or target == "pwsh" { return map{ intent: r.intent, shell: "powershell", command: r.powershell, executes: false }; }
-            if target == "batch" or target == "cmd" or target == "windows" { return map{ intent: r.intent, shell: "batch", command: r.batch, executes: false }; }
-            if target == "macos" or target == "zsh" { return map{ intent: r.intent, shell: "macos", command: r.macos, executes: false }; }
-            return map{ intent: r.intent, shell: "bash", command: r.bash, executes: false };
+        if _intent_match(rows[i], query) {
+            let translated = _translation(rows[i]);
+            translations[len(translations)] = translated;
+            if selected == nil { selected = rows[i]; }
         }
     }
-    return map{ ok: false, error: "unknown command intent", executes: false };
+    if selected == nil { throw "unknown command intent"; }
+    return map{
+        format: "pb-mcp-server.shell.command_translate.v2", query: query,
+        intent: selected.intent, shell: family, command: _command_for(selected, family),
+        risk: selected.risk, translations: translations,
+        ambiguous: len(translations) > 1, executes: false,
+        note: "translation only; does not authorize or execute the command"
+    };
+}
+
+fn _safe_label(value) {
+    value = _text(value, "name", 80, "task");
+    if not regex_match(value, "^[A-Za-z0-9][A-Za-z0-9 _.-]{0,79}$") {
+        throw "name may contain only ASCII letters, digits, spaces, dot, underscore, and hyphen";
+    }
+    return value;
 }
 
 fn shell_script_template_generate(args) {
-    if args == nil { args = map{}; }
-    let shell = _lower(try args.shell catch "bash");
-    let purpose = str(try args.purpose catch "safe starter script");
-    if shell == "powershell" or shell == "pwsh" {
-        return map{ shell: "powershell", text: "$ErrorActionPreference = \"Stop\"\nSet-StrictMode -Version Latest\n# " + purpose + "\n" };
+    args = _strict(args, ["shell", "name", "purpose"]);
+    if map_has(args, "name") and map_has(args, "purpose") { throw "name and purpose are mutually exclusive"; }
+    let family = _family(try args.shell catch nil, false);
+    let name = _safe_label(try args.name catch try args.purpose catch nil);
+    let script = "";
+    if family == "powershell" {
+        script = "param()\nSet-StrictMode -Version Latest\n$ErrorActionPreference = 'Stop'\n" +
+                 "$TaskName = '" + name + "'\nWrite-Output (\"Running {0}\" -f $TaskName)\n";
+    } elif family == "batch" {
+        script = "@echo off\r\nsetlocal DisableDelayedExpansion\r\nset \"TASK_NAME=" + name + "\"\r\n" +
+                 "echo Running %TASK_NAME%\r\n";
+    } elif family == "macos" {
+        script = "#!/usr/bin/env zsh\nset -euo pipefail\ntask_name='" + name + "'\n" +
+                 "print -r -- \"Running ${task_name}\"\n";
+    } else {
+        script = "#!/usr/bin/env bash\nset -euo pipefail\ntask_name='" + name + "'\n" +
+                 "printf '%s\\n' \"Running ${task_name}\"\n";
     }
-    if shell == "batch" or shell == "cmd" {
-        return map{ shell: "batch", text: "@echo off\r\nsetlocal enabledelayedexpansion\r\nREM " + purpose + "\r\n" };
+    return map{
+        format: "pb-mcp-server.shell.script_template_generate.v2",
+        shell: family, name: name, script: script, text: script,
+        executes: false, writes_file: false,
+        note: "template only; does not write or execute scripts"
+    };
+}
+
+fn _issue(issues, code, severity, detail) {
+    issues[len(issues)] = map{ code: code, severity: severity, detail: detail };
+}
+
+fn shell_command_safety_check(args) {
+    args = _strict(args, ["command", "shell"]);
+    let command = _text(try args.command catch nil, "command", 32768);
+    if str_trim(command) == "" { throw "command must not be empty"; }
+    let shell = if map_has(args, "shell") { _family(args.shell, false) } else { "unknown" };
+    let lower = _lower(command); let issues = []; let high = false;
+    if str_contains(command, "\n") or str_contains(command, "\r") {
+        _issue(issues, "multi_line", "high", "multiple shell statements may be hidden across lines"); high = true;
     }
-    return map{ shell: "bash", text: "#!/usr/bin/env bash\nset -euo pipefail\n# " + purpose + "\n" };
+    if str_contains(command, ";") or str_contains(command, "&&") or str_contains(command, "||") or str_contains(command, "|") {
+        _issue(issues, "compound_operator", "medium", "compound or pipeline shell operator present");
+    }
+    if _contains(lower, "rm -rf") or _contains(lower, "format ") or _contains(lower, "del /s") or
+       _contains(lower, "remove-item") or _contains(lower, "mkfs") or _contains(lower, "diskpart") {
+        _issue(issues, "destructive_operation", "high", "destructive delete, format, or disk operation pattern present"); high = true;
+    }
+    if _contains(lower, "sudo ") or _contains(lower, "runas") or _contains(lower, "start-process -verb runas") or
+       _contains(lower, "doas ") or _contains(lower, "su -") {
+        _issue(issues, "privilege_change", "high", "privilege elevation pattern present"); high = true;
+    }
+    if _contains(lower, "curl ") or _contains(lower, "wget ") or _contains(lower, "invoke-webrequest") or
+       _contains(lower, "nc ") or _contains(lower, "netcat ") {
+        _issue(issues, "network_access", "medium", "network transfer or socket utility pattern present");
+    }
+    if _contains(lower, " eval ") or str_starts_with(str_trim(lower), "eval ") or _contains(lower, "iex ") or
+       _contains(lower, "invoke-expression") or _contains(lower, "sh -c") or _contains(lower, "bash -c") {
+        _issue(issues, "dynamic_evaluation", "high", "dynamic shell evaluation pattern present"); high = true;
+    }
+    if str_contains(command, "`") or str_contains(command, "$(") or str_contains(lower, "${!") {
+        _issue(issues, "dynamic_expansion", "medium", "command substitution or indirect expansion present");
+    }
+    if str_contains(command, ">") or str_contains(command, "<") {
+        _issue(issues, "redirection", "medium", "input or output redirection present");
+    }
+    if _contains(lower, "chmod 777") or _contains(lower, "setfacl") or _contains(lower, "icacls") {
+        _issue(issues, "permission_change", "high", "broad permission mutation pattern present"); high = true;
+    }
+    let risk = "low";
+    if high { risk = "high"; }
+    elif len(issues) > 0 { risk = "medium"; }
+    let warnings = [];
+    for i len(issues) { warnings[len(warnings)] = issues[i].detail; }
+    return map{
+        format: "pb-mcp-server.shell.command_safety_check.v2", command: command,
+        shell: shell, risk: risk, issues: issues, warnings: warnings,
+        executes: false, bounded_pattern_analysis: true,
+        semantic_parse_complete: false, safe_to_autorun: false,
+        recommendation: if risk == "low" { "continue through normal terminal policy and literal argv validation" }
+                        else { "require explicit human review before execution" }
+    };
 }
 
 fn call_shell(tool, args) {
@@ -100,14 +265,10 @@ fn call_shell(tool, args) {
 }
 
 fn implemented_tools() {
-    return [
-        "shell_command_catalog",
-        "shell_command_safety_check",
-        "shell_command_translate",
-        "shell_script_template_generate",
-    ];
+    return ["shell_command_catalog", "shell_command_safety_check",
+            "shell_command_translate", "shell_script_template_generate"];
 }
 
-export implemented_tools, call_shell,
-       shell_command_catalog, shell_command_safety_check,
-       shell_command_translate, shell_script_template_generate;
+export implemented_tools, call_shell, shell_command_catalog,
+       shell_command_safety_check, shell_command_translate,
+       shell_script_template_generate;

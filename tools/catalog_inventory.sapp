@@ -1,0 +1,33 @@
+let MCP = import("src/mcp_protocol.sapp");
+let CATALOG = import("src/catalog.sapp");
+
+fn collect(principal) {
+    let names = map{}; let cursor = "0"; let pages = 0; let done = false;
+    while pages < 32 and not done {
+        let request = map{ jsonrpc: "2.0", id: pages + 1,
+            method: "tools/list", params: map{ cursor: cursor } };
+        let response = if principal == nil { MCP.handle(request) }
+            else { MCP.handle_as(request, principal) };
+        let tools = try response.value.result.tools catch [];
+        for i len(tools) { names[tools[i].name] = true; }
+        let next = try response.value.result.nextCursor catch nil;
+        if next == nil { done = true; } else { cursor = next; }
+        pages = pages + 1;
+    }
+    return map{ count: len(map_keys(names)), pages: pages, complete: done, names: names };
+}
+
+let public = collect(nil);
+let authenticated = collect("catalog-auditor");
+let status = CATALOG.status();
+print json_stringify(map{
+    format: "pb_mcp.catalog-inventory.v1",
+    public_count: public.count,
+    authenticated_count: authenticated.count,
+    public_complete: public.complete,
+    authenticated_complete: authenticated.complete,
+    catalog_tool_count: status.catalog_tool_count,
+    implemented_catalog_count: len(CATALOG.implemented_catalog()),
+    native_handler_count: status.native_pblang_handler_count,
+    generated_tool_count: status.generated_tool_count
+});

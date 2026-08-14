@@ -1,0 +1,79 @@
+let WEB = import("src/web_tools.sapp");
+let TERMINAL = import("src/terminal_tools.sapp");
+let FUNCTIONAL = import("src/functional_registry.sapp");
+
+fn expect(value, message) { if not value { throw "FAIL web diagnostics: " + message; } }
+fn rejected(work) { return try { work(); false } catch true; }
+
+if (try env_get("PB_WEB_DIAGNOSTICS_PRIVATE_CHILD") catch "") == "1" {
+    expect(rejected(fn() { WEB.web_dns_lookup(map{ host: "localhost" }); }) and
+           rejected(fn() { WEB.web_dns_lookup(map{ host: "127.0.0.1" }); }) and
+           rejected(fn() { WEB.web_tls_inspect(map{ host: "169.254.169.254" }); }),
+        "enabled capabilities still reject local, loopback and metadata targets");
+    print "pb_mcp_web_diagnostics_private_pass";
+    return;
+}
+
+let child = proc_spawn_wait("/usr/bin/env", [
+    "PB_WEB_DIAGNOSTICS_PRIVATE_CHILD=1", "PB_NETWORK_PROFILE=local",
+    "PB_WEB_DNS_ENABLE=1", "PB_WEB_TLS_ENABLE=1",
+    "../pblang/target/release/pblang", "run",
+    "tests/semantics/pb_mcp_web_diagnostics_contract_test.sapp", "--allow-all"
+]);
+expect(child.exit_code == 0 and str_contains(child.stdout, "pb_mcp_web_diagnostics_private_pass"),
+    "enabled private-target rejection child passes: " + child.stderr);
+
+let fixture = "<html><body>" +
+    "<a rel='nofollow' class='result__a' href='//duckduckgo.com/l/?uddg=https%3A%2F%2Fpblang.example%2Fdocs&amp;rut=x'>" +
+    "PBLang &amp; Tools</a><a class='result__snippet'>Fast <b>native</b> tools.</a>" +
+    "<a class=\"result__a\" href=\"https://direct.example/path\">Direct result</a>" +
+    "<div class='result__snippet'>Second snippet.</div>" +
+    "<a class='result__a' href='https://direct.example/path'>Duplicate</a>" +
+    "<a href='javascript:alert(1)' class='result__a'>Unsafe</a></body></html>";
+let parsed = WEB._search_results_from_html(fixture, 10);
+expect(len(parsed) == 2 and parsed[0].url == "https://pblang.example/docs" and
+       parsed[0].title == "PBLang & Tools" and parsed[0].snippet == "Fast native tools." and
+       parsed[1].url == "https://direct.example/path" and parsed[1].snippet == "Second snippet.",
+    "DuckDuckGo redirects, entities, titles, snippets and duplicates normalize deterministically");
+expect(WEB._duckduckgo_target("javascript:alert(1)") == "" and
+       WEB._duckduckgo_target("//duckduckgo.com/l/?uddg=%ZZ") == "",
+    "unsafe and malformed result targets fail closed");
+expect(rejected(fn() { WEB._search_results_from_html(str_repeat("x", 524289), 10); }),
+    "search parser enforces its byte ceiling");
+
+expect(TERMINAL._web_cli_argv("dig", ["example.com", "AAAA", "+short", "+timeout=5", "+tries=1"]),
+    "DNS diagnostics admit only the fixed dig form");
+expect(not TERMINAL._web_cli_argv("dig", ["example.com", "A", "+short", "+timeout=5", "+tries=1", ";id"]),
+    "DNS diagnostics reject extra command tokens");
+expect(TERMINAL._web_cli_argv("openssl", ["s_client", "-connect", "1.1.1.1:443",
+    "-servername", "example.com", "-verify_hostname", "example.com", "-verify_return_error", "-brief"]),
+    "TLS diagnostics require SNI, hostname verification and certificate verification");
+expect(not TERMINAL._web_cli_argv("openssl", ["s_client", "-connect", "1.1.1.1:443",
+    "-servername", "example.com", "-verify_hostname", "attacker.example", "-verify_return_error", "-brief"]),
+    "TLS diagnostics reject mismatched verification names");
+
+expect(rejected(fn() { WEB.web_dns_lookup(map{ host: "example.com" }); }) and
+       rejected(fn() { WEB.web_tls_inspect(map{ host: "example.com" }); }) and
+       rejected(fn() { WEB.web_search(map{ query: "pblang" }); }),
+    "all three external effects deny execution without explicit capabilities");
+expect(rejected(fn() { WEB.web_dns_lookup(map{ host: "example.com", typo: true }); }) and
+       rejected(fn() { WEB.web_tls_inspect(map{ host: "example.com", port: 443.5 }); }) and
+       rejected(fn() { WEB.web_search(map{ query: "x", q: "y" }); }),
+    "unknown, non-integral and ambiguous arguments fail before effects");
+
+let names = ["web_dns_lookup", "web_tls_inspect", "web_search"];
+for i len(names) {
+    let record = FUNCTIONAL.classify(names[i], true);
+    expect(record.status == "complete" and not record.public_mcp and
+           len(record.evidence_ids) == 3 and not record.input_schema.additionalProperties,
+        names[i] + " has a strict private evidence-backed contract");
+}
+expect(not FUNCTIONAL.validate_arguments("web_dns_lookup", map{}).ok and
+       not FUNCTIONAL.validate_arguments("web_dns_lookup", map{ host: "a.example", hostname: "b.example" }).ok,
+    "DNS schema requires exactly one host alias");
+expect(not FUNCTIONAL.validate_arguments("web_tls_inspect", map{ url: "http://example.com" }).ok,
+    "TLS schema rejects plaintext URLs");
+expect(not FUNCTIONAL.validate_arguments("web_search", map{ query: "x", backend: "unknown" }).ok,
+    "search schema rejects unverified providers");
+
+print "pb_mcp_web_diagnostics_contract_pass";

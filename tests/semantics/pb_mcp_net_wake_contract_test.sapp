@@ -1,0 +1,59 @@
+let NET = import("src/net_iot_tools.sapp");
+let UDP = import("stdlib:native_udp.sapp");
+let FUNCTIONAL = import("src/functional_registry.sapp");
+let CATALOG = import("src/catalog.sapp");
+fn expect(value,message){if not value{throw "FAIL MCP Wake-on-LAN: "+message;}}
+fn rejected(work){return try { work(); false } catch true;}
+let runtime=path_join(cwd(),"../pblang/target/release/pblang");
+
+expect(rejected(fn(){NET.net_tool("net_wake_on_lan",map{});})
+    and rejected(fn(){NET.net_tool("net_wake_on_lan",map{mac:"aa:bb:cc:dd:ee"});})
+    and rejected(fn(){NET.net_tool("net_wake_on_lan",map{
+        mac:"aa:bb:cc:dd:ee:ff",mac_address:"aa:bb:cc:dd:ee:ff"});})
+    and rejected(fn(){NET.net_tool("net_wake_on_lan",map{
+        mac:"aa:bb:cc:dd:ee:ff",broadcast:"8.8.8.8"});}),
+    "missing, ambiguous, malformed and non-local targets fail closed");
+
+if platform()=="linux" and UDP.available().ok {
+    let listener=UDP.listen_ipv4("127.0.0.1",0);expect(listener.ok,"loopback UDP listener");
+    let result=NET.net_tool("net_wake_on_lan",map{
+        mac_address:"01-23-45-67-89-ab",broadcast_ip:"127.0.0.1",
+        port:listener.port,timeout_ms:500
+    });
+    let received=UDP.receive(listener,256,500);UDP.close(listener);
+    expect(result.ok and result.sent and result.executed and result.mac=="01:23:45:67:89:AB"
+        and result.target_class=="loopback-test" and result.single_datagram
+        and result.retry_count==0 and not result.fallback_attempted and not result.shell_used,
+        "complete deterministic MCP result");
+    expect(received.ok and received.count==102
+        and slice(received.bytes,0,6)==[255,255,255,255,255,255]
+        and slice(received.bytes,6,12)==[1,35,69,103,137,171],
+        "real received packet has exact magic framing");
+}
+
+let record=FUNCTIONAL.classify("net_wake_on_lan",true);
+expect(record.status=="complete" and not record.public_mcp and len(record.evidence_ids)==3
+    and not record.input_schema.additionalProperties,"private complete registry evidence");
+expect(FUNCTIONAL.validate_arguments("net_wake_on_lan",map{
+    mac:"AA:BB:CC:DD:EE:FF",broadcast:"192.168.1.255",port:9
+}).ok and FUNCTIONAL.validate_arguments("net_wake_on_lan",map{
+    mac_address:"AA-BB-CC-DD-EE-FF"
+}).ok and not FUNCTIONAL.validate_arguments("net_wake_on_lan",map{}).ok
+    and not FUNCTIONAL.validate_arguments("net_wake_on_lan",map{
+        mac:"AA:BB:CC:DD:EE:FF",mac_address:"AA:BB:CC:DD:EE:FF"
+    }).ok,"strict aliases and required MAC schema");
+expect(CATALOG.find_tool("net_wake_on_lan").functional_status=="complete",
+    "catalog publishes complete status");
+
+for mode in ["capability","public"] {
+    let profile=if mode=="public"{"public"}else{"local"};
+    let environment=["-u","PB_NET_WAKE_ENABLE","PB_NETWORK_PROFILE="+profile];
+    if mode=="public"{array_push(environment,"PB_NET_WAKE_ENABLE=1");}
+    array_push(environment,runtime);array_push(environment,"run");
+    array_push(environment,"tests/fixtures/pb_mcp_net_wake_default_deny_fixture.sapp");
+    array_push(environment,"--allow-all");
+    let denied=proc_spawn_wait("/usr/bin/env",environment);
+    expect(denied.exit_code==0 and str_contains(denied.stdout,"pb_mcp_net_wake_default_deny_pass"),
+        mode+" admission fails closed");
+}
+print "pb_mcp_net_wake_contract_pass";

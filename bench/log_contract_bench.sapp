@@ -1,0 +1,61 @@
+let LOG = import("src/log_tools.sapp");
+let SEC = import("src/security.sapp");
+let BENCH = import("stdlib:benchmark.sapp");
+
+let ROOT = ".pb-mcp-log-bench";
+let PATH = ROOT + "/service.log";
+fn level_for(index) {
+    if index % 10 == 0 { return "ERROR"; }
+    if index % 7 == 0 { return "WARN"; }
+    return "INFO";
+}
+
+let text = "";
+for i 3000 {
+    let level = level_for(i);
+    text = text + "2026-08-13T10:" + str(num_floor(i / 60) % 60) + ":" + str(i % 60) +
+        " " + level + " request id=" + str(i) + " worker=" + str(i % 16) + "\n";
+}
+
+try SEC.remove_project_path(ROOT) catch nil;
+SEC.write_project_text_atomic(PATH, text);
+
+fn summarize() {
+    let result = LOG.log_level_summary(map{ path: PATH });
+    if result.ERROR != 300 or result.processed_lines != 3000 { throw "summary benchmark correctness failure"; }
+    return result;
+}
+
+fn search_errors() {
+    let result = LOG.log_search(map{ path: PATH, pattern: "ERROR request id=[0-9]+", max_results: 400 });
+    if result.total_matches != 300 or len(result.matches) != 300 { throw "search benchmark correctness failure"; }
+    return result;
+}
+
+fn cluster_errors() {
+    let result = LOG.log_error_cluster(map{ path: PATH, max_clusters: 10 });
+    if result.error_lines != 300 or result.cluster_count != 1 { throw "cluster benchmark correctness failure"; }
+    return result;
+}
+
+BENCH.warmup(summarize, 1);
+BENCH.warmup(search_errors, 1);
+BENCH.warmup(cluster_errors, 1);
+
+let summary = BENCH.run("descriptor-log-summary-3000-lines", summarize, 7);
+let search = BENCH.run("bounded-regex-search-3000-lines", search_errors, 7);
+let clusters = BENCH.run("normalized-error-cluster-3000-lines", cluster_errors, 7);
+
+try SEC.remove_project_path(ROOT) catch nil;
+
+print json_stringify(map{
+    format: "pb_mcp.log_contract.benchmark.v1",
+    warm_samples: 7,
+    fixture_lines: 3000,
+    fixture_error_lines: 300,
+    external_process: false,
+    includes_descriptor_snapshot: true,
+    summary: summary,
+    regex_search: search,
+    error_cluster: clusters
+});

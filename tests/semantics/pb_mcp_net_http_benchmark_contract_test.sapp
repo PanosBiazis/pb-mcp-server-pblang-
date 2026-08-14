@@ -1,0 +1,63 @@
+let NET=import("src/net_iot_tools.sapp");
+let FUNCTIONAL=import("src/functional_registry.sapp");
+let CATALOG=import("src/catalog.sapp");
+fn expect(value,message){if not value{throw "FAIL MCP HTTP benchmark: "+message;}}
+fn rejected(work){return try {work();false} catch true;}
+let runtime=path_join(cwd(),"../pblang/target/release/pblang");
+
+let items=[];
+for i 8 {array_push(items,map{delay_ms:40,fixture:map{
+    transport_ok:true,http_ok:i<6,status:if i<6{200}else{503},response_bytes:10+i
+}});}
+let started=now_ms();let rows=NET._http_benchmark_execute(items,4);let elapsed=now_ms()-started;
+let summary=NET._http_benchmark_summary(rows,elapsed,4);
+expect(len(rows)==8 and summary.requests==8 and summary.concurrency==4
+    and summary.successful_requests==6 and summary.errors==2
+    and summary.transport_failures==0 and summary.non_2xx_responses==2
+    and summary.status_counts["200"]==6 and summary.status_counts["503"]==2,
+    "exact request counts and typed status aggregation");
+let slots=map{};for i len(rows){slots[str(rows[i].worker_slot)]=true;}
+expect(summary.p50_ms>=30 and summary.p95_ms>=30 and summary.p95_ms<250
+    and len(map_keys(slots))==4,
+    "four real bounded worker chunks and latency percentiles: "+json_stringify(summary));
+
+let failures=[
+    map{delay_ms:1,fixture:map{transport_ok:false,http_ok:false,status:0,error:"offline"}},
+    map{delay_ms:1,fixture:map{transport_ok:true,http_ok:true,status:204,response_bytes:0}}
+];
+let failure_summary=NET._http_benchmark_summary(NET._http_benchmark_execute(failures,2),10,2);
+expect(failure_summary.errors==1 and failure_summary.transport_failures==1
+    and failure_summary.non_2xx_responses==0 and failure_summary.successful_requests==1,
+    "transport and HTTP failures remain distinct");
+
+expect(rejected(fn(){NET.net_tool("net_http_benchmark",map{});})
+    and rejected(fn(){NET.net_tool("net_http_benchmark",map{url:"http://example.com"});})
+    and rejected(fn(){NET.net_tool("net_http_benchmark",map{
+        url:"https://example.com",requests:65,concurrency:1});})
+    and rejected(fn(){NET.net_tool("net_http_benchmark",map{
+        url:"https://example.com",requests:2,concurrency:3});}),
+    "required HTTPS URL and workload bounds fail closed");
+
+let record=FUNCTIONAL.classify("net_http_benchmark",true);
+expect(record.status=="complete" and not record.public_mcp and len(record.evidence_ids)==3
+    and not record.input_schema.additionalProperties,"private complete registry evidence");
+expect(FUNCTIONAL.validate_arguments("net_http_benchmark",map{
+    url:"https://example.com/",requests:64,concurrency:8,timeout_secs:30
+}).ok and not FUNCTIONAL.validate_arguments("net_http_benchmark",map{
+    url:"http://example.com/"
+}).ok,"strict HTTPS benchmark schema");
+expect(CATALOG.find_tool("net_http_benchmark").functional_status=="complete",
+    "catalog publishes complete benchmark status");
+
+for mode in ["capability","public"] {
+    let profile=if mode=="public"{"public"}else{"local"};
+    let environment=["-u","PB_NET_HTTP_BENCHMARK_ENABLE","PB_NETWORK_PROFILE="+profile];
+    if mode=="public"{array_push(environment,"PB_NET_HTTP_BENCHMARK_ENABLE=1");}
+    array_push(environment,runtime);array_push(environment,"run");
+    array_push(environment,"tests/fixtures/pb_mcp_net_http_benchmark_default_deny_fixture.sapp");
+    array_push(environment,"--allow-all");
+    let denied=proc_spawn_wait("/usr/bin/env",environment);
+    expect(denied.exit_code==0 and str_contains(denied.stdout,
+        "pb_mcp_net_http_benchmark_default_deny_pass"),mode+" admission fails closed");
+}
+print "pb_mcp_net_http_benchmark_contract_pass";

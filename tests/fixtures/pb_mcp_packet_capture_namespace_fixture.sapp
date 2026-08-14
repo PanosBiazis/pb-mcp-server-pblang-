@@ -1,0 +1,29 @@
+let NET=import("src/net_iot_tools.sapp");let PROCESS=import("stdlib:linux_process.sapp");
+let TCP=import("stdlib:native_tcp.sapp");
+fn expect(value,message){if not value{throw "FAIL packet capture namespace: "+message;}}
+let up=PROCESS.run_fixed(["/usr/sbin/ip","/usr/bin/ip"],["link","set","lo","up"],map{
+    timeout_secs:3,max_output_bytes:16384,max_memory_bytes:67108864,inherit_environment:false,
+    environment:map{LC_ALL:"C"}});
+expect(up.ok and up.command_ok and up.process_group_terminated,"loopback setup");
+let listener=TCP.listen_ipv4("127.0.0.1",0,2);expect(listener.ok,"native loopback listener");
+let runtime=path_join(cwd(),"../pblang/target/release/pblang");
+let traffic=PROCESS.start(runtime,["run","tests/fixtures/pb_mcp_packet_capture_tcp_client_fixture.sapp","--allow-all"],map{
+    timeout_secs:5,startup_timeout_ms:5000,max_output_bytes:16384,max_memory_bytes:805306368,
+    inherit_environment:false,environment:map{LC_ALL:"C",PB_PCAP_TEST_PORT:str(listener.port)}});
+expect(traffic.ok,"bounded native TCP client starts");
+let result=NET.net_tool("net_packet_capture",map{interface:"lo",count:2,timeout_secs:4,
+    protocol:"tcp",port:listener.port,snaplen:96,confirm:true});
+let connected=PROCESS.finish(traffic,5000);TCP.close(listener);
+expect(connected.ok and connected.command_ok and connected.process_group_terminated
+    and str_contains(connected.stdout,"pb_mcp_packet_capture_tcp_client_pass"),
+    "isolated native TCP traffic: "+str(connected));
+expect(result.ok and result.executed and result.packet_count==2 and result.interface=="lo"
+    and result.protocol=="tcp" and result.port!=nil and result.snaplen==96 and result.private_descriptor_spool
+    and result.cleanup_verified and result.process_group_terminated and result.confirmed
+    and result.isolated_namespace_test_override
+    and result.data_minimized and not result.payloads_exposed and not result.raw_capture_exposed
+    and not result.packet_payloads_returned and not result.raw_capture_returned
+    and not result.addresses_returned and not result.arbitrary_bpf_enabled
+    and not result.anonymous_capture,
+    "live isolated packet metadata: "+str(result));
+print json_stringify(result);

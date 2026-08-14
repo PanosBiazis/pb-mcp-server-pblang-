@@ -1,0 +1,11 @@
+let PCAP=import("stdlib:pcap_capture.sapp");let BENCH=import("stdlib:benchmark.sapp");
+let bytes=[212,195,178,161,2,0,4,0,0,0,0,0,0,0,0,0,96,0,0,0,1,0,0,0];
+for packet 128 { let record=[packet,0,0,0,0,0,0,0,64,0,0,0,64,0,0,0];
+    for i len(record){array_push(bytes,record[i]);}for i 64{array_push(bytes,num_mod(i+packet,256));} }
+fn cycle(){let parsed=PCAP.parse(bytes,128);if not parsed.ok or parsed.packet_count!=128
+    or parsed.capture_bytes!=len(bytes) or parsed.payloads_exposed{throw "PCAP benchmark correctness failure";}
+    return parsed.total_original_bytes;}
+BENCH.warmup(cycle,5);let result=BENCH.run("pblang-pcap-parser-128",cycle,50);
+print json_stringify(map{format:"pb_mcp.pcap-parser-benchmark.v1",packets:128,
+    capture_bytes:len(bytes),samples:50,median_ms:result.median_ms,p95_ms:result.p95_ms,
+    network:false,external_process:false,payload_materialization:false});

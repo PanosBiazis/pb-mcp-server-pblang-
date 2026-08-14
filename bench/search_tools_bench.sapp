@@ -1,0 +1,19 @@
+let SEARCH = import("src/search_tools.sapp");
+let BENCH = import("stdlib:benchmark.sapp");
+
+let lines = [];
+for i 1000 {
+    lines[len(lines)] = if i % 100 == 0 { "match-item-" + str(i) } else { "ordinary-item-" + str(i) };
+}
+let text = str_join(lines, "\n");
+let run = fn() {
+    let result = SEARCH.extract_snippets(map{ text: text, pattern: "^match-item-[0-9]+$",
+        literal: false, case_sensitive: true, context_lines: 1,
+        max_snippets: 20, max_chars: 100000, detailed: true });
+    if result.returned != 10 or result.truncated { throw "search benchmark correctness gate failed"; }
+};
+run();
+BENCH.warmup(run, 1);
+let result = BENCH.run("regex-snippets-1000-lines", run, 9);
+print json_stringify(map{ format: "pb_mcp.search-tools.benchmark.v1",
+    fixture_lines: 1000, expected_matches: 10, result: result });

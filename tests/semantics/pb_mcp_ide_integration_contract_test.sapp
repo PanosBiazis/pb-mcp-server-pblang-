@@ -1,0 +1,57 @@
+let IDE = import("src/ide_tools.sapp");
+let TERMINAL = import("src/terminal_tools.sapp");
+
+fn expect(condition, message) { if not condition { throw message; } }
+
+fn rejected(callback) { return try { callback(); false } catch true; }
+
+expect(TERMINAL._ide_cli_argv("code", ["--goto", "README.md:1:1"]),
+    "VS Code goto contract is admitted");
+expect(TERMINAL._ide_cli_argv("code", ["--diff", "README.md", "pblang.toml"]),
+    "VS Code diff contract is admitted");
+expect(TERMINAL._ide_cli_argv("adb", ["-s", "fixture-1", "shell", "getprop", "ro.build.version.release"]),
+    "bounded ADB diagnostic contract is admitted");
+expect(not TERMINAL._ide_cli_argv("adb", ["shell", "sh", "-c", "id"])
+       and not TERMINAL._ide_cli_argv("code", ["--disable-chromium-sandbox"])
+       and not TERMINAL._ide_cli_argv("zed", ["--dev-server-token", "secret"]),
+    "shells, unsafe browser flags and token-bearing argv are rejected");
+
+let context = IDE.zed_context_attach(map{ path: "README.md", role: "documentation", max_chars: 256 });
+expect(context.ok and context.executed and context.attached and context.returned_bytes > 0
+       and context.context_reference == "@README.md" and context.race_resistant,
+    "Zed context is a real descriptor-confined bounded read");
+
+let search = IDE.zed_search_workspace(map{ query: "PBLang", path: ".", max_matches: 3 });
+expect(search.ok and search.executed and search.returned > 0 and search.returned <= 3
+       and search.editor_required == false and search.engine == "pblang-bounded-project-search",
+    "Zed workspace search runs natively without launching the editor");
+
+let action = IDE.jetbrains_lsp_code_action(map{
+    path: "README.md", ide: "idea", line: 1, column: 1, action: "inspect",
+    max_chars: 200000, max_diagnostics: 10
+});
+expect(action.ok and action.executed and action.transport == "pblang-native"
+       and not action.localhost_http_used and action.result.executed,
+    "JetBrains inspect action uses the native PBLang diagnostic engine");
+
+let deny_open = rejected(fn() { IDE.vscode_open_file(map{ path: "README.md" }); });
+let deny_extension = rejected(fn() { IDE.vscode_install_extension(map{
+    extension_id: "publisher.extension", confirm: true
+}); });
+let deny_devices = rejected(fn() { IDE.jetbrains_device_list(map{}); });
+let deny_adb = rejected(fn() { IDE.jetbrains_adb_shell(map{ argv: ["id"] }); });
+expect(deny_open and deny_extension and deny_devices and deny_adb,
+    "external IDE, extension and Android effects are default deny: " +
+    str([deny_open, deny_extension, deny_devices, deny_adb]));
+
+expect(rejected(fn() { IDE.vscode_install_extension(map{
+           extension_id: "../fixture.vsix", confirm: true
+       }); })
+       and rejected(fn() { IDE.jetbrains_adb_shell(map{ argv: ["sh", "-c", "id"] }); })
+       and rejected(fn() { IDE.jetbrains_logcat_tail(map{ filter: "Tag:D;id" }); })
+       and rejected(fn() { IDE.jetbrains_run_configuration(map{
+           ide: "idea", config_name: "-Dunsafe", confirm: true
+       }); }),
+    "extension paths, shell grammar, malformed filters and option injection are rejected");
+
+print "pb_mcp_ide_integration_contract_pass";

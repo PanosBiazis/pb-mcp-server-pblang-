@@ -1,0 +1,78 @@
+let RE = import("src/re_tools.sapp");
+let REGISTRY = import("src/functional_registry.sapp");
+
+fn expect(condition, message) { if not condition { throw message; } }
+fn fails(callable) { return try { callable(); false } catch true; }
+
+let root = "tests/fixtures/.pb-mcp-re-content"; fs_mkdirs(root);
+let mixed = [0, 72, 69, 76, 76, 79, 0, 0];
+let utf8 = str_to_bytes("κόσμος🙂");
+for i len(utf8) { mixed[len(mixed)] = utf8[i]; }
+mixed[len(mixed)] = 0; mixed[len(mixed)] = 0;
+let utf16 = [65, 0, 66, 0, 61, 216, 66, 222, 0, 0];
+for i len(utf16) { mixed[len(mixed)] = utf16[i]; }
+fs_write_bytes(root + "/mixed.bin", mixed);
+
+let ascii = RE.re_strings(map{ path: root + "/mixed.bin", min_length: 4,
+    encoding: "ascii", limit: 10 });
+expect(ascii.string_count == 1 and ascii.strings[0].offset == 1 and
+       ascii.strings[0].value == "HELLO" and ascii.strings[0].byte_length == 5,
+       "ASCII strings retain exact byte offsets and lengths");
+let unicode = RE.re_strings(map{ path: root + "/mixed.bin", min_length: 4,
+    encoding: "utf-8", limit: 10 });
+expect(unicode.string_count >= 2 and unicode.strings[1].value == "κόσμος🙂" and
+       unicode.strings[1].scalar_length == 7,
+       "strict UTF-8 scanner preserves supplementary scalars");
+let wide = RE.re_strings(map{ path: root + "/mixed.bin", min_length: 3,
+    encoding: "utf-16le", limit: 10 });
+expect(wide.string_count >= 1 and wide.strings[len(wide.strings) - 1].value == "AB🙂" and
+       wide.strings[len(wide.strings) - 1].scalar_length == 3,
+       "UTF-16LE scanner decodes surrogate pairs as one scalar");
+let clipped = RE.re_strings(map{ path: root + "/mixed.bin", min_length: 1,
+    encoding: "all", limit: 1, max_value_bytes: 16 });
+expect(len(clipped.strings) == 1 and clipped.results_truncated,
+       "combined encoding scan has one global bounded result budget");
+
+let pattern_bytes = str_to_bytes("AAAAA--hello--");
+for i len([222, 173, 190, 239]) { pattern_bytes[len(pattern_bytes)] = [222, 173, 190, 239][i]; }
+fs_write_bytes(root + "/patterns.bin", pattern_bytes);
+let overlap = RE.re_pattern_search(map{ path: root + "/patterns.bin", pattern: "text:AAAA", max_results: 10 });
+expect(overlap.match_count == 2 and overlap.offsets == [0, 1] and overlap.pattern_mode == "text",
+       "linear search reports overlapping text matches");
+let hex = RE.re_pattern_search(map{ path: root + "/patterns.bin", pattern: "0xDE AD BE EF" });
+expect(hex.match_count == 1 and hex.offsets[0] == 14 and hex.pattern_mode == "hex",
+       "canonical spaced hex pattern uses binary byte offsets");
+expect(fails(fn() { RE.re_pattern_search(map{ path: root + "/patterns.bin", pattern: "ABC" }); }),
+       "odd hex pattern fails closed");
+expect(fails(fn() { RE.re_pattern_search(map{ path: root + "/patterns.bin", pattern: "GG" }); }),
+       "invalid hex pattern fails closed");
+
+let a = []; for i 512 { a[i] = i % 251; }
+let b = slice(a, 0, len(a)); b[7] = 255; b[400] = 254; b[len(b)] = 1;
+fs_write_bytes(root + "/a.bin", a); fs_write_bytes(root + "/b.bin", b);
+let same = RE.re_diff_binary(map{ path_a: root + "/a.bin", path_b: root + "/a.bin", include_hash: true });
+expect(same.identical and same.differing_bytes == 0 and same.sha256_a == same.sha256_b and
+       same.hashes_cover_complete_files,
+       "complete identical files are proven by size, bytes, and SHA-256");
+let diff = RE.re_diff_binary(map{ path_a: root + "/a.bin", path_b: root + "/b.bin", max_details: 1 });
+expect(not diff.identical and diff.complete_comparison and diff.differing_bytes == 3 and
+       diff.differing_bytes_in_inspected_common_prefix == 2 and diff.size_difference == 1 and
+       diff.first_difference == 7 and diff.last_difference == 400 and
+       len(diff.details) == 1 and diff.details_truncated and not diff.hashes_computed,
+       "complete binary diff separates byte changes from trailing size differences");
+let partial = RE.re_diff_binary(map{ path_a: root + "/a.bin", path_b: root + "/b.bin", max_bytes: 32 });
+expect(not partial.complete_comparison and partial.differing_bytes == nil and partial.input_truncated and
+       partial.differing_bytes_in_inspected_common_prefix == 1 and not partial.hashes_cover_complete_files,
+       "partial comparison never overclaims whole-file differing bytes or hashes");
+
+let names = ["re_strings", "re_pattern_search", "re_diff_binary"];
+for i len(names) {
+    let state = REGISTRY.classify(names[i], true);
+    expect(state.status == "complete" and not state.public_mcp and len(state.evidence_ids) == 3,
+           names[i] + " is evidence-backed and private capability-gated");
+}
+
+let fixtures = ["mixed.bin", "patterns.bin", "a.bin", "b.bin"];
+for i len(fixtures) { fs_remove(root + "/" + fixtures[i]); }
+fs_remove(root);
+print "pb_mcp_re_content_contract_pass";

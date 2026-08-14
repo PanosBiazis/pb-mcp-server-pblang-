@@ -1,0 +1,33 @@
+let A = import("src/agent_tools.sapp");
+let F = import("src/functional_registry.sapp");
+let SEC = import("src/security.sapp");
+let BUS = ".mint-mcp/ask-agents-test.jsonl";
+fn fail(message) { throw "FAIL " + message; }
+fn expect(value, message) { if not value { fail(message); } }
+fn clean() { try SEC.remove_project_file(BUS) catch nil; try SEC.remove_project_file(BUS + ".lock") catch nil; }
+
+fn main() {
+    if (try env_get("PB_MCP_ASK_CHILD") catch "") != "1" {
+        let child = proc_spawn_wait("/usr/bin/env", ["PB_MCP_ASK_CHILD=1", "PB_NETWORK_PROFILE=local",
+            "PB_AGENT_BUS_WRITE_ENABLE=1", "../pblang/target/release/pblang", "run",
+            "tests/semantics/pb_mcp_ask_agents_contract_test.sapp", "--allow-all"]);
+        expect(child.exit_code == 0 and str_contains(child.stdout, "pb_mcp_ask_agents_contract_pass"),
+            "isolated ask contract failed: " + child.stderr);
+        print "pb_mcp_ask_agents_contract_pass"; return;
+    }
+    clean();
+    let timed = A.ask_agents(map{ from_agent: "operator", question: "status?", topic: "topic-one",
+        timeout_ms: 0, to_agents: ["worker-a", "worker-b"], _bus_path: BUS });
+    expect(timed.sent_count == 2 and timed.target_count == 2 and timed.timed_out and timed.atomic_batch,
+        "targeted ask atomically fans out and returns a bounded timeout");
+    let thread = A.agent_thread(map{ topic: "topic-one", _bus_path: BUS });
+    expect(len(thread) == 2 and thread[0].kind == "question", "both questions persist on the durable bus");
+    let duplicate = try A.ask_agents(map{ from_agent: "operator", question: "x", to_agents: ["worker", "worker"], timeout_ms: 0, _bus_path: BUS }) catch "refused";
+    expect(duplicate == "refused", "duplicate targets fail closed");
+    let unknown = try A.ask_agents(map{ from_agent: "operator", question: "x", surprise: true, timeout_ms: 0, _bus_path: BUS }) catch "refused";
+    expect(unknown == "refused", "unknown arguments fail closed");
+    let record = F.classify("ask_agents", true);
+    expect(record.status == "complete" and not record.public_mcp, "ask_agents is evidence-backed and private");
+    clean(); print "pb_mcp_ask_agents_contract_pass";
+}
+main();

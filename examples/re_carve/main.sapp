@@ -1,0 +1,25 @@
+// Descriptor-bound binary range extraction with optional no-replace output.
+// Run from products/pb-mcp-server on Linux:
+//   PB_NETWORK_PROFILE=local PB_RE_INSPECT_ENABLE=1 PB_RE_WRITE_ENABLE=1 \
+//     ../pblang/target/release/pblang run examples/re_carve/main.sapp --allow-all
+
+let RE = import("src/re_tools.sapp");
+
+let source = ".pb-mcp-re-carve-source.bin";
+let output = ".pb-mcp-re-carve-output.bin";
+let bytes = []; for i 4096 { bytes[i] = (i * 29 + 5) % 256; }
+fs_write_bytes(source, bytes);
+
+let preview = RE.re_carve(map{ path: source, offset: 3000, length: 32 });
+let published = RE.re_carve(map{ path: source, offset: 1024, length: 512,
+    output: output, require_exact: true });
+let output_size = len(fs_read_bytes(output));
+fs_remove(output); fs_remove(source);
+
+print json_stringify(map{
+    preview_rows: preview.preview_rows,
+    output_bytes: output_size,
+    publication_atomic: published.publication_atomic,
+    publication_no_replace: published.publication_no_replace,
+    shell_used: preview.shell_used or published.shell_used
+});

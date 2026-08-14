@@ -1,0 +1,29 @@
+let RE = import("src/re_tools.sapp");
+let BENCH = import("stdlib:benchmark.sapp");
+
+let a = ".pb-mcp-re-content-bench-a.bin"; let b = ".pb-mcp-re-content-bench-b.bin";
+let first = []; for i 65536 { first[i] = 65; }
+let second = slice(first, 0, len(first)); second[32768] = 66;
+fs_write_bytes(a, first); fs_write_bytes(b, second); first = []; second = [];
+
+let search_case = fn() {
+    let result = RE.re_pattern_search(map{ path: a,
+        pattern: "text:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        max_results: 8, max_bytes: 65536 });
+    if result.match_count != 65473 or len(result.offsets) != 8 or not result.results_truncated {
+        throw "linear overlapping pattern benchmark gate failed";
+    }
+};
+let diff_case = fn() {
+    let result = RE.re_diff_binary(map{ path_a: a, path_b: b, max_bytes: 65536 });
+    if not result.complete_comparison or result.differing_bytes != 1 or result.first_difference != 32768 {
+        throw "complete 64-KiB binary diff benchmark gate failed";
+    }
+};
+
+BENCH.warmup(search_case, 1); BENCH.warmup(diff_case, 1);
+let search = BENCH.run("re-pattern-kmp-overlap-64k", search_case, 3);
+let diff = BENCH.run("re-binary-diff-64k-pair", diff_case, 5);
+fs_remove(a); fs_remove(b);
+print json_stringify(map{ format: "pb_mcp.re-content.benchmark.v1",
+    bytes_per_file: 65536, search: search, diff: diff });

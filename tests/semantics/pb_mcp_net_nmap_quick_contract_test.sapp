@@ -1,0 +1,52 @@
+let NET=import("src/net_iot_tools.sapp");let TCP=import("stdlib:native_tcp.sapp");
+let PROCESS=import("stdlib:linux_process.sapp");let F=import("src/functional_registry.sapp");
+let CATALOG=import("src/catalog.sapp");let SEC=import("src/security.sapp");
+fn expect(value,message){if not value{throw "FAIL MCP quick service scan: "+message;}}
+fn rejected(work){return try { work(); false } catch true;}
+let runtime=path_join(cwd(),"../pblang/target/release/pblang");
+expect(rejected(fn(){NET.net_tool("net_nmap_quick",map{});})
+    and rejected(fn(){NET.net_tool("net_nmap_quick",map{host:"127.0.0.1",target:"127.0.0.1",ports:"22",allow_private:true,confirm:true});})
+    and rejected(fn(){NET.net_tool("net_nmap_quick",map{host:"127.0.0.1/24",ports:"22",allow_private:true,confirm:true});})
+    and rejected(fn(){NET.net_tool("net_nmap_quick",map{host:"127.0.0.1",ports:"1-129",allow_private:true,confirm:true});})
+    and rejected(fn(){NET.net_tool("net_nmap_quick",map{host:"127.0.0.1",ports:"22",allow_private:true});}),
+    "required host, single target, 128-port ceiling and confirmation");
+
+if platform()=="linux"{
+    let open_listener=TCP.listen_ipv4("127.0.0.1",0,2);expect(open_listener.ok,"open banner listener");
+    let closed_listener=TCP.listen_ipv4("127.0.0.1",0,2);expect(closed_listener.ok,"closed-port reservation");
+    let closed_port=closed_listener.port;TCP.close(closed_listener);
+    let child=PROCESS.start(runtime,["run","tests/fixtures/pb_mcp_net_nmap_client_fixture.sapp","--allow-all"],map{
+        timeout_secs:12,startup_timeout_ms:5000,max_output_bytes:65536,max_memory_bytes:805306368,
+        inherit_environment:false,environment:map{PB_NETWORK_PROFILE:"local",PB_NET_NMAP_ENABLE:"1",
+            PB_NET_PRIVATE_ENABLE:"1",PB_NMAP_TEST_PORTS:str(open_listener.port)+","+str(closed_port)+","+str(open_listener.port)}});
+    expect(child.ok,"bounded scanner client starts");let peer=TCP.accept_bounded(open_listener,5000);
+    if not peer.ok{TCP.close(open_listener);let failed=PROCESS.finish(child,5000);
+        throw "FAIL MCP quick service scan: banner accept: "+str(try failed.stderr catch "")
+            +" stdout="+str(try failed.stdout catch "");}
+    expect(TCP.write_text(peer,"SSH-2.0-PBLang_Test\r\n",1000).ok,"banner write");
+    let pause=channel();recv_timeout(pause.receiver,350);TCP.close(peer);TCP.close(open_listener);
+    let done=PROCESS.finish(child,5000);
+    expect(done.ok and done.exit_code==0 and done.process_group_terminated and str_trim(done.stdout)!="",
+        "scanner child completion: "+str(try done.stderr catch ""));
+    let result=json_parse(str_trim(done.stdout));
+    expect(result.ok and result.executed
+        and result.scanned_count==2 and result.open_count==1 and result.ports[0].port==open_listener.port
+        and result.ports[0].state=="open" and result.ports[0].service=="ssh"
+        and result.ports[0].service_confidence=="banner" and result.ports[0].banner_bytes<=512
+        and result.ports[1].port==closed_port and result.ports[1].state=="closed-or-filtered"
+        and result.dns_pinned and result.private_target and result.single_host_only
+        and not result.version_probe_active and result.confirmed and not result.shell_used,
+        "real open/closed service scan: "+str(try done.stderr catch ""));
+}
+
+let record=F.classify("net_nmap_quick",true);expect(record.status=="complete" and not record.public_mcp
+    and len(record.evidence_ids)==3,"complete private registry evidence");
+expect(CATALOG.find_tool("net_nmap_quick").functional_status=="complete","catalog complete status");
+expect(not F.validate_arguments("net_nmap_quick",map{host:"127.0.0.1",target:"127.0.0.1",ports:"22",allow_private:true,confirm:true}).ok
+    and not F.validate_arguments("net_nmap_quick",map{host:"127.0.0.1",ports:"22",allow_private:true,confirm:false}).ok,
+    "schema host alias and confirmation enforcement");
+expect(not SEC.trusted_admission("local","PB_NET_NMAP_ENABLE",false,"quick service scan").ok
+    and not SEC.trusted_admission("public","PB_NET_NMAP_ENABLE",true,"quick service scan").ok
+    and SEC.trusted_admission("local","PB_NET_NMAP_ENABLE",true,"quick service scan").ok,
+    "local capability and public-profile admission");
+print "pb_mcp_net_nmap_quick_contract_pass";

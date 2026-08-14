@@ -1,0 +1,107 @@
+let APP = import("src/app_tools.sapp");
+let REGISTRY = import("src/functional_registry.sapp");
+let PROTOCOL = import("src/mcp_protocol.sapp");
+
+fn expect(condition, message) {
+    if not condition { throw "FAIL pb_mcp_app_planning: " + message; }
+}
+fn rejects(work, message) {
+    if not (try { work(); false } catch true) { throw "FAIL pb_mcp_app_planning: " + message; }
+}
+fn public_call(name, args) {
+    return PROTOCOL.handle(map{ jsonrpc: "2.0", id: 9, method: "tools/call",
+        params: map{ name: name, arguments: args } });
+}
+
+let ask = APP.app_agent_mode_plan(map{});
+let edit = APP.app_agent_mode_plan(map{ intent: "edit bug" });
+expect(ask.format == "pb-mcp.app.agent_mode_plan.v1" and not ask.writes_allowed
+    and edit.writes_allowed and len(edit.stages) == 5
+    and not edit.executed and not edit.external_control,
+    "agent modes must distinguish write intent without executing it");
+rejects(fn() { APP.app_agent_mode_plan(map{ mode: "ask", intent: "edit" }); },
+    "agent mode aliases were not exclusive");
+rejects(fn() { APP.app_agent_mode_plan(map{ mode: "bad\nmode" }); },
+    "agent mode accepted controls");
+
+rejects(fn() { APP.app_context_budget_plan(map{ token_budget: 12, items: [] }); },
+    "context planner accepted an undersized budget");
+rejects(fn() { APP.app_context_budget_plan(map{ token_budget: 128, budget: 256 }); },
+    "context budget aliases were not exclusive");
+let long_text = str_repeat("word ", 80);
+let budget = APP.app_context_budget_plan(map{ token_budget: 128, items: [
+    map{ text: long_text, priority: 1 },
+    map{ content: long_text, priority: 10 }
+] });
+expect(budget.format == "pb-mcp.app.context_budget_plan.v1"
+    and budget.input_count == 2 and budget.packed_count == 1
+    and budget.packed[0].index == 1 and budget.used_tokens <= 128
+    and budget.remaining_tokens == 128 - budget.used_tokens
+    and not budget.executed and not budget.external_control,
+    "context planner lost deterministic priority or exact budget accounting");
+rejects(fn() { APP.app_context_budget_plan(map{ items: [map{ text: "x", typo: true }] }); },
+    "context planner accepted an unknown nested field");
+rejects(fn() { APP.app_context_budget_plan(map{ items: [map{ text: "a", content: "b" }] }); },
+    "context item aliases were not exclusive");
+
+let prompts = APP.app_eval_prompt_pack(map{ prompts: [
+    "Explain the boundary.",
+    map{ prompt: "Name the evidence.", expected_signals: ["source", "limit"] }
+] });
+expect(prompts.format == "pb-mcp.app.eval_prompt_pack.v1" and prompts.count == 2
+    and prompts.prompts[0].id == "eval-1" and prompts.prompts[1].id == "eval-2"
+    and len(prompts.prompts[1].expected_signals) == 2
+    and not prompts.executed and not prompts.external_control,
+    "evaluation prompt pack lost stable IDs, signals, or zero-effect boundary");
+rejects(fn() { APP.app_eval_prompt_pack(map{ prompts: [map{ prompt: "a", text: "b" }] }); },
+    "evaluation prompt aliases were not exclusive");
+rejects(fn() { APP.app_eval_prompt_pack(map{ prompts: [map{ prompt: "x", extra: true }] }); },
+    "evaluation prompt accepted unknown nested field");
+
+let local_vision = APP.app_model_profile_select(map{ privacy: "local", task: "large vision" });
+let external_vision = APP.app_model_profile_select(map{ privacy: "external", task: "large vision" });
+let fast = APP.app_model_profile_select(map{ latency: "fast", task: "lint" });
+expect(local_vision.format == "pb-mcp.app.model_profile_select.v1"
+    and not local_vision.network_allowed and external_vision.network_allowed
+    and fast.profile == "pblang-fast-local-tools" and not fast.network_allowed
+    and not fast.executed,
+    "model profile selection did not preserve privacy/network or latency policy");
+rejects(fn() { APP.app_model_profile_select(map{ privacy: "public" }); },
+    "model selector accepted an unknown privacy profile");
+rejects(fn() { APP.app_model_profile_select(map{ task: "a", intent: "b" }); },
+    "model selector aliases were not exclusive");
+
+let nodes = APP.app_node_suggest(map{ query: "git approval agent" });
+let fallback = APP.app_node_suggest(map{});
+expect(nodes.format == "pb-mcp.app.node_suggest.v1" and nodes.count == 3
+    and nodes.suggestions[0].node == "approval-gate"
+    and nodes.suggestions[1].node == "code-review"
+    and nodes.suggestions[2].node == "agent-bus"
+    and fallback.count == 1 and fallback.suggestions[0].node == "manual"
+    and not nodes.executed and not nodes.external_control,
+    "node suggestions are not stable, complete, or effect-free");
+rejects(fn() { APP.app_node_suggest(map{ query: "a", intent: "b" }); },
+    "node suggestion aliases were not exclusive");
+
+let names = ["app_agent_mode_plan", "app_context_budget_plan",
+    "app_eval_prompt_pack", "app_model_profile_select", "app_node_suggest"];
+for i len(names) {
+    let state = REGISTRY.classify(names[i], true);
+    expect(state.status == "complete" and state.public_mcp and len(state.evidence_ids) == 3,
+        names[i] + " lacks complete public evidence");
+}
+expect(not REGISTRY.validate_arguments("app_agent_mode_plan",
+    map{ mode: "ask", intent: "edit" }).ok,
+    "public agent-mode schema did not enforce aliases");
+expect(not REGISTRY.validate_arguments("app_model_profile_select",
+    map{ privacy: "public" }).ok,
+    "public model-profile schema did not enforce enum");
+let response = public_call("app_node_suggest", map{ query: "webhook" });
+expect(not response.value.result.isError
+    and response.value.result.structuredContent.suggestions[0].node == "webhook",
+    "node suggestion is not callable through strict public MCP");
+let invalid = public_call("app_context_budget_plan", map{ token_budget: 12 });
+expect(invalid.value.error.code == -32602,
+    "public MCP accepted an invalid context budget");
+
+print "pb_mcp_app_planning_contract_pass";

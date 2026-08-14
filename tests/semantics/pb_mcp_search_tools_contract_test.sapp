@@ -1,0 +1,131 @@
+let SEARCH = import("src/search_tools.sapp");
+let ROUTER = import("src/router.sapp");
+let REGISTRY = import("src/functional_registry.sapp");
+let CATALOG = import("src/catalog.sapp");
+let PROTOCOL = import("src/mcp_protocol.sapp");
+
+fn fail(message) { throw "FAIL pb_mcp_search_tools_contract: " + message; }
+fn expect(value, message) { if value != true { fail(message); } }
+fn rejected(action) { return (try { action(); false } catch true); }
+
+let root = ".pb-mcp-search-contract";
+try proc_spawn_wait("/bin/rm", ["-rf", "--", root]) catch nil;
+fs_mkdirs(root + "/src/nested");
+fs_mkdirs(root + "/target");
+fs_mkdirs(root + "/.ssh");
+fs_write(root + "/src/main.sapp", "Alpha\nneedle one\nomega\nNEEDLE two\n");
+fs_write(root + "/src/nested/data.json", "{\"z\":1,\"a\":[2,3]}");
+fs_write(root + "/src/nested/bad.json", "{bad");
+fs_write(root + "/src/nested/null.json", "null");
+fs_write_bytes(root + "/src/nested/binary.bin", [65, 0, 66]);
+fs_write(root + "/target/ignored.sapp", "needle generated");
+fs_write(root + "/.ssh/id_ed25519", "needle private");
+let link = proc_spawn_wait("/bin/ln", ["-s", "/etc/passwd", root + "/src/escape"]);
+let symlink_fixture_supported = link.exit_code == 0;
+
+let listed = SEARCH.list_files(map{ path: root + "/src", detailed: true });
+expect(listed.format == "pb_mcp.list-files.v2" and listed.descriptor_confined
+       and len(listed.entries) == 2
+       and listed.entries[0] == root + "/src/main.sapp"
+       and listed.entries[1] == root + "/src/nested",
+    "single-directory listing is sorted, detailed, and excludes unsafe symlinks");
+if symlink_fixture_supported {
+    expect(not str_contains(str(listed.entries), "escape"),
+        "descriptor listing refuses the symlink fixture when the host filesystem supports it");
+}
+let legacy_list = SEARCH.list_files(map{ path: root + "/src" });
+expect(type(legacy_list) == "array" and len(legacy_list) == 2,
+    "legacy list shape remains an array");
+
+let found = SEARCH.find_files(map{ path: root, glob: "**/*.sapp",
+    max_files: 10, detailed: true });
+expect(found.returned == 1 and str_ends_with(found.files[0], "src/main.sapp")
+       and found.descriptor_confined and not str_contains(str(found.files), "target"),
+    "glob discovery finds source files while applying the generated-path policy");
+let named = SEARCH.find_files_by_name(map{ path: root, substring: "DATA.JSON",
+    case_insensitive: true, detailed: true });
+expect(named.returned == 1 and str_ends_with(named.files[0], "data.json"),
+    "name search supports explicit case-insensitive matching");
+
+let literal = SEARCH.grep_code(map{ path: root, pattern: "needle", literal: true,
+    case_sensitive: false, max_matches: 10, detailed: true });
+expect(literal.returned == 2 and literal.scanned_files == 4
+       and literal.skipped_nontext_or_unsafe_files == 1
+       and literal.matches[0].line == 2 and literal.matches[1].line == 4,
+    "grep applies literal/case policy and skips binary content without exposing it");
+let regex = SEARCH.grep_code(map{ path: root, pattern: "^needle [a-z]+$",
+    literal: false, case_sensitive: true, detailed: true });
+expect(regex.returned == 1 and regex.matches[0].text == "needle one",
+    "grep supports bounded regular expressions");
+let capped = SEARCH.grep_code(map{ path: root, pattern: "needle", literal: true,
+    case_sensitive: false, max_matches: 1, detailed: true });
+expect(capped.returned == 1 and capped.truncated and not capped.complete,
+    "match caps are explicit rather than silently complete");
+
+let inline = SEARCH.extract_snippets(map{ text: "a\nneedle\nb", pattern: "needle",
+    literal: true, context_lines: 1, detailed: true });
+expect(inline.returned == 1 and len(inline.snippets[0].rows) == 3
+       and inline.snippets[0].rows[1].match,
+    "inline snippets mark the matching row and retain bounded context");
+let from_file = SEARCH.extract_snippets_from_file(map{ path: root + "/src/main.sapp",
+    pattern: "NEEDLE", literal: true, case_sensitive: true,
+    start_line: 3, end_line: 4, context_lines: 1, detailed: true });
+expect(from_file.returned == 1 and from_file.snippets[0].line == 4
+       and from_file.descriptor_confined,
+    "file snippets preserve original line numbers after a bounded slice");
+let grouped = SEARCH.grep_snippets(map{ path: root, pattern: "needle", literal: true,
+    case_sensitive: false, context_lines: 1, max_snippets: 2, detailed: true });
+expect(grouped.returned == 2 and grouped.descriptor_confined and grouped.bounded_output,
+    "codebase snippets share the bounded descriptor search contract");
+
+let valid_json = SEARCH.json_validate_file(map{ path: root + "/src/nested/data.json" });
+expect(valid_json.ok and valid_json.valid and valid_json.kind == "object"
+       and valid_json.item_count == 2 and valid_json.key_sample[0] == "a"
+       and not valid_json.value_exposed and not map_has(valid_json, "value"),
+    "JSON validation returns structure metadata without returning file values");
+let invalid_json = SEARCH.json_validate_file(map{ path: root + "/src/nested/bad.json" });
+expect(not invalid_json.ok and not invalid_json.valid and invalid_json.error == "invalid JSON",
+    "invalid JSON is a structured result");
+let null_json = SEARCH.json_validate_file(map{ path: root + "/src/nested/null.json" });
+expect(null_json.ok and null_json.valid and null_json.kind == "scalar",
+    "JSON null remains a valid scalar rather than becoming a parse failure");
+
+let routed = ROUTER.call("grep_code", map{ path: root, pattern: "needle", literal: true,
+    case_sensitive: false, detailed: true });
+expect(routed.ok and routed.value.format == "pb_mcp.grep-code.v2",
+    "router prioritizes the unified search implementation");
+let names = ["list_files", "find_files", "find_files_by_name", "grep_code",
+    "extract_snippets", "extract_snippets_from_file", "grep_snippets", "json_validate_file"];
+for i len(names) {
+    let record = REGISTRY.classify(names[i], true);
+    let catalog = CATALOG.find_tool(names[i]);
+    expect(record.status == "complete" and record.public_mcp and len(record.evidence_ids) >= 3
+           and catalog.functional_status == "complete" and catalog.public_mcp,
+        names[i] + " is public, complete, strictly schematized, and evidenced");
+}
+expect(REGISTRY.validate_arguments("grep_code", map{ pattern: "x", literal: true }).ok
+       and not REGISTRY.validate_arguments("grep_code", map{ pattern: "x", typo: true }).ok
+       and not REGISTRY.validate_arguments("find_files", map{ glob: "*", pattern: "*" }).ok,
+    "registry validates exact search schemas and alias exclusions");
+let public_call = PROTOCOL.handle(map{ jsonrpc: "2.0", id: 221, method: "tools/call",
+    params: map{ name: "extract_snippets", arguments: map{
+        text: "a\nneedle\nb", pattern: "needle", literal: true, detailed: true } } });
+expect(public_call.value.result.structuredContent.returned == 1,
+    "public MCP protocol dispatch executes the bounded native search tool");
+expect(rejected(fn() { SEARCH.grep_code(map{ path: root, pattern: "[", literal: false }); })
+       and rejected(fn() { SEARCH.grep_code(map{ path: root, pattern: "x", typo: true }); })
+       and rejected(fn() { SEARCH.find_files_by_name(map{ path: root, substring: "" }); })
+       and rejected(fn() { SEARCH.find_files_by_name(map{ path: root, substring: "x",
+            max_files: 1, max_results: 1 }); })
+       and rejected(fn() { SEARCH.extract_snippets_from_file(map{ path: root + "/src/main.sapp",
+            pattern: "x", context: 1, context_lines: 1 }); })
+       and rejected(fn() { SEARCH.extract_snippets_from_file(map{ path: root + "/src/main.sapp",
+            pattern: "x", start_line: 99 }); })
+       and rejected(fn() { SEARCH.grep_snippets(map{ path: root, pattern: "x",
+            context: 1, context_lines: 1 }); })
+       and rejected(fn() { SEARCH.json_validate_file(map{}); })
+       and rejected(fn() { SEARCH.list_files(map{ path: "../" }); }),
+    "malformed regex, unknown arguments, empty searches, missing paths, and traversal fail closed");
+
+try proc_spawn_wait("/bin/rm", ["-rf", "--", root]) catch nil;
+print "pb_mcp_search_tools_contract_pass";

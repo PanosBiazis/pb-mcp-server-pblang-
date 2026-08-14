@@ -1,0 +1,30 @@
+let RE = import("src/re_tools.sapp");
+let BENCH = import("stdlib:benchmark.sapp");
+
+let path = ".pb-mcp-re-bench.bin";
+let bytes = [];
+for i 1048576 { bytes[i] = (i * 193 + 17) % 256; }
+fs_write_bytes(path, bytes); bytes = [];
+
+let hexdump_case = fn() {
+    let result = RE.re_hexdump(map{ path: path, offset: 900000, length: 4096, width: 16 });
+    if result.inspected_bytes != 4096 or len(result.rows) != 256 or result.shell_used {
+        throw "bounded random-access hexdump benchmark gate failed";
+    }
+};
+let entropy_case = fn() {
+    let result = RE.re_entropy(map{ path: path, max_bytes: 262144, block_size: 4096 });
+    if result.inspected_bytes != 262144 or result.block_count != 64 or
+       num_abs(result.entropy_bits_per_byte - 8.0) > 0.000000001 {
+        throw "byte entropy benchmark gate failed";
+    }
+};
+
+BENCH.warmup(hexdump_case, 2); BENCH.warmup(entropy_case, 1);
+let hexdump = BENCH.run("re-hexdump-random-4k-from-1m", hexdump_case, 11);
+let entropy = BENCH.run("re-entropy-256k-64-blocks", entropy_case, 7);
+fs_remove(path);
+print json_stringify(map{
+    format: "pb_mcp.re-binary.benchmark.v1", source_bytes: 1048576,
+    hexdump: hexdump, entropy: entropy
+});

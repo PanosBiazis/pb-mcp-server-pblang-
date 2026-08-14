@@ -1,0 +1,75 @@
+let AGENT = import("src/agent_tools.sapp");
+let ROUTER = import("src/router.sapp");
+let FUNCTIONAL = import("src/functional_registry.sapp");
+let CATALOG = import("src/catalog.sapp");
+
+fn expect(condition, message) { if not condition { throw "FAIL agent packaging: " + message; } }
+
+let patch = AGENT.agent_patch_plan(map{
+    goal: "Fix parser", files: ["src/parser.sapp"], changes: ["validate bounds"],
+    verification: ["run parser contract"]
+});
+expect(patch.format == "pb-mcp-server.agent.patch_plan.v1" and patch.ready and
+       patch.risk_level == "low" and len(patch.warnings) == 0,
+    "complete focused patch plan must be ready and low risk");
+let vague = AGENT.agent_patch_plan(map{});
+expect(not vague.ready and vague.risk_level == "medium" and len(vague.warnings) == 3,
+    "vague plans must publish actionable warnings");
+
+let prompt = AGENT.agent_prompt_pack(map{
+    prompt: "Implement bounded parser", mode: "coding-agent",
+    context: ["PBLang only"], files: ["src/parser.sapp"],
+    constraints: ["preserve compatibility"], verification: ["focused test"]
+});
+expect(prompt.format == "pb-mcp-server.agent.prompt_pack.v1" and
+       prompt.user == "Implement bounded parser" and len(prompt.checklist) == 5,
+    "prompt pack must be structured and versioned");
+
+let packet = AGENT.agent_task_packet(map{
+    goal: "Implement tool", app_style: "codex", context: ["local"],
+    files: ["src/tool.sapp"], constraints: ["no subprocess"],
+    verification: ["run contract"]
+});
+expect(packet.format == "pb-mcp-server.agent.task_packet.v1" and
+       len(packet.suggested_steps) == 4 and len(packet.ready_for) == 5,
+    "task packet must include portable defaults and supported clients");
+
+let summary = AGENT.agent_session_summary(map{ messages: [
+    map{ text: "We decided to use a bounded parser" },
+    map{ body: "Next fix the malformed input error" },
+    "Risk: output expansion can fail",
+    map{ message: "Run the focused test and verify it passes" }
+] });
+expect(summary.format == "pb-mcp-server.agent.session_summary.v1" and
+       summary.message_count == 4 and len(summary.decisions) == 1 and
+       len(summary.actions) == 1 and len(summary.risks) == 2 and
+       len(summary.verification) == 1 and not summary.truncated,
+    "session summary must classify bounded normalized text deterministically");
+
+for tool in ["agent_patch_plan", "agent_prompt_pack", "agent_task_packet", "agent_session_summary"] {
+    let state = FUNCTIONAL.classify(tool, true);
+    expect(state.status == "complete" and len(state.evidence_ids) == 2,
+        tool + " must publish complete focused evidence");
+    let discovered = CATALOG.find_tool(tool);
+    expect(discovered.functional_status == "complete" and discovered.read_only and
+           str_contains(discovered.description, "versioned"),
+        tool + " catalog entry must describe verified behavior");
+}
+expect(FUNCTIONAL.validate_arguments("agent_patch_plan", map{ files: ["x"] }).ok and
+       not FUNCTIONAL.validate_arguments("agent_patch_plan", map{ files: [1] }).ok,
+    "patch plan schema must reject non-string list items");
+expect(not FUNCTIONAL.validate_arguments("agent_prompt_pack", map{ goal: "a", prompt: "b" }).ok,
+    "prompt aliases must be mutually exclusive");
+expect(not FUNCTIONAL.validate_arguments("agent_session_summary", map{}).ok and
+       not FUNCTIONAL.validate_arguments("agent_session_summary", map{ messages: [], events: ["x"] }).ok,
+    "session summary requires exactly one non-empty bounded source");
+expect((try AGENT.agent_task_packet(map{ files: [1] }) catch "blocked") == "blocked" and
+       (try AGENT.agent_patch_plan(map{ typo: true }) catch "blocked") == "blocked" and
+       (try AGENT.agent_session_summary(map{ messages: [] }) catch "blocked") == "blocked",
+    "direct calls must enforce strict types, fields and non-empty sessions");
+
+let routed = ROUTER.call("agent_prompt_pack", map{ goal: "test" });
+expect(routed.ok and routed.value.format == "pb-mcp-server.agent.prompt_pack.v1",
+    "MCP route must return structured prompt data rather than an opaque string");
+
+print "pb_mcp_agent_packaging_contract_pass";

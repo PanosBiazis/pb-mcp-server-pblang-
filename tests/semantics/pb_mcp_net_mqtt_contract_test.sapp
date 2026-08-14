@@ -1,0 +1,70 @@
+let NET=import("src/net_iot_tools.sapp");let MQTT=import("stdlib:mqtt311.sapp");
+let TCP=import("stdlib:native_tcp.sapp");let PROCESS=import("stdlib:linux_process.sapp");
+let F=import("src/functional_registry.sapp");let CATALOG=import("src/catalog.sapp");
+fn expect(value,message){if not value{throw "FAIL MCP MQTT: "+message;}}
+fn rejected(work){return try { work(); false } catch true;}
+fn u16(bytes,at){return bytes[at]*256+bytes[at+1];}
+let runtime=path_join(cwd(),"../pblang/target/release/pblang");
+
+expect(rejected(fn(){NET.net_tool("net_mqtt_publish",map{});})
+    and rejected(fn(){NET.net_tool("net_mqtt_publish",map{broker:"127.0.0.1",topic:"a/+",message:"x",allow_private:true,confirm:true});})
+    and rejected(fn(){NET.net_tool("net_mqtt_publish",map{broker:"127.0.0.1",topic:"a",message:"x",allow_private:true});})
+    and rejected(fn(){NET.net_tool("net_mqtt_subscribe",map{broker:"127.0.0.1",topic:"a/#/x",allow_private:true});}),
+    "required fields, topic grammar and confirmation fail closed");
+
+if platform()=="linux"{
+    let listener=TCP.listen_ipv4("127.0.0.1",0,2);expect(listener.ok,"publish listener");
+    let child=PROCESS.start(runtime,["run","tests/fixtures/pb_mcp_net_mqtt_publish_client_fixture.sapp","--allow-all"],map{
+        timeout_secs:12,startup_timeout_ms:5000,max_output_bytes:32768,max_memory_bytes:805306368,
+        inherit_environment:false,environment:map{PB_NETWORK_PROFILE:"local",PB_NET_MQTT_PUBLISH_ENABLE:"1",
+            PB_NET_PRIVATE_ENABLE:"1",PB_MQTT_TEST_PORT:str(listener.port)}});
+    expect(child.ok,"MCP MQTT publish client starts");let peer=TCP.accept_bounded(listener,5000);expect(peer.ok,"publish accept");
+    expect(MQTT.read_packet(peer,128,2000).header==16 and TCP.write_bytes(peer,[32,2,0,0],1000).ok,"publish CONNECT/CONNACK");
+    let packet=MQTT.read_packet(peer,128,2000);let message=MQTT.parse_publish(packet);
+    expect(message.ok and message.topic=="pblang/status" and message.text=="ready" and message.qos==2,"MCP exact QoS2 PUBLISH");
+    expect(TCP.write_bytes(peer,MQTT.acknowledgement_packet("pubrec",message.packet_id),1000).ok,"PUBREC");
+    let rel=MQTT.read_packet(peer,16,1000);expect(rel.header==98 and u16(rel.body,0)==message.packet_id,"PUBREL");
+    expect(TCP.write_bytes(peer,MQTT.acknowledgement_packet("pubcomp",message.packet_id),1000).ok,"PUBCOMP");
+    try MQTT.read_packet(peer,8,500) catch nil;TCP.close(peer);TCP.close(listener);
+    let done=PROCESS.finish(child,5000);let result=json_parse(str_trim(done.stdout));
+    expect(done.ok and done.exit_code==0 and done.process_group_terminated and result.ok and result.published
+        and result.qos==2 and result.acknowledged and result.dns_pinned and result.private_target
+        and not result.encrypted_transport and not result.authenticated_transport
+        and result.trusted_network_or_tunnel_required and not result.payload_returned,
+        "MCP publish result and honest transport metadata: "+str(try done.stderr catch ""));
+
+    listener=TCP.listen_ipv4("127.0.0.1",0,2);expect(listener.ok,"subscribe listener");
+    child=PROCESS.start(runtime,["run","tests/fixtures/pb_mcp_net_mqtt_subscribe_client_fixture.sapp","--allow-all"],map{
+        timeout_secs:12,startup_timeout_ms:5000,max_output_bytes:32768,max_memory_bytes:805306368,
+        inherit_environment:false,environment:map{PB_NETWORK_PROFILE:"local",PB_NET_MQTT_SUBSCRIBE_ENABLE:"1",
+            PB_NET_PRIVATE_ENABLE:"1",PB_MQTT_TEST_PORT:str(listener.port)}});
+    expect(child.ok,"MCP MQTT subscribe client starts");peer=TCP.accept_bounded(listener,5000);expect(peer.ok,"subscribe accept");
+    expect(MQTT.read_packet(peer,128,2000).header==16 and TCP.write_bytes(peer,[32,2,0,0],1000).ok,"subscribe CONNECT/CONNACK");
+    let sub=MQTT.read_packet(peer,128,2000);let id=u16(sub.body,0);expect(sub.header==130,"SUBSCRIBE");
+    expect(TCP.write_bytes(peer,[144,3,num_floor(id/256),num_mod(id,256),1],1000).ok,"SUBACK");
+    expect(TCP.write_bytes(peer,MQTT.publish_packet("pblang/one",[111,107],1,31,false),1000).ok,"broker PUBLISH");
+    let ack=MQTT.read_packet(peer,16,1000);expect(ack.header==64 and u16(ack.body,0)==31,"subscriber PUBACK");
+    try MQTT.read_packet(peer,8,500) catch nil;TCP.close(peer);TCP.close(listener);
+    done=PROCESS.finish(child,5000);result=json_parse(str_trim(done.stdout));
+    expect(done.ok and done.exit_code==0 and done.process_group_terminated and result.ok and result.count==1
+        and result.messages[0].topic=="pblang/one" and result.messages[0].text=="ok"
+        and result.dns_pinned and result.private_target and result.trusted_network_or_tunnel_required,
+        "MCP bounded subscription result: "+str(try done.stderr catch ""));
+}
+
+let names=["net_mqtt_publish","net_mqtt_subscribe"];
+for i len(names){let record=F.classify(names[i],true);expect(record.status=="complete" and not record.public_mcp
+    and len(record.evidence_ids)==3,"complete private "+names[i]);expect(CATALOG.find_tool(names[i]).functional_status=="complete","catalog "+names[i]);}
+expect(not F.validate_arguments("net_mqtt_publish",map{broker:"127.0.0.1",topic:"a",message:"x",qos:3,allow_private:true,confirm:true}).ok
+    and not F.validate_arguments("net_mqtt_subscribe",map{broker:"127.0.0.1",topic:"a",timeout_s:1,timeout_secs:1,allow_private:true}).ok,
+    "registry rejects unsupported QoS and duplicate timeout aliases: "+json_stringify([
+        F.validate_arguments("net_mqtt_publish",map{broker:"127.0.0.1",topic:"a",message:"x",qos:3,allow_private:true,confirm:true}),
+        F.validate_arguments("net_mqtt_subscribe",map{broker:"127.0.0.1",topic:"a",timeout_s:1,timeout_secs:1,allow_private:true})]));
+for profile in ["local","public"]{
+    let command=["-u","PB_NET_MQTT_PUBLISH_ENABLE","-u","PB_NET_MQTT_SUBSCRIBE_ENABLE",
+        "-u","PB_NET_PRIVATE_ENABLE","PB_NETWORK_PROFILE="+profile];
+    if profile=="public"{array_push(command,"PB_NET_MQTT_PUBLISH_ENABLE=1");array_push(command,"PB_NET_MQTT_SUBSCRIBE_ENABLE=1");array_push(command,"PB_NET_PRIVATE_ENABLE=1");}
+    array_push(command,runtime);array_push(command,"run");array_push(command,"tests/fixtures/pb_mcp_net_mqtt_default_deny_fixture.sapp");array_push(command,"--allow-all");
+    let denied=proc_spawn_wait("/usr/bin/env",command);expect(denied.exit_code==0 and str_contains(denied.stdout,"pb_mcp_net_mqtt_default_deny_pass"),profile+" default deny");
+}
+print "pb_mcp_net_mqtt_contract_pass";

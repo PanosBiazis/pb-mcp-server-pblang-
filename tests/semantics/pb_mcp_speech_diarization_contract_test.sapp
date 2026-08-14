@@ -1,0 +1,16 @@
+let MEDIA=import("src/media_tools.sapp");
+let REGISTRY=import("src/functional_registry.sapp");
+fn expect(value,message){if not value{throw "FAIL MCP speech diarization: "+message;}}
+fn rejected(work){return try { work(); false } catch true;}
+
+let record=REGISTRY.classify("speech_diarize",true);
+expect(record.status=="complete" and not record.public_mcp,
+    "diarization is complete and private");
+expect(REGISTRY.validate_arguments("speech_diarize",map{path:"speech.wav",max_speakers:4,
+        window_ms:500,hop_ms:250,silence_db:-48,cluster_threshold:0.12}).ok
+    and not REGISTRY.validate_arguments("speech_diarize",map{path:"speech.wav",audio_path:"x.wav"}).ok
+    and not REGISTRY.validate_arguments("speech_diarize",map{path:"speech.wav",max_speakers:9}).ok,
+    "registry enforces exact path and clustering bounds");
+expect(rejected(fn(){MEDIA.speech_tool("speech_diarize",map{path:"speech.wav"});}),
+    "live diarization is default deny before audio access");
+print "pb_mcp_speech_diarization_contract_pass";

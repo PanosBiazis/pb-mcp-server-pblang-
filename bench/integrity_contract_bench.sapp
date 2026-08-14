@@ -1,0 +1,80 @@
+let PROTECT = import("src/protect_tools.sapp");
+let SEC = import("src/security.sapp");
+let BENCH = import("stdlib:benchmark.sapp");
+let SHA256 = import("stdlib:sha256_pb.sapp");
+
+let ROOT = ".pb-mcp-integrity-bench";
+let PATHS = [];
+let PAYLOADS = [];
+
+for i 16 {
+    let path = ROOT + "/file-" + str(i) + ".bin";
+    PATHS[len(PATHS)] = path;
+}
+
+fn cleanup() {
+    for i len(PATHS) { try SEC.remove_project_path(PATHS[i]) catch nil; }
+    try SEC.remove_project_path(ROOT) catch nil;
+}
+
+cleanup(); SEC.ensure_project_dir(ROOT);
+for i len(PATHS) {
+    let bytes = [];
+    for j 1024 { bytes[len(bytes)] = (i * 17 + j * 31) % 256; }
+    PAYLOADS[len(PAYLOADS)] = bytes;
+    fs_write_bytes(PATHS[i], bytes);
+}
+
+let baseline = PROTECT.protect_integrity_check(map{ paths: PATHS });
+if not baseline.ok or baseline.checked != 16 { throw "integrity benchmark fixture failure"; }
+
+fn generate() {
+    let result = PROTECT.protect_integrity_check(map{ paths: PATHS });
+    if not result.ok or result.checked != 16 or result.scan_complete == false {
+        throw "integrity generation benchmark correctness failure";
+    }
+    return result.checked;
+}
+
+fn verify() {
+    let result = PROTECT.protect_integrity_check(map{ paths: PATHS, manifest: baseline.manifest });
+    if not result.ok or result.checked != 16 or result.matched != 16 {
+        throw "integrity verification benchmark correctness failure";
+    }
+    return result.matched;
+}
+
+fn hash_preloaded() {
+    let hashes = [];
+    for i len(PAYLOADS) { hashes[len(hashes)] = SHA256.sha256_hex_bytes(PAYLOADS[i]); }
+    if len(hashes) != 16 or hashes[0] != baseline.manifest[PATHS[0]] {
+        throw "preloaded SHA-256 benchmark correctness failure";
+    }
+    return len(hashes);
+}
+
+fn snapshot_only() {
+    let total = 0;
+    for i len(PATHS) {
+        let loaded = SEC.read_project_bytes_info(PATHS[i], 2048);
+        if loaded.truncated or loaded.source_size != 1024 { throw "snapshot benchmark correctness failure"; }
+        total = total + len(loaded.bytes);
+    }
+    return total;
+}
+
+BENCH.warmup(hash_preloaded, 1); BENCH.warmup(snapshot_only, 1);
+BENCH.warmup(generate, 1); BENCH.warmup(verify, 1);
+let hashing = BENCH.run("pure-pblang-sha256-16x1KiB", hash_preloaded, 7);
+let snapshots = BENCH.run("descriptor-snapshot-16x1KiB", snapshot_only, 7);
+let generated = BENCH.run("binary-integrity-generate-16x1KiB", generate, 7);
+let verified = BENCH.run("binary-integrity-verify-16x1KiB", verify, 7);
+cleanup();
+
+print json_stringify(map{
+    format: "pb_mcp.integrity.benchmark.v1", warm_samples: 7,
+    fixture_files: 16, fixture_bytes_per_file: 1024,
+    includes_descriptor_snapshot: true, external_process: false,
+    pure_hashing: hashing, descriptor_snapshots: snapshots,
+    generation: generated, verification: verified
+});

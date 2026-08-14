@@ -9,8 +9,10 @@ let SYNC_ROOT = ".mint-mcp";
 let SYNC_DIR = "agent-sync";
 let SYNC_LOCK = "agent-sync/state.lock";
 let MAX_SYNC_STATE_BYTES = 262144;
+let DEFAULT_KEYRING = "agent-sync-keyring.json";
+let MAX_KEYRING_BYTES = 65536;
 
-fn _now_ms() { return try now_ms() catch num_floor(clock() * 1000.0); }
+fn _now_ms() { return num_floor(try now_ms() catch clock() * 1000.0); }
 
 fn _text(value, name, maximum) {
     if type(value) != "string" or len(value) < 1 or len(value) > maximum {
@@ -148,6 +150,84 @@ fn _sync_id() {
 
 fn _sync_path(sync_id) { return SYNC_DIR + "/" + sync_id + ".json"; }
 
+fn _validate_keyring(value) {
+    if type(value) != "map" { throw "agent sync keyring must be a JSON object"; }
+    let names = map_keys(value);
+    if len(names) < 1 or len(names) > 128 { throw "agent sync keyring must contain 1 to 128 identities"; }
+    let out = map{};
+    for i len(names) {
+        let name = _text(names[i], "keyring identity", 128);
+        let key = try value[name] catch nil;
+        if type(key) != "string" or len(key) < 32 or len(key) > 512 or
+           str_contains(key, "\n") or str_contains(key, "\r") or str_contains(key, strfromcharcode(0)) {
+            throw "keyring values must be 32 to 512 character single-line secrets";
+        }
+        out[name] = key;
+    }
+    return out;
+}
+
+fn _without_trailing_slash(path) {
+    let out = path;
+    while len(out) > 1 and str_ends_with(out, "/") { out = str_slice(out, 0, len(out) - 1); }
+    return out;
+}
+
+fn _private_config_root() {
+    let xdg = try env_get("XDG_CONFIG_HOME") catch nil;
+    if xdg != nil and type(xdg) == "string" and str_starts_with(xdg, "/") {
+        return _without_trailing_slash(xdg) + "/pb-mcp-server";
+    }
+    let home = try env_get("HOME") catch nil;
+    if home == nil or type(home) != "string" or not str_starts_with(home, "/") {
+        throw "HOME or XDG_CONFIG_HOME is required for the private agent keyring";
+    }
+    return _without_trailing_slash(home) + "/.config/pb-mcp-server";
+}
+
+fn _read_private_keyring(path, root_override = nil) {
+    if path == nil or path == "" { path = DEFAULT_KEYRING; }
+    path = sec.safe_rel_path(path, DEFAULT_KEYRING);
+    let root_path = if root_override == nil { _private_config_root() } else { root_override };
+    if type(root_path) != "string" or not str_starts_with(root_path, "/") {
+        throw "agent sync keyring root must be an absolute private directory";
+    }
+    let root = DIRFS.open_absolute(root_path, false, true);
+    if not root.ok { throw "agent sync private config root is unavailable or not mode 0700"; }
+    let metadata = DIRFS.metadata(root, path);
+    if not metadata.ok or bit_and(metadata.mode, 511) != 384 {
+        DIRFS.close(root); throw "agent sync keyring must be a descriptor-held regular file with mode 0600";
+    }
+    let loaded = DIRFS.read_bytes(root, path, MAX_KEYRING_BYTES);
+    DIRFS.close(root);
+    if not loaded.ok { throw "agent sync keyring cannot be read safely"; }
+    let parsed = try JSON.parse(bytes_to_str(loaded.bytes)) catch nil;
+    return _validate_keyring(parsed);
+}
+
+fn _keyring(args) {
+    // `_identity_keys` is an internal test/embedder injection and is absent from
+    // the MCP schema. Production calls use only the private descriptor-held file.
+    let injected = try args._identity_keys catch nil;
+    if injected != nil { return _validate_keyring(injected); }
+    return _read_private_keyring(try args._identity_key_path catch nil,
+        try args._identity_key_root catch nil);
+}
+
+fn _confirmation_transcript(sync_id, agent, snapshot_sha256, deadline_ms) {
+    return "pb_mcp.agent_sync.confirm.v1\n" + sync_id + "\n" + agent + "\n" +
+        snapshot_sha256 + "\n" + str(deadline_ms);
+}
+
+fn confirmation_mac(sync_id, agent, snapshot_sha256, deadline_ms, key) {
+    _text(sync_id, "sync_id", 64); _text(agent, "agent", 128);
+    if type(snapshot_sha256) != "string" or not regex_match(snapshot_sha256, "^[a-f0-9]{64}$") {
+        throw "snapshot_sha256 must be lowercase hexadecimal";
+    }
+    let checked_key = _validate_keyring(map{ temporary: key }).temporary;
+    return hmac_sha256(_confirmation_transcript(sync_id, agent, snapshot_sha256, deadline_ms), checked_key);
+}
+
 fn _open_sync_root() {
     if platform() != "linux" { throw "agent sync requires the race-resistant Linux DIRFS backend"; }
     let root = DIRFS.open(SYNC_ROOT, true, false);
@@ -177,7 +257,7 @@ fn _valid_sync_id(value) {
 }
 
 fn _state_valid(state, expected_id) {
-    if type(state) != "map" or (try state.format catch "") != "pb_mcp.agent_sync.v1" or
+    if type(state) != "map" or (try state.format catch "") != "pb_mcp.agent_sync.v2" or
        (try state.sync_id catch "") != expected_id or type(try state.participants catch nil) != "array" or
        type(try state.confirmations catch nil) != "array" or type(try state.status catch nil) != "string" or
        type(try state.initiator catch nil) != "string" or len(state.initiator) < 1 or len(state.initiator) > 128 {
@@ -208,8 +288,15 @@ fn _state_valid(state, expected_id) {
        type(try state.snapshot_chars catch nil) != "number" or state.snapshot_chars != len(state.state_snapshot) or
        type(try state.snapshot_sha256 catch nil) != "string" or len(state.snapshot_sha256) != 64 or
        state.snapshot_sha256 != sha256(state.state_snapshot) or
-       type(try state.notifications catch []) != "array" or len(try state.notifications catch []) > 64 {
+       type(try state.notifications catch []) != "array" or len(try state.notifications catch []) > 64 or
+       type(try state.identity_key_commitments catch nil) != "map" {
         return false;
+    }
+    let commitment_names = array_sort(map_keys(state.identity_key_commitments));
+    if commitment_names != state.participants { return false; }
+    for i len(commitment_names) {
+        let commitment = state.identity_key_commitments[commitment_names[i]];
+        if type(commitment) != "string" or not regex_match(commitment, "^[a-f0-9]{64}$") { return false; }
     }
     if state.status == "confirmed" and len(state.confirmations) != len(state.participants) { return false; }
     return state.status == "pending" or state.status == "confirmed" or
@@ -273,26 +360,33 @@ fn _summary(state) {
         snapshot_chars: state.snapshot_chars,
         notifications: try state.notifications catch [],
         state_path: ".mint-mcp/" + _sync_path(state.sync_id),
-        persisted: true, atomic: true, lock_serialized: true
+        persisted: true, atomic: true, lock_serialized: true,
+        identity_authentication: "per-agent-hmac-sha256-v1",
+        caller_asserted_identity_accepted: false
     };
 }
 
 fn agent_sync_all_tool(args) {
     if args == nil { args = map{}; }
-    sec.require_trusted("agent sync all");
+    sec.require_trusted("agent sync all", "PB_AGENT_SYNC_ENABLE");
     let initiator = _text(try args.from_agent catch "pblang-agent", "from_agent", 128);
     let participants = _participants(args, initiator);
+    let keys = _keyring(args); let commitments = map{};
+    for pi len(participants) {
+        if not map_has(keys, participants[pi]) { throw "keyring has no key for participant " + participants[pi]; }
+        commitments[participants[pi]] = sha256(keys[participants[pi]]);
+    }
     let snapshot = try args.state_snapshot catch "{}";
     if type(snapshot) != "string" or len(snapshot) > 65536 { throw "state_snapshot must be a string with at most 65536 characters"; }
     if sec.looks_like_secret(snapshot) { throw "state_snapshot appears to contain a secret and cannot enter the durable bus"; }
     let timeout = _integer(try args.timeout_ms catch nil, "timeout_ms", 30000, 1000, 300000);
     let created = _now_ms(); let sync_id = _sync_id();
     let state = map{
-        format: "pb_mcp.agent_sync.v1", sync_id: sync_id,
+        format: "pb_mcp.agent_sync.v2", sync_id: sync_id,
         initiator: initiator, participants: participants, confirmations: [],
         status: "pending", created_ms: created, deadline_ms: created + timeout,
         state_snapshot: snapshot, snapshot_sha256: sha256(snapshot), snapshot_chars: len(snapshot),
-        notifications: [], version: 1
+        notifications: [], identity_key_commitments: commitments, version: 2
     };
     let held = _acquire_sync();
     let initial_write = try _write_state(held.root, state) catch nil;
@@ -335,15 +429,29 @@ fn agent_sync_all_tool(args) {
 
 fn agent_sync_confirm_tool(args) {
     if args == nil { args = map{}; }
-    sec.require_trusted("agent sync confirm");
+    sec.require_trusted("agent sync confirm", "PB_AGENT_SYNC_ENABLE");
     let sync_id = try args.sync_id catch nil;
     if not _valid_sync_id(sync_id) { throw "sync_id must match sync-[a-f0-9]{32}"; }
     let agent = _text(try args.agent catch try args.from_agent catch nil, "agent", 128);
+    let supplied_mac = str_lower(_text(try args.confirmation_mac catch nil, "confirmation_mac", 64));
+    if not regex_match(supplied_mac, "^[a-f0-9]{64}$") { throw "confirmation_mac must be 64 hexadecimal characters"; }
     let held = _acquire_sync();
     let state = try _read_state(held.root, sync_id) catch nil;
     if state == nil { _release_sync(held); throw "unknown or malformed sync_id"; }
     if not _contains(state.participants, agent) {
         _release_sync(held); throw "confirming agent is not a participant in this sync";
+    }
+    let keys = try _keyring(args) catch nil;
+    if keys == nil or not map_has(keys, agent) {
+        _release_sync(held); throw "server-owned keyring has no key for confirming participant";
+    }
+    let key = keys[agent];
+    if not constant_time_eq(sha256(key), state.identity_key_commitments[agent]) {
+        _release_sync(held); throw "participant key does not match the sync identity commitment";
+    }
+    let expected_mac = confirmation_mac(sync_id, agent, state.snapshot_sha256, state.deadline_ms, key);
+    if not constant_time_eq(supplied_mac, expected_mac) {
+        _release_sync(held); throw "agent sync confirmation authentication failed";
     }
     let now = _now_ms();
     if state.status == "pending" and now > state.deadline_ms {
@@ -394,4 +502,5 @@ fn implemented_tools() {
 }
 
 export implemented_tools, call_agent_coordination,
-       agent_inbox_wait, agent_topic_wait, agent_sync_all_tool, agent_sync_confirm_tool;
+       agent_inbox_wait, agent_topic_wait, agent_sync_all_tool, agent_sync_confirm_tool,
+       confirmation_mac;

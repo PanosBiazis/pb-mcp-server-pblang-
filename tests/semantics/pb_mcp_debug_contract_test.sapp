@@ -1,0 +1,42 @@
+let D = import("src/debug_tools.sapp");
+let F = import("src/functional_registry.sapp");
+let SEC = import("src/security.sapp");
+let PATH = ".mint-mcp/debug-contract-test.jsonl";
+fn fail(message) { throw "FAIL " + message; }
+fn expect(value, message) { if not value { fail(message); } }
+fn clean() { try SEC.remove_project_file(PATH) catch nil; try SEC.remove_project_file(PATH + ".lock") catch nil; }
+fn fake_exec(request) {
+    return map{ ok: true, executed: true, exit_code: if request.program == "false" { 1 } else { 0 },
+        stdout: if request.program == "echo" { str_join(request.argv, " ") + "\n" } else { "" },
+        stderr: if request.program == "false" { "error: failed fixture" } else { "" },
+        process_group_terminated: true };
+}
+fn main() {
+    if (try env_get("PB_MCP_DEBUG_CHILD") catch "") != "1" {
+        let child = proc_spawn_wait("/usr/bin/env", ["PB_MCP_DEBUG_CHILD=1", "PB_NETWORK_PROFILE=local",
+            "PB_DEBUG_WRITE_ENABLE=1", "PB_SANDBOX_EXEC_ENABLE=1", "../pblang/target/release/pblang", "run",
+            "tests/semantics/pb_mcp_debug_contract_test.sapp", "--allow-all"]);
+        expect(child.exit_code == 0 and str_contains(child.stdout, "pb_mcp_debug_contract_pass"),
+            "isolated debug contract failed: " + child.stderr);
+        print "pb_mcp_debug_contract_pass"; return;
+    }
+    clean();
+    let first = D.debug_trace_run_with(map{ trace_id: "session-a", program: "echo", argv: ["hello"], _trace_path: PATH }, fake_exec);
+    let second = D.debug_trace_run_with(map{ trace_id: "session-a", program: "false", _trace_path: PATH }, fake_exec);
+    expect(first.executed and first.sandboxed and first.step == 0 and second.step == 1 and second.exit_code == 1,
+        "trace records sequential sandboxed steps");
+    let dry = D.debug_replay_run_with(map{ trace_id: "session-a", dry_run: true, _trace_path: PATH }, fake_exec);
+    let live = D.debug_replay_run_with(map{ trace_id: "session-a", dry_run: false, _trace_path: PATH }, fake_exec);
+    expect(dry.step_count == 2 and not dry.sandboxed and live.sandboxed and live.steps[0].exit_match and live.steps[1].exit_match,
+        "replay supports bounded dry and sandboxed live modes");
+    let clusters = D.debug_failure_cluster(map{ _trace_path: PATH, min_cluster_size: 1 });
+    expect(len(clusters) >= 1, "failure clustering consumes persisted bounded traces");
+    let root = D.debug_root_cause_report(map{ trace_id: "session-a", _trace_path: PATH });
+    expect(root.ok and root.cluster == "generic-error", "root-cause report identifies the first failing trace step without execution");
+    let unsafe = try D.debug_trace_run_with(map{ program: "bad/path", _trace_path: PATH }, fake_exec) catch "refused";
+    expect(unsafe == "refused", "unsafe program names fail closed");
+    let names = ["debug_trace_run", "debug_replay_run", "debug_failure_cluster", "debug_root_cause_report"];
+    for i len(names) { let record = F.classify(names[i], true); expect(record.status == "complete" and not record.public_mcp, names[i] + " is evidence-backed and private"); }
+    clean(); print "pb_mcp_debug_contract_pass";
+}
+main();

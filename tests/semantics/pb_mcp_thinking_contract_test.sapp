@@ -1,0 +1,150 @@
+let THINKING = import("src/thinking_tools.sapp");
+let FUNCTIONAL = import("src/functional_registry.sapp");
+let PROTOCOL = import("src/mcp_protocol.sapp");
+
+let ROOT = ".pb-mcp-thinking-contract";
+let JOURNAL = ROOT + "/thinking.jsonl";
+
+fn expect(condition, message) {
+    if not condition { throw "FAIL thinking contract: " + message; }
+}
+
+fn cleanup() {
+    try fs_remove(JOURNAL) catch nil;
+    try fs_remove(JOURNAL + ".lock") catch nil;
+    try fs_remove(ROOT) catch nil;
+}
+
+fn public_call(name, arguments) {
+    return PROTOCOL.handle(map{
+        jsonrpc: "2.0", id: 1, method: "tools/call",
+        params: map{ name: name, arguments: arguments }
+    });
+}
+
+fn main() {
+    let plan = THINKING.call_thinking("thinking_plan_skeleton", map{
+        objective: "Ship a bounded native tool",
+        constraints: ["No secret disclosure"], known_steps: ["Implement", "Verify"],
+        max_chars: 2000
+    });
+    let legacy = THINKING.call_thinking("thinking_plan_skeleton", map{
+        goal: "Keep compatibility", max_chars: 512
+    });
+    expect(str_contains(plan, "## Objective") and
+           str_contains(plan, "No secret disclosure") and
+           str_contains(plan, "2. Verify") and
+           str_contains(legacy, "Keep compatibility") and len(legacy) <= 512,
+        "plan skeleton must support canonical content and the unambiguous legacy goal alias");
+
+    let step = THINKING.call_thinking("thinking_step_back", map{
+        problem: "The implementation is slow", max_chars: 800
+    });
+    let audit = THINKING.call_thinking("thinking_assumption_audit", map{
+        claims: ["The cache is valid"], max_chars: 800
+    });
+    expect(str_contains(step, "What evidence would falsify") and
+           str_contains(audit, "Evidence needed") and str_contains(audit, "If false, plan B"),
+        "reasoning helpers must request evidence, falsifiers, and fallback plans");
+    expect((try THINKING.call_thinking("thinking_plan_skeleton", map{
+               objective: "x", goal: "y"
+           }) catch "blocked") == "blocked" and
+           (try THINKING.call_thinking("thinking_step_back", map{
+               problem: "x", surprise: true
+           }) catch "blocked") == "blocked",
+        "direct helpers must reject ambiguous aliases and unknown arguments");
+
+    let public_names = ["thinking_plan_skeleton", "thinking_step_back",
+        "thinking_assumption_audit"];
+    for i len(public_names) {
+        let state = FUNCTIONAL.classify(public_names[i], true);
+        expect(state.status == "complete" and state.public_mcp and len(state.evidence_ids) == 2,
+            public_names[i] + " must be public only with exact schema and regression evidence");
+    }
+    expect(FUNCTIONAL.validate_arguments("thinking_plan_skeleton", map{
+               objective: "x", constraints: [], known_steps: [], max_chars: 512
+           }).ok and
+           not FUNCTIONAL.validate_arguments("thinking_plan_skeleton", map{
+               objective: "x", goal: "y"
+           }).ok and
+           not FUNCTIONAL.validate_arguments("thinking_step_back", map{
+               problem: "x", max_chars: 399
+           }).ok,
+        "public schemas must enforce exact unions and effective output bounds");
+
+    if platform() != "linux" {
+        print "pb_mcp_thinking_contract_skipped_linux_session";
+        return;
+    }
+    cleanup(); fs_mkdirs(ROOT);
+    fs_write(JOURNAL,
+        json_stringify(map{ ts_ms: 1, text: "legacy json", tag: "old-pblang" }) + "\n" +
+        "2\tlegacy rust\n");
+    let appended = THINKING.thinking_session_append(map{
+        _path: JOURNAL, note: "canonical note", tag: "test"
+    });
+    let read = THINKING.thinking_session_read(map{ _path: JOURNAL, tail_lines: 10 });
+    expect(appended.ok and appended.atomic and appended.lock_serialized and
+           read.total_records == 3 and read.entries[0].note == "legacy json" and
+           read.entries[1].note == "legacy rust" and read.entries[2].note == "canonical note",
+        "journal must atomically preserve Rust and old-PBLang records while normalizing fields");
+    expect(not str_contains(fs_read(JOURNAL), "\"text\"") and
+           str_contains(fs_read(JOURNAL), "\"note\""),
+        "the next successful append must republish only the canonical record shape");
+    expect((try THINKING.thinking_session_append(map{
+               _path: JOURNAL,
+               note: "sk-0123456789abcdefghijklmnopqrstuvwxyzABCDEFG"
+           }) catch "blocked") == "blocked" and
+           (try THINKING.thinking_session_append(map{
+               _path: JOURNAL, note: "x", text: "y"
+           }) catch "blocked") == "blocked" and
+           (try THINKING.thinking_session_read(map{
+               _path: JOURNAL, limit: 0
+           }) catch "blocked") == "blocked",
+        "journal must reject secret-shaped notes, ambiguous aliases, and invalid bounds");
+
+    let oversized = "";
+    for i 105 {
+        oversized = oversized + json_stringify(map{
+            ts_ms: i + 10, note: str_repeat("x", 4050), tag: "rotation"
+        }) + "\n";
+    }
+    fs_write(JOURNAL, oversized);
+    let rotated = THINKING.thinking_session_append(map{
+        _path: JOURNAL, message: "newest survives", tag: "rotation"
+    });
+    let tail = THINKING.thinking_session_read(map{ _path: JOURNAL, limit: 1 });
+    expect(rotated.rotated and rotated.size_bytes <= 204800 and
+           tail.entries[0].note == "newest survives",
+        "oversized but bounded legacy journals must rotate atomically and retain the newest note");
+
+    fs_write(JOURNAL, "{malformed}\n");
+    expect((try THINKING.thinking_session_read(map{
+               _path: JOURNAL, limit: 1
+           }) catch "blocked") == "blocked",
+        "malformed persistent state must fail closed");
+
+    let private_names = ["thinking_session_append", "thinking_session_read"];
+    for i len(private_names) {
+        let state = FUNCTIONAL.classify(private_names[i], true);
+        expect(state.status == "complete" and not state.public_mcp and len(state.evidence_ids) == 2,
+            private_names[i] + " must be verified complete but private");
+        expect(public_call(private_names[i], map{}).value.error.code == -32001,
+            private_names[i] + " must remain inaccessible through public MCP");
+    }
+    expect(FUNCTIONAL.validate_arguments("thinking_session_append", map{
+               note: "x", tag: "test"
+           }).ok and
+           not FUNCTIONAL.validate_arguments("thinking_session_append", map{
+               note: "x", text: "y"
+           }).ok and
+           not FUNCTIONAL.validate_arguments("thinking_session_read", map{
+               _path: JOURNAL
+           }).ok,
+        "private schemas must hide test hooks and enforce aliases exactly");
+
+    cleanup();
+    print "pb_mcp_thinking_contract_pass";
+}
+
+main();

@@ -1,0 +1,35 @@
+let MEDIA=import("src/media_tools.sapp");
+let REGISTRY=import("src/functional_registry.sapp");
+let PCM=import("stdlib:audio_pcm.sapp");
+fn expect(value,message){if not value{throw "FAIL MCP speech TTS: "+message;}}
+fn rejected(work){return try { work(); false } catch true;}
+
+let wav=PCM.encode_wav(map{format:PCM.FORMAT,sample_rate:16000,channels:1,samples:[0,1,0,-1]});
+let backend=map{run:fn(argv,stdin_bytes){return map{ok:true,command_ok:true,completed:true,
+    stdout_bytes:wav,output_truncated:false,executable_descriptor_held:true,
+    process_group_terminated:true,memory_limit_enforced:true};}};
+let plain=MEDIA._speech_tts_with_backend("speech_text_to_speech",map{text:"hello",
+    output_path:"voice.wav",voice:"en",rate:175,pitch:50},backend);
+expect(plain.ok and plain.executed and plain.output_path=="voice.wav" and plain.frames==4
+    and not plain.caller_text_in_argv and not plain.caller_path_in_argv,
+    "plain synthesis returns validated bounded WAV metadata");
+let ssml=MEDIA._speech_tts_with_backend("speech_text_to_speech_ssml",
+    map{ssml:"<speak>Hello</speak>",output:"voice.wav"},backend);
+expect(ssml.ok and ssml.ssml,"SSML synthesis uses the explicit bounded mode");
+expect(rejected(fn(){MEDIA._speech_tts_with_backend("speech_text_to_speech_ssml",
+    map{ssml:"<speak>x</speak>",text:"x"},backend);})
+    and rejected(fn(){MEDIA._speech_tts_with_backend("speech_text_to_speech",
+    map{text:"hello",output:"x.mp3"},backend);}),
+    "ambiguous SSML and non-WAV output fail closed");
+let plain_record=REGISTRY.classify("speech_text_to_speech",true);
+let ssml_record=REGISTRY.classify("speech_text_to_speech_ssml",true);
+expect(plain_record.status=="complete" and ssml_record.status=="complete"
+    and not plain_record.public_mcp and not ssml_record.public_mcp,
+    "both TTS tools are complete and private");
+expect(REGISTRY.validate_arguments("speech_text_to_speech",map{text:"hello",output:"voice.wav"}).ok
+    and REGISTRY.validate_arguments("speech_text_to_speech_ssml",map{ssml:"<speak>x</speak>"}).ok
+    and not REGISTRY.validate_arguments("speech_text_to_speech_ssml",map{ssml:"x",text:"x"}).ok,
+    "registry publishes exact plain and SSML schemas");
+expect(rejected(fn(){MEDIA.speech_tool("speech_text_to_speech",map{text:"hello"});}),
+    "live TTS remains default deny before spawning an engine");
+print "pb_mcp_speech_tts_contract_pass";

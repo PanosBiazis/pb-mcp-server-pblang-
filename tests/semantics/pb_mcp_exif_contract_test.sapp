@@ -1,0 +1,92 @@
+let MEDIA = import("src/media_tools.sapp");
+let ROUTER = import("src/router.sapp");
+let FUNCTIONAL = import("src/functional_registry.sapp");
+let CATALOG = import("src/catalog.sapp");
+
+let ROOT = ".pb-mcp-exif-contract";
+let TIFF = ROOT + "/sample.tiff";
+let JPEG = ROOT + "/sample.jpg";
+let CYCLE = ROOT + "/cycle.tiff";
+let LARGE = ROOT + "/large.tiff";
+let OUTSIDE = ".pb-mcp-exif-outside.tiff";
+let LINK = ROOT + "/escape.tiff";
+
+fn expect(condition, message) { if not condition { throw "FAIL MCP EXIF: " + message; } }
+fn cleanup() {
+    try fs_remove(LINK) catch nil; try fs_remove(TIFF) catch nil;
+    try fs_remove(JPEG) catch nil; try fs_remove(CYCLE) catch nil;
+    try fs_remove(LARGE) catch nil; try fs_remove(ROOT) catch nil;
+    try fs_remove(OUTSIDE) catch nil;
+}
+
+if platform() != "linux" {
+    print "pb_mcp_exif_contract_skipped_non_linux";
+} else {
+    cleanup(); fs_mkdirs(ROOT);
+    let tiff = [73,73,42,0, 8,0,0,0,
+        2,0,
+        0,1, 4,0, 1,0,0,0, 128,2,0,0,
+        48,164, 2,0, 6,0,0,0, 38,0,0,0,
+        0,0,0,0,
+        65,108,105,99,101,0];
+    fs_write_bytes(TIFF, tiff);
+    let jpeg = [255,216,255,225, 0,52, 69,120,105,102,0,0];
+    for i len(tiff) { jpeg[len(jpeg)] = tiff[i]; }
+    jpeg[len(jpeg)] = 255; jpeg[len(jpeg)] = 217;
+    fs_write_bytes(JPEG, jpeg);
+    fs_write_bytes(CYCLE, [73,73,42,0, 8,0,0,0, 0,0, 8,0,0,0]);
+
+    let direct = MEDIA.image_tool("image_extract_exif", map{ path: TIFF });
+    expect(direct.ok and direct.executed and direct.engine == "pblang-native-bounded-exif-parser" and
+           direct.container == "TIFF" and direct.tag_count == 2 and direct.ifd_count == 1 and
+           direct.tags[0].name == "ImageWidth" and direct.tags[0].value == 640 and
+           direct.tags[1].name == "CameraOwnerName" and direct.tags[1].redacted and
+           direct.tags[1].value == "[redacted]" and direct.redacted_count == 1 and
+           not direct.external_process and direct.race_resistant,
+        "TIFF EXIF must parse with mandatory identity redaction");
+    let routed = ROUTER.call("image_extract_exif", map{ input_path: JPEG });
+    expect(routed.ok and routed.value.ok and routed.value.container == "JPEG" and
+           routed.value.tag_count == 2 and routed.value.redacted_count == 1,
+        "JPEG APP1 EXIF must parse through the router");
+
+    let cyclic = MEDIA.image_tool("image_extract_exif", map{ path: CYCLE });
+    expect(not cyclic.ok and str_contains(cyclic.parse_error, "cyclic") and cyclic.tag_count == 0,
+        "cyclic metadata must fail closed without partial tag output");
+
+    fs_write_bytes(LARGE, tiff);
+    let expanded = proc_spawn_wait("/usr/bin/truncate", ["-s", "5242880", LARGE]);
+    expect(expanded.exit_code == 0, "large EXIF fixture creation failed");
+    let bounded = MEDIA.image_tool("image_extract_exif", map{ path: LARGE });
+    expect(bounded.ok and bounded.source_bytes == 5242880 and
+           bounded.inspected_bytes == 4194304 and bounded.prefix_truncated and
+           bounded.metadata_scope == "bounded-prefix",
+        "large EXIF inspection must remain bounded and publish true source size");
+
+    fs_write_bytes(OUTSIDE, tiff);
+    let linked = proc_spawn_wait("/bin/ln", ["-s", "../" + OUTSIDE, LINK]);
+    if linked.exit_code == 0 {
+        let rejected = try MEDIA.image_tool("image_extract_exif", map{ path: LINK }) catch "blocked";
+        expect(rejected == "blocked", "symlink EXIF input must fail closed");
+    }
+
+    let state = FUNCTIONAL.classify("image_extract_exif", true);
+    expect(state.status == "complete" and len(state.evidence_ids) == 3,
+        "EXIF tool must be complete with focused evidence");
+    expect(FUNCTIONAL.validate_arguments("image_extract_exif", map{ path: TIFF }).ok,
+        "valid EXIF schema rejected");
+    expect(not FUNCTIONAL.validate_arguments("image_extract_exif", map{}).ok and
+           not FUNCTIONAL.validate_arguments("image_extract_exif", map{ path: TIFF, input_path: TIFF }).ok and
+           not FUNCTIONAL.validate_arguments("image_extract_exif", map{ path: "../outside" }).ok and
+           not FUNCTIONAL.validate_arguments("image_extract_exif", map{ path: TIFF, raw_private: true }).ok,
+        "EXIF schema must reject missing, aliases, traversal and privacy bypass flags");
+    let direct_bypass = try MEDIA.image_tool("image_extract_exif", map{
+        path: TIFF, raw_private: true
+    }) catch "blocked";
+    expect(direct_bypass == "blocked", "direct calls must not bypass privacy redaction");
+    let discovered = CATALOG.find_tool("image_extract_exif");
+    expect(discovered.functional_status == "complete" and
+           str_contains(discovered.description, "mandatory redaction"),
+        "catalog must describe the actual native privacy contract");
+
+    cleanup(); print "pb_mcp_exif_contract_pass";
+}

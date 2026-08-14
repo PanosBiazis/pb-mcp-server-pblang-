@@ -1,0 +1,57 @@
+let MEDIA = import("src/media_tools.sapp");
+let BENCH = import("stdlib:benchmark.sapp");
+
+let ROOT = ".pb-mcp-media-info-bench";
+let PNG = ROOT + "/sample.png";
+let WAV = ROOT + "/sample.wav";
+
+fn cleanup() {
+    try fs_remove(PNG) catch nil;
+    try fs_remove(WAV) catch nil;
+    try fs_remove(ROOT) catch nil;
+}
+
+fn image_batch() {
+    let result = nil;
+    for _i 100 { result = MEDIA.image_tool("image_info", map{ path: PNG }); }
+    if result == nil or not result.ok or result.width != 5 or result.height != 3 or
+       result.external_process { throw "image metadata benchmark correctness failure"; }
+    return result;
+}
+
+fn audio_batch() {
+    let result = nil;
+    for _i 100 { result = MEDIA.audio_tool("audio_info", map{ path: WAV }); }
+    if result == nil or not result.ok or result.sample_rate != 8000 or
+       result.duration_sec != 1 or result.external_process {
+        throw "audio metadata benchmark correctness failure";
+    }
+    return result;
+}
+
+fn main() {
+    if platform() != "linux" { throw "media metadata benchmark requires Linux descriptor confinement"; }
+    cleanup(); fs_mkdirs(ROOT);
+    fs_write_bytes(PNG, [137,80,78,71,13,10,26,10, 0,0,0,13, 73,72,68,82,
+                         0,0,0,5, 0,0,0,3]);
+    fs_write_bytes(WAV, [82,73,70,70, 36,125,0,0, 87,65,86,69, 102,109,116,32,
+                         16,0,0,0, 1,0,2,0, 64,31,0,0, 0,125,0,0,
+                         4,0,16,0, 100,97,116,97, 0,125,0,0]);
+    BENCH.warmup(image_batch, 2); BENCH.warmup(audio_batch, 2);
+    let images = BENCH.run("pb-mcp-native-image-info-100", image_batch, 20);
+    let audio = BENCH.run("pb-mcp-native-audio-info-100", audio_batch, 20);
+    cleanup();
+    print json_stringify(map{
+        format: "pb_mcp.media_info_benchmark.v1",
+        operations_per_sample: 100,
+        image: images, audio: audio,
+        image_median_us_per_operation: images.median_ms * 10,
+        image_p95_us_per_operation: images.p95_ms * 10,
+        audio_median_us_per_operation: audio.median_ms * 10,
+        audio_p95_us_per_operation: audio.p95_ms * 10,
+        external_process: false,
+        max_snapshot_bytes: 1048576
+    });
+}
+
+main();

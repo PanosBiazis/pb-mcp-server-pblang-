@@ -1,17 +1,54 @@
 // Native pblang translations for read-only codebase/find/extract tools.
 
-let FS = import("stdlib:fs.sapp");
 let sec = import("src/security.sapp");
 let core = import("src/core_tools.sapp");
-let text_tools = import("src/text_tools.sapp");
+let SHA256 = import("stdlib:sha256_pb.sapp");
+let SER = import("stdlib:serialization.sapp");
+
+let MAX_WALK_ENTRIES = 20000;
+
+fn _strict(args, allowed) {
+    if args == nil { args = map{}; }
+    if type(args) != "map" { throw "codebase arguments must be an object"; }
+    let keys = map_keys(args);
+    for i len(keys) {
+        let found = false;
+        for j len(allowed) { if keys[i] == allowed[j] { found = true; break; } }
+        if not found { throw "unknown codebase argument: " + str(keys[i]); }
+    }
+    return args;
+}
+
+fn _integer(value, label, low, high, fallback) {
+    if value == nil { return fallback; }
+    if type(value) != "number" or value != num_floor(value) or value < low or value > high {
+        throw label + " must be an integer between " + str(low) + " and " + str(high);
+    }
+    return value;
+}
+
+fn _read_capability() {
+    sec.require_trusted("codebase inspection", "PB_CODEBASE_READ_ENABLE");
+}
 
 fn _clamp_files(n) {
     return sec.clamp(n, 1, sec.MAX_LIST_ENTRIES);
 }
 
-fn _is_file(path) {
-    let raw = try FS.read(path) catch nil;
-    return type(raw) == "string";
+fn _skip_name(name) {
+    let n = str_lower(str(name));
+    if n == "." or n == ".." or n == ".git" or n == ".svn" or n == ".hg"
+       or n == ".mint-mcp" or n == ".pb-mcp-private" or n == "graphify-out"
+       or n == "target" or n == "node_modules" or n == "__pycache__"
+       or n == ".venv" or n == "venv" or n == "vendor" or n == ".gradle"
+       or n == "build" or n == "dist" or n == "cache" { return true; }
+    if n == ".env" or str_starts_with(n, ".env.") or n == ".ssh" or n == ".gnupg"
+       or n == "credentials" or n == "credentials.json" or n == "secrets.json"
+       or n == "token.json" or n == "auth-token" or n == "passwords.txt"
+       or str_starts_with(n, "id_ed25519") or str_starts_with(n, "id_rsa")
+       or str_ends_with(n, ".pem") or str_ends_with(n, ".p12")
+       or str_ends_with(n, ".pfx") or str_ends_with(n, ".key") { return true; }
+    return false;
 }
 
 fn _basename(path) {
@@ -50,7 +87,7 @@ fn _words(text) {
 }
 
 fn _top_counts(counts, limit) {
-    let keys = map_keys(counts);
+    let keys = array_sort(map_keys(counts));
     let used = map{};
     let out = [];
     let n = sec.clamp(limit, 1, 500);
@@ -78,12 +115,75 @@ fn _inc_count(counts, key, amount) {
     return counts;
 }
 
-fn _path_list(dir, max_entries, max_depth) {
-    return core.list_files(
-        sec.safe_rel_path(dir, "."),
-        _clamp_files(max_entries),
-        sec.clamp(max_depth, 0, sec.MAX_DEPTH)
-    );
+fn _append_bytes(target, bytes) {
+    for i len(bytes) { target[len(target)] = bytes[i]; }
+}
+
+fn _append_u64_le(target, value) {
+    let n = num_floor(value);
+    for i 8 {
+        target[len(target)] = n % 256;
+        n = num_floor(n / 256);
+    }
+}
+
+fn _inventory(dir, max_entries, max_depth) {
+    _read_capability();
+    dir = sec.safe_rel_path(dir, ".");
+    max_entries = _integer(max_entries, "max_entries", 1, sec.MAX_LIST_ENTRIES, sec.MAX_LIST_ENTRIES);
+    max_depth = _integer(max_depth, "max_depth", 0, sec.MAX_DEPTH, sec.MAX_DEPTH);
+    let root_entries = try sec.list_project_dir(dir, sec.MAX_LIST_ENTRIES) catch nil;
+    if root_entries == nil { throw "codebase root cannot be listed safely"; }
+    let queue = [map{ path: dir, depth: 0, entries: root_entries }];
+    let files = []; let errors = []; let q = 0; let visited = 0;
+    let truncated = false; let started = now_ms();
+    while q < len(queue) and len(files) <= max_entries and visited < MAX_WALK_ENTRIES {
+        let current = queue[q]; q = q + 1;
+        let entries = current.entries;
+        if len(entries) >= sec.MAX_LIST_ENTRIES { truncated = true; }
+        for i len(entries) {
+            if visited >= MAX_WALK_ENTRIES or len(files) > max_entries { truncated = true; break; }
+            visited = visited + 1;
+            let name = entries[i];
+            if _skip_name(name) { continue; }
+            let path = sec.join_path(current.path, name);
+            let child_entries = try sec.list_project_dir(path, sec.MAX_LIST_ENTRIES) catch nil;
+            if child_entries != nil {
+                if len(child_entries) >= sec.MAX_LIST_ENTRIES { truncated = true; }
+                if current.depth < max_depth {
+                    queue[len(queue)] = map{
+                        path: path, depth: current.depth + 1, entries: child_entries
+                    };
+                }
+            } else {
+                let size = try sec.project_file_size(path) catch nil;
+                if size == nil {
+                    errors[len(errors)] = map{ path: path,
+                        error: "entry is not a descriptor-safe regular file or directory" };
+                } else {
+                    files[len(files)] = map{ path: path, size: size,
+                        mtime_ms: nil, race_resistant: true };
+                }
+            }
+        }
+    }
+    if q < len(queue) or visited >= MAX_WALK_ENTRIES or len(files) > max_entries { truncated = true; }
+    let ordered_paths = []; let by_path = map{};
+    for i len(files) { ordered_paths[len(ordered_paths)] = files[i].path; by_path[files[i].path] = files[i]; }
+    ordered_paths = array_sort(ordered_paths);
+    if len(ordered_paths) > max_entries { ordered_paths = slice(ordered_paths, 0, max_entries); }
+    let ordered = [];
+    for i len(ordered_paths) { ordered[len(ordered)] = by_path[ordered_paths[i]]; }
+    return map{
+        format: "pb_mcp.codebase.inventory.v1", root: dir,
+        files: ordered, paths: ordered_paths, file_count: len(ordered_paths),
+        visited_entries: visited, errors: errors, error_count: len(errors),
+        truncated: truncated, scan_complete: not truncated and len(errors) == 0,
+        max_entries: max_entries, max_depth: max_depth,
+        duration_ms: now_ms() - started,
+        binary_files_included: true, descriptor_metadata: true,
+        ignore_policy: "built-in private, secret, VCS, dependency, cache, and generated paths"
+    };
 }
 
 fn _wildcard_match(pattern, text) {
@@ -108,18 +208,33 @@ fn _wildcard_match(pattern, text) {
 }
 
 fn codebase_path_list(args) {
+    args = _strict(args, ["dir", "path", "max_entries", "max_depth"]);
+    if map_has(args, "dir") and map_has(args, "path") { throw "dir and path are mutually exclusive"; }
     let dir = try args.dir catch try args.path catch ".";
-    let paths = _path_list(dir, try args.max_entries catch sec.MAX_LIST_ENTRIES, try args.max_depth catch sec.MAX_DEPTH);
-    let out = [];
-    for i len(paths) {
-        if _is_file(paths[i]) { out[len(out)] = paths[i]; }
-    }
+    return _inventory(dir, try args.max_entries catch sec.MAX_LIST_ENTRIES,
+        try args.max_depth catch sec.MAX_DEPTH).paths;
+}
+
+fn inventory_report(args) {
+    args = _strict(args, ["dir", "path", "max_entries", "max_depth"]);
+    if map_has(args, "dir") and map_has(args, "path") { throw "dir and path are mutually exclusive"; }
+    return _inventory(try args.dir catch try args.path catch ".",
+        try args.max_entries catch sec.MAX_LIST_ENTRIES,
+        try args.max_depth catch sec.MAX_DEPTH);
+}
+
+fn _traversal_args(args) {
+    let out = map{};
+    let names = ["dir", "path", "max_entries", "max_depth"];
+    for i len(names) { if map_has(args, names[i]) { out[names[i]] = args[names[i]]; } }
     return out;
 }
 
 fn find_files(args) {
+    args = _strict(args, ["dir", "path", "max_entries", "max_depth", "pattern", "glob", "max_results"]);
+    if map_has(args, "pattern") and map_has(args, "glob") { throw "pattern and glob are mutually exclusive"; }
     let pattern = try args.pattern catch try args.glob catch "*";
-    let paths = codebase_path_list(args);
+    let paths = codebase_path_list(_traversal_args(args));
     let out = [];
     let limit = _clamp_files(try args.max_results catch try args.max_entries catch 500);
     for i len(paths) {
@@ -130,8 +245,10 @@ fn find_files(args) {
 }
 
 fn find_files_by_name(args) {
+    args = _strict(args, ["dir", "path", "max_entries", "max_depth", "query", "name", "max_results"]);
+    if map_has(args, "query") and map_has(args, "name") { throw "query and name are mutually exclusive"; }
     let query = str_lower(str(try args.query catch try args.name catch ""));
-    let paths = codebase_path_list(args);
+    let paths = codebase_path_list(_traversal_args(args));
     let out = [];
     let limit = _clamp_files(try args.max_results catch 500);
     for i len(paths) {
@@ -142,12 +259,12 @@ fn find_files_by_name(args) {
 }
 
 fn codebase_largest_files(args) {
-    let paths = codebase_path_list(args);
+    args = _strict(args, ["dir", "path", "max_entries", "max_depth", "limit"]);
+    if map_has(args, "dir") and map_has(args, "path") { throw "dir and path are mutually exclusive"; }
+    let inv = _inventory(try args.dir catch try args.path catch ".",
+        try args.max_entries catch sec.MAX_LIST_ENTRIES, try args.max_depth catch sec.MAX_DEPTH);
     let rows = [];
-    for i len(paths) {
-        let size = try FS.size(paths[i]) catch 0;
-        rows[len(rows)] = map{ path: paths[i], bytes: size };
-    }
+    for i len(inv.files) { rows[len(rows)] = map{ path: inv.files[i].path, bytes: inv.files[i].size }; }
     let out = [];
     let used = map{};
     let limit = sec.clamp(try args.limit catch 25, 1, 200);
@@ -169,7 +286,10 @@ fn codebase_largest_files(args) {
 }
 
 fn codebase_duplicate_basenames(args) {
-    let paths = codebase_path_list(args);
+    args = _strict(args, ["dir", "path", "max_entries", "max_depth"]);
+    if map_has(args, "dir") and map_has(args, "path") { throw "dir and path are mutually exclusive"; }
+    let paths = _inventory(try args.dir catch try args.path catch ".",
+        try args.max_entries catch sec.MAX_LIST_ENTRIES, try args.max_depth catch sec.MAX_DEPTH).paths;
     let groups = map{};
     for i len(paths) {
         let b = _basename(paths[i]);
@@ -178,92 +298,135 @@ fn codebase_duplicate_basenames(args) {
         groups[b] = arr;
     }
     let out = [];
-    let keys = map_keys(groups);
+    let keys = array_sort(map_keys(groups));
     for i len(keys) {
-        let arr = groups[keys[i]];
+        let arr = array_sort(groups[keys[i]]);
         if len(arr) > 1 { out[len(out)] = map{ basename: keys[i], paths: arr, count: len(arr) }; }
     }
     return out;
 }
 
 fn codebase_index(args) {
-    let paths = codebase_path_list(args);
+    args = _strict(args, ["dir", "path", "max_entries", "max_depth", "symbol_sketch", "max_symbols"]);
+    if map_has(args, "dir") and map_has(args, "path") { throw "dir and path are mutually exclusive"; }
+    let inv = _inventory(try args.dir catch try args.path catch ".",
+        try args.max_entries catch sec.MAX_LIST_ENTRIES, try args.max_depth catch sec.MAX_DEPTH);
+    let paths = inv.paths;
     let ext_counts = map{};
     let ext_bytes = map{};
     let symbols = [];
     let sketch = try args.symbol_sketch catch true;
+    if type(sketch) != "bool" { throw "symbol_sketch must be a boolean"; }
+    let max_symbols = _integer(try args.max_symbols catch nil, "max_symbols", 1, 2000, 300);
     let total_bytes = 0;
     for i len(paths) {
         let ext = _extension(paths[i]);
         if ext == "" { ext = "[none]"; }
         _inc_count(ext_counts, ext, 1);
-        let size = try FS.size(paths[i]) catch 0;
+        let size = inv.files[i].size;
         _inc_count(ext_bytes, ext, size);
         total_bytes = total_bytes + size;
-        if sketch == true and len(symbols) < 300 {
-            let raw = try FS.read(paths[i]) catch "";
+        if sketch == true and len(symbols) < max_symbols {
+            let loaded_text = try map{ ok: true, text: sec.read_project_text(paths[i], sec.MAX_READ_CHARS) }
+                catch map{ ok: false, text: "" };
+            if not loaded_text.ok { continue; }
+            let raw = loaded_text.text;
             let lines = _lines(raw);
             for j len(lines) {
                 let t = str_trim(lines[j]);
                 if str_starts_with(t, "fn ") or str_starts_with(t, "class ") or str_starts_with(t, "def ") or str_starts_with(t, "struct ") {
                     symbols[len(symbols)] = map{ path: paths[i], line: j + 1, text: t };
                 }
-                if len(symbols) >= 300 { break; }
+                if len(symbols) >= max_symbols { break; }
             }
         }
     }
-    return map{ files: len(paths), bytes: total_bytes, extensions: ext_counts, extension_bytes: ext_bytes, symbols: symbols };
+    return map{ format: "pb_mcp.codebase.index.v2", files: len(paths), bytes: total_bytes,
+        extensions: ext_counts, extension_bytes: ext_bytes, symbols: symbols,
+        scan_complete: inv.scan_complete, truncated: inv.truncated,
+        inventory_errors: inv.errors, binary_files_included: true };
 }
 
 fn codebase_word_index(args) {
-    let paths = codebase_path_list(args);
+    args = _strict(args, ["dir", "path", "max_entries", "max_depth", "max_files", "sample_chars", "limit"]);
+    if map_has(args, "dir") and map_has(args, "path") { throw "dir and path are mutually exclusive"; }
+    let inv = _inventory(try args.dir catch try args.path catch ".",
+        try args.max_entries catch sec.MAX_LIST_ENTRIES, try args.max_depth catch sec.MAX_DEPTH);
+    let paths = inv.paths;
     let counts = map{};
     let max_files = sec.clamp(try args.max_files catch 200, 1, sec.MAX_LIST_ENTRIES);
     let sample_chars = sec.clamp(try args.sample_chars catch 8192, 128, 65536);
-    let used = 0;
+    let used = 0; let skipped = 0; let sampled_chars = 0;
     for i len(paths) {
         if used >= max_files { break; }
-        let raw = try FS.read(paths[i]) catch "";
+        let loaded_text = try map{ ok: true, text: sec.read_project_text(paths[i], sample_chars) }
+            catch map{ ok: false, text: "" };
+        if not loaded_text.ok { skipped = skipped + 1; continue; }
+        let raw = loaded_text.text;
         if len(raw) > sample_chars { raw = str_slice(raw, 0, sample_chars); }
         let words = _words(raw);
         for j len(words) {
             let w = words[j];
             if len(w) >= 2 { counts[w] = (try counts[w] catch 0) + 1; }
         }
-        used = used + 1;
+        used = used + 1; sampled_chars = sampled_chars + len(raw);
     }
-    return map{ files_sampled: used, top_terms: _top_counts(counts, try args.limit catch 50) };
+    return map{ format: "pb_mcp.codebase.word-index.v2", files_sampled: used,
+        files_skipped_nontext: skipped, sampled_chars: sampled_chars,
+        top_terms: _top_counts(counts, try args.limit catch 50),
+        scan_complete: inv.scan_complete, truncated: inv.truncated };
 }
 
 fn codebase_cargo_dependency_names(args) {
+    args = _strict(args, ["path"]); _read_capability();
     let path = try args.path catch "Cargo.toml";
-    let raw = try core.read_file(path, nil, nil, sec.MAX_READ_CHARS) catch "";
-    let lines = _lines(raw);
-    let in_deps = false;
-    let out = [];
-    for i len(lines) {
-        let t = str_trim(lines[i]);
-        if str_starts_with(t, "[") {
-            in_deps = t == "[dependencies]" or t == "[dev-dependencies]" or t == "[build-dependencies]";
-        } else if in_deps and t != "" and not str_starts_with(t, "#") {
-            let parts = str_split(t, "=");
-            let name = str_trim(parts[0]);
-            if name != "" { out[len(out)] = name; }
+    let raw = sec.read_project_text(sec.safe_rel_path(path, "Cargo.toml"), sec.MAX_READ_CHARS);
+    let parsed = try SER.toml_parse(raw) catch nil;
+    if parsed == nil or type(parsed) != "map" { throw "Cargo.toml cannot be parsed safely"; }
+    let names = map{}; let sections = ["dependencies", "dev-dependencies", "build-dependencies"];
+    for i len(sections) {
+        let deps = try parsed[sections[i]] catch nil;
+        if type(deps) == "map" {
+            let keys = map_keys(deps);
+            for j len(keys) { names[keys[j]] = true; }
         }
     }
-    return out;
+    return array_sort(map_keys(names));
 }
 
 fn codebase_shallow_hash(args) {
-    let paths = codebase_path_list(args);
-    let max_bytes = sec.clamp(try args.max_bytes_per_file catch 4096, 16, 65536);
-    let acc = "";
+    args = _strict(args, ["dir", "path", "max_entries", "max_depth", "max_bytes_per_file"]);
+    if map_has(args, "dir") and map_has(args, "path") { throw "dir and path are mutually exclusive"; }
+    let inv = _inventory(try args.dir catch try args.path catch ".",
+        try args.max_entries catch sec.MAX_LIST_ENTRIES, try args.max_depth catch sec.MAX_DEPTH);
+    let paths = inv.paths;
+    let max_bytes = _integer(try args.max_bytes_per_file catch nil,
+        "max_bytes_per_file", 16, 65536, 4096);
+    let aggregate = str_to_bytes("pb_mcp.codebase.shallow-hash.v3");
+    let samples = []; let errors = [];
     for i len(paths) {
-        let raw = try FS.read(paths[i]) catch "";
-        if len(raw) > max_bytes { raw = str_slice(raw, 0, max_bytes); }
-        acc = acc + paths[i] + ":" + text_tools.text_djb2_hash(raw) + "\n";
+        let loaded = try sec.read_project_bytes_info(paths[i], max_bytes) catch nil;
+        if loaded == nil {
+            errors[len(errors)] = map{ path: paths[i], error: "binary prefix cannot be read safely" };
+            continue;
+        }
+        samples[len(samples)] = map{ path: paths[i], source_size: loaded.source_size,
+            inspected_bytes: loaded.inspected_bytes,
+            truncated: loaded.truncated };
+        let path_bytes = str_to_bytes(paths[i]);
+        _append_u64_le(aggregate, len(path_bytes)); _append_bytes(aggregate, path_bytes);
+        _append_u64_le(aggregate, loaded.source_size);
+        _append_u64_le(aggregate, len(loaded.bytes)); _append_bytes(aggregate, loaded.bytes);
     }
-    return map{ algorithm: "path-plus-djb2-sample-pblang", files: len(paths), hash: text_tools.text_djb2_hash(acc) };
+    return map{
+        format: "pb_mcp.codebase.shallow-hash.v3",
+        algorithm: "sha256(domain+le64(path_length)+path+le64(source_size)+le64(prefix_length)+prefix)",
+        files: len(samples), hash: SHA256.sha256_hex_bytes(aggregate), samples: samples,
+        max_bytes_per_file: max_bytes, errors: errors, error_count: len(errors),
+        scan_complete: inv.scan_complete and len(errors) == 0,
+        truncated: inv.truncated, binary_safe: true, domain_separated: true,
+        aggregate_hash_passes: 1, security_guarantee: false
+    };
 }
 
 fn _snippet_from_lines(lines, path, line_idx, context) {
@@ -308,7 +471,7 @@ fn grep_snippets(args) {
     let out = [];
     let context = sec.clamp(try args.context catch 2, 0, 20);
     for i len(matches) {
-        let raw = try FS.read(matches[i].path) catch "";
+        let raw = try sec.read_project_text(matches[i].path, sec.MAX_READ_CHARS) catch "";
         let lines = _lines(raw);
         out[len(out)] = _snippet_from_lines(lines, matches[i].path, matches[i].line - 1, context);
     }
@@ -350,6 +513,7 @@ fn implemented_tools() {
 }
 
 export implemented_tools, call_codebase,
+       inventory_report,
        codebase_path_list, find_files, find_files_by_name,
        codebase_largest_files, codebase_duplicate_basenames,
        codebase_index, codebase_word_index, codebase_cargo_dependency_names,

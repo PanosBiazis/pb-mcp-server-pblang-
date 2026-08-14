@@ -1,0 +1,41 @@
+let NET = import("src/net_iot_tools.sapp");
+let TERMINAL = import("src/terminal_tools.sapp");
+let FUNCTIONAL = import("src/functional_registry.sapp");
+
+fn expect(value, message) { if not value { throw "FAIL VPN status: " + message; } }
+fn rejected(work) { return try { work(); false } catch true; }
+
+expect(TERMINAL._network_status_argv("wg", ["show", "interfaces"]),
+    "WireGuard argv is accepted");
+expect(not TERMINAL._network_status_argv("wg", ["show"]),
+    "peer-bearing WireGuard status is rejected");
+expect(TERMINAL._network_status_argv("systemctl", ["list-units", "--type=service",
+    "--state=running", "--no-legend", "--no-pager", "openvpn.service",
+    "openvpn-client@*.service", "openvpn@*.service"]), "OpenVPN argv is accepted");
+expect(not TERMINAL._network_status_argv("systemctl", ["status", "openvpn"]),
+    "arbitrary systemctl argv is rejected");
+
+let wg = NET._wireguard_status(map{ executed: true, command_ok: true,
+    stdout: "wg9 wg0 wg0\n" });
+expect(wg.status == "active" and wg.interface_count == 2 and
+       wg.interfaces[0] == "wg0" and wg.interfaces[1] == "wg9",
+    "WireGuard interfaces are validated, sorted, and deduplicated");
+let ovpn = NET._openvpn_status(map{ executed: true, command_ok: true,
+    stdout: "openvpn-client@work.service loaded active running Work\nother.service loaded active running Other\n" });
+expect(ovpn.status == "active" and ovpn.service_count == 1 and
+       ovpn.services[0] == "openvpn-client@work.service",
+    "only OpenVPN service units are returned");
+expect(NET._wireguard_status(map{ executed: false }).status == "unavailable" and
+       NET._openvpn_status(map{ executed: true, command_ok: true, stdout: "" }).status == "inactive",
+    "unavailable and inactive are not conflated");
+
+expect(rejected(fn() { NET.net_tool("net_vpn_status", map{}); }),
+    "VPN status is default-deny");
+expect(rejected(fn() { NET.net_tool("net_vpn_status", map{ vpn_type: "ipsec" }); }),
+    "unknown provider is rejected before capability admission");
+let record = FUNCTIONAL.classify("net_vpn_status", true);
+expect(record.status == "complete" and not record.public_mcp and
+       len(record.evidence_ids) == 3 and not record.input_schema.additionalProperties,
+    "VPN status has a strict private complete contract");
+
+print "pb_mcp_net_vpn_contract_pass";

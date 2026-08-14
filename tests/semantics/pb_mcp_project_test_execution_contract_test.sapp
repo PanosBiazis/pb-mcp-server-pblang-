@@ -1,0 +1,54 @@
+let FUNCTIONAL = import("src/functional_registry.sapp");
+let CATALOG = import("src/catalog.sapp");
+
+fn expect(value, message) { if not value { throw "FAIL project test execution: " + message; } }
+
+let runtime = path_join(path_dirname(cwd()), "pblang/target/release/pblang");
+let fixture = "tests/fixtures/pb_mcp_project_test_fixture.sapp";
+
+fn run_case(environment, label) {
+    let argv = environment;
+    argv[len(argv)] = "PBLANG_BIN=" + runtime;
+    argv[len(argv)] = runtime; argv[len(argv)] = "run";
+    argv[len(argv)] = fixture; argv[len(argv)] = "--allow-all";
+    let result = proc_spawn_wait("/usr/bin/env", argv);
+    expect(result.exit_code == 0 and str_contains(result.stdout, "pb_mcp_project_test_fixture_pass"),
+        label + ": " + result.stderr);
+}
+
+run_case(["PB_NETWORK_PROFILE=local", "PB_PROJECT_TEST_ENABLE=1",
+    "PB_TERMINAL_ENABLE=1", "PB_TERMINAL_ALLOW=pblang", "PB_PROJECT_TEST_EXPECTED=allow"],
+    "explicit project test runner");
+run_case(["-u", "PB_PROJECT_TEST_ENABLE", "PB_NETWORK_PROFILE=local",
+    "PB_TERMINAL_ENABLE=1", "PB_TERMINAL_ALLOW=pblang", "PB_PROJECT_TEST_EXPECTED=deny"],
+    "missing project capability");
+run_case(["PB_NETWORK_PROFILE=public", "PB_PROJECT_TEST_ENABLE=1",
+    "PB_TERMINAL_ENABLE=1", "PB_TERMINAL_ALLOW=pblang", "PB_PROJECT_TEST_EXPECTED=deny"],
+    "public project runner");
+
+for tool in ["project_cargo_check", "project_cargo_test", "project_pytest", "project_pblang_test"] {
+    let state = FUNCTIONAL.classify(tool, true);
+    expect(state.status == "complete" and not state.public_mcp and len(state.evidence_ids) == 3,
+        tool + " must be complete and private");
+    expect(not FUNCTIONAL.validate_arguments(tool, map{ typo: true }).ok,
+        tool + " unknown argument must fail");
+}
+expect(FUNCTIONAL.validate_arguments("project_cargo_test", map{
+    dir: ".", package: "pb-gateway", jobs: 2, no_run: true
+}).ok, "cargo test schema rejected");
+expect(FUNCTIONAL.validate_arguments("project_pytest", map{
+    path: "tests", keyword: "unit", maxfail: 2
+}).ok, "pytest schema rejected");
+expect(FUNCTIONAL.validate_arguments("project_pblang_test", map{
+    path: "tests/semantics", jobs: 2
+}).ok, "PBLang test schema rejected");
+expect(not FUNCTIONAL.validate_arguments("project_pblang_test", map{
+    path: "../outside"
+}).ok, "project test traversal must fail");
+expect(not FUNCTIONAL.validate_arguments("project_pytest", map{
+    path: "tests", test_path: "tests/other"
+}).ok, "ambiguous path aliases must fail");
+expect(CATALOG.find_tool("project_pblang_test") != nil,
+    "new project PBLang test tool must be discoverable");
+
+print "pb_mcp_project_test_execution_contract_pass";

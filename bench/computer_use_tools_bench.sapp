@@ -1,0 +1,45 @@
+let U = import("src/computer_use_tools.sapp");
+
+let samples = 50; let iterations = 100; let values = [];
+let rect_a = map{ x: 0, y: 0, width: 1920, height: 1080 };
+let rect_b = map{ x: 400, y: 200, width: 1280, height: 720 };
+let warmup = 0;
+while warmup < 10 {
+    U.call_computer_use("computer_region_intersection", map{ a: rect_a, b: rect_b });
+    warmup = warmup + 1;
+}
+let sample = 0;
+while sample < samples {
+    let started = clock();
+    let i = 0;
+    while i < iterations {
+        U.call_computer_use("computer_region_intersection", map{ a: rect_a, b: rect_b });
+        U.call_computer_use("computer_drag_plan", map{
+            start_x: 10, start_y: 10, end_x: 1900, end_y: 1000,
+            width: 1920, height: 1080, steps: 20, duration_ms: 250
+        });
+        U.call_computer_use("computer_permission_intersection", map{
+            requested: ["screen", "input", "clipboard", "files"],
+            granted: ["screen", "input", "files"]
+        });
+        U.call_computer_use("computer_frame_pacing_plan", map{
+            refresh_hz: 120, latency_ms: 30, changed_ratio: 0.35, battery_saver: false
+        });
+        U.call_computer_use("computer_action_batch_validate", map{
+            actions: [map{ kind: "query" }, map{ kind: "move" }, map{ kind: "click" }],
+            attended: true
+        });
+        i = i + 1;
+    }
+    array_push(values, (clock() - started) * 1000 / (iterations * 5));
+    sample = sample + 1;
+}
+values = array_sort(values);
+print json_stringify(map{
+    format: "pb_mcp.computer-use-bench.v1",
+    samples: samples, iterations_per_sample: iterations,
+    operations_per_iteration: 5,
+    median_ms_per_call: values[num_floor(samples / 2)],
+    p95_ms_per_call: values[num_floor(samples * 0.95)],
+    external_process: false, host_effect: false
+});

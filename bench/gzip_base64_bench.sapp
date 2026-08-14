@@ -1,0 +1,27 @@
+let TOOLS = import("src/completion_tools.sapp");
+let BENCH = import("stdlib:benchmark.sapp");
+
+let source = str_repeat("PBLang-native bounded gzip payload 0123456789\n", 180);
+let encoded = TOOLS.call_completion("compress_gzip_base64", map{ text: source });
+
+let compress = fn() {
+    let result = TOOLS.call_completion("compress_gzip_base64", map{ text: source });
+    if base64_encode_bytes(base64_decode_bytes(result)) != result {
+        throw "gzip compression benchmark canonical-Base64 gate failed";
+    }
+};
+let decompress = fn() {
+    let result = TOOLS.call_completion("decompress_gzip_base64", map{
+        payload_base64: encoded
+    });
+    if result != source { throw "gzip decompression benchmark round-trip gate failed"; }
+};
+
+BENCH.warmup(compress, 1); BENCH.warmup(decompress, 1);
+let compression = BENCH.run("gzip-base64-utf8-8k", compress, 7);
+let decompression = BENCH.run("gunzip-base64-utf8-8k", decompress, 7);
+print json_stringify(map{
+    format: "pb_mcp.gzip-base64.benchmark.v1",
+    source_bytes: len(str_to_bytes(source)), compressed_base64_chars: len(encoded),
+    compression: compression, decompression: decompression
+});

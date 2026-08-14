@@ -1,0 +1,51 @@
+let WEB = import("src/web_tools.sapp");
+let FUNCTIONAL = import("src/functional_registry.sapp");
+
+fn expect(value, message) { if not value { throw "FAIL web feed: " + message; } }
+fn rejected(work) { return try { work(); false } catch true; }
+
+let atom = WEB._parse_feed_response("<feed xmlns='http://www.w3.org/2005/Atom'>" +
+    "<title>Research</title><entry><id>https://arxiv.org/abs/2608.12345v2</id>" +
+    "<updated>2026-08-13T00:00:00Z</updated><title>Safe &amp; Fast</title>" +
+    "<link rel='alternate' href='https://arxiv.org/abs/2608.12345v2'/>" +
+    "<summary>One <b>bounded</b> result.</summary></entry></feed>", 10);
+expect(atom.ok and atom.kind == "atom" and atom.item_count == 1 and
+       atom.items[0].title == "Safe & Fast" and
+       atom.items[0].summary == "One bounded result." and
+       atom.items[0].link == "https://arxiv.org/abs/2608.12345v2",
+    "shared parser returns bounded arXiv-compatible Atom records");
+expect(rejected(fn() { WEB._parse_feed_response("<!DOCTYPE feed><feed></feed>", 10); }),
+    "feed parser rejects external-declaration surfaces");
+
+expect(WEB._arxiv_id("2608.12345v2") == "2608.12345v2" and
+       WEB._arxiv_id("arXiv:hep-th/9901001v3") == "hep-th/9901001v3",
+    "modern and legacy arXiv identifiers normalize canonically");
+expect(rejected(fn() { WEB._arxiv_id("../../etc/passwd"); }) and
+       rejected(fn() { WEB._arxiv_id("2608.12345?download=1"); }),
+    "path and query injection in arXiv identifiers fail closed");
+
+expect(rejected(fn() { WEB.web_rss_fetch(map{
+    url: "https://example.invalid/feed", typo: true
+}); }), "feed tool rejects unknown arguments before transport");
+let unavailable = WEB.web_rss_fetch(map{
+    url: "https://does-not-exist.invalid/feed.xml", max_items: 3,
+    timeout_secs: 1, max_response_bytes: 2048
+});
+expect(not unavailable.ok and unavailable.executed and map_has(unavailable, "transport"),
+    "real hardened HTTPS failure returns no fabricated feed items");
+
+let names = ["web_rss_fetch", "research_arxiv_search", "research_arxiv_download"];
+for i len(names) {
+    let record = FUNCTIONAL.classify(names[i], true);
+    expect(record.status == "complete" and not record.public_mcp and
+           len(record.evidence_ids) == 3 and not record.input_schema.additionalProperties,
+        names[i] + " is a strict complete private tool");
+}
+expect(not FUNCTIONAL.validate_arguments("research_arxiv_search", map{}).ok and
+       not FUNCTIONAL.validate_arguments("research_arxiv_search", map{ query: "x", q: "y" }).ok,
+    "arXiv search requires exactly one query alias");
+expect(not FUNCTIONAL.validate_arguments("research_arxiv_download", map{
+    id: "2608.12345", arxiv_id: "2608.12346", confirm: true
+}).ok, "arXiv download requires exactly one identifier alias");
+
+print "pb_mcp_web_feed_contract_pass";

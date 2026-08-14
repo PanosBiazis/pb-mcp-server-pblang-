@@ -1,0 +1,32 @@
+let ROUTER = import("src/router.sapp");
+let MCP = import("src/mcp_protocol.sapp");
+let SERVER = import("src/server.sapp");
+
+fn expect(value, message) { if not value { throw "FAIL identity transport: " + message; } }
+fn rejected(work) { return try { work(); false } catch true; }
+
+let no_principal = ROUTER.call("identity_self", map{});
+expect(not no_principal.ok and str_contains(no_principal.error, "authenticated principal"),
+    "legacy router calls cannot acquire an identity implicitly");
+let routed = ROUTER.call_as("identity_self", map{}, "bob");
+expect(routed.ok and routed.value.principal == "bob",
+    "principal-aware router reaches the identity domain");
+
+let rpc = MCP.handle_as(map{ jsonrpc: "2.0", id: 7, method: "tools/call", params: map{
+    name: "organization_list", arguments: map{}
+} }, "bob");
+expect(rpc.kind == "response" and rpc.value.result.isError == false and
+       rpc.value.result.structuredContent.principal == "bob",
+    "MCP transport propagates its server-owned principal");
+
+let token = "0123456789abcdef0123456789abcdef";
+let request = map{ method: "POST", path: "/call", headers: map{
+    Authorization: "Bearer " + token, "Content-Type": "application/json"
+}, body: json_stringify(map{ tool: "identity_self", args: map{} }) };
+let response = SERVER.handler_authenticated_as(request, token, "bob");
+expect(response.status == 200 and response.json.ok and response.json.value.principal == "bob",
+    "HTTP bearer boundary binds calls to the configured principal");
+expect(rejected(fn() { SERVER.handler_authenticated_as(request, token, "Bad Principal"); }),
+    "HTTP boundary rejects non-canonical principals");
+
+print "pb_mcp_identity_transport_fixture_pass";

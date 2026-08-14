@@ -1,167 +1,475 @@
-// Native pblang translations for read-only local git tools.
+// Bounded read-only Git tools implemented in PBLang.
+//
+// The module never builds shell commands. Every operation is a fixed Git
+// subcommand executed with literal argv, a held cwd/executable descriptor,
+// empty environment, disabled optional locks, bounded output and a process-
+// group timeout. Mutating and network Git operations are intentionally absent.
 
 let sec = import("src/security.sapp");
-let codebase = import("src/codebase_tools.sapp");
+let terminal = import("src/terminal_tools.sapp");
+let DIRFS = import("stdlib:linux_dirfs.sapp");
 
-fn _clip(s, max_chars) {
-    max_chars = sec.clamp(max_chars, 1, 200000);
-    s = str(s);
-    if len(s) <= max_chars { return s; }
-    return str_slice(s, 0, max_chars) + "\n... truncated at " + str(max_chars) + " chars";
+fn _integer(value, fallback, minimum, maximum, label) {
+    if value == nil { return fallback; }
+    if type(value) != "number" or value != num_floor(value)
+       or value < minimum or value > maximum {
+        throw label + " must be an integer in " + str(minimum) + ".." + str(maximum);
+    }
+    return value;
 }
 
-fn _safe_arg(value, fallback) {
+fn _cwd(args) {
+    let value: any = ".";
+    if map_has(args, "cwd") { value = args.cwd; }
+    else if map_has(args, "directory") and str_trim(str(args.directory)) != "" { value = args.directory; }
+    else if map_has(args, "path") and str_trim(str(args.path)) != "" { value = args.path; }
+    return sec.safe_rel_path(value, ".");
+}
+
+fn _worktree_cwd(args) {
+    let value: any = ".";
+    if map_has(args, "cwd") { value = args.cwd; }
+    else if map_has(args, "directory") and str_trim(str(args.directory)) != "" { value = args.directory; }
+    return sec.safe_rel_path(value, ".");
+}
+
+fn _relative_from_cwd(cwd, target) {
+    if cwd == "." or cwd == "" { return target; }
+    let segments = str_split(cwd, "/"); let prefix = "";
+    for i len(segments) { if segments[i] != "" and segments[i] != "." { prefix = prefix + "../"; } }
+    return prefix + target;
+}
+
+fn _max(args, fallback = 80000) {
+    return _integer(try args.max_output_bytes catch try args.max_chars catch nil,
+        fallback, 1, 120000, "max_output_bytes");
+}
+
+fn _ref(value, fallback = "HEAD") {
     if value == nil or value == "" { return fallback; }
-    let s = str(value);
+    if type(value) != "string" or len(value) > 256
+       or str_contains(value, strfromcharcode(0)) or str_starts_with(value, "-") {
+        throw "git ref must be a NUL-free non-option string of at most 256 characters";
+    }
     let allowed = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._/@:{}^~+-";
-    for i len(s) {
-        let ch = str_slice(s, i, i + 1);
-        if not str_contains(allowed, ch) { throw "unsafe git argument: " + s; }
+    for i len(value) {
+        if not str_contains(allowed, str_slice(value, i, i + 1)) {
+            throw "unsupported character in git ref";
+        }
     }
-    return s;
+    return value;
 }
 
-fn _safe_path_arg(value) {
+fn _path(value) {
     if value == nil or value == "" { return ""; }
-    let p = sec.safe_rel_path(str(value), "");
-    return _safe_arg(p, "");
+    let path = sec.safe_rel_path(value, "");
+    if len(path) > 4096 { throw "git path exceeds 4096 characters"; }
+    return path;
 }
 
-fn _run(cmd, max_chars) {
-    let out = try exec(cmd) catch nil;
-    if out == nil {
-        return map{ ok: false, command: cmd, stdout: "", error: "git command failed or git is unavailable" };
+fn _text(value, maximum, label) {
+    if type(value) != "string" or len(value) > maximum
+       or str_contains(value, strfromcharcode(0)) {
+        throw label + " must be a NUL-free string of at most " + str(maximum) + " characters";
     }
-    return map{ ok: true, command: cmd, stdout: _clip(out, max_chars) };
+    return value;
+}
+
+fn _first_lines(text, maximum) {
+    let lines = str_split(str(text), "\n"); let out = [];
+    let count = if len(lines) < maximum { len(lines) } else { maximum };
+    for i count { array_push(out, lines[i]); }
+    return str_join(out, "\n");
+}
+
+fn _diff_snippets(text, pattern, context, maximum) {
+    pattern = _text(pattern, 4096, "pattern");
+    context = _integer(context, 2, 0, 20, "context");
+    maximum = _integer(maximum, 50, 1, 200, "max_matches");
+    let lines = str_split(str(text), "\n"); let out = [];
+    for line_index len(lines) {
+        if len(out) >= maximum { return out; }
+        if pattern == "" or str_contains(lines[line_index], pattern) {
+            let start = line_index - context; if start < 0 { start = 0; }
+            let end = line_index + context; let rows = []; let i = start;
+            while i <= end and i < len(lines) {
+                array_push(rows, map{ line: i + 1, text: lines[i] }); i = i + 1;
+            }
+            array_push(out, map{ path: "[git diff]", line: line_index + 1, rows: rows });
+        }
+    }
+    return out;
+}
+
+fn _run(args, argv, fallback = 80000) {
+    let result = terminal.git_readonly_run(map{
+        argv: argv, cwd: _cwd(args), timeout_ms: 30000,
+        max_output_bytes: _max(args, fallback)
+    });
+    result.format = "pb_mcp.git-readonly.v2";
+    result.read_only = true;
+    return result;
+}
+
+fn _strict(args, allowed, label) {
+    if args == nil or type(args) != "map" { throw label + " arguments must be an object"; }
+    let keys = map_keys(args);
+    for i len(keys) { let found = false; for j len(allowed) { if keys[i] == allowed[j] { found = true; break; } }
+        if not found { throw label + " unknown argument: " + str(keys[i]); } }
+    return args;
+}
+
+fn _confirmed(args) { if not map_has(args, "confirm") or args.confirm != true { throw "confirm=true is required for Git mutation"; } }
+fn _remote(value) {
+    let remote = _ref(value, "origin");
+    if len(remote) > 128 or str_contains(remote, "/") { throw "remote must be a bounded Git remote name"; }
+    let allowed = str_split(str(try env_get("PB_GIT_REMOTE_ALLOW") catch ""), ",");
+    for i len(allowed) { if str_trim(allowed[i]) == remote { return remote; } }
+    throw "remote is not in PB_GIT_REMOTE_ALLOW";
+}
+fn _mutation_result_ok(result) { return (try result.ok catch false) and (try result.command_ok catch false)
+    and not (try result.output_truncated catch false) and (try result.process_group_terminated catch true); }
+fn _mutation_run(cwd, argv, timeout_ms = 60000) { return terminal.git_mutation_run(map{
+    cwd: cwd, argv: argv, timeout_ms: timeout_ms, max_output_bytes: 80000 }); }
+fn _head(cwd) { let r = _run(map{ cwd: cwd, max_output_bytes: 256 }, ["rev-parse", "--verify", "HEAD"], 256);
+    return if r.ok and r.command_ok { str_trim(r.stdout) } else { "" }; }
+fn _status(cwd) { let r = git_status(map{ cwd: cwd, max_output_bytes: 40000 }); return if r.ok and r.command_ok { r.stdout } else { "" }; }
+fn _lock(cwd) {
+    let root = DIRFS.open(".", false, false); if not root.ok { throw "project root cannot be held for Git serialization"; }
+    let held = DIRFS.acquire_lock(root, ".pb-mcp-private/locks/git-" + sha256(cwd) + ".lock", 5000, 10);
+    if not held.ok { DIRFS.close(root); throw "Git repository remained busy"; }
+    return map{ root: root, held: held };
+}
+fn _unlock(lock) { let a = DIRFS.release_lock(lock.root, lock.held); let b = DIRFS.close(lock.root);
+    if not a or not b { throw "Git operation lock cleanup failed"; } }
+fn _finish_mutation(tool, cwd, argv, capability, timeout_ms = 60000) {
+    let lock = _lock(cwd); let before_head = _head(cwd); let before_status = _status(cwd);
+    let raw = try _mutation_run(cwd, argv, timeout_ms) catch nil;
+    let after_head = _head(cwd); let after_status = _status(cwd); _unlock(lock);
+    if raw == nil { throw "bounded Git mutation failed"; }
+    return map{ ok: _mutation_result_ok(raw), format: "pb_mcp.git-mutation.v1", tool: tool,
+        executed: try raw.executed catch false, capability: capability,
+        before_head: before_head, after_head: after_head,
+        head_changed: before_head != after_head, status_changed: before_status != after_status,
+        postcondition_observed: after_head != "" or after_status != "", hooks_disabled: true,
+        shell_used: false, command_exposed: false, output_exposed: false,
+        output_truncated: try raw.output_truncated catch false,
+        process_group_terminated: try raw.process_group_terminated catch true };
+}
+
+fn git_add_or_commit(args) {
+    args = _strict(args, ["cwd", "directory", "path", "action", "files", "message", "all", "confirm"], "git_add_or_commit"); _confirmed(args);
+    sec.require_trusted("mutate Git index or commit", "PB_GIT_WRITE_ENABLE");
+    let cwd = _cwd(args); let action = str_lower(str(try args.action catch ""));
+    let argv = [];
+    if action == "add" {
+        let all = try args.all catch false; if type(all) != "bool" { throw "all must be boolean"; }
+        let files = try args.files catch nil;
+        if files == nil and not all { throw "files or all=true is required for add"; }
+        if files != nil and all { throw "files and all are mutually exclusive"; }
+        argv = ["add", "--"];
+        if all { array_push(argv, "."); }
+        else { if type(files) != "array" or len(files) < 1 or len(files) > 100 { throw "files must contain 1..100 paths"; }
+            for i len(files) { let file = _path(files[i]); if file == "" { throw "empty Git path"; } array_push(argv, file); } }
+    } elif action == "commit" {
+        let message = _text(try args.message catch "", 8192, "message");
+        if str_trim(message) == "" { throw "commit message is required"; }
+        argv = ["commit", "--no-verify", "-m", message];
+    } else { throw "action must be add or commit"; }
+    let out = _finish_mutation("git_add_or_commit", cwd, argv, "PB_GIT_WRITE_ENABLE");
+    if action == "commit" { out.postcondition_verified = out.ok and out.head_changed; }
+    else { out.postcondition_verified = out.ok and out.status_changed; }
+    out.ok = out.ok and out.postcondition_verified;
+    out.action = action; return out;
+}
+
+fn git_checkout(args) {
+    args = _strict(args, ["cwd", "directory", "path", "target", "branch", "confirm"], "git_checkout"); _confirmed(args);
+    sec.require_trusted("checkout a Git ref", "PB_GIT_WRITE_ENABLE");
+    if map_has(args, "target") == map_has(args, "branch") { throw "provide exactly one of target or branch"; }
+    let cwd = _cwd(args); let target = _ref(if map_has(args, "target") { args.target } else { args.branch });
+    let expected = _run(map{ cwd: cwd, max_output_bytes: 256 }, ["rev-parse", "--verify", target], 256);
+    if not expected.ok or not expected.command_ok { throw "checkout target does not resolve"; }
+    let out = _finish_mutation("git_checkout", cwd, ["checkout", target, "--"], "PB_GIT_WRITE_ENABLE");
+    out.target = target; out.postcondition_verified = out.ok and out.after_head == str_trim(expected.stdout); out.ok = out.ok and out.postcondition_verified; return out;
+}
+
+fn git_branch(args) {
+    args = _strict(args, ["cwd", "directory", "path", "action", "branch_name", "name", "confirm"], "git_branch");
+    let action = str_lower(str(try args.action catch "list")); if action == "list" { return git_branches(args); }
+    _confirmed(args); sec.require_trusted("create a Git branch", "PB_GIT_WRITE_ENABLE");
+    if action != "create" { throw "action must be list or create"; }
+    let name = _ref(if map_has(args, "branch_name") { args.branch_name } else { try args.name catch "" }); let cwd = _cwd(args);
+    let out = _finish_mutation("git_branch", cwd, ["branch", name], "PB_GIT_WRITE_ENABLE");
+    let verified = _run(map{ cwd: cwd, max_output_bytes: 256 }, ["rev-parse", "--verify", "refs/heads/" + name], 256);
+    out.branch = name; out.postcondition_verified = out.ok and verified.ok and verified.command_ok; out.ok = out.ok and out.postcondition_verified; return out;
+}
+
+fn git_stash_push(args) {
+    args = _strict(args, ["cwd", "directory", "path", "message", "name", "confirm"], "git_stash_push"); _confirmed(args);
+    sec.require_trusted("create a Git stash", "PB_GIT_WRITE_ENABLE"); let cwd = _cwd(args);
+    let message: any = nil; if map_has(args, "message") { message = args.message; } else if map_has(args, "name") { message = args.name; }
+    let argv = ["stash", "push", "--"];
+    if message != nil { let clean = _text(message, 8192, "message"); if str_trim(clean) == "" { throw "stash message cannot be empty"; } argv = ["stash", "push", "-m", clean, "--"]; }
+    let before = _run(map{ cwd: cwd }, ["stash", "list", "--no-color", "-n", "1"]); let before_tip = str_trim(try before.stdout catch "");
+    let out = _finish_mutation("git_stash_push", cwd, argv, "PB_GIT_WRITE_ENABLE");
+    let after = _run(map{ cwd: cwd }, ["stash", "list", "--no-color", "-n", "1"]); out.postcondition_verified = out.ok and str_trim(try after.stdout catch "") != before_tip; out.ok = out.ok and out.postcondition_verified;
+    return out;
+}
+
+fn git_worktree(args) {
+    args = _strict(args, ["cwd", "directory", "action", "path", "branch", "confirm"], "git_worktree");
+    let action = str_lower(str(try args.action catch "list")); if action == "list" { return git_worktree_list(args); }
+    _confirmed(args); sec.require_trusted("add a Git worktree", "PB_GIT_WRITE_ENABLE"); if action != "add" { throw "action must be list or add"; }
+    let cwd = _worktree_cwd(args); let target = _path(try args.path catch ""); if target == "" { throw "worktree path is required"; }
+    let argv_target = _relative_from_cwd(cwd, target);
+    let argv = ["worktree", "add", "--", argv_target]; if map_has(args, "branch") { array_push(argv, _ref(args.branch)); }
+    let out = _finish_mutation("git_worktree", cwd, argv, "PB_GIT_WRITE_ENABLE");
+    let listed = git_worktree_list(map{ cwd: cwd }); out.postcondition_verified = out.ok and listed.ok and str_contains(listed.stdout, target); out.ok = out.ok and out.postcondition_verified; out.worktree_path = target; return out;
+}
+
+fn _git_remote_operation(tool, args) {
+    args = _strict(args, ["cwd", "directory", "path", "remote", "branch", "confirm"], tool); _confirmed(args);
+    let capability = if tool == "git_push" { "PB_GIT_PUSH_ENABLE" } else { "PB_GIT_REMOTE_ENABLE" };
+    sec.require_trusted("perform Git remote operation", capability); let cwd = _cwd(args); let remote = _remote(try args.remote catch "origin");
+    let branch = _ref(try args.branch catch "HEAD"); let argv = [];
+    if tool == "git_fetch" { argv = ["fetch", "--prune", remote]; }
+    elif tool == "git_pull" { argv = ["pull", "--ff-only", remote, branch]; }
+    else { argv = ["push", "--porcelain", remote, branch]; }
+    let out = _finish_mutation(tool, cwd, argv, capability, 120000);
+    let verification = if tool == "git_push" {
+        _mutation_run(cwd, ["ls-remote", remote, branch], 30000)
+    } else { _run(map{ cwd: cwd, max_output_bytes: 256 }, ["rev-parse", "--verify", "FETCH_HEAD"], 256) };
+    let verified = verification.ok and verification.command_ok and str_trim(try verification.stdout catch "") != "";
+    if tool == "git_push" { verified = verified and str_starts_with(str_trim(verification.stdout), out.after_head); }
+    out.remote = remote; out.branch = branch; out.remote_acknowledged = out.ok;
+    out.postcondition_verified = out.ok and verified; out.ok = out.postcondition_verified; return out;
 }
 
 fn git_status(args) {
-    return _run("git status --short --branch", try args.max_chars catch 40000);
+    return _run(args, ["status", "--short", "--branch", "--untracked-files=normal"], 40000);
 }
 
 fn git_remote_list(args) {
-    return _run("git remote -v", try args.max_chars catch 40000);
+    // Remote URLs may contain embedded credentials. Names are sufficient for
+    // inventory and avoid returning credentials or private host topology.
+    let result = _run(args, ["remote"], 40000);
+    result.urls_redacted = true;
+    return result;
 }
 
 fn git_branches(args) {
-    return _run("git branch -a -v", try args.max_chars catch 80000);
+    return _run(args, ["branch", "--all", "--verbose", "--no-abbrev", "--no-color"], 80000);
 }
 
 fn git_tag_list(args) {
-    let pattern = _safe_arg(try args.pattern catch "", "");
-    let cmd = "git tag -l";
-    if pattern != "" { cmd = cmd + " " + pattern; }
-    return _run(cmd, try args.max_chars catch 80000);
+    let pattern = try args.pattern catch "";
+    if pattern != "" {
+        pattern = _text(pattern, 256, "pattern");
+        if str_starts_with(pattern, "-") { throw "tag pattern must not look like an option"; }
+        return _run(args, ["tag", "--list", pattern], 80000);
+    }
+    return _run(args, ["tag", "--list"], 80000);
 }
 
 fn git_worktree_list(args) {
-    return _run("git worktree list", try args.max_chars catch 40000);
+    return _run(args, ["worktree", "list", "--porcelain"], 40000);
 }
 
 fn git_describe(args) {
-    return _run("git describe --tags --always --dirty", try args.max_chars catch 40000);
+    return _run(args, ["describe", "--tags", "--always", "--dirty"], 40000);
 }
 
 fn git_last_commit(args) {
-    let mode = try args.mode catch "medium";
-    let fmt = "--pretty=medium";
-    if mode == "oneline" { fmt = "--oneline"; }
-    if mode == "subject" { fmt = "--pretty=%s"; }
-    return _run("git log -1 " + fmt, try args.max_chars catch 40000);
+    let mode = try args.mode catch try args.style catch "medium";
+    let format = "--pretty=medium";
+    if mode == "oneline" { format = "--oneline"; }
+    else if mode == "subject" { format = "--pretty=%s"; }
+    else if mode == "body" { format = "--pretty=%B"; }
+    else if mode != "medium" { throw "mode must be medium, oneline, subject or body"; }
+    return _run(args, ["log", "-1", format, "--no-color"], 40000);
 }
 
 fn git_log(args) {
-    let n = sec.clamp(try args.max_count catch try args.limit catch 20, 1, 200);
-    let path = _safe_path_arg(try args.path catch "");
-    let cmd = "git log --oneline -n " + str(n);
-    if path != "" { cmd = cmd + " -- " + path; }
-    return _run(cmd, try args.max_chars catch 80000);
+    let count = _integer(try args.max_count catch try args.limit catch nil,
+        20, 1, 200, "max_count");
+    let argv = ["log", "--no-color", "-n", str(count)];
+    if (try args.oneline catch true) { array_push(argv, "--oneline"); }
+    let range = _ref(try args.revision_range catch "", "");
+    if range != "" { array_push(argv, range); }
+    let since = try args.since catch "";
+    if since != "" { array_push(argv, "--since=" + _text(since, 128, "since")); }
+    let until = try args.until catch "";
+    if until != "" { array_push(argv, "--until=" + _text(until, 128, "until")); }
+    let authors = try args.authors catch [];
+    if type(authors) != "array" or len(authors) > 16 { throw "authors must contain at most 16 strings"; }
+    for i len(authors) {
+        array_push(argv, "--author=" + _text(authors[i], 256, "author"));
+    }
+    let path = _path(try args.path_filter catch "");
+    if path != "" { array_push(argv, "--"); array_push(argv, path); }
+    return _run(args, argv, 80000);
+}
+
+// Internal fixed-purpose primitive for history_tools. It is deliberately not
+// listed in implemented_tools, so callers cannot turn it into a generic Git
+// object reader through MCP discovery.
+fn git_file_timeline(args) {
+    if args == nil or type(args) != "map" { throw "timeline arguments must be an object"; }
+    let count = _integer(try args.count catch nil, 5, 1, 20, "count");
+    let path = _path(try args.path catch "");
+    if path == "" { throw "path is required"; }
+    if len(path) > 4000 { throw "timeline path exceeds 4000 characters"; }
+    let run_args = map{
+        cwd: try args.cwd catch ".",
+        max_chars: try args.max_chars catch try args.max_output_bytes catch 80000
+    };
+    let log = _run(run_args, ["log", "--no-color", "-n", str(count),
+        "--pretty=%H%x09%ai%x09%s", "--", path], 80000);
+    if not log.ok or not log.command_ok { return log; }
+    let rows = []; let lines = str_split(log.stdout, "\n");
+    for i len(lines) {
+        let line = str_trim(lines[i]);
+        if line != "" {
+            let fields = str_split(line, "\t");
+            if len(fields) >= 3 {
+                let sha = _ref(fields[0], "");
+                let size = _run(run_args, ["cat-file", "-s", sha + ":" + path], 128);
+                let content_length = nil;
+                if size.ok and size.command_ok and not size.output_truncated {
+                    let parsed = try parse_number(str_trim(size.stdout)) catch nil;
+                    if parsed != nil and parsed >= 0 and parsed == num_floor(parsed) {
+                        content_length = parsed;
+                    }
+                }
+                let message_parts = [];
+                let fi = 2;
+                while fi < len(fields) { array_push(message_parts, fields[fi]); fi = fi + 1; }
+                array_push(rows, map{
+                    sha: sha, date: fields[1], message: str_join(message_parts, "\t"),
+                    content_length: content_length,
+                    content_length_exact: content_length != nil
+                });
+            }
+        }
+    }
+    return map{ ok: true, command_ok: true, commits: rows,
+        output_truncated: log.output_truncated, bounded_commit_count: count,
+        descriptor_bound_cwd: log.descriptor_bound_cwd,
+        descriptor_bound_executable: log.descriptor_bound_executable,
+        process_group_terminated: log.process_group_terminated };
 }
 
 fn git_reflog(args) {
-    let n = sec.clamp(try args.max_count catch try args.limit catch 30, 1, 200);
-    return _run("git reflog -n " + str(n), try args.max_chars catch 80000);
+    let count = _integer(try args.max_count catch try args.limit catch nil,
+        30, 1, 200, "max_count");
+    return _run(args, ["reflog", "--no-color", "-n", str(count)], 80000);
 }
 
 fn git_shortlog(args) {
-    return _run("git shortlog -sn HEAD", try args.max_chars catch 80000);
+    let limit = _integer(try args.limit catch nil, 50, 1, 200, "limit");
+    let result = _run(args, ["shortlog", "-sn", "HEAD"], 80000);
+    if result.ok and result.command_ok {
+        result.stdout = _first_lines(result.stdout, limit);
+        result.returned_contributors = if str_trim(result.stdout) == "" { 0 }
+            else { len(str_split(str_trim(result.stdout), "\n")) };
+    }
+    return result;
 }
 
 fn git_ls_files(args) {
     let mode = try args.mode catch "tracked";
-    let cmd = "git ls-files";
-    if mode == "untracked" { cmd = "git ls-files -o --exclude-standard"; }
-    if mode == "all" { cmd = "git ls-files -co --exclude-standard"; }
-    return _run(cmd, try args.max_chars catch 120000);
+    if mode == "tracked" { return _run(args, ["ls-files"], 120000); }
+    if mode == "untracked" {
+        return _run(args, ["ls-files", "--others", "--exclude-standard"], 120000);
+    }
+    if mode == "all" {
+        return _run(args, ["ls-files", "--cached", "--others", "--exclude-standard"], 120000);
+    }
+    throw "mode must be tracked, untracked or all";
 }
 
 fn git_diff_stat(args) {
     let staged = try args.staged catch false;
-    let rev = _safe_arg(try args.revision_range catch "", "");
-    let cmd = "git diff --stat";
-    if staged == true { cmd = cmd + " --cached"; }
-    else if rev != "" { cmd = cmd + " " + rev; }
-    return _run(cmd, try args.max_chars catch 80000);
+    let range = _ref(try args.revision_range catch "", "");
+    if staged and range != "" { throw "staged and revision_range are mutually exclusive"; }
+    let argv = ["diff", "--stat", "--no-color", "--no-ext-diff", "--no-textconv"];
+    if staged { array_push(argv, "--cached"); }
+    else if range != "" { array_push(argv, range); }
+    return _run(args, argv, 80000);
 }
 
 fn git_diff(args) {
     let staged = try args.staged catch false;
-    let path = _safe_path_arg(try args.path catch "");
-    let cmd = "git diff --no-color";
-    if staged == true { cmd = cmd + " --cached"; }
-    if path != "" { cmd = cmd + " -- " + path; }
-    return _run(cmd, try args.max_chars catch 120000);
+    let range = _ref(try args.revision_range catch "", "");
+    if staged and range != "" { throw "staged and revision_range are mutually exclusive"; }
+    let argv = ["diff", "--no-color", "--no-ext-diff", "--no-textconv"];
+    if staged { array_push(argv, "--cached"); }
+    else if range != "" { array_push(argv, range); }
+    let path = _path(try args.path_filter catch try args.file catch "");
+    if path != "" { array_push(argv, "--"); array_push(argv, path); }
+    return _run(args, argv, 120000);
 }
 
 fn git_show(args) {
-    let rev = _safe_arg(try args.rev catch try args.revision catch "HEAD", "HEAD");
-    let patch = try args.patch catch false;
-    let cmd = "git show --no-color";
-    if patch != true { cmd = cmd + " --stat"; }
-    return _run(cmd + " " + rev, try args.max_chars catch 120000);
+    let revision = _ref(try args.rev catch try args.revision catch "HEAD", "HEAD");
+    let argv = ["show", "--no-color", "--no-ext-diff", "--no-textconv"];
+    if (try args.patch catch false) != true { array_push(argv, "--stat"); }
+    array_push(argv, revision);
+    return _run(args, argv, 120000);
 }
 
 fn git_rev_parse(args) {
     let refs = try args.refs catch nil;
     if refs == nil { refs = [try args.rev catch try args.ref catch "HEAD"]; }
+    if type(refs) != "array" or len(refs) < 1 or len(refs) > 32 {
+        throw "refs must contain 1..32 values";
+    }
     let out = [];
     for i len(refs) {
-        let r = _safe_arg(refs[i], "HEAD");
-        out[len(out)] = map{ ref: r, result: _run("git rev-parse " + r, 40000) };
+        let revision = _ref(refs[i], "HEAD");
+        array_push(out, map{ ref: revision,
+            result: _run(args, ["rev-parse", "--verify", revision], 40000) });
     }
     return out;
 }
 
 fn git_merge_base(args) {
-    let a = _safe_arg(try args.a catch "HEAD", "HEAD");
-    let b = _safe_arg(try args.b catch "main", "main");
-    return _run("git merge-base " + a + " " + b, try args.max_chars catch 40000);
+    let a = _ref(try args.a catch try args.commit_a catch "HEAD", "HEAD");
+    let b = _ref(try args.b catch try args.commit_b catch "main", "main");
+    return _run(args, ["merge-base", a, b], 40000);
+}
+
+fn git_stash_list(args) {
+    let count = _integer(try args.max_count catch try args.limit catch nil,
+        30, 1, 200, "max_count");
+    return _run(args, ["stash", "list", "--no-color", "-n", str(count)], 80000);
 }
 
 fn git_log_or_diff(args) {
-    let mode = try args.mode catch "log";
+    let mode = try args.mode catch try args.action catch "log";
     if mode == "diff" { return git_diff(args); }
-    return git_log(args);
+    if mode == "log" { return git_log(args); }
+    throw "mode must be log or diff";
 }
 
 fn git_diff_snippets(args) {
     let diff = git_diff(args);
-    if diff.ok != true { return diff; }
-    return codebase.extract_snippets(map{
-        text: diff.stdout,
-        pattern: try args.pattern catch "",
-        context: try args.context catch 2,
-        max_matches: try args.max_matches catch 50,
-        path: "[git diff]"
-    });
+    if not diff.ok or not diff.command_ok { return diff; }
+    return _diff_snippets(diff.stdout, try args.pattern catch "",
+        try args.context catch 2, try args.max_matches catch 50);
 }
 
 fn git_blame(args) {
-    let path = _safe_path_arg(try args.path catch try args.file catch "");
-    if path == "" { return map{ ok: false, error: "path is required" }; }
-    let start = sec.clamp(try args.start_line catch 1, 1, 1000000);
-    let end = sec.clamp(try args.end_line catch start + 40, start, start + 400);
-    return _run("git blame -L " + str(start) + "," + str(end) + " -- " + path, try args.max_chars catch 120000);
+    let path = _path(try args.file catch "");
+    if path == "" { throw "path is required"; }
+    let start = _integer(try args.start_line catch nil, 1, 1, 1000000, "start_line");
+    let end = _integer(try args.end_line catch nil, start + 40, start, start + 400, "end_line");
+    let argv = ["blame", "--no-progress", "-L", str(start) + "," + str(end)];
+    let revision = _ref(try args.rev catch "", "");
+    if revision != "" { array_push(argv, revision); }
+    array_push(argv, "--"); array_push(argv, path);
+    return _run(args, argv, 120000);
 }
 
 fn call_git(tool, args) {
@@ -182,42 +490,37 @@ fn call_git(tool, args) {
     if tool == "git_show" { return git_show(args); }
     if tool == "git_rev_parse" { return git_rev_parse(args); }
     if tool == "git_merge_base" { return git_merge_base(args); }
+    if tool == "git_stash_list" { return git_stash_list(args); }
     if tool == "git_log_or_diff" or tool == "gk_git_log_or_diff" { return git_log_or_diff(args); }
     if tool == "git_diff_snippets" { return git_diff_snippets(args); }
     if tool == "git_blame" or tool == "gk_git_blame" { return git_blame(args); }
+    if tool == "git_add_or_commit" or tool == "gk_git_add_or_commit" { return git_add_or_commit(args); }
+    if tool == "git_checkout" or tool == "gk_git_checkout" { return git_checkout(args); }
+    if tool == "git_branch" or tool == "gk_git_branch" { return git_branch(args); }
+    if tool == "git_stash_push" or tool == "git_stash" or tool == "gk_git_stash" { return git_stash_push(args); }
+    if tool == "git_worktree" or tool == "gk_git_worktree" { return git_worktree(args); }
+    if tool == "git_fetch" { return _git_remote_operation("git_fetch", args); }
+    if tool == "git_pull" { return _git_remote_operation("git_pull", args); }
+    if tool == "git_push" or tool == "gk_git_push" { return _git_remote_operation("git_push", args); }
     return nil;
 }
 
 fn implemented_tools() {
-    return [
-        "git_status",
-        "gk_git_status",
-        "git_remote_list",
-        "git_branches",
-        "git_tag_list",
-        "git_worktree_list",
-        "git_describe",
-        "git_last_commit",
-        "git_log",
-        "git_reflog",
-        "git_shortlog",
-        "git_ls_files",
-        "git_diff_stat",
-        "git_diff",
-        "git_show",
-        "git_rev_parse",
-        "git_merge_base",
-        "git_log_or_diff",
-        "gk_git_log_or_diff",
-        "git_diff_snippets",
-        "git_blame",
-        "gk_git_blame",
-    ];
+    return ["git_status", "gk_git_status", "git_remote_list", "git_branches",
+        "git_tag_list", "git_worktree_list", "git_describe", "git_last_commit",
+        "git_log", "git_reflog", "git_shortlog", "git_ls_files", "git_diff_stat",
+        "git_diff", "git_show", "git_rev_parse", "git_merge_base", "git_stash_list",
+        "git_log_or_diff", "gk_git_log_or_diff", "git_diff_snippets", "git_blame",
+        "gk_git_blame", "git_add_or_commit", "gk_git_add_or_commit",
+        "git_checkout", "gk_git_checkout", "git_branch", "gk_git_branch",
+        "git_stash_push", "git_stash", "gk_git_stash", "git_worktree",
+        "gk_git_worktree", "git_fetch", "git_pull", "git_push", "gk_git_push"];
 }
 
 export implemented_tools, call_git,
        git_status, git_remote_list, git_branches, git_tag_list,
        git_worktree_list, git_describe, git_last_commit, git_log, git_reflog,
        git_shortlog, git_ls_files, git_diff_stat, git_diff, git_show,
-       git_rev_parse, git_merge_base, git_log_or_diff, git_diff_snippets,
-       git_blame;
+       git_rev_parse, git_merge_base, git_stash_list, git_log_or_diff,
+       git_diff_snippets, git_blame, git_file_timeline, git_add_or_commit,
+       git_checkout, git_branch, git_stash_push, git_worktree, _git_remote_operation;

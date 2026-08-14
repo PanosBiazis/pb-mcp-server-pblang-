@@ -1,0 +1,42 @@
+let SYSTEM = import("src/system_tools.sapp");
+
+fn expect(value, message) { if not value { throw "FAIL " + message; } }
+
+let processes = SYSTEM.system_process_list(map{ max_entries: 5 });
+expect(processes.ok and processes.command_ok and processes.returned_entries > 0
+       and processes.returned_entries <= 5 and not processes.arguments_exposed
+       and processes.shell_used == false and processes.descriptor_bound_executable,
+       "bounded process list omits argv and uses the descriptor executor: " + str(processes));
+
+let disk = SYSTEM.system_disk_usage(map{ path: "." });
+expect(disk.ok and disk.command_ok and disk.units == "KiB"
+       and str_contains(disk.stdout, "Filesystem") and disk.shell_used == false,
+       "bounded disk snapshot runs with literal argv");
+
+let hardware = SYSTEM.sys_hardware_info(map{});
+expect(hardware.ok and hardware.shell_used == false and hardware.bounded_output
+       and hardware.uname.command_ok and hardware.cpu.command_ok and hardware.memory.command_ok,
+       "bounded hardware snapshot composes fixed probes");
+
+let network = SYSTEM.system_network_interfaces(map{ max_entries: 16 });
+expect(network.ok and network.returned_entries > 0 and not network.addresses_exposed
+       and not network.mac_addresses_exposed and not network.raw_output_exposed
+       and network.shell_used == false and network.descriptor_bound_executable,
+       "network inventory exposes only bounded interface names and states");
+
+let cron = SYSTEM.sys_cron_list(map{ max_entries: 10 });
+expect(cron.ok and cron.parse_complete and not cron.commands_exposed
+       and not cron.environment_exposed and cron.shell_used == false,
+       "live cron inventory never exposes commands or environment assignments");
+
+let parsed_cron = SYSTEM._parse_crontab(
+    "# comment\nMAILTO=admin@example.test\n*/5 * * * * /usr/bin/task --secret hidden\n@reboot /usr/bin/start\n",
+    10);
+expect(parsed_cron.ok and parsed_cron.job_count == 2 and len(parsed_cron.jobs) == 2
+       and parsed_cron.jobs[0].schedule == "*/5 * * * *"
+       and parsed_cron.jobs[1].schedule == "@reboot"
+       and not str_contains(json_stringify(parsed_cron), "hidden")
+       and not str_contains(json_stringify(parsed_cron), "admin@example.test"),
+       "cron parser retains schedules while dropping commands and environment values");
+
+print "pb_mcp_system_enabled_fixture_pass";

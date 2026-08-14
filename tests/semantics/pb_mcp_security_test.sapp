@@ -63,6 +63,14 @@ fn passes(v, m)  { expect(S.redact_env("HARMLESS_NAME", v) == v, "must pass thro
 
 // name-based redaction still works
 expect(S.redact_env("API_TOKEN", "whatever") == "[redacted]", "sensitive NAME redacts regardless of value");
+let sensitive_names = ["DATABASE_URL", "SLACK_WEBHOOK_URL", "AWS_SESSION_TOKEN",
+    "SSH_AUTH_SOCK", "OAUTH_REFRESH_TOKEN", "SIGNING_CERT", "SERVICE_DSN"];
+for si len(sensitive_names) {
+    expect(S.redact_env(sensitive_names[si], "plain-looking-value") == "[redacted]",
+        "sensitive env category redacts: " + sensitive_names[si]);
+}
+expect(S.redact_env("MONKEY_COUNT", "3") == "3",
+       "KEY substring inside a normal word is not a false positive");
 
 // value-shape: these formerly leaked and must now be caught
 redacts("AKIAIOSFODNN7EXAMPLE", "AWS access key id");
@@ -74,6 +82,8 @@ redacts("AIzaSyD-EXAMPLE_key_value_here", "Google API key");
 redacts("eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.sig", "JWT");
 redacts("sk-proj-abcdef123456", "OpenAI-style key");
 redacts("-----BEGIN OPENSSH PRIVATE KEY-----", "OpenSSH private key");
+redacts("Bearer opaque-credential", "Bearer credential value");
+redacts("Basic dXNlcjpwYXNz", "Basic credential value");
 
 // harmless values still pass through
 passes("hello world", "plain text");
@@ -99,6 +109,27 @@ if platform() == "linux" {
     try fs_remove(link) catch nil;
     try fs_remove(outside) catch nil;
 
+    let append_outside = "/tmp/pb-mcp-security-append-" + suffix;
+    let append_link = ".pb-mcp-security-append-link-" + suffix;
+    fs_write(append_outside, "outside-stays-unchanged");
+    let linked_append = try proc_spawn_wait("/bin/ln", ["-s", append_outside, append_link]) catch nil;
+    if linked_append != nil and linked_append.exit_code == 0 {
+        let append_result = try { S.append_project_text_bounded(append_link, "attacker-data", 4096); "ACCEPTED" } catch "REJECTED";
+        expect(append_result == "REJECTED", "confined append must reject a final-component symlink");
+        expect(fs_read(append_outside) == "outside-stays-unchanged",
+            "rejected append must not modify the symlink target");
+    }
+    try fs_remove(append_link) catch nil;
+    try fs_remove(append_outside) catch nil;
+
+    let append_path = ".pb-mcp-security-append-" + suffix;
+    S.append_project_text_bounded(append_path, "first\n", 4096);
+    S.append_project_text_bounded(append_path, "second\n", 4096);
+    expect(S.read_project_text(append_path, 4096) == "first\nsecond\n",
+        "bounded append preserves complete ordered records");
+    S.remove_project_path(append_path);
+    try S.remove_project_path(append_path + ".lock") catch nil;
+
     let outside_dir = "/tmp/pb-mcp-security-dir-" + suffix;
     let dir_link = ".pb-mcp-security-dir-link-" + suffix;
     fs_mkdirs(outside_dir);
@@ -112,8 +143,32 @@ if platform() == "linux" {
     try proc_spawn_wait("/bin/rm", ["-rf", "--", outside_dir]) catch nil;
     let status = S.filesystem_boundary_status();
     expect(status.component_nofollow_reads == true and status.fail_closed_without_linux_fallback == true
-        and status.bounded_snapshot_reads == true,
+        and status.bounded_snapshot_reads == true and status.bounded_prefix_reads == true
+        and status.atomic_replacement_writes == true
+        and status.descriptor_advisory_locks == true
+        and status.current_platform_handle_ready
+        and status.linux_handle_backend_ready and status.macos_handle_backend_ready
+        and status.windows_handle_backend_implemented
+        and not status.windows_handle_backend_ready
+        and not status.windows_handle_backend_pending
+        and not status.non_linux_handle_backend_pending
+        and status.windows_physical_verification_pending
+        and len(status.windows_generated_bridge_sha256) == 64
+        and not status.global_handle_backend_complete,
         "Linux project reads publish a bounded race-resistant no-follow boundary");
+
+    // A large sparse file must produce a bounded prefix instead of being read
+    // completely before clipping or being rejected after a large allocation.
+    let sparse = ".pb-mcp-security-sparse-" + suffix;
+    let made_sparse = try proc_spawn_wait("/usr/bin/truncate", ["-s", "1048576", sparse]) catch nil;
+    expect(made_sparse != nil and made_sparse.exit_code == 0,
+        "sparse bounded-read fixture should be created");
+    let bounded = S.read_project_text_info(sparse, 4096);
+    expect(bounded.race_resistant and bounded.bounded_prefix and bounded.truncated
+        and bounded.size_bytes == 1048576 and bounded.returned_bytes <= 16384
+        and len(bounded.text) == 4096,
+        "large project reads return a bounded descriptor snapshot with source metadata");
+    try fs_remove(sparse) catch nil;
 }
 
 print "pb_mcp_security: all path-safety + secret-redaction cases passed";

@@ -1,8 +1,60 @@
 // Native pblang translations of deterministic planning/reasoning tools.
 
+let JSON = import("stdlib:json.sapp");
+let DIRFS = import("stdlib:linux_dirfs.sapp");
+let sec = import("src/security.sapp");
+
+let THINKING_PATH = ".mint-mcp/agent-thinking.log";
+let MAX_THINKING_BYTES = 409600;
+let KEEP_THINKING_BYTES = 204800;
+
+fn _thinking_args(args, allowed) {
+    if args == nil { args = map{}; }
+    if type(args) != "map" { throw "thinking arguments must be an object"; }
+    let keys = map_keys(args);
+    for i len(keys) {
+        let accepted = false;
+        for j len(allowed) { if keys[i] == allowed[j] { accepted = true; } }
+        if not accepted { throw "unknown thinking argument: " + str(keys[i]); }
+    }
+    return args;
+}
+
 fn _clip(s, max_chars) {
     if len(s) <= max_chars { return s; }
-    return str_slice(s, 0, max_chars) + "\n... truncated";
+    let suffix = "\n... truncated";
+    if max_chars <= len(suffix) { return str_slice(s, 0, max_chars); }
+    return str_slice(s, 0, max_chars - len(suffix)) + suffix;
+}
+
+fn _plan_max(value, minimum) {
+    if type(value) != "number" or value != num_floor(value) {
+        throw "max_chars must be an integer";
+    }
+    if value < minimum { return minimum; }
+    if value > 20000 { return 20000; }
+    return value;
+}
+
+fn _plan_text(value, label, required = false) {
+    if type(value) != "string" { throw label + " must be a string"; }
+    let clean = str_trim(value);
+    if required and clean == "" { throw label + " must not be empty"; }
+    if len(clean) > 20000 { throw label + " exceeds 20000 characters"; }
+    return clean;
+}
+
+fn _plan_items(values, label, maximum) {
+    if type(values) != "array" { throw label + " must be an array"; }
+    if len(values) > maximum { throw label + " exceeds " + str(maximum) + " items"; }
+    let out = [];
+    for i len(values) {
+        if type(values[i]) != "string" { throw label + " entries must be strings"; }
+        let clean = str_trim(values[i]);
+        if len(clean) > 4096 { throw label + " entry exceeds 4096 characters"; }
+        if clean != "" { out[len(out)] = clean; }
+    }
+    return out;
 }
 
 fn _lines(items, prefix) {
@@ -14,167 +66,420 @@ fn _lines(items, prefix) {
     return out;
 }
 
-fn thinking_plan_skeleton(goal, constraints, max_chars) {
-    let out = "Goal: " + str(goal) + "\n";
-    out = out + "Constraints:\n" + _lines(constraints, "- ") + "\n";
-    out = out + "Plan:\n";
-    out = out + "1. Clarify success criteria\n";
-    out = out + "2. Inspect current state\n";
-    out = out + "3. Make the smallest useful change\n";
-    out = out + "4. Verify behavior\n";
-    out = out + "5. Record remaining gaps";
+fn thinking_plan_skeleton(objective, constraints, known_steps, max_chars) {
+    objective = _plan_text(objective, "objective", true);
+    constraints = _plan_items(constraints, "constraints", 24);
+    known_steps = _plan_items(known_steps, "known_steps", 24);
+    max_chars = _plan_max(max_chars, 512);
+    let out = "THINKING_PLAN_SKELETON\n\n## Objective\n" + objective + "\n\n";
+    out = out + "## Constraints / invariants\n";
+    if len(constraints) == 0 { out = out + "(none listed - record assumptions explicitly)\n"; }
+    for i len(constraints) { out = out + str(i + 1) + ". " + constraints[i] + "\n"; }
+    out = out + "\n## Known steps / milestones\n";
+    if len(known_steps) == 0 { out = out + "(draft ordered, independently verifiable steps)\n"; }
+    for i len(known_steps) { out = out + str(i + 1) + ". " + known_steps[i] + "\n"; }
+    out = out + "\n## Open questions\n- ...\n\n## Risks and mitigations\n- Risk: ...  Mitigation: ...\n";
+    out = out + "\n## Verification\n- Define commands, observations, and failure criteria.\n";
     return _clip(out, max_chars);
 }
 
 fn thinking_step_back(problem, max_chars) {
-    let out = "Step back from: " + str(problem) + "\n";
-    out = out + "- What invariant must stay true?\n";
-    out = out + "- What evidence do we already have?\n";
-    out = out + "- What is the cheapest verification step?\n";
-    out = out + "- What would make the current approach wrong?";
+    problem = _plan_text(problem, "problem", true);
+    max_chars = _plan_max(max_chars, 400);
+    let out = "THINKING_STEP_BACK\n\nProblem as stated:\n" + problem + "\n\nWork through:\n";
+    out = out + "1. What is the smallest outcome that still helps?\n";
+    out = out + "2. Which assumptions are risky?\n";
+    out = out + "3. What evidence would falsify the approach?\n";
+    out = out + "4. Which pieces are parallel and which form one serial chain?\n";
+    out = out + "5. Which read, Git, search, or test tools provide ground truth?";
     return _clip(out, max_chars);
 }
 
 fn thinking_assumption_audit(claims, max_chars) {
-    let out = "Assumption audit:\n";
+    claims = _plan_items(claims, "claims", 32);
+    max_chars = _plan_max(max_chars, 400);
+    let out = "THINKING_ASSUMPTION_AUDIT\n\n";
     for i len(claims) {
-        out = out + "- claim: " + str(claims[i]) + "\n";
-        out = out + "  evidence_needed: direct test, source read, or reproducible command\n";
+        out = out + str(i + 1) + ". Claim: " + claims[i] + "\n";
+        out = out + "   Evidence needed: direct test, source read, or reproducible command\n";
+        out = out + "   Falsifier: ...\n   If false, plan B: ...\n\n";
     }
+    if len(claims) == 0 { out = out + "(no claims supplied - list explicit assumptions from the plan)\n"; }
     return _clip(out, max_chars);
+}
+
+fn _thinking_path(args) {
+    return sec.safe_rel_path(try args._path catch THINKING_PATH, THINKING_PATH);
+}
+
+fn _thinking_parent(path) {
+    let parts = str_split(path, "/"); let parent = "root";
+    if len(parts) > 1 {
+        parent = parts[0]; let i = 1;
+        while i + 1 < len(parts) { parent = parent + "/" + parts[i]; i = i + 1; }
+    }
+    return map{ parent: parent, name: parts[len(parts) - 1] };
+}
+
+fn _thinking_locked(path, capability) {
+    sec.require_trusted("thinking session", capability);
+    if platform() != "linux" { throw "thinking sessions require the race-resistant Linux DIRFS backend"; }
+    if path == THINKING_PATH { sec.ensure_project_dir(".mint-mcp"); }
+    let root = DIRFS.open(".", false, false);
+    if not root.ok { throw "thinking session root cannot be held safely"; }
+    let lock = DIRFS.acquire_lock(root, path + ".lock", 3000, 10);
+    if not lock.ok { DIRFS.close(root); throw "thinking session remained busy"; }
+    // Read enough to rotate an older oversized log without ever allocating an
+    // unbounded file. Publication always returns the file below 400 KiB.
+    let loaded = DIRFS.read_prefix_bytes(root, path, sec.MAX_PROJECT_READ_CHARS);
+    let bytes = [];
+    if loaded.ok {
+        if loaded.truncated {
+            DIRFS.release_lock(root, lock); DIRFS.close(root);
+            throw "thinking session exceeds its 1 MiB recovery bound";
+        }
+        for i len(loaded.bytes) { bytes[len(bytes)] = loaded.bytes[i]; }
+    } else {
+        let split = _thinking_parent(path); let listing = DIRFS.list(root, split.parent, 4096);
+        let occupied = not listing.ok;
+        if listing.ok { for i len(listing.entries) { if listing.entries[i] == split.name { occupied = true; } } }
+        if occupied {
+            DIRFS.release_lock(root, lock); DIRFS.close(root);
+            throw "thinking session path exists but is not a safe regular file";
+        }
+    }
+    return map{ root: root, lock: lock, path: path, bytes: bytes };
+}
+
+fn _thinking_release(held) {
+    let unlocked = DIRFS.release_lock(held.root, held.lock); let closed = DIRFS.close(held.root);
+    if not unlocked or not closed { throw "thinking session lock cleanup failed"; }
+}
+
+fn _thinking_record(row) {
+    // The previous PBLang implementation wrote `text`; normalize it on read
+    // and publish only the canonical `note` field from now on.
+    let note_value = try row.note catch try row.text catch nil;
+    if type(row) != "map" or type(try row.ts_ms catch nil) != "number" or
+       type(note_value) != "string" or len(note_value) > 4096 or
+       type(try row.tag catch "") != "string" or len(try row.tag catch "") > 128 {
+        throw "thinking session contains a malformed record";
+    }
+    let note = note_value;
+    if sec.looks_like_secret(note) { note = "[redacted]"; }
+    return map{ ts_ms: num_floor(row.ts_ms), note: note, tag: try row.tag catch "" };
+}
+
+fn _thinking_rows(bytes) {
+    let text = try bytes_to_str(bytes) catch nil;
+    if text == nil { throw "thinking session is not valid UTF-8"; }
+    let out = []; let lines = str_split(text, "\n");
+    for i len(lines) {
+        let line = str_trim(lines[i]);
+        if line != "" {
+            let parsed = try JSON.parse(line) catch nil;
+            if type(parsed) == "map" { out[len(out)] = _thinking_record(parsed); }
+            else {
+                // Read-only compatibility with the Rust timestamp-tab-note format.
+                let tab = str_index_of(line, "\t");
+                if tab < 1 { throw "thinking session contains malformed legacy data"; }
+                let ts = try parse_number(str_slice(line, 0, tab)) catch nil;
+                if ts == nil { throw "thinking session contains malformed legacy timestamp"; }
+                out[len(out)] = _thinking_record(map{
+                    ts_ms: ts, note: str_slice(line, tab + 1, len(line)), tag: "legacy"
+                });
+            }
+        }
+    }
+    return out;
+}
+
+fn thinking_session_append(args) {
+    args = _thinking_args(args, ["note", "text", "message", "tag", "_path"]);
+    let supplied = 0;
+    if map_has(args, "note") { supplied = supplied + 1; }
+    if map_has(args, "text") { supplied = supplied + 1; }
+    if map_has(args, "message") { supplied = supplied + 1; }
+    if supplied != 1 { throw "exactly one note, text, or message is required"; }
+    let note = _plan_text(try args.note catch try args.text catch args.message, "note", true);
+    if len(note) > 4096 { throw "note exceeds 4096 characters"; }
+    if sec.looks_like_secret(note) { throw "note appears to contain a secret"; }
+    let tag = _plan_text(try args.tag catch "", "tag");
+    if len(tag) > 128 or str_contains(tag, "\n") or str_contains(tag, "\r") { throw "tag is invalid"; }
+    let path = _thinking_path(args); let held = _thinking_locked(path, "PB_THINKING_WRITE_ENABLE");
+    let rows = try _thinking_rows(held.bytes) catch nil;
+    if rows == nil { _thinking_release(held); throw "thinking session validation failed"; }
+    rows[len(rows)] = map{ ts_ms: num_floor(try now_ms() catch clock() * 1000.0), note: note, tag: tag };
+    let encoded = "";
+    for i len(rows) { encoded = encoded + JSON.stringify(rows[i]) + "\n"; }
+    let rotated = false; let publish = encoded;
+    if len(str_to_bytes(publish)) > MAX_THINKING_BYTES {
+        rotated = true; let kept = []; let size = 0; let i = len(rows) - 1;
+        while i >= 0 and size < KEEP_THINKING_BYTES {
+            let line = JSON.stringify(rows[i]) + "\n"; let line_bytes = len(str_to_bytes(line));
+            if size + line_bytes <= KEEP_THINKING_BYTES { kept[len(kept)] = line; size = size + line_bytes; }
+            i = i - 1;
+        }
+        publish = ""; i = len(kept) - 1;
+        while i >= 0 { publish = publish + kept[i]; i = i - 1; }
+    }
+    let wrote = DIRFS.write_atomic(held.root, path, str_to_bytes(publish), true);
+    let unlocked = DIRFS.release_lock(held.root, held.lock); let closed = DIRFS.close(held.root);
+    if not wrote.ok or not unlocked or not closed { throw "thinking session atomic publication failed"; }
+    return map{ ok: true, format: "pb_mcp.thinking_session_append.v2", path: path,
+        appended: true, note_chars: len(note), size_bytes: len(str_to_bytes(publish)),
+        rotated: rotated, atomic: true, lock_serialized: true, race_resistant: true };
+}
+
+fn thinking_session_read(args) {
+    args = _thinking_args(args, ["tail_lines", "limit", "_path"]);
+    if map_has(args, "tail_lines") and map_has(args, "limit") { throw "tail aliases are mutually exclusive"; }
+    let limit = try args.tail_lines catch try args.limit catch 40;
+    if type(limit) != "number" or limit != num_floor(limit) or limit < 1 or limit > 500 {
+        throw "tail_lines must be an integer in 1..500";
+    }
+    let path = _thinking_path(args); let held = _thinking_locked(path, "PB_THINKING_READ_ENABLE");
+    let rows = try _thinking_rows(held.bytes) catch nil; _thinking_release(held);
+    if rows == nil { throw "thinking session validation failed"; }
+    let start = len(rows) - limit; if start < 0 { start = 0; }
+    let entries = []; let lines = [];
+    let i = start;
+    while i < len(rows) {
+        entries[len(entries)] = rows[i];
+        lines[len(lines)] = str(rows[i].ts_ms) + "\t" + rows[i].note;
+        i = i + 1;
+    }
+    return map{ ok: true, format: "pb_mcp.thinking_session_read.v2", path: path,
+        entries: entries, lines: lines, count: len(entries), total_records: len(rows),
+        limit: limit, race_resistant: true, sensitive_values_redacted: true };
 }
 
 fn plan_execution_checklist(milestones, max_chars) {
-    let out = "Execution checklist:\n";
-    for i len(milestones) {
-        out = out + "- [ ] " + str(milestones[i]) + "\n";
+    let items = _plan_items(milestones, "milestones", 48);
+    max_chars = _plan_max(max_chars, 400);
+    let out = "PLAN_EXECUTION_CHECKLIST\n\n";
+    for i len(items) {
+        out = out + "[ ] " + str(i + 1) + ". " + items[i] + "\n";
     }
-    out = out + "- [ ] run verification\n- [ ] update docs/status if behavior changed";
+    if len(items) == 0 {
+        out = out + "(no milestones - pass ordered strings: design, implement, test, ship)\n";
+    }
+    out = out + "\nAdd dates/owners in your tracker; use agent_subagent_task for delegated items.\n";
     return _clip(out, max_chars);
 }
 
-fn plan_handoff_brief(goal, current_state, next_steps, blockers, max_chars) {
-    let out = "Goal:\n" + str(goal) + "\n\n";
-    out = out + "Current state:\n" + str(current_state) + "\n\n";
-    out = out + "Next steps:\n" + _lines(next_steps, "- ") + "\n\n";
-    out = out + "Blockers:\n" + _lines(blockers, "- ");
+fn plan_handoff_brief(title, scope, deliverables, acceptance, blockers, max_chars) {
+    title = _plan_text(title, "title", true);
+    scope = _plan_text(scope, "scope", true);
+    deliverables = _plan_items(deliverables, "deliverables", 24);
+    acceptance = _plan_items(acceptance, "acceptance", 24);
+    blockers = _plan_items(blockers, "blockers", 16);
+    max_chars = _plan_max(max_chars, 512);
+    let out = "PLAN_HANDOFF_BRIEF\n\n## Title\n" + title + "\n\n## Scope\n" + scope;
+    out = out + "\n\n## Deliverables\n";
+    if len(deliverables) == 0 { out = out + "(list concrete outputs)\n"; }
+    for i len(deliverables) { out = out + str(i + 1) + ". " + deliverables[i] + "\n"; }
+    out = out + "\n## Acceptance / verification\n";
+    if len(acceptance) == 0 { out = out + "(tests, commands, or observable checks)\n"; }
+    for i len(acceptance) { out = out + str(i + 1) + ". " + acceptance[i] + "\n"; }
+    out = out + "\n## Blockers / dependencies\n";
+    if len(blockers) == 0 { out = out + "(none listed)\n"; }
+    for i len(blockers) { out = out + str(i + 1) + ". " + blockers[i] + "\n"; }
+    out = out + "\n## Ground-truth tools\nread_file, grep_code, git_*, code_index_search, agent_thread.\n";
     return _clip(out, max_chars);
 }
 
 fn plan_work_buckets(items, buckets, max_chars) {
-    if buckets < 1 { buckets = 1; }
-    if buckets > 12 { buckets = 12; }
+    items = _plan_items(items, "items", 200);
+    if type(buckets) != "number" or buckets != num_floor(buckets) { throw "buckets must be an integer"; }
+    if buckets < 2 { buckets = 2; }
+    if buckets > 16 { buckets = 16; }
+    max_chars = _plan_max(max_chars, 400);
     let groups = [];
     for b buckets { groups[b] = []; }
     for i len(items) {
         let b = i % buckets;
         groups[b][len(groups[b])] = items[i];
     }
-    let out = "";
+    let out = "PLAN_WORK_BUCKETS buckets=" + str(buckets) + " items_assigned=" + str(len(items)) + "\n\n";
     for b buckets {
-        if b > 0 { out = out + "\n"; }
-        out = out + "Bucket " + str(b + 1) + ":\n" + _lines(groups[b], "- ");
+        out = out + "--- bucket_" + str(b) + " (" + str(len(groups[b])) + " items) ---\n";
+        for i len(groups[b]) { out = out + "  " + str(i + 1) + ". " + groups[b][i] + "\n"; }
+        out = out + "\n";
     }
+    out = out + "hint: assign one bucket per sub_agent id; use agent_fan_out if the same message goes to all.\n";
     return _clip(out, max_chars);
 }
 
 fn plan_risk_register(risks, max_chars) {
-    let out = "Risk register:\n";
+    risks = _plan_items(risks, "risks", 32);
+    max_chars = _plan_max(max_chars, 400);
+    let out = "PLAN_RISK_REGISTER\n\n";
     for i len(risks) {
-        out = out + "- risk: " + str(risks[i]) + "\n";
-        out = out + "  mitigation: add a guard, test, or rollback path\n";
-        out = out + "  owner: current operator\n";
+        out = out + "## R" + str(i + 1) + ": " + risks[i] + "\n";
+        out = out + "- Likelihood (L/M/H): ...\n- Impact (L/M/H): ...\n";
+        out = out + "- Mitigation: ...\n- Owner / review trigger: ...\n\n";
     }
+    if len(risks) == 0 { out = out + "(no risks - add technical, security, schedule, dependency, and operational items.)\n"; }
     return _clip(out, max_chars);
 }
 
 fn plan_definition_of_done(outcomes, max_chars) {
-    let out = "Definition of done:\n";
+    outcomes = _plan_items(outcomes, "outcomes", 32);
+    max_chars = _plan_max(max_chars, 400);
+    let out = "PLAN_DEFINITION_OF_DONE\n\n";
     for i len(outcomes) {
-        out = out + "- observable outcome: " + str(outcomes[i]) + "\n";
+        out = out + "[ ] " + str(i + 1) + ". " + outcomes[i] + "\n";
     }
-    out = out + "- verification is recorded\n- known limitations are explicit";
+    if len(outcomes) == 0 { out = out + "(add observable outcomes: tests pass, metrics, docs updated, handoff closed)\n"; }
+    out = out + "\nSign-off: owner __  date __  evidence links (git SHA, CI run, ticket) __\n";
     return _clip(out, max_chars);
 }
 
 fn reasoning_premortem(project, timeframe, max_chars) {
-    let out = "Premortem for " + str(project) + " over " + str(timeframe) + ":\n";
-    out = out + "- likely failure: unclear scope\n";
-    out = out + "- likely failure: tests do not cover the changed behavior\n";
-    out = out + "- likely failure: hidden dependency or environment assumption\n";
-    out = out + "- prevention: shrink the next step and verify it";
+    project = _plan_text(project, "project");
+    timeframe = _plan_text(timeframe, "timeframe");
+    max_chars = _plan_max(max_chars, 400);
+    let shown_project = if project == "" { "(name the initiative)" } else { project };
+    let shown_timeframe = if timeframe == "" { "(next sprint, release, or 30 days)" } else { timeframe };
+    let out = "REASONING_PREMORTEM\n\nProject / decision:\n" + shown_project;
+    out = out + "\n\nHorizon:\n" + shown_timeframe + "\n\nAssume it failed badly. Answer:\n";
+    out = out + "1) What concrete failure happened and what did users observe?\n";
+    out = out + "2) What early warnings were ignored?\n";
+    out = out + "3) What were the technical, process, people, or external root causes?\n";
+    out = out + "4) What guardrails or tests would have caught this earlier?\n";
+    out = out + "5) What action in the next 48h reduces the probability?\n";
+    out = out + "6) Which ground-truth tools verify each mitigation?\n";
     return _clip(out, max_chars);
 }
 
 fn reasoning_five_whys(seed_problem, max_chars) {
-    let out = "Five whys for: " + str(seed_problem) + "\n";
-    let current = str(seed_problem);
+    seed_problem = _plan_text(seed_problem, "seed_problem");
+    max_chars = _plan_max(max_chars, 400);
+    let shown = if seed_problem == "" { "(state the observed bug or failure)" } else { seed_problem };
+    let out = "REASONING_FIVE_WHYS\n\nObserved problem / symptom:\n" + shown;
+    out = out + "\n\nFill each answer; stop early when a testable root cause is clear.\n";
     for i 5 {
-        out = out + str(i + 1) + ". Why? because this needs evidence: " + current + "\n";
-        current = "previous answer requires validation";
+        out = out + str(i + 1) + ") Why did this happen? -> ...\n";
     }
+    out = out + "\nRoot cause hypothesis:\n- ...\n\nCountermeasures:\n- ...\n";
+    out = out + "\nVerification evidence:\n- read_file, grep_code, git_diff, focused tests\n";
     return _clip(out, max_chars);
 }
 
-fn reasoning_chain(question, facts, max_chars) {
-    let out = "Question: " + str(question) + "\nFacts:\n" + _lines(facts, "- ") + "\nReasoning:\n";
-    out = out + "1. Separate facts from assumptions\n2. Compare alternatives\n3. Choose the smallest verifiable answer";
+fn reasoning_chain(premises, steps, open_question, max_chars) {
+    premises = _plan_items(premises, "premises", 20);
+    steps = _plan_items(steps, "steps", 24);
+    open_question = _plan_text(open_question, "open_question", true);
+    max_chars = _plan_max(max_chars, 512);
+    let out = "REASONING_CHAIN\n\n## Premises / facts\n";
+    if len(premises) == 0 { out = out + "(list what is treated as given)\n"; }
+    for i len(premises) { out = out + str(i + 1) + ". " + premises[i] + "\n"; }
+    out = out + "\n## Deductive / constructive steps\n";
+    if len(steps) == 0 { out = out + "(each step should follow from evidence or a prior step)\n"; }
+    for i len(steps) { out = out + str(i + 1) + ". " + steps[i] + "\n"; }
+    out = out + "\n## Open question / decision\n" + open_question;
+    out = out + "\n\n## Confidence\n- High / medium / low because ...";
+    out = out + "\n\n## What would change your mind?\n- ...\n";
     return _clip(out, max_chars);
 }
 
 fn reasoning_devils_advocate(claim, context, max_chars) {
-    let out = "Claim: " + str(claim) + "\nContext: " + str(context) + "\nCounterpoints:\n";
-    out = out + "- What evidence would disprove this?\n";
-    out = out + "- Is there a simpler explanation?\n";
-    out = out + "- Does the claim depend on stale state?";
+    claim = _plan_text(claim, "claim", true);
+    context = _plan_text(context, "context");
+    max_chars = _plan_max(max_chars, 400);
+    let shown_context = if context == "" { "(optional background)" } else { context };
+    let out = "REASONING_DEVILS_ADVOCATE\n\nClaim:\n" + claim + "\n\nContext:\n" + shown_context;
+    out = out + "\n\nStress-test:\n1) What is the strongest alternative explanation?\n";
+    out = out + "2) What exact data would disprove the claim?\n";
+    out = out + "3) Where could sampling bias or missing negatives hide?\n";
+    out = out + "4) What observation falsifies each sub-claim?\n";
+    out = out + "5) After pushback, what survives and what still needs evidence?\n";
     return _clip(out, max_chars);
 }
 
 fn reasoning_evidence_matrix(claims, max_chars) {
-    let out = "Evidence matrix:\n";
+    claims = _plan_items(claims, "claims", 24);
+    max_chars = _plan_max(max_chars, 400);
+    let out = "REASONING_EVIDENCE_MATRIX\n\n";
+    out = out + "claim | evidence_needed | source_hint\n";
+    out = out + "------|-----------------|------------\n";
     for i len(claims) {
-        out = out + "- claim: " + str(claims[i]) + "\n";
-        out = out + "  supporting: pending\n";
-        out = out + "  contradicting: pending\n";
-        out = out + "  confidence: low until verified\n";
+        out = out + str(i + 1) + ". " + claims[i] + " | ... | ...\n";
     }
+    if len(claims) == 0 { out = out + "(pass atomic claims, one per row)\n"; }
     return _clip(out, max_chars);
 }
 
 fn plan_test_strategy(scope, risks, max_chars) {
-    let out = "Test strategy for " + str(scope) + ":\n";
-    out = out + "- unit tests for pure functions\n";
-    out = out + "- integration tests for tool routing\n";
-    out = out + "- regression prompts for previous bugs\n";
-    out = out + "Risks:\n" + _lines(risks, "- ");
+    scope = _plan_text(scope, "scope");
+    risks = _plan_items(risks, "risk_hotspots", 20);
+    max_chars = _plan_max(max_chars, 512);
+    let shown_scope = if scope == "" { "(feature, service, or module)" } else { scope };
+    let out = "PLAN_TEST_STRATEGY\n\n## Scope under test\n" + shown_scope;
+    out = out + "\n\n## Risk / change hotspots\n";
+    if len(risks) == 0 { out = out + "(list fragile modules, concurrency, parsing, crypto, migrations)\n"; }
+    for i len(risks) { out = out + str(i + 1) + ". " + risks[i] + "\n"; }
+    out = out + "\n## Unit\n- [ ] pure behavior and boundaries\n";
+    out = out + "\n## Integration\n- [ ] routing, schemas, and failure propagation\n";
+    out = out + "\n## E2E / smoke\n- [ ] user-visible workflow and recovery\n";
+    out = out + "\n## Data / fixtures\n- [ ] deterministic positive and negative fixtures\n";
+    out = out + "\n## How to run\n- [ ] focused test command\n- [ ] bounded release matrix\n";
+    out = out + "\n## Exit criteria\n- [ ] targeted tests pass and evidence is recorded\n";
     return _clip(out, max_chars);
 }
 
 fn plan_retrospective(iteration, max_chars) {
-    let out = "Retrospective: " + str(iteration) + "\n";
-    out = out + "- keep: verified changes\n";
-    out = out + "- improve: slow or unclear steps\n";
-    out = out + "- stop: work without tests\n";
-    out = out + "- next: one measurable improvement";
+    iteration = _plan_text(iteration, "iteration");
+    max_chars = _plan_max(max_chars, 400);
+    let shown = if iteration == "" { "(sprint, PR, or agent batch)" } else { iteration };
+    let out = "PLAN_RETROSPECTIVE\n\nIteration / window:\n" + shown;
+    out = out + "\n\n## Went well\n- ...\n\n## Did not go well\n- ...";
+    out = out + "\n\n## Surprises\n- ...\n\n## Actions (owners)\n";
+    out = out + "| Action | Owner | Due | Metric |\n|--------|-------|-----|--------|\n| ... | ... | ... | ... |\n";
+    out = out + "\n## Multi-agent coordination\n- Topics that worked: ...\n- Adjust serial vs parallel next time: ...\n";
     return _clip(out, max_chars);
 }
 
 fn call_thinking(tool, args = nil) {
     if args == nil { args = map{}; }
-    if tool == "thinking_plan_skeleton" { return thinking_plan_skeleton(try args.goal catch "", try args.constraints catch [], try args.max_chars catch 4000); }
-    if tool == "thinking_step_back" { return thinking_step_back(try args.problem catch "", try args.max_chars catch 4000); }
-    if tool == "thinking_assumption_audit" { return thinking_assumption_audit(try args.claims catch [], try args.max_chars catch 4000); }
+    if tool == "thinking_plan_skeleton" {
+        args = _thinking_args(args, ["objective", "goal", "constraints", "known_steps", "max_chars"]);
+        if map_has(args, "objective") and map_has(args, "goal") { throw "objective aliases are mutually exclusive"; }
+        return thinking_plan_skeleton(try args.objective catch try args.goal catch "",
+            try args.constraints catch [], try args.known_steps catch [], try args.max_chars catch 4000);
+    }
+    if tool == "thinking_step_back" {
+        args = _thinking_args(args, ["problem", "max_chars"]);
+        return thinking_step_back(try args.problem catch "", try args.max_chars catch 4000);
+    }
+    if tool == "thinking_assumption_audit" {
+        args = _thinking_args(args, ["claims", "max_chars"]);
+        return thinking_assumption_audit(try args.claims catch [], try args.max_chars catch 4000);
+    }
+    if tool == "thinking_session_append" { return thinking_session_append(args); }
+    if tool == "thinking_session_read" { return thinking_session_read(args); }
     if tool == "plan_execution_checklist" { return plan_execution_checklist(try args.milestones catch [], try args.max_chars catch 4000); }
-    if tool == "plan_handoff_brief" { return plan_handoff_brief(try args.goal catch "", try args.current_state catch "", try args.next_steps catch [], try args.blockers catch [], try args.max_chars catch 4000); }
+    if tool == "plan_handoff_brief" {
+        return plan_handoff_brief(try args.title catch try args.goal catch "",
+            try args.scope catch try args.current_state catch "",
+            try args.deliverables catch try args.next_steps catch [],
+            try args.acceptance catch [], try args.blockers catch [],
+            try args.max_chars catch 4000);
+    }
     if tool == "plan_work_buckets" { return plan_work_buckets(try args.items catch [], try args.buckets catch 3, try args.max_chars catch 4000); }
     if tool == "plan_risk_register" { return plan_risk_register(try args.risks catch [], try args.max_chars catch 4000); }
     if tool == "plan_definition_of_done" { return plan_definition_of_done(try args.outcomes catch [], try args.max_chars catch 4000); }
     if tool == "reasoning_premortem" { return reasoning_premortem(try args.project catch "", try args.timeframe catch "next iteration", try args.max_chars catch 4000); }
     if tool == "reasoning_five_whys" { return reasoning_five_whys(try args.seed_problem catch "", try args.max_chars catch 4000); }
-    if tool == "reasoning_chain" { return reasoning_chain(try args.question catch "", try args.facts catch [], try args.max_chars catch 4000); }
+    if tool == "reasoning_chain" {
+        return reasoning_chain(try args.premises catch try args.facts catch [],
+            try args.steps catch [], try args.open_question catch try args.question catch "",
+            try args.max_chars catch 4000);
+    }
     if tool == "reasoning_devils_advocate" { return reasoning_devils_advocate(try args.claim catch "", try args.context catch "", try args.max_chars catch 4000); }
     if tool == "reasoning_evidence_matrix" { return reasoning_evidence_matrix(try args.claims catch [], try args.max_chars catch 4000); }
-    if tool == "plan_test_strategy" { return plan_test_strategy(try args.scope catch "", try args.risks catch [], try args.max_chars catch 4000); }
+    if tool == "plan_test_strategy" { return plan_test_strategy(try args.scope catch "", try args.risk_hotspots catch try args.risks catch [], try args.max_chars catch 4000); }
     if tool == "plan_retrospective" { return plan_retrospective(try args.iteration catch "", try args.max_chars catch 4000); }
     return nil;
 }
@@ -184,6 +489,8 @@ fn implemented_tools() {
         "thinking_plan_skeleton",
         "thinking_step_back",
         "thinking_assumption_audit",
+        "thinking_session_append",
+        "thinking_session_read",
         "plan_execution_checklist",
         "plan_handoff_brief",
         "plan_work_buckets",
@@ -201,6 +508,7 @@ fn implemented_tools() {
 
 export implemented_tools, call_thinking,
        thinking_plan_skeleton, thinking_step_back, thinking_assumption_audit,
+       thinking_session_append, thinking_session_read,
        plan_execution_checklist, plan_handoff_brief, plan_work_buckets,
        plan_risk_register, plan_definition_of_done, reasoning_premortem,
        reasoning_five_whys, reasoning_chain, reasoning_devils_advocate,

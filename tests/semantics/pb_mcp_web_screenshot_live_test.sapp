@@ -1,0 +1,28 @@
+let WEB = import("src/web_tools.sapp");
+let SEC = import("src/security.sapp");
+let PNG = import("stdlib:png.sapp");
+let SHA256 = import("stdlib:sha256_pb.sapp");
+
+let PATH = ".mint-mcp/web-snapshot-live.png";
+fn expect(value, message) { if not value { throw "FAIL live web screenshot: " + message; } }
+
+try SEC.remove_project_file(PATH) catch nil;
+let result = WEB.web_screenshot_url(map{ url: "https://example.com", output_path: PATH,
+    width: 320, height: 200, timeout_secs: 15, max_response_bytes: 65536,
+    overwrite: false, confirm: true });
+expect(result.ok and result.executed and result.atomic and result.race_resistant and
+       result.renderer == "pblang-native-flow-png" and len(result.sha256) == 64 and
+       not result.scripts_executed and not result.subresources_fetched,
+    "hardened fetch renders and publishes one native PNG");
+let loaded = SEC.read_project_bytes_info(PATH, 16777216);
+let decoded = PNG.decode(loaded.bytes, map{ max_pixels: 64000,
+    max_output_width: 320, max_output_height: 200 });
+expect(decoded.ok and decoded.width == 320 and decoded.height == 200 and
+       SHA256.sha256_hex_bytes(loaded.bytes) == result.sha256,
+    "published artifact validates and matches the reported digest");
+expect((try { WEB.web_screenshot_url(map{ url: "https://example.com", output_path: PATH,
+    width: 320, height: 200, timeout_secs: 15, max_response_bytes: 65536,
+    overwrite: false, confirm: true }); false } catch true),
+    "no-replace publication refuses an occupied target");
+SEC.remove_project_file(PATH);
+print "pb_mcp_web_screenshot_live_pass";

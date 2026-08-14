@@ -1,0 +1,21 @@
+let SYSTEM = import("src/system_tools.sapp");
+let FUNCTIONAL = import("src/functional_registry.sapp");
+fn expect(value, message) { if not value { throw "FAIL process control: " + message; } }
+fn rejected(callable) { return try { callable(); false } catch true; }
+
+let self = import("stdlib:linux_pidfd.sapp").current_pid();
+expect(self.ok and rejected(fn() { SYSTEM.sys_process_kill(map{ pid: self.pid, signal: "TERM", confirm: true }); }),
+    "default-deny policy blocks process signalling before any signal is sent");
+expect(rejected(fn() { SYSTEM.sys_process_kill(map{ pid: 1, confirm: true }); })
+    and rejected(fn() { SYSTEM.sys_process_kill(map{ pid: self.pid, confirm: false }); })
+    and rejected(fn() { SYSTEM.sys_process_kill(map{ pid: self.pid, name: "pblang", confirm: true }); }),
+    "PID 1, missing confirmation, and ambiguous target shape fail closed");
+let record = FUNCTIONAL.classify("sys_process_kill", true);
+expect(record.status == "complete" and not record.public_mcp and len(record.evidence_ids) == 3,
+    "pidfd process control is complete, private, and evidence-backed");
+expect(FUNCTIONAL.validate_arguments("sys_process_kill", map{ pid: 123, signal: "TERM", confirm: true }).ok
+    and FUNCTIONAL.validate_arguments("sys_process_kill", map{ name: "worker", confirm: true }).ok
+    and not FUNCTIONAL.validate_arguments("sys_process_kill", map{ pid: 1, confirm: true }).ok
+    and not FUNCTIONAL.validate_arguments("sys_process_kill", map{ pid: 123, confirm: false }).ok,
+    "published schema requires a single valid target and explicit confirmation");
+print "pb_mcp_process_control_contract_pass";

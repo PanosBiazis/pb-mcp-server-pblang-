@@ -1,0 +1,25 @@
+let ROOTKIT = import("src/rootkit_check_tools.sapp");
+let BENCH = import("stdlib:benchmark.sapp");
+
+let ROWS = 1000; let fixture = "";
+for i ROWS {
+    if i % 100 == 0 { fixture = fixture + "/usr/lib/fixture-" + str(i) + ".so\n"; }
+    else { fixture = fixture + "# inactive fixture " + str(i) + "\n"; }
+}
+
+fn parse_fixture() {
+    let parsed = ROOTKIT.analyze_preload(fixture, ROWS);
+    if not parsed.active or parsed.active_entry_count != 10 or parsed.entries_truncated
+       or parsed.content_exposed or parsed.preload_paths_exposed or parsed.compromise_confirmed {
+        throw "rootkit indicator parser benchmark correctness failure";
+    }
+    return parsed.active_entry_count;
+}
+
+BENCH.warmup(parse_fixture, 1);
+let measured = BENCH.run("ld-so-preload-1000-line-parse", parse_fixture, 7);
+print json_stringify(map{
+    format: "pb_mcp.rootkit-indicator.benchmark.v1", fixture_lines: ROWS,
+    active_entries: 10, warm_samples: 7, external_scanners: 0,
+    result: measured
+});

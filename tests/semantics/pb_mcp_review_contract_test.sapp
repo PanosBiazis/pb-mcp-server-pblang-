@@ -1,0 +1,112 @@
+let REVIEW = import("src/review_tools.sapp");
+let FUNCTIONAL = import("src/functional_registry.sapp");
+let PROTOCOL = import("src/mcp_protocol.sapp");
+
+let ROOT = ".pb-mcp-review-contract";
+let RULEBOOK = ROOT + "/RULES.md";
+
+fn expect(condition, message) {
+    if not condition { throw "FAIL review contract: " + message; }
+}
+
+fn cleanup() {
+    try fs_remove(RULEBOOK) catch nil;
+    try fs_remove(ROOT) catch nil;
+}
+
+fn mcp_call(name, arguments) {
+    return PROTOCOL.handle(map{
+        jsonrpc: "2.0", id: 1, method: "tools/call",
+        params: map{ name: name, arguments: arguments }
+    });
+}
+
+fn main() {
+    cleanup(); fs_mkdirs(ROOT);
+    let secret = "sk-review-contract-secret";
+    let diff = "diff --git a/src/auth.sapp b/src/auth.sapp\n" +
+        "--- a/src/auth.sapp\n+++ b/src/auth.sapp\n@@ -8,2 +8,4 @@\n" +
+        "-let removed = \"http://unsafe.example\";\n" +
+        "+let endpoint = \"http://unsafe.example\";\n" +
+        "+let token = \"" + secret + "\";\n" +
+        "+panic!(\"reachable\");\n" +
+        "diff --git a/tests/auth_test.sapp b/tests/auth_test.sapp\n" +
+        "--- a/tests/auth_test.sapp\n+++ b/tests/auth_test.sapp\n@@ -1,0 +1,1 @@\n+test_auth();\n";
+
+    let risk = REVIEW.review_diff_risk(map{ diff: diff, max_findings: 20 });
+    expect(risk.format == "pb_mcp.review_diff_risk.v2" and risk.risk == "critical" and
+           risk.analysis_complete and len(risk.findings) >= 3 and
+           risk.findings[0].file == "src/auth.sapp" and risk.findings[0].line >= 8 and
+           not str_contains(json_stringify(risk), secret) and risk.confirmed_vulnerability_count == 0,
+        "risk review must return bounded line evidence while redacting secret-shaped content");
+
+    let security = REVIEW.review_focused_review(map{ diff: diff, focus: "security" });
+    let correctness = REVIEW.review_focused_review(map{ diff: diff, concern: "correctness" });
+    expect(security.focus == "security" and len(security.findings) == 2 and
+           correctness.focus == "correctness" and len(correctness.findings) == 1,
+        "focused reviews must scan only relevant added-line patterns");
+    let removed_only = REVIEW.review_focused_review(map{
+        diff: "--- a/x\n+++ b/x\n@@ -1 +0,0 @@\n-http://removed.example\n", focus: "security"
+    });
+    expect(len(removed_only.findings) == 0,
+        "removed vulnerable-looking lines must not be reported as newly introduced findings");
+
+    let covered = REVIEW.review_missing_tests(map{ diff: diff });
+    let uncovered = REVIEW.review_missing_tests(map{
+        diff: "--- a/src/cache.sapp\n+++ b/src/cache.sapp\n@@ -1 +1 @@\n+fn cache() { return 1; }\n" });
+    expect(not covered.missing_tests_likely and len(covered.coverage) == 1 and
+           covered.coverage[0].changed_test_evidence and
+           uncovered.missing_tests_likely and uncovered.uncovered == ["src/cache.sapp"] and
+           str_contains(uncovered.analysis_scope, "not inferred"),
+        "missing-test review must correlate each changed module and state its inference limit");
+
+    let packet = REVIEW.review_pr_packet(map{ diff: diff, max_findings: 20 });
+    expect(packet.format == "pb_mcp.review_pr_packet.v2" and packet.analysis_complete and
+           packet.summary.changed_files == 2 and packet.summary.uncovered_changed_modules == 0 and
+           len(packet.manual_sections_required) == 3,
+        "PR packet must compose shared analyzers without fabricating manual rollout details");
+
+    let inline = REVIEW.review_rulebook_check(map{
+        diff: diff, rules: [map{ name: "No plaintext", pattern: "http://" }]
+    });
+    expect(not inline.ok and len(inline.matches) == 1 and inline.literal_matching_only and
+           not inline.regex_execution and inline.matches[0].line == 8,
+        "inline rulebook must use literal added-line matching only");
+    fs_write(RULEBOOK, "# Review rules\n\n### Rule: No panic\nPattern: panic!(\n");
+    let file_rules = REVIEW.review_rulebook_check(map{ diff: diff, rulebook_path: RULEBOOK });
+    expect(not file_rules.ok and file_rules.rules_checked == 1 and
+           file_rules.rulebook.source == "project-file" and file_rules.rulebook.race_resistant,
+        "Markdown rulebooks must use bounded descriptor-held project reads");
+    expect((try REVIEW.review_rulebook_check(map{ diff: diff, rules: [] }) catch "blocked") == "blocked" and
+           (try REVIEW.review_focused_review(map{ diff: diff, focus: "everything" }) catch "blocked") == "blocked" and
+           (try REVIEW.review_diff_risk(map{ diff: diff, text: diff }) catch "blocked") == "blocked",
+        "direct calls must reject empty rules, unknown focus, and ambiguous diff aliases");
+
+    let names = ["review_diff_risk", "review_focused_review", "review_missing_tests",
+        "review_pr_packet", "review_rulebook_check"];
+    for i len(names) {
+        let state = FUNCTIONAL.classify(names[i], true);
+        let arguments = map{ diff: "+safe\n" };
+        if names[i] == "review_rulebook_check" {
+            arguments.rules = [map{ name: "x", pattern: "deny" }];
+        } else if names[i] == "review_focused_review" {
+            arguments.focus = "security";
+        }
+        let found = mcp_call(names[i], arguments);
+        expect(state.status == "complete" and state.public_mcp and len(state.evidence_ids) >= 2 and
+               not found.value.result.isError,
+            names[i] + " must be evidence-backed and callable through public MCP");
+    }
+    expect(FUNCTIONAL.validate_arguments("review_diff_risk", map{ diff: diff }).ok and
+           not FUNCTIONAL.validate_arguments("review_diff_risk", map{ diff: diff, text: diff }).ok and
+           not FUNCTIONAL.validate_arguments("review_rulebook_check", map{ diff: diff }).ok and
+           not FUNCTIONAL.validate_arguments("review_focused_review", map{
+               diff: diff, focus: "security", concern: "security"
+           }).ok,
+        "public schemas must enforce aliases, bounds, and required rule sources");
+
+    cleanup();
+    print "pb_mcp_review_contract_pass";
+}
+
+main();

@@ -1,0 +1,79 @@
+let WEB = import("src/web_tools.sapp");
+let NETWORK = import("src/sandbox_network.sapp");
+fn expect(value, message) { if not value { throw "FAIL web network: " + message; } }
+fn rejected(work) { return try { work(); false } catch true; }
+
+if (try env_get("PB_MCP_WEB_NETWORK_CHILD") catch "") != "1" {
+    let runtime = "../pblang/target/release/pblang";
+    let denied = proc_spawn_wait("/usr/bin/env", ["-u", "PB_WEB_NETWORK_ENABLE",
+        "-u", "PB_WEB_DOWNLOAD_ENABLE", "PB_MCP_WEB_NETWORK_CHILD=1",
+        "PB_NETWORK_PROFILE=local", runtime, "run",
+        "tests/semantics/pb_mcp_web_network_contract_test.sapp", "--allow-all"]);
+    expect(denied.exit_code == 0 and str_contains(denied.stdout, "pb_mcp_web_network_default_deny_pass"),
+        "default-deny child failed: " + denied.stderr);
+    let enabled = proc_spawn_wait("/usr/bin/env", ["PB_WEB_NETWORK_ENABLE=1",
+        "PB_WEB_DOWNLOAD_ENABLE=1", "PB_MCP_WEB_NETWORK_CHILD=1",
+        "PB_NETWORK_PROFILE=local", runtime, "run",
+        "tests/semantics/pb_mcp_web_network_contract_test.sapp", "--allow-all"]);
+    expect(enabled.exit_code == 0 and str_contains(enabled.stdout, "pb_mcp_web_network_enabled_pass"),
+        "enabled child failed: " + enabled.stderr);
+    print "pb_mcp_web_network_contract_pass";
+    return;
+}
+
+if (try env_get("PB_WEB_NETWORK_ENABLE") catch "") != "1" {
+    expect(rejected(fn() { WEB.web_api_call(map{ url: "https://example.com/" }); })
+           and rejected(fn() { WEB.web_download_file(map{
+               url: "https://example.com/", output_path: "fixture.bin", confirm: true
+           }); }), "web network and download effects are default deny");
+    print "pb_mcp_web_network_default_deny_pass";
+    return;
+}
+
+let valid = NETWORK.validate_request_for(map{
+    url: "https://example.com/api?q=1", method: "POST",
+    header_map: map{ "Content-Type": "application/json" }, body: "{}",
+    timeout_secs: 5, max_response_bytes: 4096
+}, "fixture web request", "PB_WEB_NETWORK_ENABLE");
+
+expect(valid.ok and valid.secure_transport and not valid.redirects_allowed
+       and not valid.credentials_in_argv and valid.body_bytes == 2,
+    "web tools share the hardened HTTPS request validation contract");
+expect(rejected(fn() { NETWORK.validate_request_for(map{ url: "http://example.com/" },
+           "fixture", "PB_WEB_NETWORK_ENABLE"); })
+       and rejected(fn() { NETWORK.validate_request_for(map{ url: "https://127.0.0.1/" },
+           "fixture", "PB_WEB_NETWORK_ENABLE"); })
+       and rejected(fn() { NETWORK.validate_request_for(map{ url: "https://user:pass@example.com/" },
+           "fixture", "PB_WEB_NETWORK_ENABLE"); })
+       and rejected(fn() { WEB.web_api_call(map{ url: "https://example.com/", typo: true }); }),
+    "plaintext, private literals, embedded credentials and unknown options fail closed");
+
+// Invalid public DNS names exercise the complete transport failure path
+// without relying on internet availability or writing a partial file.
+let response = WEB.web_api_call(map{
+    url: "https://pb-mcp-contract.invalid/", timeout_secs: 2, max_response_bytes: 1024
+});
+expect(not response.ok and response.ssrf_fail_closed and response.capability == "PB_WEB_NETWORK_ENABLE",
+    "API transport fails closed on resolution failure");
+
+let output = ".pb-mcp-web-contract-download.bin";
+try fs_remove(output) catch nil;
+let published = WEB._publish_download(output, [0, 1, 2, 255], false);
+expect(published.ok and published.atomic and published.race_resistant
+       and published.bytes == 4 and fs_read_bytes(output) == [0, 1, 2, 255]
+       and published.sha256 == "3d1f57c984978ef98a18378c8166c1cb8ede02c03eeb6aee7e2f121dfeee3e56",
+    "successful binary publication is atomic, bounded and hash verified");
+expect(rejected(fn() { WEB._publish_download(output, [3], false); }),
+    "default publication never replaces an existing file");
+let replaced = WEB._publish_download(output, [3], true);
+expect(replaced.ok and replaced.overwrite and fs_read_bytes(output) == [3],
+    "explicit overwrite atomically replaces the complete file");
+try fs_remove(output) catch nil;
+let download = WEB.web_download_file(map{
+    url: "https://pb-mcp-contract.invalid/", output_path: output,
+    timeout_secs: 2, max_response_bytes: 1024, confirm: true
+});
+expect(not download.ok and download.executed and not download.published and not fs_exists(output),
+    "failed downloads never publish partial files");
+
+print "pb_mcp_web_network_enabled_pass";

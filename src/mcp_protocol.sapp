@@ -13,8 +13,10 @@ let SUPPORTED_PROTOCOL_VERSIONS = ["2025-06-18", "2025-03-26", "2024-11-05"];
 let MAX_METHOD_CHARS = 128;
 let MAX_CURSOR_CHARS = 16;
 let TOOLS_PAGE_SIZE = 100;
-let _discoverable_cache = [];
-let _discoverable_ready = false;
+let _public_discoverable_cache = [];
+let _public_discoverable_ready = false;
+let _authenticated_discoverable_cache = [];
+let _authenticated_discoverable_ready = false;
 
 fn _contains(values, wanted) {
     for i len(values) { if values[i] == wanted { return true; } }
@@ -37,6 +39,7 @@ fn _result(id, value) {
 
 fn _tool_descriptor(entry) {
     let state = try entry.functional_status catch "missing";
+    let visibility = if try entry.public_mcp catch false { "public" } else { "authenticated" };
     let status_note = "[PBLang functional status: " + state + ".] ";
     return map{
         name: entry.name,
@@ -51,6 +54,7 @@ fn _tool_descriptor(entry) {
         _meta: map{
             "pblang/functionalStatus": state,
             "pblang/routingStatus": try entry.port_status catch "routed",
+            "pblang/visibility": visibility,
             "pblang/evidenceIds": try entry.evidence_ids catch []
         }
     };
@@ -61,12 +65,31 @@ fn _entry_named(entries, name) {
     return false;
 }
 
-fn _discoverable_entries() {
-    if _discoverable_ready { return _discoverable_cache; }
+fn _native_annotations(name) {
+    let read_only = name == "identity_self" or name == "identity_status" or
+        name == "user_get" or name == "user_list" or name == "organization_get" or
+        name == "organization_list" or name == "organization_members" or
+        name == "organization_authorize" or name == "identity_credential_list";
+    return map{ read_only: read_only,
+        destructive: name == "organization_member_remove" or
+            name == "identity_credential_revoke" or name == "user_status_set" or
+            name == "organization_status_set" or name == "system_admin_set",
+        open_world: false };
+}
+
+fn _discoverable_entries(authenticated = false) {
+    if authenticated and _authenticated_discoverable_ready {
+        return _authenticated_discoverable_cache;
+    }
+    if not authenticated and _public_discoverable_ready {
+        return _public_discoverable_cache;
+    }
     let all = catalog.implemented_catalog();
     let entries = [];
     for ai len(all) {
-        if try all[ai].public_mcp catch false { entries[len(entries)] = all[ai]; }
+        if authenticated or (try all[ai].public_mcp catch false) {
+            entries[len(entries)] = all[ai];
+        }
     }
     let meta_result = router.call("server_meta_tools", map{});
     let meta_tools = try meta_result.value.tools catch [];
@@ -92,10 +115,12 @@ fn _discoverable_entries() {
             let name = str(names[ni]);
             let record = functional.classify(name, true);
             if record.public_mcp and not _entry_named(entries, name) {
+                let annotations = _native_annotations(name);
                 entries[len(entries)] = map{
                     name: name,
                     description: "PBLang-native " + str(groups[gi].name) + " extension tool",
-                    read_only: false, destructive: false, open_world: false,
+                    read_only: annotations.read_only, destructive: annotations.destructive,
+                    open_world: annotations.open_world,
                     functional_status: record.status, port_status: "native",
                     input_schema: record.input_schema, evidence_ids: record.evidence_ids,
                     public_mcp: true
@@ -103,9 +128,14 @@ fn _discoverable_entries() {
             }
         }
     }
-    _discoverable_cache = entries;
-    _discoverable_ready = true;
-    return _discoverable_cache;
+    if authenticated {
+        _authenticated_discoverable_cache = entries;
+        _authenticated_discoverable_ready = true;
+        return _authenticated_discoverable_cache;
+    }
+    _public_discoverable_cache = entries;
+    _public_discoverable_ready = true;
+    return _public_discoverable_cache;
 }
 
 fn _parse_cursor(params) {
@@ -119,10 +149,10 @@ fn _parse_cursor(params) {
     return map{ ok: true, offset: offset };
 }
 
-fn _tools_list(params) {
+fn _tools_list(params, principal = nil) {
     let cursor = _parse_cursor(params);
     if not cursor.ok { return cursor; }
-    let entries = _discoverable_entries();
+    let entries = _discoverable_entries(principal != nil);
     let page = [];
     let stop = cursor.offset + TOOLS_PAGE_SIZE;
     if stop > len(entries) { stop = len(entries); }
@@ -141,7 +171,7 @@ fn _tool_content(value) {
     return try JSON.stringify(value) catch str(value);
 }
 
-fn _tools_call(params) {
+fn _tools_call(params, principal = nil, identity_store = nil, organization_scope = nil) {
     let name = try params.name catch nil;
     if type(name) != "string" or str_trim(name) == "" or len(name) > 256 {
         return map{ protocol_error: true, code: -32602, error: "tools/call requires a bounded non-empty string params.name" };
@@ -160,10 +190,11 @@ fn _tools_call(params) {
             error: "tools/call refused: " + access.reason
         };
     }
-    if access.status == "blocked" or not (try access.public_mcp catch false) {
+    if access.status == "blocked" or
+       (not (try access.public_mcp catch false) and principal == nil) {
         return map{
             protocol_error: true, code: -32001,
-            error: "tools/call refused: tool is not authorized on the public MCP surface"
+            error: "tools/call refused: private tool requires an authenticated principal"
         };
     }
     let validation = functional.validate_arguments(name, args);
@@ -172,7 +203,7 @@ fn _tools_call(params) {
         if validation.status == "blocked" { code = -32001; }
         return map{ protocol_error: true, code: code, error: "tools/call refused: " + validation.error };
     }
-    let called = router.call(name, args);
+    let called = router.call_as(name, args, principal, identity_store, organization_scope);
     if called.ok {
         let structured = if type(called.value) == "map" { called.value } else { map{ value: called.value } };
         return map{ ok: true, value: map{
@@ -208,7 +239,7 @@ fn _initialize(params) {
 // Returns {kind:"response", value}, {kind:"notification"}, or
 // {kind:"invalid", value}. HTTP and future stdio transports share this exact
 // validation and dispatch contract.
-fn handle(message) {
+fn handle_as(message, principal = nil, identity_store = nil, organization_scope = nil) {
     if type(message) != "map" {
         return map{ kind: "invalid", value: _error(nil, -32600, "Invalid Request: a single JSON object is required") };
     }
@@ -244,12 +275,12 @@ fn handle(message) {
     }
     if method == "ping" { return map{ kind: "response", value: _result(id, map{}) }; }
     if method == "tools/list" {
-        let listed = _tools_list(params);
+        let listed = _tools_list(params, principal);
         if listed.ok { return map{ kind: "response", value: _result(id, listed.value) }; }
         return map{ kind: "response", value: _error(id, -32602, listed.error) };
     }
     if method == "tools/call" {
-        let called = _tools_call(params);
+        let called = _tools_call(params, principal, identity_store, organization_scope);
         if try called.protocol_error catch false {
             return map{ kind: "response", value: _error(id, called.code, called.error) };
         }
@@ -258,11 +289,18 @@ fn handle(message) {
     return map{ kind: "response", value: _error(id, -32601, "Method not found: " + method) };
 }
 
+fn handle(message) { return handle_as(message, nil); }
+
 fn supported_versions() { return SUPPORTED_PROTOCOL_VERSIONS; }
 
 // Standard MCP stdio transport: one compact JSON-RPC message per input line and
 // no non-protocol output on stdout. EOF terminates the child process cleanly.
 fn serve_stdio() {
+    let principal = try env_get("PB_MCP_PRINCIPAL") catch nil;
+    if principal != nil and (type(principal) != "string" or
+       not regex_match(principal, "^[a-z][a-z0-9_-]{2,63}$")) {
+        throw "PB_MCP_PRINCIPAL must match ^[a-z][a-z0-9_-]{2,63}$ when configured";
+    }
     loop {
         let line = read_line();
         if line == nil { return; }
@@ -273,7 +311,7 @@ fn serve_stdio() {
             if parsed == nil {
                 print JSON.stringify(_error(nil, -32700, "Parse error: malformed JSON"));
             } else {
-                let handled = handle(parsed);
+                let handled = handle_as(parsed, principal);
                 // Valid notifications deliberately produce no stdout message.
                 // Invalid notifications are also silent under JSON-RPC 2.0.
                 if handled.kind == "response" or (handled.kind == "invalid" and not (try handled.notification catch false)) {
@@ -284,4 +322,4 @@ fn serve_stdio() {
     }
 }
 
-export handle, supported_versions, serve_stdio;
+export handle, handle_as, supported_versions, serve_stdio;

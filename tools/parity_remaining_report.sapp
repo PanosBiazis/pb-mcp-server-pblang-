@@ -1,0 +1,46 @@
+// Summarize the machine-readable Rust-to-PBLang parity manifest without jq.
+
+let FS = import("src/security.sapp");
+let OS = import("stdlib:os.sapp");
+
+fn fail(message) { throw "parity_remaining_report: " + message; }
+
+fn main() {
+    let path = "release/PB-MCP-rust-pblang-parity.json";
+    let args = OS.script_args();
+    if len(args) > 1 { fail("expected at most one manifest path"); }
+    if len(args) == 1 { path = FS.safe_rel_path(args[0], path); }
+    let loaded = FS.read_project_text_info(path, 8388608);
+    if loaded.truncated { fail("manifest exceeds the 8 MiB bound"); }
+    let manifest = try json_parse(loaded.text) catch nil;
+    if type(manifest) != "map" or type(try manifest.remaining_tools catch nil) != "array" {
+        fail("invalid parity manifest");
+    }
+    let groups = map{};
+    for i len(manifest.remaining_tools) {
+        let item = manifest.remaining_tools[i];
+        let category = str(try item.category catch "unknown");
+        let status = str(try item.status catch "unknown");
+        if not map_has(groups, category) {
+            groups[category] = map{ category: category, total: 0,
+                missing: 0, "plan-only": 0, blocked: 0, tools: [] };
+        }
+        let row = groups[category]; row.total = row.total + 1;
+        if map_has(row, status) { row[status] = row[status] + 1; }
+        row.tools[len(row.tools)] = map{ name: str(try item.name catch ""), status: status };
+    }
+    let categories = map_keys(groups); array_sort(categories);
+    let rows = [];
+    for i len(categories) { rows[len(rows)] = groups[categories[i]]; }
+    print json_stringify(map{
+        format: "pb_mcp.parity-remaining-summary.v1",
+        source: path,
+        source_sha256: sha256(loaded.text),
+        total: try manifest.unique_tool_count catch 0,
+        complete: try manifest.counts.complete catch 0,
+        remaining: len(manifest.remaining_tools),
+        categories: rows
+    });
+}
+
+main();

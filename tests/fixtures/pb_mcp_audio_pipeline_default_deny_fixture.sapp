@@ -1,0 +1,28 @@
+let MEDIA = import("src/media_tools.sapp");
+let PCM = import("stdlib:audio_pcm.sapp");
+
+let ROOT = ".pb-mcp-audio-pipeline-deny";
+fs_mkdirs(ROOT);
+fs_write_bytes(ROOT + "/source.wav", PCM.encode_wav(map{
+    format: PCM.FORMAT, sample_rate: 8000, channels: 1,
+    samples: [0, 1000, -1000, 0, 0, 0, 0, 0]
+}));
+let mode = try env_get("PB_MCP_AUDIO_DENY_MODE") catch "read";
+let denied = false;
+if mode == "read" or mode == "public" {
+    denied = try { MEDIA.audio_tool("audio_waveform", map{ path: ROOT + "/source.wav" }); false } catch true;
+} elif mode == "write" {
+    denied = try { MEDIA.audio_tool("audio_reverse", map{
+        path: ROOT + "/source.wav", output: ROOT + "/out.wav"
+    }); false } catch true;
+} elif mode == "codec" {
+    denied = try { MEDIA.audio_tool("audio_convert", map{
+        path: ROOT + "/source.wav", target_format: "mp3", output: ROOT + "/out.mp3"
+    }); false } catch true;
+} else { throw "unknown deny mode"; }
+try fs_remove(ROOT + "/source.wav") catch nil;
+try fs_remove(ROOT + "/out.wav") catch nil;
+try fs_remove(ROOT + "/out.mp3") catch nil;
+try fs_remove(ROOT) catch nil;
+if not denied { throw "audio pipeline " + mode + " policy must fail closed"; }
+print "default_deny_pass:" + mode;

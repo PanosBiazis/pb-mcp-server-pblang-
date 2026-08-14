@@ -1,0 +1,23 @@
+let CAN=import("stdlib:linux_can.sapp");let NET=import("src/net_iot_tools.sapp");
+let REGISTRY=import("src/functional_registry.sapp");
+fn expect(value,message){if not value{throw "FAIL MCP CAN: "+message;}}
+fn rejected(work){return try { work(); false } catch true;}
+
+let frame=CAN.parse_classic_frame([35,1,0,0,3,0,0,0,222,173,190,0,0,0,0,0]);
+expect(frame.ok and frame.id==291 and frame.data_hex=="DE AD BE","typed classic CAN parser");
+expect(rejected(fn(){NET.iot_tool("iot_can_bus_read",map{interface:"can0"});}),
+    "restricted profile denies CAN before socket access");
+expect(rejected(fn(){NET.iot_tool("iot_can_bus_read",map{interface:"can0",unknown:true});}),
+    "unknown arguments fail closed");
+
+let record=REGISTRY.classify("iot_can_bus_read",true);
+expect(record.status=="complete" and not record.public_mcp,"CAN tool complete and private");
+expect(REGISTRY.validate_arguments("iot_can_bus_read",map{interface:"can0",count:20,timeout_ms:500}).ok
+    and not REGISTRY.validate_arguments("iot_can_bus_read",map{interface:"can0",count:1001}).ok,
+    "registry enforces CAN bounds");
+
+let child=proc_spawn_wait("/usr/bin/env",["PB_NETWORK_PROFILE=local","PB_IOT_CAN_READ_ENABLE=1",
+    "../pblang/target/release/pblang","run","tests/fixtures/pb_mcp_can_capability_fixture.sapp","--allow-all"]);
+expect(child.exit_code==0 and str_contains(child.stdout,"pb_mcp_can_capability_pass"),
+    "enabled adapter reaches PF_CAN and rejects a missing interface without fallback: "+child.stderr);
+print "pb_mcp_can_contract_pass";

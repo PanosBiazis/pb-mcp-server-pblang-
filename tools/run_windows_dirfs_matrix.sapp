@@ -1,0 +1,72 @@
+// Physical Windows x86-64 release lane. This tool invokes one fixed PBLang
+// test source, publishes immutable identities, and cannot manufacture a pass on
+// another platform.
+
+let ABI = import("stdlib:windows_native_abi.sapp");
+let EVIDENCE = import("src/windows_dirfs_evidence.sapp");
+let SECURE = import("stdlib:secure_file.sapp");
+let LOCK = import("src/reproducible_lock.sapp");
+
+if platform() != "windows" { throw "physical Windows directory-handle matrix requires a Windows host"; }
+let arch = str_lower(str(try env_get("PROCESSOR_ARCHITEW6432") catch ""));
+if arch == "" { arch = str_lower(str(try env_get("PROCESSOR_ARCHITECTURE") catch "")); }
+if not str_contains(arch, "amd64") and not str_contains(arch, "x86_64") {
+    throw "physical Windows directory-handle matrix requires x86-64";
+}
+
+let root = try env_get("PBLANG_ROOT") catch "../pblang";
+let runtime = try env_get("PBLANG_BIN") catch "../pblang/target/release/pblang.exe";
+let test_path = str(root) + "/tests/semantics/windows_dirfs_live_test.sapp";
+let test_source = try fs_read(test_path) catch nil;
+if test_source == nil { throw "physical Windows directory-handle test source is unavailable"; }
+let test_source_sha256 = sha256(test_source);
+if test_source_sha256 != EVIDENCE.EXPECTED_TEST_SOURCE_SHA256 {
+    throw "physical Windows directory-handle test source differs from the reviewed release contract";
+}
+fs_mkdirs("release/windows");
+let bridge_path = cwd() + "\\release\\windows\\pblang-win64-abi.dll";
+let bridge = ABI.write_package_artifact(bridge_path);
+if not bridge.ok { throw "packaged Win64 ABI bridge cannot be generated"; }
+env_set("PBLANG_WINDOWS_ABI_BRIDGE", bridge_path);
+
+let lock_source = SECURE.read_text("pblang.lock", 1048576, false);
+if not lock_source.ok { throw "portable pblang.lock cannot be read through the Windows handle backend"; }
+let lock = LOCK.inspect_lock(lock_source.text);
+if not lock.ok or not map_has(lock.dependency_digests, "stdlib") {
+    throw "pblang.lock is not portable or has no verified stdlib digest";
+}
+let stdlib_sha256 = lock.dependency_digests.stdlib;
+
+let version_run = proc_spawn_wait(str(runtime), ["--version"]);
+let runtime_version = str_trim(try version_run.stdout catch "");
+if version_run.exit_code != 0 or runtime_version == "" { throw "PBLang runtime identity cannot be read"; }
+let runtime_bytes = try fs_read_bytes(str(runtime)) catch nil;
+if type(runtime_bytes) != "array" or len(runtime_bytes) < 1 or len(runtime_bytes) > 268435456 {
+    throw "PBLang runtime binary exceeds the identity bound or cannot be read";
+}
+let runtime_sha256 = sha256(runtime_bytes);
+let result = proc_spawn_wait(str(runtime), ["run", test_path, "--allow-all"]);
+let passed = result.exit_code == 0 and str_contains(result.stdout, "windows_dirfs_live_pass");
+let checks = map{
+    binary_roundtrip: passed, bounded_exact_read: passed, bounded_prefix_read: passed,
+    bounded_range_read: passed,
+    exclusive_collision: passed, atomic_replacement: passed, metadata_and_listing: passed,
+    descriptor_lock: passed, path_confinement: passed, reparse_refusal: passed, handle_remove: passed
+};
+let report = map{ format: "pb_mcp.windows-dirfs-physical-matrix.v1",
+    contract_revision: EVIDENCE.CONTRACT_REVISION, generated_at_ms: now_ms(),
+    platform: "windows", architecture: "x86_64", physical_host: true,
+    complete: passed, passed: if passed { 11 } else { 0 }, failed: if passed { 0 } else { 11 },
+    checks: checks, bridge_sha256: bridge.sha256, stdlib_sha256: stdlib_sha256,
+    runtime_version: runtime_version, runtime_sha256: runtime_sha256,
+    test_source_sha256: test_source_sha256, root_relative_ntcreatefile: true,
+    obj_dont_reparse: true, pathname_fallback: false,
+    exit_code: result.exit_code, output_marker: if passed { "windows_dirfs_live_pass" } else { "failed" } };
+let classified = EVIDENCE.verify(report, stdlib_sha256, test_source_sha256); report.production_gate_passed = classified.ok;
+if not SECURE.write_text_atomic("release/PB-MCP-windows-dirfs-matrix.json",
+    json_stringify(report), true, false).ok {
+    throw "physical Windows evidence cannot be published atomically";
+}
+print json_stringify(map{ report: "release/PB-MCP-windows-dirfs-matrix.json",
+    production_gate_passed: classified.ok, passed: report.passed, failed: report.failed });
+if not classified.ok { throw "physical Windows directory-handle matrix failed"; }

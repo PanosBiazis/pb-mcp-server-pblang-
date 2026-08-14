@@ -1,0 +1,78 @@
+let FIREWALL = import("src/firewall_tools.sapp");
+let PROTECT = import("src/protect_tools.sapp");
+let REGISTRY = import("src/functional_registry.sapp");
+let CATALOG = import("src/catalog.sapp");
+let SEC = import("src/security.sapp");
+
+fn fail(message) { throw "FAIL pb_mcp_firewall_contract: " + message; }
+fn expect(value, message) { if value != true { fail(message); } }
+fn rejected(action) { return (try { action(); false } catch true); }
+
+let nft = FIREWALL.parse_nft(
+    "table inet filter {\n chain input { type filter hook input priority 0; policy drop; }\n" +
+    " tcp dport { 22, 443 } accept\n udp dport 53 accept\n}\n", 20);
+expect(nft.parse_complete and nft.chain_count == 1 and nft.default_deny_chains == 1
+       and nft.allow_rule_count == 2 and len(nft.policy_allowed_ports) == 3,
+    "nft parser extracts bounded allow policy and default deny evidence");
+for i len(nft.policy_allowed_ports) {
+    expect(not nft.policy_allowed_ports[i].listening_socket_verified
+           and nft.policy_allowed_ports[i].meaning == "firewall-policy-allowed",
+        "nft policy ports are never mislabeled as listening sockets");
+}
+
+let iptables = FIREWALL.parse_iptables(
+    "*filter\n:INPUT DROP [0:0]\n-A INPUT -p tcp --dport 22 -j ACCEPT\n" +
+    "-A INPUT -p udp --dport 53 -j ACCEPT\n-A INPUT -j DROP\nCOMMIT\n", 20);
+expect(iptables.default_deny_chains == 1 and iptables.allow_rule_count == 2
+       and len(iptables.policy_allowed_ports) == 2,
+    "iptables-save parser handles default policy and explicit accepts");
+
+let ufw = FIREWALL.parse_ufw(
+    "Status: active\n\nTo Action From\n22/tcp ALLOW Anywhere\n53/udp ALLOW Anywhere\n", 20);
+expect(ufw.parse_complete and ufw.active and ufw.allow_rule_count == 2
+       and len(ufw.policy_allowed_ports) == 2,
+    "UFW parser reports active state and normalized policy ports");
+let inactive = FIREWALL.parse_ufw("Status: inactive\n", 20);
+expect(inactive.parse_complete and not inactive.active,
+    "inactive UFW state is distinguished from active");
+
+expect(rejected(fn() { PROTECT.protect_firewall_status(map{ unknown: true }); }),
+    "unknown live arguments fail closed");
+if SEC.bool_env("PB_MCP_FIREWALL_LIVE", false) {
+    let live = PROTECT.protect_firewall_status(map{
+        timeout_seconds: 3, max_output_bytes: 32768, max_rules: 100
+    });
+    expect(live.format == "pb_mcp.protect_firewall_status.v2"
+           and live.installed_backend_count >= live.accessible_backend_count
+           and not live.listening_ports_verified and not live.raw_output_exposed
+           and live.bounded_output and live.bounded_runtime and not live.shell_used,
+        "live status is bounded, minimized, and does not overclaim socket state");
+    expect(live.state == "configured-default-deny" or live.state == "configured"
+           or live.state == "no-rules-observed" or live.state == "permission-denied"
+           or live.state == "inspection-failed" or live.state == "unavailable",
+        "live status returns one explicit evidence state");
+    if live.permission_denied_backend_count > 0 and live.accessible_backend_count == 0 {
+        expect(live.state == "permission-denied" and not live.ok and not live.complete,
+            "permission denial never becomes inactive or an empty successful ruleset");
+    }
+    for i len(live.probes) {
+        expect(not live.probes[i].raw_output_exposed and not live.probes[i].shell_used,
+            "probe evidence never returns raw privileged output or shell execution");
+    }
+}
+
+let record = REGISTRY.classify("protect_firewall_status", true);
+expect(record.status == "complete" and not record.public_mcp
+       and len(record.evidence_ids) == 3,
+    "firewall status has exact private completion evidence");
+let discovered = CATALOG.find_tool("protect_firewall_status");
+expect(discovered != nil and discovered.functional_status == "complete"
+       and not discovered.public_mcp and discovered.read_only,
+    "firewall status is honestly discoverable as a private read-only tool");
+expect(REGISTRY.validate_arguments("protect_firewall_status", map{
+    timeout_seconds: 5, max_output_bytes: 65536, max_rules: 500, include_rules: false
+}).ok and not REGISTRY.validate_arguments("protect_firewall_status", map{
+    timeout_seconds: 16
+}).ok, "firewall schema enforces exact runtime bounds");
+
+print "pb_mcp_firewall_contract_pass";

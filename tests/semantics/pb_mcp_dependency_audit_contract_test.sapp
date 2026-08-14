@@ -1,0 +1,128 @@
+let PROTECT = import("src/protect_tools.sapp");
+let SEC = import("src/security.sapp");
+let FUNCTIONAL = import("src/functional_registry.sapp");
+let PROTOCOL = import("src/mcp_protocol.sapp");
+
+let ROOT = ".pb-mcp-dependency-audit-contract";
+
+fn expect(condition, message) { if not condition { throw message; } }
+fn rejected(fn_) { return try { fn_(); false } catch true; }
+
+fn cleanup() {
+    let files = [
+        "pblang.toml", "pblang.lock", "Cargo.toml", "Cargo.lock",
+        "package.json", "package-lock.json", "requirements.txt", "bad/package.json",
+        "clean/Cargo.toml", "clean/Cargo.lock"
+    ];
+    for i len(files) { try SEC.remove_project_path(ROOT + "/" + files[i]) catch nil; }
+    try SEC.remove_project_path(ROOT + "/bad") catch nil;
+    try SEC.remove_project_path(ROOT + "/clean") catch nil;
+    try SEC.remove_project_path(ROOT) catch nil;
+}
+
+fn has_code(rows, code) {
+    for i len(rows) { if rows[i].code == code { return true; } }
+    return false;
+}
+
+fn main() {
+    if platform() != "linux" { throw "dependency audit contract requires Linux descriptor reads"; }
+    cleanup();
+    SEC.ensure_project_dir(ROOT);
+    SEC.ensure_project_dir(ROOT + "/bad");
+    SEC.ensure_project_dir(ROOT + "/clean");
+    SEC.write_project_text_atomic(ROOT + "/pblang.toml",
+        "[package]\nname = \"fixture\"\n[dependencies]\n" +
+        "unsafe = { path = \"/tmp/machine-only\", version = \"*\" }\n");
+    SEC.write_project_text_atomic(ROOT + "/pblang.lock",
+        "[dependencies.unsafe]\npath = \"/tmp/machine-only\"\n");
+    SEC.write_project_text_atomic(ROOT + "/Cargo.toml",
+        "[package]\nname = \"fixture\"\nversion = \"0.1.0\"\n" +
+        "[dependencies]\nserde = \"1.0.0\"\nfloating = \"*\"\n" +
+        "remote = { git = \"https://example.invalid/repo\" }\n");
+    SEC.write_project_text_atomic(ROOT + "/Cargo.lock",
+        "[[package]]\nname = \"serde\"\nversion = \"1.0.0\"\n");
+    SEC.write_project_text_atomic(ROOT + "/package.json", json_stringify(map{
+        name: "fixture", version: "1.0.0",
+        dependencies: map{ lodash: "4.17.21", floating: "latest" },
+        scripts: map{ postinstall: "node setup.js" }
+    }));
+    SEC.write_project_text_atomic(ROOT + "/package-lock.json", json_stringify(map{
+        name: "fixture", version: "1.0.0", lockfileVersion: 2,
+        dependencies: map{ lodash: map{ version: "4.17.21" } }
+    }));
+    SEC.write_project_text_atomic(ROOT + "/requirements.txt",
+        "requests==2.32.0\nflask>=3\ngit+https://example.invalid/tool.git\n");
+    SEC.write_project_text_atomic(ROOT + "/bad/package.json", "{ invalid json");
+    SEC.write_project_text_atomic(ROOT + "/clean/Cargo.toml",
+        "[package]\nname = \"clean\"\nversion = \"0.1.0\"\n" +
+        "[dependencies]\nserde = \"1.0.0\"\n");
+    SEC.write_project_text_atomic(ROOT + "/clean/Cargo.lock",
+        "[[package]]\nname = \"serde\"\nversion = \"1.0.0\"\n");
+
+    let no_db = PROTECT.protect_dependency_audit(map{
+        path: ROOT, max_depth: 3, max_files: 30, max_findings: 50
+    });
+    expect(not no_db.ok and no_db.vulnerability_status == "not-checked" and
+           not no_db.advisory_database_checked and not no_db.clean_claimed and
+           no_db.policy_finding_count >= 7 and no_db.error_count == 1 and
+           not no_db.scan_complete and no_db.scanned_manifests == 5 and
+           no_db.scanned_lockfiles == 4 and no_db.subprocesses_executed == false,
+        "policy and parse errors fail closed without a false vulnerability-clean verdict");
+    expect(has_code(no_db.findings, "absolute-path-dependency") and
+           has_code(no_db.findings, "missing-content-digest") and
+           has_code(no_db.findings, "unpinned-git-dependency") and
+           has_code(no_db.findings, "wildcard-version") and
+           has_code(no_db.findings, "install-hook") and
+           has_code(no_db.findings, "unpinned-version") and
+           has_code(no_db.findings, "url-or-editable-dependency"),
+        "PBLang, Cargo, npm, and Python policy findings are all classified");
+
+    let cargo = PROTECT.protect_dependency_audit(map{
+        path: ROOT, manager: "cargo", max_files: 30,
+        advisory_snapshot: "fixture-2026-08-13",
+        advisories: [map{
+            ecosystem: "cargo", package: "serde", version: "1.0.0",
+            id: "TEST-0001", severity: "high", summary: "fixture advisory"
+        }]
+    });
+    expect(cargo.advisory_database_checked and cargo.known_vulnerability_count == 1 and
+           cargo.vulnerability_status == "known-vulnerable" and
+           cargo.vulnerabilities[0].advisory_id == "TEST-0001" and not cargo.ok,
+        "versioned caller advisory snapshot matches an extracted locked component");
+    expect(rejected(fn() { PROTECT.protect_dependency_audit(map{
+        path: ROOT, advisories: [], advisory_snapshot: "x", advisory_path: "db.json"
+    }); }), "inline and file advisory sources are mutually exclusive");
+    expect(rejected(fn() { PROTECT.protect_dependency_audit(map{
+        path: ROOT, advisories: []
+    }); }), "unversioned advisory input is refused");
+    expect(rejected(fn() { PROTECT.protect_dependency_audit(map{
+        path: ROOT, manager: "unknown"
+    }); }), "unknown package manager fails closed");
+    let clean = PROTECT.protect_dependency_audit(map{
+        path: ROOT + "/clean", manager: "cargo",
+        advisory_snapshot: "empty-fixture-2026-08-13", advisories: []
+    });
+    expect(clean.ok and clean.policy_ok and clean.scan_complete and clean.clean_claimed and
+           clean.vulnerability_status == "no-match-in-supplied-snapshot" and
+           clean.scanned_manifests == 1 and clean.scanned_lockfiles == 1,
+        "clean verdict requires complete policy scan and an explicit versioned advisory snapshot");
+
+    let status = FUNCTIONAL.classify("protect_dependency_audit", true);
+    expect(status.status == "complete" and not status.public_mcp and len(status.evidence_ids) >= 2,
+        "dependency audit is complete, private, and evidenced");
+    expect(not FUNCTIONAL.validate_arguments("protect_dependency_audit", map{
+        path: ROOT, manager: "unknown"
+    }).ok, "dependency audit schema rejects unknown managers");
+    let denied = PROTOCOL.handle(map{
+        jsonrpc: "2.0", id: 131, method: "tools/call",
+        params: map{ name: "protect_dependency_audit", arguments: map{ path: ROOT } }
+    });
+    expect(denied.value.error.code == -32001,
+        "dependency audit remains fail-closed on public MCP dispatch");
+
+    cleanup();
+    print "pb_mcp_dependency_audit_contract_pass";
+}
+
+main();

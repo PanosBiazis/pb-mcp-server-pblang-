@@ -1,0 +1,65 @@
+let SANDBOX = import("src/sandbox_tools.sapp");
+fn expect(value, message) { if not value { throw "FAIL sandbox source: " + message; } }
+fn rejected(work) { return try { work(); false } catch true; }
+
+if (try env_get("PB_MCP_SANDBOX_SOURCE_CHILD") catch "") != "1" {
+    let runtime = "../pblang/target/release/pblang";
+    let denied = proc_spawn_wait("/usr/bin/env", [
+        "-u", "PB_SANDBOX_SOURCE_ENABLE", "PB_MCP_SANDBOX_SOURCE_CHILD=1",
+        "PB_NETWORK_PROFILE=local", runtime, "run",
+        "tests/semantics/pb_mcp_sandbox_source_contract_test.sapp", "--allow-all"
+    ]);
+    expect(denied.exit_code == 0 and str_contains(denied.stdout, "sandbox_source_default_deny_pass"),
+        "default-deny child failed: " + denied.stderr);
+    let enabled = proc_spawn_wait("/usr/bin/env", [
+        "PB_SANDBOX_SOURCE_ENABLE=1", "PB_MCP_SANDBOX_SOURCE_CHILD=1",
+        "PB_NETWORK_PROFILE=local", runtime, "run",
+        "tests/semantics/pb_mcp_sandbox_source_contract_test.sapp", "--allow-all"
+    ]);
+    expect(enabled.exit_code == 0 and str_contains(enabled.stdout, "sandbox_source_enabled_pass"),
+        "enabled child failed: " + enabled.stderr);
+    print "pb_mcp_sandbox_source_contract_pass";
+    return;
+}
+
+if (try env_get("PB_SANDBOX_SOURCE_ENABLE") catch "") != "1" {
+    expect(rejected(fn() { SANDBOX.sandbox_eval_code(map{
+        language: "pblang", code: "print 42;"
+    }); }), "source execution is default deny");
+    print "sandbox_source_default_deny_pass";
+    return;
+}
+
+let evaluated = SANDBOX.sandbox_eval_code(map{
+    language: "pblang", code: "fn twice(x) { return x + x; } print twice(21);",
+    max_steps: 1000, max_output: 32
+});
+expect(evaluated.ok and evaluated.executed and evaluated.output[0] == 42
+       and evaluated.bounded_vm and not evaluated.host_process_spawned
+       and not evaluated.network_available and not evaluated.filesystem_available
+       and len(evaluated.source_sha256) == 64 and not evaluated.source_exposed,
+    "eval executes inside the bounded PBLang VM without host effects");
+
+let scripted = SANDBOX.sandbox_script(map{
+    interpreter: "pb", source: "let value = 6 * 7; print value;",
+    timeout_secs: 1, max_steps: 1000
+});
+expect(scripted.ok and scripted.output[0] == 42 and scripted.source_field == "source",
+    "script aliases use the same bounded native execution engine");
+
+let invalid = SANDBOX.sandbox_eval_code(map{ code: "let = ;" });
+expect(not invalid.ok and not invalid.executed and len(invalid.diagnostics) > 0,
+    "compile failures return diagnostics without claiming execution");
+
+expect(rejected(fn() { SANDBOX.sandbox_eval_code(map{ language: "python3", code: "print(1)" }); })
+       and rejected(fn() { SANDBOX.sandbox_script(map{ script: "print 1;", typo: true }); })
+       and rejected(fn() { SANDBOX.sandbox_eval_code(map{ code: "print 1;", max_steps: 3000001 }); })
+       and rejected(fn() { SANDBOX.sandbox_docker_run(map{
+           image: "alpine:3.20", argv: ["sh", "-c", "id"], confirm: true
+       }); })
+       and rejected(fn() { SANDBOX.sandbox_docker_run(map{
+           image: "alpine:latest", argv: ["id"], confirm: false
+       }); }),
+    "foreign interpreters, unknown options and excessive budgets fail closed");
+
+print "sandbox_source_enabled_pass";

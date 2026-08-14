@@ -1,0 +1,68 @@
+let ML = import("src/ml_tools.sapp");
+let F = import("src/functional_registry.sapp");
+let SEC = import("src/security.sapp");
+
+let MODEL = ".pb-mcp-test-q4_k_m.gguf";
+let OUTPUT = ".pb-mcp-test-finetune.jsonl";
+fn fail(message) { throw "FAIL " + message; }
+fn assert_true(value, message) { if not value { fail(message); } }
+fn cleanup() { try SEC.remove_project_file(MODEL) catch nil; try SEC.remove_project_file(OUTPUT) catch nil; }
+
+fn tokenize_transport(url, body) {
+    assert_true(str_ends_with(url, "/api/tokenize"), "token tools use bounded tokenize endpoint");
+    return "{\"model\":\"llama3.2\",\"tokens\":[11,12,13]}";
+}
+fn generate_transport(url, body) {
+    assert_true(str_ends_with(url, "/api/generate"), "model metrics use bounded generate endpoint");
+    if str_contains(body, "Rate this text") { return "{\"response\":\"8\"}"; }
+    return "{\"response\":\"bounded generated response\"}";
+}
+
+fn main() {
+    if (try env_get("PB_MCP_ML_CHILD") catch "") != "1" {
+        let child = proc_spawn_wait("/usr/bin/env", [
+            "PB_MCP_ML_CHILD=1", "PB_NETWORK_PROFILE=local", "PB_AI_MODEL_ENABLE=1",
+            "PB_AI_CONTEXT_READ_ENABLE=1", "PB_AI_DATASET_WRITE_ENABLE=1",
+            "../pblang/target/release/pblang", "run", "tests/semantics/pb_mcp_ml_contract_test.sapp", "--allow-all"
+        ]);
+        assert_true(child.exit_code == 0 and str_contains(child.stdout, "pb_mcp_ml_contract_pass"),
+            "isolated ML contract failed: " + child.stderr);
+        print "pb_mcp_ml_contract_pass"; return;
+    }
+
+    cleanup(); SEC.write_project_text_atomic(MODEL, "GGUF fixture");
+    let info = ML.ml_model_info(map{ path: MODEL });
+    assert_true(info.format == "gguf" and info.size_bytes == 12 and info.filename_info.quantization == "q4_k_m" and info.race_resistant,
+        "model info uses descriptor-confined metadata and filename hints");
+
+    let tokens = ML.ml_tokenize_with(map{ text: "alpha beta", model: "llama3.2" }, tokenize_transport);
+    let count = ML.ml_token_count_with(map{ text: "alpha beta", model: "llama3.2" }, tokenize_transport);
+    assert_true(tokens.exact and tokens.tokens[2] == 13 and count.token_count == 3 and count.exact,
+        "tokenize and count return exact bounded local-model IDs");
+
+    let dataset = ML.ml_dataset_validate(map{ text: "{\"prompt\":\"ok\"}\n{\"bad\":true}\nnot-json", max_tokens: 32 });
+    assert_true(not dataset.valid and len(dataset.errors) == 2 and dataset.bounded,
+        "dataset validation reports malformed and schema-invalid records");
+
+    let prep = ML.ml_fine_tune_prep(map{ conversations: [map{ prompt: "hi", completion: "hello" }], format: "llama", output_path: OUTPUT });
+    assert_true(prep.wrote and prep.atomic and str_contains(prep.text, "human") and SEC.project_file_size(OUTPUT) > 0,
+        "fine-tune prep validates and atomically publishes JSONL");
+
+    let score = ML.ml_perplexity_score_with(map{ text: "This is natural.", model: "llama3.2" }, generate_transport);
+    assert_true(score.naturalness == 8 and not score.true_logprob_perplexity,
+        "quality score is explicitly labeled as a proxy");
+    let bench = ML.ml_benchmark_model_with(map{ model: "llama3.2", prompt: "hello", iterations: 3 }, generate_transport);
+    assert_true(bench.executed and len(bench.measurements) == 3, "model benchmark records every bounded iteration");
+    let compared = ML.ml_model_compare_benchmark_with(map{ models: ["llama3.2", "qwen2.5"], prompts: ["a", "b"] }, generate_transport);
+    assert_true(compared.executed and compared.models_compared == 2 and compared.prompts_used == 2 and len(compared.results[0].prompt_results) == 2,
+        "comparison executes the complete bounded matrix");
+
+    let names = ["ml_model_info", "ml_tokenize", "ml_token_count", "ml_dataset_validate",
+        "ml_fine_tune_prep", "ml_perplexity_score", "ml_benchmark_model", "ml_model_compare_benchmark"];
+    for i len(names) {
+        let record = F.classify(names[i], true);
+        assert_true(record.status == "complete" and not record.public_mcp, names[i] + " is evidence-backed and private");
+    }
+    cleanup(); print "pb_mcp_ml_contract_pass";
+}
+main();

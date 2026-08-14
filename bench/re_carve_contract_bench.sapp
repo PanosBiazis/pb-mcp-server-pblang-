@@ -1,0 +1,28 @@
+let RE = import("src/re_tools.sapp");
+let BENCH = import("stdlib:benchmark.sapp");
+
+let source = ".pb-mcp-re-carve-bench-source.bin";
+let output = ".pb-mcp-re-carve-bench-output.bin";
+let bytes = []; for i 1048576 { bytes[i] = (i * 29 + 5) % 256; }
+fs_write_bytes(source, bytes); bytes = [];
+
+let preview_case = fn() {
+    let result = RE.re_carve(map{ path: source, offset: 900000, length: 65536 });
+    if result.carved_bytes != 65536 or len(result.preview_rows) != 32 or
+       not result.preview_truncated or result.shell_used { throw "carve preview benchmark gate failed"; }
+};
+let publish_case = fn() {
+    try fs_remove(output) catch nil;
+    let result = RE.re_carve(map{ path: source, offset: 500000, length: 65536,
+        output: output, require_exact: true });
+    if not result.publication_atomic or not result.publication_no_replace or
+       len(fs_read_bytes(output)) != 65536 { throw "carve publication benchmark gate failed"; }
+    fs_remove(output);
+};
+
+BENCH.warmup(preview_case, 1); BENCH.warmup(publish_case, 1);
+let preview = BENCH.run("re-carve-preview-64k-from-1m", preview_case, 7);
+let publication = BENCH.run("re-carve-publish-64k-from-1m", publish_case, 7);
+fs_remove(source);
+print json_stringify(map{ format: "pb_mcp.re-carve.benchmark.v1",
+    source_bytes: 1048576, range_bytes: 65536, preview: preview, publication: publication });

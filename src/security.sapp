@@ -6,6 +6,8 @@
 
 let SECURE_FILE = import("stdlib:secure_file.sapp");
 let LINUX_DIRFS = import("stdlib:linux_dirfs.sapp");
+let POSIX_DIRFS = import("stdlib:posix_dirfs.sapp");
+let WINDOWS_DIRFS = import("stdlib:windows_dirfs.sapp");
 
 let MAX_READ_CHARS = 200000;
 let MAX_PROJECT_READ_CHARS = 1048576;
@@ -25,13 +27,18 @@ fn bool_env(name, fallback = false) {
 fn network_profile() {
     let v = try env_get("PB_NETWORK_PROFILE") catch nil;
     if v == nil { v = try env_get("MINT_NETWORK_PROFILE") catch nil; }
-    if v == nil { return "local"; }
-    return str_lower(str_trim(str(v)));
+    if v == nil or str_trim(str(v)) == "" { return "restricted"; }
+    let profile = str_lower(str_trim(str(v)));
+    if profile == "internet" or profile == "wan" { return "public"; }
+    if profile != "restricted" and profile != "local" and profile != "lan" and profile != "public" {
+        throw "unknown PB_NETWORK_PROFILE; expected restricted, local, lan, or public";
+    }
+    return profile;
 }
 
 fn is_public_profile() {
     let p = network_profile();
-    return p == "public" or p == "internet" or p == "wan";
+    return p == "restricted" or p == "public";
 }
 
 fn clamp(n, lo, hi) {
@@ -39,6 +46,26 @@ fn clamp(n, lo, hi) {
     if n < lo { return lo; }
     if n > hi { return hi; }
     return n;
+}
+
+fn _handle_platform() { return platform() == "linux" or platform() == "macos" or platform() == "windows"; }
+fn _filesystem_backend_name() {
+    if platform() == "linux" { return "linux-dirfs"; }
+    if platform() == "macos" { return "posix-dirfs"; }
+    if platform() == "windows" { return "windows-nt-dirfs"; }
+    return "unavailable";
+}
+fn _filesystem_backend() {
+    if platform() == "linux" { return LINUX_DIRFS; }
+    if platform() == "macos" { return POSIX_DIRFS; }
+    if platform() == "windows" { return WINDOWS_DIRFS; }
+    return nil;
+}
+fn _open_project_root(create = false) {
+    if platform() == "linux" { return LINUX_DIRFS.open(".", create, false); }
+    if platform() == "macos" { return POSIX_DIRFS.open(".", create); }
+    if platform() == "windows" { return WINDOWS_DIRFS.open(".", false); }
+    return map{ ok: false, error: "directory-handle backend is unavailable" };
 }
 
 fn safe_rel_path(path, fallback = ".") {
@@ -67,94 +94,419 @@ fn safe_rel_path(path, fallback = ".") {
     return norm;
 }
 
-// Read project text without following any path component on Linux. A rejected
-// symlink or namespace race must never downgrade to ordinary path I/O there.
-// Other platforms retain the lexical project-relative boundary until their
-// native directory-handle backends are available.
+// Read project text without following any path component on Linux or macOS. A
+// rejected symlink or namespace race must never downgrade to ordinary path
+// I/O. Other platforms fail closed until a native directory-handle backend is
+// available; lexical validation alone is not a security boundary.
 fn read_project_text_info(path, max_chars = nil) {
     let p = safe_rel_path(path, "");
     if p == "" { throw "path is required"; }
     if max_chars == nil { max_chars = MAX_READ_CHARS; }
     max_chars = clamp(max_chars, 1, MAX_PROJECT_READ_CHARS);
-    if platform() == "linux" {
-        // The secure backend currently performs a bounded whole-file read.
-        // Use the product-wide byte ceiling, then apply the caller's smaller
-        // character view, so preview APIs still work for larger safe files.
-        let loaded = SECURE_FILE.read_text(p, MAX_PROJECT_READ_CHARS * 4, false);
+    if _handle_platform() {
+        // A Unicode scalar occupies at most four UTF-8 bytes. Snapshot only
+        // this bounded prefix from a held descriptor, then apply the caller's
+        // smaller character view. Large files never require a whole-file
+        // allocation and report truncation instead of failing after the read.
+        let loaded = SECURE_FILE.read_text_prefix(p, max_chars * 4, false);
         if not loaded.ok { throw "confined project read refused: " + str(try loaded.error catch "secure file error"); }
         let text = loaded.text;
         if len(text) > max_chars { text = str_slice(text, 0, max_chars); }
-        return map{ text: text, size_bytes: loaded.size, path: p,
-                    truncated: len(loaded.text) > len(text), race_resistant: true };
+        return map{ text: text, size_bytes: loaded.source_size, path: p,
+                    returned_bytes: loaded.returned_bytes,
+                    truncated: loaded.truncated or len(loaded.text) > len(text),
+                    race_resistant: true, bounded_prefix: true };
     }
-    let raw = fs_read(p);
-    let text = raw;
-    if len(text) > max_chars { text = str_slice(text, 0, max_chars); }
-    return map{ text: text, size_bytes: len(str_to_bytes(raw)), path: p,
-                truncated: len(raw) > len(text), race_resistant: false };
+    throw "race-resistant project reads are unavailable on this platform";
 }
 
 fn read_project_text(path, max_chars = nil) {
     return read_project_text_info(path, max_chars).text;
 }
 
+// Read a bounded binary prefix from one descriptor-held regular file. Source
+// size and bytes refer to the same inode, avoiding a metadata/read TOCTOU gap.
+fn read_project_bytes_info(path, max_bytes = nil) {
+    let p = safe_rel_path(path, "");
+    if p == "" { throw "path is required"; }
+    if max_bytes == nil { max_bytes = MAX_PROJECT_READ_CHARS; }
+    max_bytes = clamp(max_bytes, 1, 4194304);
+    if not _handle_platform() {
+        throw "race-resistant project binary reads are unavailable on this platform";
+    }
+    let backend = _filesystem_backend();
+    let root = _open_project_root(false);
+    if not root.ok { throw "confined project root cannot be held"; }
+    let loaded = backend.read_prefix_bytes(root, p, max_bytes);
+    backend.close(root);
+    if not loaded.ok {
+        throw "confined project binary read refused: " + str(try loaded.error catch "secure file error");
+    }
+    return map{
+        path: p, bytes: loaded.bytes, source_size: loaded.source_size,
+        inspected_bytes: len(loaded.bytes), truncated: loaded.truncated,
+        race_resistant: true, bounded_prefix: true
+    };
+}
+
+// Read a bounded binary range without loading or walking the skipped prefix.
+// Linux and macOS share the same held-descriptor range contract.
+fn read_project_bytes_range_info(path, offset, max_bytes = nil) {
+    let p = safe_rel_path(path, "");
+    if p == "" { throw "path is required"; }
+    if type(offset) != "number" or offset != num_floor(offset) or offset < 0
+       or offset > 9007199254740991 {
+        throw "offset must be a non-negative safe integer";
+    }
+    if max_bytes == nil { max_bytes = 65536; }
+    if type(max_bytes) != "number" or max_bytes != num_floor(max_bytes)
+       or max_bytes < 0 or max_bytes > 4194304 {
+        throw "max_bytes must be an integer between 0 and 4194304";
+    }
+    if not _handle_platform() {
+        throw "race-resistant project binary range reads are unavailable on this platform";
+    }
+    let backend = _filesystem_backend();
+    let root = _open_project_root(false);
+    if not root.ok { throw "confined project root cannot be held"; }
+    let loaded = backend.read_range_bytes(root, p, offset, max_bytes);
+    backend.close(root);
+    if not loaded.ok {
+        throw "confined project binary range read refused: " + str(try loaded.error catch "secure file error");
+    }
+    return map{
+        path: p, bytes: loaded.bytes, source_size: loaded.source_size,
+        requested_offset: loaded.requested_offset, offset: loaded.offset,
+        inspected_bytes: len(loaded.bytes), available_bytes: loaded.available_bytes,
+        truncated: loaded.truncated, offset_past_end: loaded.offset_past_end,
+        race_resistant: true, bounded_range: true
+    };
+}
+
 fn list_project_dir(path, max_entries = nil) {
     let p = safe_rel_path(path, ".");
     if max_entries == nil { max_entries = MAX_LIST_ENTRIES; }
     max_entries = clamp(max_entries, 1, MAX_LIST_ENTRIES);
-    if platform() == "linux" {
-        let holder = LINUX_DIRFS.open(p, false, false);
+    if _handle_platform() {
+        let backend = _filesystem_backend();
+        let holder = if platform() == "linux" { LINUX_DIRFS.open(p, false, false) }
+            else { POSIX_DIRFS.open(p, false) };
         if not holder.ok { throw "confined project directory refused"; }
-        let listed = LINUX_DIRFS.list(holder, "root", max_entries);
-        LINUX_DIRFS.close(holder);
+        let listed = backend.list(holder, "root", max_entries);
+        backend.close(holder);
         if not listed.ok { throw "confined project directory cannot be listed"; }
         return array_sort(listed.entries);
     }
-    let entries = fs_listdir(p);
-    if len(entries) > max_entries {
-        let out = []; let i = 0;
-        while i < max_entries { out[len(out)] = entries[i]; i = i + 1; }
-        return out;
+    throw "race-resistant project directory listing is unavailable on this platform";
+}
+
+fn project_path_info(path) {
+    let p = safe_rel_path(path, "");
+    if p == "" { throw "path is required"; }
+    if _handle_platform() {
+        let backend = _filesystem_backend();
+        let root = _open_project_root(false);
+        if not root.ok { throw "confined project root cannot be held"; }
+        let info = backend.metadata(root, p);
+        backend.close(root);
+        if not info.ok { return map{ ok: false, exists: false, path: p, error: info.error, race_resistant: true }; }
+        info.exists = true;
+        return info;
     }
-    return array_sort(entries);
+    throw "race-resistant project metadata is unavailable on this platform";
+}
+
+fn project_path_exists(path) {
+    let p = safe_rel_path(path, "");
+    if p == "" { throw "path is required"; }
+    if _handle_platform() {
+        let backend = _filesystem_backend();
+        let root = _open_project_root(false);
+        if not root.ok { throw "confined project root cannot be held"; }
+        let split = _parent_and_name(p);
+        let parent = backend.list(root, split.parent, 4096);
+        backend.close(root);
+        if not parent.ok { return false; }
+        for i len(parent.entries) { if parent.entries[i] == split.name { return true; } }
+        return false;
+    }
+    throw "race-resistant project existence checks are unavailable on this platform";
+}
+
+fn project_file_size(path) {
+    let p = safe_rel_path(path, "");
+    if p == "" { throw "path is required"; }
+    if _handle_platform() {
+        let backend = _filesystem_backend();
+        let root = _open_project_root(false);
+        if not root.ok { throw "confined project root cannot be held"; }
+        let info = backend.file_size(root, p);
+        backend.close(root);
+        if not info.ok { throw "path is not a confined regular file"; }
+        return info.size;
+    }
+    throw "race-resistant project size checks are unavailable on this platform";
+}
+
+fn ensure_project_dir(path) {
+    let p = safe_rel_path(path, "");
+    if p == "" { throw "path is required"; }
+    if _handle_platform() {
+        let backend = _filesystem_backend();
+        let root = _open_project_root(false);
+        if not root.ok { throw "confined project root cannot be held"; }
+        let made = backend.mkdir(root, p);
+        backend.close(root);
+        if not made.ok { throw "confined project directory cannot be created: " + str(try made.error catch "directory error"); }
+        return made;
+    }
+    throw "race-resistant project directory creation is unavailable on this platform";
+}
+
+fn _parent_and_name(path) {
+    let parts = str_split(path, "/");
+    let parent = "root";
+    if len(parts) > 1 {
+        parent = parts[0];
+        let i = 1;
+        while i + 1 < len(parts) { parent = parent + "/" + parts[i]; i = i + 1; }
+    }
+    return map{ parent: parent, name: parts[len(parts) - 1] };
+}
+
+// Serialize a bounded append under a descriptor-held lock. The published file
+// is always a complete atomic replacement, so readers never observe a partial
+// JSONL record and concurrent writers cannot overwrite each other.
+fn append_project_text_bounded(path, text, max_bytes = nil) {
+    let p = safe_rel_path(path, "");
+    if p == "" { throw "path is required"; }
+    if type(text) != "string" { throw "text must be a string"; }
+    if max_bytes == nil { max_bytes = MAX_PROJECT_READ_CHARS; }
+    max_bytes = clamp(max_bytes, 1, MAX_PROJECT_READ_CHARS);
+    if not _handle_platform() { throw "race-resistant project append is unavailable on this platform"; }
+    let backend = _filesystem_backend();
+    let root = _open_project_root(false);
+    if not root.ok { throw "confined project root cannot be held"; }
+    let lock = backend.acquire_lock(root, p + ".lock", 2000, 10);
+    if not lock.ok { backend.close(root); throw "confined append remained busy"; }
+    let existing = backend.read_prefix_bytes(root, p, max_bytes);
+    let bytes = [];
+    if existing.ok {
+        if existing.truncated { backend.release_lock(root, lock); backend.close(root); throw "append target exceeds its byte limit"; }
+        for i len(existing.bytes) { bytes[len(bytes)] = existing.bytes[i]; }
+    } else {
+        // A failed no-follow read is not proof of absence: it may be a symlink,
+        // directory, FIFO, or another rejected object. Inspect the held parent
+        // directory and permit creation only when the name is genuinely absent.
+        let split = _parent_and_name(p);
+        let parent = backend.list(root, split.parent, 4096);
+        let occupied = not parent.ok;
+        if parent.ok {
+            for i len(parent.entries) { if parent.entries[i] == split.name { occupied = true; } }
+        }
+        if occupied {
+            backend.release_lock(root, lock); backend.close(root);
+            throw "existing append target cannot be read safely";
+        }
+    }
+    let added = str_to_bytes(text);
+    if len(bytes) + len(added) > max_bytes {
+        backend.release_lock(root, lock); backend.close(root);
+        throw "append target would exceed its byte limit";
+    }
+    for i len(added) { bytes[len(bytes)] = added[i]; }
+    let wrote = backend.write_atomic(root, p, bytes, true);
+    let unlocked = backend.release_lock(root, lock);
+    backend.close(root);
+    if not wrote.ok { throw "confined append publication failed"; }
+    if not unlocked { throw "confined append lock release failed"; }
+    return wrote;
 }
 
 fn write_project_text_atomic(path, text) {
     let p = safe_rel_path(path, "");
     if p == "" { throw "path is required"; }
     if type(text) != "string" { throw "text must be a string"; }
-    if platform() == "linux" {
+    if _handle_platform() {
         let wrote = SECURE_FILE.write_text_atomic(p, text, true, false);
         if not wrote.ok { throw "confined project write refused: " + str(try wrote.error catch "secure file error"); }
         return wrote;
     }
-    fs_write(p, text);
-    return map{ ok: true, path: p, atomic: false };
+    throw "race-resistant project writes are unavailable on this platform";
+}
+
+fn _validated_bytes(bytes, maximum) {
+    if type(bytes) != "array" or len(bytes) > maximum { throw "binary payload exceeds its byte limit"; }
+    for i len(bytes) {
+        if type(bytes[i]) != "number" or num_floor(bytes[i]) != bytes[i] or
+           bytes[i] < 0 or bytes[i] > 255 { throw "binary payload contains a non-byte value"; }
+    }
+    return bytes;
+}
+
+fn write_project_bytes_atomic(path, bytes, max_bytes = 16777216) {
+    let p = safe_rel_path(path, "");
+    if p == "" { throw "path is required"; }
+    max_bytes = clamp(max_bytes, 1, 67108864);
+    _validated_bytes(bytes, max_bytes);
+    if not _handle_platform() { throw "race-resistant project binary writes are unavailable on this platform"; }
+    let backend = _filesystem_backend();
+    let root = _open_project_root(false);
+    if not root.ok { throw "confined project root cannot be held"; }
+    let wrote = backend.write_atomic(root, p, bytes, true);
+    backend.close(root);
+    if not wrote.ok { throw "confined project binary write refused: " + str(try wrote.error catch "directory-handle error"); }
+    return wrote;
+}
+
+fn write_project_bytes_new_atomic(path, bytes, max_bytes = 16777216) {
+    let p = safe_rel_path(path, "");
+    if p == "" { throw "path is required"; }
+    max_bytes = clamp(max_bytes, 1, 16777216);
+    _validated_bytes(bytes, max_bytes);
+    if platform() != "linux" { throw "race-resistant no-replace binary writes are unavailable on this platform"; }
+    let root = LINUX_DIRFS.open(".", false, false);
+    if not root.ok { throw "confined project root cannot be held"; }
+    let wrote = LINUX_DIRFS.write_new_atomic(root, p, bytes, true);
+    LINUX_DIRFS.close(root);
+    if not wrote.ok { throw "confined new binary write refused: " + str(try wrote.error catch "directory-handle error"); }
+    return wrote;
+}
+
+// Create one project-relative binary exactly once through the platform's
+// descriptor-held O_EXCL backend. This preserves no-replace namespace
+// admission even on filesystems that cannot provide renameat2-based atomic
+// content visibility; callers must inspect atomic_visibility.
+fn write_project_bytes_new_exclusive(path, bytes, max_bytes = 16777216) {
+    let p = safe_rel_path(path, "");
+    if p == "" { throw "path is required"; }
+    max_bytes = clamp(max_bytes, 1, 67108864);
+    _validated_bytes(bytes, max_bytes);
+    if not _handle_platform() { throw "race-resistant no-replace binary writes are unavailable on this platform"; }
+    let backend = _filesystem_backend();
+    let root = _open_project_root(false);
+    if not root.ok { throw "confined project root cannot be held"; }
+    let wrote = backend.write_new_exclusive(root, p, bytes, true);
+    backend.close(root);
+    if not wrote.ok { throw "confined new binary write refused: " + str(try wrote.error catch "directory-handle error"); }
+    return wrote;
+}
+
+fn write_project_text_new_exclusive(path, text) {
+    let p = safe_rel_path(path, "");
+    if p == "" { throw "path is required"; }
+    if type(text) != "string" { throw "text must be a string"; }
+    if _handle_platform() {
+        let wrote = SECURE_FILE.write_text_new_exclusive(p, text, true, false);
+        if not wrote.ok { throw "confined new project write refused: " + str(try wrote.error catch "secure file error"); }
+        return wrote;
+    }
+    throw "race-resistant no-replace project writes are unavailable on this platform";
+}
+
+// Apply one bounded text transformation while holding a descriptor-relative
+// advisory lock for the complete read/transform/publish transaction. This
+// serializes cooperating MCP writers. External programs that ignore advisory
+// locks remain outside this coordination contract, while publication itself is
+// atomic and every path component remains no-follow.
+fn update_project_text_atomic(path, max_chars, transform) {
+    let p = safe_rel_path(path, "");
+    if p == "" { throw "path is required"; }
+    max_chars = clamp(max_chars, 1, MAX_PROJECT_READ_CHARS);
+    if type(transform) != "fn" and type(transform) != "closure" {
+        throw "transform must be a function";
+    }
+    if not _handle_platform() { throw "race-resistant project updates are unavailable on this platform"; }
+
+    let backend = _filesystem_backend();
+    let root = _open_project_root(false);
+    if not root.ok { throw "confined project root cannot be held"; }
+    let lock_path = ".pb-mcp-private/locks/text-update-" + sha256(p) + ".lock";
+    let lock = backend.acquire_lock(root, lock_path, 5000, 10);
+    if not lock.ok { backend.close(root); throw "confined project update remained busy"; }
+
+    let max_bytes = max_chars * 4;
+    let loaded = backend.read_prefix_bytes(root, p, max_bytes);
+    if not loaded.ok or loaded.truncated {
+        backend.release_lock(root, lock); backend.close(root);
+        throw if loaded.ok { "project text exceeds its update limit" }
+              else { "project text cannot be read safely" };
+    }
+    let original = try bytes_to_str(loaded.bytes) catch nil;
+    if original == nil or len(original) > max_chars {
+        backend.release_lock(root, lock); backend.close(root);
+        throw if original == nil { "project text is not valid UTF-8" }
+              else { "project text exceeds its character limit" };
+    }
+
+    let transformed = try transform(original) catch nil;
+    if type(transformed) != "string" or len(transformed) > max_chars
+       or len(str_to_bytes(transformed)) > max_bytes {
+        backend.release_lock(root, lock); backend.close(root);
+        throw "project text transformation failed or exceeded its output limit";
+    }
+    let changed = transformed != original;
+    let wrote = map{ ok: true, path: p, size: len(loaded.bytes), atomic: true };
+    if changed { wrote = backend.write_atomic(root, p, str_to_bytes(transformed), false); }
+    let unlocked = backend.release_lock(root, lock);
+    backend.close(root);
+    if not wrote.ok { throw "confined project update publication failed"; }
+    if not unlocked { throw "confined project update lock release failed"; }
+    return map{ ok: true, path: p, changed: changed, atomic: true,
+        original: original, updated: transformed,
+        original_bytes: len(loaded.bytes), updated_bytes: len(str_to_bytes(transformed)),
+        cooperative_writer_serialization: true,
+        external_writer_conflict_detection: false };
 }
 
 fn remove_project_path(path) {
     let p = safe_rel_path(path, "");
     if p == "" { throw "path is required"; }
-    if platform() == "linux" {
+    if _handle_platform() {
         let removed = SECURE_FILE.remove(p, false);
         if not removed.ok { throw "confined project removal refused: " + str(try removed.error catch "secure file error"); }
         return removed;
     }
-    fs_remove(p);
-    return map{ ok: true, path: p };
+    throw "race-resistant project removal is unavailable on this platform";
+}
+
+fn remove_project_file(path) {
+    let p = safe_rel_path(path, "");
+    if p == "" { throw "path is required"; }
+    if _handle_platform() {
+        let removed = SECURE_FILE.remove_file(p, false);
+        if not removed.ok { throw "confined project file removal refused: " + str(try removed.error catch "secure file error"); }
+        return removed;
+    }
+    throw "race-resistant project file removal is unavailable on this platform";
 }
 
 fn filesystem_boundary_status() {
-    let linux_secure = platform() == "linux" and SECURE_FILE.available().ok;
+    let secure = _handle_platform() and SECURE_FILE.available().ok;
     return map{
         format: "pb-mcp.filesystem-boundary.v1",
         platform: platform(),
         lexical_relative_paths: true,
-        component_nofollow_reads: linux_secure,
-        race_resistant_reads: linux_secure,
-        bounded_snapshot_reads: linux_secure,
-        fail_closed_without_linux_fallback: platform() == "linux",
-        non_linux_handle_backend_pending: platform() != "linux"
+        component_nofollow_reads: secure,
+        race_resistant_reads: secure,
+        bounded_snapshot_reads: secure,
+        bounded_prefix_reads: secure,
+        atomic_replacement_writes: secure,
+        descriptor_advisory_locks: secure,
+        backend: _filesystem_backend_name(),
+        current_platform_handle_ready: secure,
+        supported_handle_platforms: ["linux", "macos", "windows"],
+        linux_handle_backend_ready: true,
+        macos_handle_backend_ready: true,
+        windows_handle_backend_implemented: true,
+        windows_handle_backend_ready: false,
+        global_handle_backend_complete: false,
+        fail_closed_without_linux_fallback: true,
+        fail_closed_without_handle_fallback: true,
+        non_linux_handle_backend_pending: false,
+        windows_handle_backend_pending: false,
+        windows_physical_verification_pending: true,
+        windows_generated_bridge_sha256: WINDOWS_DIRFS.profile().bridge_sha256
     };
 }
 
@@ -169,13 +521,17 @@ fn join_path(a, b) {
 
 fn is_sensitive_env_name(name) {
     let n = str_upper(str(name));
-    if str_contains(n, "TOKEN") { return true; }
-    if str_contains(n, "SECRET") { return true; }
-    if str_contains(n, "PASSWORD") { return true; }
-    if str_contains(n, "PASSWD") { return true; }
-    if str_contains(n, "PRIVATE") { return true; }
-    if str_contains(n, "KEY") { return true; }
-    if str_contains(n, "CREDENTIAL") { return true; }
+    let substrings = ["TOKEN", "SECRET", "PASSWORD", "PASSWD", "PRIVATE",
+        "CREDENTIAL", "AUTH", "SIGNING", "WEBHOOK", "COOKIE", "SESSION",
+        "DATABASE_URL", "DB_URL", "CONNECTION_STRING", "CONN_STRING", "DSN",
+        "BEARER", "OAUTH", "JWT", "APIKEY"];
+    for i len(substrings) { if str_contains(n, substrings[i]) { return true; } }
+    let normalized = str_replace_all(str_replace_all(n, "-", "_"), ".", "_");
+    let parts = str_split(normalized, "_");
+    let exact = ["KEY", "PAT", "PWD", "PASS", "CERT"];
+    for i len(parts) {
+        for j len(exact) { if parts[i] == exact[j] { return true; } }
+    }
     return false;
 }
 
@@ -184,6 +540,8 @@ fn is_sensitive_env_name(name) {
 // the format is fixed (AWS/Google/JWT) to keep false positives low, substring where the marker is distinctive.
 fn looks_like_secret(value) {
     let s = str(value);
+    let lower = str_lower(str_trim(s));
+    if str_starts_with(lower, "bearer ") or str_starts_with(lower, "basic ") { return true; }
     if str_contains(s, "BEGIN PRIVATE KEY") or str_contains(s, "BEGIN RSA PRIVATE KEY")
        or str_contains(s, "BEGIN OPENSSH PRIVATE KEY") or str_contains(s, "BEGIN EC PRIVATE KEY") { return true; }
     if str_contains(s, "sk-") { return true; }                                  // OpenAI/Anthropic-style
@@ -204,15 +562,41 @@ fn redact_env(name, value) {
     return str(value);
 }
 
-fn require_trusted(action) {
-    if is_public_profile() {
-        throw "tool blocked on public network profile: " + action;
+fn trusted_admission(profile, capability, capability_enabled, action = "effectful tool") {
+    if type(profile) != "string" or (profile != "restricted" and profile != "local"
+       and profile != "lan" and profile != "public") {
+        return map{ ok: false, error: "unknown network profile", profile: profile };
     }
+    if profile != "local" and profile != "lan" {
+        return map{ ok: false, error: "tool blocked on non-trusted network profile: " + action,
+            profile: profile };
+    }
+    if capability == nil or type(capability) != "string" or
+       not regex_match(capability, "^PB_[A-Z0-9_]+_ENABLE$") {
+        return map{ ok: false, error: "effectful tool is missing a valid capability declaration: " + action,
+            profile: profile };
+    }
+    if type(capability_enabled) != "bool" or not capability_enabled {
+        return map{ ok: false, error: "tool capability is disabled; set " + capability + "=1 explicitly: " + action,
+            profile: profile, capability: capability };
+    }
+    return map{ ok: true, profile: profile, capability: capability, explicit_opt_in: true };
+}
+
+fn require_trusted(action, capability = nil) {
+    let admitted = trusted_admission(network_profile(), capability,
+        if type(capability) == "string" { bool_env(capability, false) } else { false }, action);
+    if not admitted.ok { throw admitted.error; }
     return true;
 }
 
 export MAX_READ_CHARS, MAX_PROJECT_READ_CHARS, MAX_LIST_ENTRIES, MAX_GREP_MATCHES, MAX_DEPTH,
        bool_env, network_profile, is_public_profile, clamp, safe_rel_path,
-       read_project_text, read_project_text_info, list_project_dir, write_project_text_atomic,
-       remove_project_path, filesystem_boundary_status, join_path,
-       is_sensitive_env_name, redact_env, looks_like_secret, require_trusted;
+       read_project_text, read_project_text_info, read_project_bytes_info, read_project_bytes_range_info,
+       list_project_dir, write_project_text_atomic, write_project_text_new_exclusive,
+       write_project_bytes_atomic, write_project_bytes_new_atomic, write_project_bytes_new_exclusive,
+       update_project_text_atomic,
+       project_path_info, project_path_exists, project_file_size, ensure_project_dir,
+       append_project_text_bounded, remove_project_path, remove_project_file,
+       filesystem_boundary_status, join_path,
+       is_sensitive_env_name, redact_env, looks_like_secret, trusted_admission, require_trusted;

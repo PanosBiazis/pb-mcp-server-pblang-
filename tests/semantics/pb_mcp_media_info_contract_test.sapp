@@ -1,0 +1,115 @@
+let MEDIA = import("src/media_tools.sapp");
+let ROUTER = import("src/router.sapp");
+let FUNCTIONAL = import("src/functional_registry.sapp");
+let CATALOG = import("src/catalog.sapp");
+
+let ROOT = ".pb-mcp-media-info-contract";
+let PNG = ROOT + "/sample.png";
+let WAV = ROOT + "/sample.wav";
+let PDF = ROOT + "/sample.pdf";
+let LARGE = ROOT + "/large.png";
+let OUTSIDE = ".pb-mcp-media-info-outside.png";
+let LINK = ROOT + "/escape.png";
+
+fn expect(condition, message) {
+    if not condition { throw "FAIL media info: " + message; }
+}
+
+fn cleanup() {
+    try fs_remove(LINK) catch nil;
+    try fs_remove(PNG) catch nil;
+    try fs_remove(WAV) catch nil;
+    try fs_remove(PDF) catch nil;
+    try fs_remove(LARGE) catch nil;
+    try fs_remove(ROOT) catch nil;
+    try fs_remove(OUTSIDE) catch nil;
+}
+
+if platform() != "linux" {
+    print "pb_mcp_media_info_contract_skipped_non_linux";
+} else {
+    cleanup();
+    fs_mkdirs(ROOT);
+    let png = [137,80,78,71,13,10,26,10, 0,0,0,13, 73,72,68,82,
+               0,0,0,5, 0,0,0,3];
+    let wav = [82,73,70,70, 36,125,0,0, 87,65,86,69, 102,109,116,32,
+               16,0,0,0, 1,0, 2,0, 64,31,0,0, 0,125,0,0,
+               4,0, 16,0, 100,97,116,97, 0,125,0,0];
+    fs_write_bytes(PNG, png);
+    fs_write_bytes(WAV, wav);
+    fs_write_bytes(PDF, [37,80,68,70,45,49,46,55]);
+
+    let image = ROUTER.call("image_info", map{ path: PNG });
+    expect(image.ok and image.value.ok and image.value.executed and
+           image.value.format == "PNG" and image.value.kind == "image" and
+           image.value.width == 5 and image.value.height == 3 and
+           image.value.source_bytes == len(png) and
+           image.value.inspected_bytes == len(png) and not image.value.prefix_truncated and
+           image.value.race_resistant and not image.value.external_process,
+        "native PNG metadata must be exact and process-free");
+
+    let audio = ROUTER.call("audio_info", map{ input_path: WAV });
+    expect(audio.ok and audio.value.ok and audio.value.executed and
+           audio.value.format == "WAV" and audio.value.kind == "audio" and
+           audio.value.channels == 2 and audio.value.sample_rate == 8000 and
+           audio.value.bits_per_sample == 16 and audio.value.duration_sec == 1,
+        "native WAV metadata must be exact");
+
+    let generic = ROUTER.call("media_info", map{ path: PDF });
+    expect(generic.ok and generic.value.ok and generic.value.kind == "document" and
+           generic.value.format == "PDF" and generic.value.metadata_scope == "complete-file",
+        "generic media inspection must detect non-media binary formats safely");
+    let wrong_kind = MEDIA.audio_tool("audio_info", map{ path: PNG });
+    expect(not wrong_kind.ok and wrong_kind.kind == "image" and
+           str_contains(wrong_kind.unsupported_reason, "expected audio"),
+        "kind-specific tools must not accept extension-based false positives");
+
+    fs_write_bytes(LARGE, png);
+    let expanded = proc_spawn_wait("/usr/bin/truncate", ["-s", "2097152", LARGE]);
+    expect(expanded.exit_code == 0, "large fixture creation failed");
+    let bounded = MEDIA.image_tool("image_info", map{ path: LARGE });
+    expect(bounded.ok and bounded.source_bytes == 2097152 and
+           bounded.inspected_bytes == 1048576 and bounded.prefix_truncated and
+           bounded.metadata_scope == "bounded-prefix" and bounded.width == 5,
+        "large media inspection must retain true source size with a bounded snapshot");
+
+    fs_write_bytes(OUTSIDE, png);
+    let linked = proc_spawn_wait("/bin/ln", ["-s", "../" + OUTSIDE, LINK]);
+    if linked.exit_code == 0 {
+        let rejected = try MEDIA.image_tool("image_info", map{ path: LINK }) catch "blocked";
+        expect(rejected == "blocked", "symlink media input must fail closed");
+    }
+
+    for tool in ["image_info", "audio_info", "media_info"] {
+        let state = FUNCTIONAL.classify(tool, true);
+        expect(state.status == "complete" and len(state.evidence_ids) == 3,
+            tool + " must be complete with focused evidence");
+        expect(FUNCTIONAL.validate_arguments(tool, map{ path: PNG }).ok,
+            tool + " valid path schema rejected");
+        expect(not FUNCTIONAL.validate_arguments(tool, map{}).ok,
+            tool + " must require one input path");
+        expect(not FUNCTIONAL.validate_arguments(tool, map{ path: PNG, input_path: PNG }).ok,
+            tool + " aliases must be mutually exclusive");
+        expect(not FUNCTIONAL.validate_arguments(tool, map{ path: "../outside" }).ok,
+            tool + " traversal must fail schema validation");
+        expect(not FUNCTIONAL.validate_arguments(tool, map{ path: PNG, typo: true }).ok,
+            tool + " unknown arguments must fail schema validation");
+    }
+    let direct_aliases = try MEDIA.image_tool("image_info", map{
+        path: PNG, input_path: PNG
+    }) catch "blocked";
+    let direct_unknown = try MEDIA.audio_tool("audio_info", map{
+        path: WAV, typo: true
+    }) catch "blocked";
+    let direct_type = try MEDIA.image_tool("image_info", map{ path: 123 }) catch "blocked";
+    expect(direct_aliases == "blocked" and direct_unknown == "blocked" and
+           direct_type == "blocked",
+        "direct PBLang calls must enforce aliases, exact properties and path types");
+    let discovered = CATALOG.find_tool("media_info");
+    expect(discovered != nil and discovered.functional_status == "complete" and
+           str_contains(discovered.description, "native PBLang"),
+        "new generic media tool must be discoverable with accurate behavior text");
+
+    cleanup();
+    print "pb_mcp_media_info_contract_pass";
+}

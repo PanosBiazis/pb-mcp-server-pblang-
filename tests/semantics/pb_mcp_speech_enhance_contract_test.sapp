@@ -1,0 +1,17 @@
+let MEDIA=import("src/media_tools.sapp");
+let REGISTRY=import("src/functional_registry.sapp");
+fn expect(value,message){if not value{throw "FAIL MCP speech enhance: "+message;}}
+fn rejected(work){return try { work(); false } catch true;}
+
+let record=REGISTRY.classify("speech_enhance",true);
+expect(record.status=="complete" and not record.public_mcp,
+    "speech enhancement is complete and private");
+expect(REGISTRY.validate_arguments("speech_enhance",map{path:"speech.wav",
+        noise_gate_db:-45,clarity:0.35,target_db:-3}).ok
+    and not REGISTRY.validate_arguments("speech_enhance",map{path:"speech.wav",audio_path:"other.wav"}).ok
+    and not REGISTRY.validate_arguments("speech_enhance",map{path:"../escape.wav"}).ok
+    and not REGISTRY.validate_arguments("speech_enhance",map{path:"speech.wav",clarity:2}).ok,
+    "schema enforces paths, exclusivity, and DSP bounds");
+expect(rejected(fn(){MEDIA.speech_tool("speech_enhance",map{path:"speech.wav"});}),
+    "live enhancement is default deny before reading input");
+print "pb_mcp_speech_enhance_contract_pass";

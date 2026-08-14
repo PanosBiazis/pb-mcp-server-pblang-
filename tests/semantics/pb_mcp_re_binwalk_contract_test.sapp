@@ -1,0 +1,51 @@
+let RE = import("src/re_tools.sapp");
+let SEC = import("src/security.sapp");
+let F = import("src/functional_registry.sapp");
+
+let FILE = ".pb-mcp-binwalk-fixture.bin";
+fn fail(message) { throw "FAIL " + message; }
+fn expect(value, message) { if not value { fail(message); } }
+fn cleanup() { try SEC.remove_project_file(FILE) catch nil; }
+
+fn main() {
+    if (try env_get("PB_MCP_RE_BINWALK_CHILD") catch "") != "1" {
+        let child = proc_spawn_wait("/usr/bin/env", [
+            "PB_MCP_RE_BINWALK_CHILD=1", "PB_NETWORK_PROFILE=local", "PB_RE_INSPECT_ENABLE=1",
+            "../pblang/target/release/pblang", "run",
+            "tests/semantics/pb_mcp_re_binwalk_contract_test.sapp", "--allow-all"
+        ]);
+        expect(child.exit_code == 0 and str_contains(child.stdout, "pb_mcp_re_binwalk_contract_pass"),
+            "isolated signature contract failed: " + child.stderr);
+        print "pb_mcp_re_binwalk_contract_pass"; return;
+    }
+    cleanup();
+    let bytes = []; for i 400 { bytes[i] = 0; }
+    let elf = [127,69,76,70,2,1,1,0]; for i len(elf) { bytes[i] = elf[i]; }
+    let zip = [80,75,3,4]; for i len(zip) { bytes[96 + i] = zip[i]; }
+    let png = [137,80,78,71,13,10,26,10]; for i len(png) { bytes[160 + i] = png[i]; }
+    let tar = [117,115,116,97,114]; for i len(tar) { bytes[257 + i] = tar[i]; }
+    SEC.write_project_bytes_new_atomic(FILE, bytes, 4194304);
+
+    let report = RE.re_binwalk_scan(map{ path: FILE });
+    expect(report.ok and report.complete_scan and report.finding_count == 4,
+        "scanner finds all embedded signatures");
+    expect(report.findings[0].signature == "elf" and report.findings[0].offset == 0,
+        "ELF offset is exact");
+    expect(report.findings[1].signature == "zip" and report.findings[1].offset == 96,
+        "ZIP offset is exact");
+    expect(report.findings[2].signature == "png" and report.findings[2].offset == 160,
+        "PNG offset is exact");
+    expect(report.findings[3].signature == "tar" and report.findings[3].offset == 0,
+        "tar magic is normalized to archive start");
+    expect(report.descriptor_bound and report.race_resistant and not report.shell_used,
+        "scan is descriptor-confined and PBLang-native");
+    let limited = RE.re_binwalk_scan(map{ path: FILE, max_results: 2 });
+    expect(limited.finding_count == 4 and len(limited.findings) == 2 and limited.results_truncated,
+        "result truncation preserves the exact finding count");
+
+    let record = F.classify("re_binwalk_scan", true);
+    expect(record.status == "complete" and not record.public_mcp,
+        "signature scan has exact private completion evidence");
+    cleanup(); print "pb_mcp_re_binwalk_contract_pass";
+}
+main();

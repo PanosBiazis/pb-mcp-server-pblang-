@@ -1,0 +1,43 @@
+let IDE = import("src/ide_tools.sapp");
+let FUNCTIONAL = import("src/functional_registry.sapp");
+
+fn expect(value, message) { if not value { throw "FAIL " + message; } }
+
+let references = IDE.ide_find_references(map{ symbol: "call", path: "src", max_matches: 12 });
+expect(references.ok and references.total_returned > 0 and references.total_returned <= 12,
+    "reference search is functional and globally bounded");
+for i len(references.references) {
+    expect(regex_match(references.references[i].text, "(^|[^A-Za-z0-9_])call([^A-Za-z0-9_]|$)"),
+        "reference search must use exact identifier boundaries");
+}
+expect(references.race_resistant and references.scanned_bytes <= 16777216,
+    "reference search uses confined bounded snapshots");
+
+let definitions = IDE.ide_goto_definition(map{ symbol: "call", path: "src", max_matches: 12 });
+expect(definitions.ok and definitions.total_returned > 0 and definitions.total_returned <= 12,
+    "definition search is functional and globally bounded");
+let seen = map{};
+for i len(definitions.definitions) {
+    let key = definitions.definitions[i].path + ":" + str(definitions.definitions[i].line);
+    expect(not map_has(seen, key), "definition results must not be duplicated across language patterns");
+    seen[key] = true;
+}
+
+for tool in ["ide_find_references", "ide_goto_definition"] {
+    let state = FUNCTIONAL.classify(tool, true);
+    expect(state.status == "complete" and state.public_mcp == true and len(state.evidence_ids) == 3,
+        tool + " must be complete with explicit evidence");
+    expect(FUNCTIONAL.validate_arguments(tool, map{ symbol: "call", path: "src", max_matches: 10 }).ok,
+        tool + " valid arguments rejected");
+    expect(not FUNCTIONAL.validate_arguments(tool, map{ symbol: "call();", path: "src" }).ok,
+        tool + " must reject regex/source injection in symbol");
+    expect(not FUNCTIONAL.validate_arguments(tool, map{ symbol: "call", path: "../outside" }).ok,
+        tool + " traversal must be rejected by execution boundary");
+    expect(not FUNCTIONAL.validate_arguments(tool, map{ symbol: "call", typo: true }).ok,
+        tool + " schema must reject unknown fields");
+}
+
+let escaped = try { IDE.ide_find_references(map{ symbol: "call", path: "../outside" }); false } catch true;
+expect(escaped, "direct handler call must also reject path traversal");
+
+print "pb_mcp_ide_symbol_search_contract_pass";

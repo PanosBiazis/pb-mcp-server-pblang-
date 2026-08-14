@@ -3,22 +3,80 @@
 let JSON = import("stdlib:json.sapp");
 let sec = import("src/security.sapp");
 
+fn _args(args, allowed) {
+    if args == nil { args = map{}; }
+    if type(args) != "map" { throw "MCP helper arguments must be an object"; }
+    let keys = map_keys(args);
+    for i len(keys) {
+        let accepted = false;
+        for j len(allowed) { if keys[i] == allowed[j] { accepted = true; } }
+        if not accepted { throw "unknown MCP helper argument: " + str(keys[i]); }
+    }
+    return args;
+}
+
+fn _text(value, label, maximum, required = false) {
+    if value == nil { value = ""; }
+    if type(value) != "string" { throw label + " must be a string"; }
+    value = str_trim(value);
+    if required and value == "" { throw label + " must not be empty"; }
+    if len(value) > maximum { throw label + " exceeds " + str(maximum) + " characters"; }
+    return value;
+}
+
+fn _string_array(value, label, maximum, item_maximum) {
+    if value == nil { return []; }
+    if type(value) != "array" { throw label + " must be an array"; }
+    if len(value) > maximum { throw label + " exceeds " + str(maximum) + " items"; }
+    let out = [];
+    for i len(value) {
+        let item = _text(value[i], label + " entry", item_maximum, true);
+        out[len(out)] = item;
+    }
+    return out;
+}
+
+fn _bounded_map(value, label, maximum, value_maximum) {
+    if value == nil { return map{}; }
+    if type(value) != "map" { throw label + " must be an object"; }
+    let keys = map_keys(value);
+    if len(keys) > maximum { throw label + " exceeds " + str(maximum) + " properties"; }
+    for i len(keys) {
+        let key = _text(str(keys[i]), label + " key", 256, true);
+        let encoded = try json_stringify(value[keys[i]]) catch nil;
+        if encoded == nil or len(encoded) > value_maximum {
+            throw label + "." + key + " exceeds its encoded value limit";
+        }
+    }
+    return value;
+}
+
+fn _contains(values, wanted) {
+    for i len(values) { if values[i] == wanted { return true; } }
+    return false;
+}
+
 fn _vars_in_template(text) {
     let s = str(text);
     let out = [];
+    let errors = [];
     let i = 0;
     while i < len(s) {
         let open = str_index_of(str_slice(s, i, len(s)), "{");
         if open < 0 { break; }
         open = open + i;
         let close = str_index_of(str_slice(s, open + 1, len(s)), "}");
-        if close < 0 { break; }
+        if close < 0 { errors[len(errors)] = "unclosed placeholder"; break; }
         close = close + open + 1;
         let name = str_slice(s, open + 1, close);
-        if name != "" { out[len(out)] = name; }
+        if not _valid_name(name) { errors[len(errors)] = "invalid placeholder: " + name; }
+        elif not _contains(out, name) { out[len(out)] = name; }
         i = close + 1;
     }
-    return out;
+    if str_index_of(str_slice(s, i, len(s)), "}") >= 0 {
+        errors[len(errors)] = "closing brace without matching placeholder";
+    }
+    return map{ variables: out, errors: errors };
 }
 
 fn _valid_name(name) {
@@ -32,6 +90,7 @@ fn _valid_name(name) {
 }
 
 fn mcp_env_hints(args) {
+    _args(args, []);
     let names = ["PB_NETWORK_PROFILE", "MINT_NETWORK_PROFILE", "PB_PROJECT_ROOT", "MINT_PROJECT_ROOT", "PROJECT_ROOT", "PB_BUS_READ_ONLY", "MINT_BUS_READ_ONLY"];
     let out = map{};
     for i len(names) {
@@ -41,79 +100,588 @@ fn mcp_env_hints(args) {
             else { out[names[i]] = sec.redact_env(names[i], v); }
         }
     }
+    out.format = "pb_mcp.mcp_env_hints.v1";
     out.network_profile = sec.network_profile();
     out.public_profile = sec.is_public_profile();
     return out;
 }
 
 fn mcp_tool_spec_generate(args) {
-    return map{
-        name: try args.name catch "tool_name",
-        description: try args.description catch "",
-        inputSchema: map{
-            type: "object",
-            properties: try args.properties catch map{},
-            required: try args.required catch []
-        },
+    args = _args(args, ["name", "description", "properties", "required", "title",
+        "read_only", "destructive", "open_world"]);
+    let name = _text(try args.name catch "local.tool", "name", 128, true);
+    if not _valid_name(name) { throw "name contains unsupported characters"; }
+    let description = _text(try args.description catch "Describe what this tool does.",
+        "description", 4096, true);
+    let properties = _bounded_map(try args.properties catch map{}, "properties", 100, 16384);
+    let required = _string_array(try args.required catch [], "required", 100, 256);
+    for i len(required) {
+        if not map_has(properties, required[i]) { throw "required field is absent from properties: " + required[i]; }
+    }
+    let read_only = try args.read_only catch true;
+    let destructive = try args.destructive catch false;
+    let open_world = try args.open_world catch false;
+    if type(read_only) != "bool" or type(destructive) != "bool" or type(open_world) != "bool" {
+        throw "tool annotation hints must be booleans";
+    }
+    return map{ format: "pb_mcp.mcp_tool_spec_generate.v1", tool: map{
+        name: name, description: description,
+        input_schema: map{ type: "object", properties: properties, required: required,
+            additionalProperties: false },
         annotations: map{
-            readOnlyHint: try args.read_only catch true,
-            destructiveHint: try args.destructive catch false,
-            openWorldHint: try args.open_world catch false
+            title: _text(try args.title catch "Generated local tool", "title", 256, true),
+            read_only_hint: read_only, destructive_hint: destructive,
+            open_world_hint: open_world
         }
-    };
+    }, executable: false };
 }
 
 fn mcp_server_config_generate(args) {
-    let transport = try args.transport catch "stdio";
-    let name = try args.name catch "pb-mcp-server-pblang";
-    if transport == "http" or transport == "sse" {
-        return map{ name: name, transport: "streamable-http", url: try args.url catch "http://127.0.0.1:8090/mcp" };
+    args = _args(args, ["name", "transport", "url", "headers", "command", "args", "env"]);
+    let transport = str_lower(_text(try args.transport catch "stdio", "transport", 32, true));
+    if transport != "stdio" and transport != "http" and transport != "sse" {
+        throw "transport must be stdio, http, or sse";
     }
-    return map{ name: name, transport: "stdio", command: try args.command catch "pblang", args: try args.args catch ["run", "main.sapp", "--allow-all", "--", "stdio"] };
+    let name = _text(try args.name catch "pb-mcp-server-pblang", "name", 128, true);
+    let config = nil;
+    if transport == "http" or transport == "sse" {
+        let url = _text(try args.url catch "http://127.0.0.1:8090/mcp", "url", 4096, true);
+        if not str_starts_with(url, "http://") and not str_starts_with(url, "https://") {
+            throw "HTTP MCP URL must use http:// or https://";
+        }
+        config = map{ name: name, transport: transport, url: url,
+            headers: _bounded_map(try args.headers catch map{}, "headers", 50, 8192) };
+    } else {
+        config = map{ name: name, transport: "stdio",
+            command: _text(try args.command catch "pblang", "command", 4096, true),
+            args: _string_array(try args.args catch ["run", "main.sapp", "--allow-all", "--", "stdio"], "args", 100, 4096),
+            env: _bounded_map(try args.env catch map{}, "env", 100, 8192) };
+    }
+    let out = map{ format: "pb_mcp.mcp_server_config_generate.v1", config: config,
+        note: "config skeleton only; does not write files or start a server", executed: false };
+    // Preserve the original flat response for existing PBLang clients while
+    // the versioned config object remains the canonical contract.
+    out.name = config.name;
+    out.transport = if transport == "stdio" { "stdio" } else { "streamable-http" };
+    if transport == "stdio" {
+        out.command = config.command; out.args = config.args; out.env = config.env;
+    } else {
+        out.url = config.url; out.headers = config.headers;
+    }
+    return out;
 }
 
 fn mcp_prompt_template_validate(args) {
-    let template = str(try args.template catch "");
-    let declared = try args.variables catch [];
-    let used = _vars_in_template(template);
-    let missing = [];
-    for i len(used) {
-        let found = false;
-        for j len(declared) { if str(declared[j]) == str(used[i]) { found = true; } }
-        if found != true { missing[len(missing)] = used[i]; }
+    args = _args(args, ["template", "variables"]);
+    let template = _text(try args.template catch "", "template", 200000, true);
+    let declared = _string_array(try args.variables catch [], "variables", 1000, 256);
+    let parsed = _vars_in_template(template);
+    let errors = parsed.errors;
+    let warnings = [];
+    for i len(declared) {
+        if not _valid_name(declared[i]) { errors[len(errors)] = "invalid variable name: " + declared[i]; }
+        elif not _contains(parsed.variables, declared[i]) {
+            warnings[len(warnings)] = "declared variable not used: " + declared[i];
+        }
     }
-    return map{ ok: len(missing) == 0, variables_used: used, undeclared: missing };
+    for i len(parsed.variables) {
+        if len(declared) > 0 and not _contains(declared, parsed.variables[i]) {
+            warnings[len(warnings)] = "template uses undeclared variable: " + parsed.variables[i];
+        }
+    }
+    return map{ format: "pb_mcp.mcp_prompt_template_validate.v1",
+        valid: len(errors) == 0, ok: len(errors) == 0,
+        used_variables: parsed.variables, declared_variables: declared,
+        errors: errors, warnings: warnings };
 }
 
 fn mcp_resource_template_validate(args) {
-    let uri = str(try args.uri_template catch try args.template catch "");
-    let vars = _vars_in_template(uri);
-    let ok = str_contains(uri, "://") or str_starts_with(uri, "file:") or str_starts_with(uri, "mem:");
-    return map{ ok: ok, variables: vars, uri_template: uri };
+    args = _args(args, ["uri_template", "uriTemplate", "template"]);
+    let present = 0;
+    if map_has(args, "uri_template") { present = present + 1; }
+    if map_has(args, "uriTemplate") { present = present + 1; }
+    if map_has(args, "template") { present = present + 1; }
+    if present != 1 { throw "exactly one URI template field is required"; }
+    let uri = _text(try args.uri_template catch try args.uriTemplate catch args.template,
+        "uri_template", 8192, true);
+    let parsed = _vars_in_template(uri);
+    let errors = parsed.errors;
+    if not str_contains(uri, "://") and not str_starts_with(uri, "file:") {
+        errors[len(errors)] = "resource template must include a URI scheme";
+    }
+    return map{ format: "pb_mcp.mcp_resource_template_validate.v1",
+        valid: len(errors) == 0, ok: len(errors) == 0,
+        variables: parsed.variables, uri_template: uri, errors: errors };
 }
 
 fn mcp_sampling_request_plan(args) {
-    return map{
-        messages: [map{ role: "user", content: try args.prompt catch "" }],
-        maxTokens: sec.clamp(try args.max_tokens catch 512, 1, 200000),
-        temperature: try args.temperature catch 0.2,
-        includeContext: try args.include_context catch "none",
-        note: "plan only; no model call is made by the pblang port"
-    };
+    args = _args(args, ["prompt", "max_tokens", "temperature", "include_context"]);
+    let prompt = _text(try args.prompt catch "", "prompt", 200000, true);
+    let max_tokens = try args.max_tokens catch 1024;
+    let temperature = try args.temperature catch 0.2;
+    if type(max_tokens) != "number" or max_tokens != num_floor(max_tokens) or
+       max_tokens < 1 or max_tokens > 64000 { throw "max_tokens must be an integer in 1..64000"; }
+    if type(temperature) != "number" or temperature < 0 or temperature > 2 {
+        throw "temperature must be in 0..2";
+    }
+    let include_context = str_lower(_text(try args.include_context catch "none", "include_context", 32, true));
+    if include_context != "none" and include_context != "server" and include_context != "all" {
+        throw "include_context must be none, server, or all";
+    }
+    let lower = str_lower(prompt);
+    let profile = if str_contains(lower, "code") or str_contains(lower, "bug") or
+        str_contains(lower, "test") { "coding-strong" } else { "balanced-general" };
+    return map{ format: "pb_mcp.mcp_sampling_request_plan.v1", request: map{
+        messages: [map{ role: "user", content: prompt }], max_tokens: max_tokens,
+        temperature: temperature, include_context: include_context, model_profile: profile
+    }, note: "sampling request plan only; no model/provider call is made", executed: false };
 }
 
 fn mcp_manifest_validate(args) {
-    let manifest = try args.manifest catch try JSON.parse(try args.text catch "{}") catch map{};
+    args = _args(args, ["manifest", "text"]);
+    let present = (if map_has(args, "manifest") { 1 } else { 0 }) +
+        (if map_has(args, "text") { 1 } else { 0 });
+    if present != 1 { throw "exactly one of manifest or text is required"; }
+    let manifest = try args.manifest catch nil;
+    if manifest == nil {
+        let text = _text(args.text, "text", 1048576, true);
+        manifest = try JSON.parse(text) catch nil;
+        if manifest == nil { throw "text is not valid JSON"; }
+    }
+    if type(manifest) != "map" { throw "manifest must be an object"; }
+    let name = _text(try manifest.name catch try manifest.server_name catch "",
+        "manifest name", 128);
     let tools = try manifest.tools catch [];
+    if type(tools) != "array" or len(tools) > 1000 { throw "manifest.tools must be an array with at most 1000 entries"; }
     let names = map{};
     let errors = [];
+    let warnings = [];
+    if name == "" { errors[len(errors)] = "manifest needs name or server_name"; }
+    if len(tools) == 0 { errors[len(errors)] = "manifest.tools must be a non-empty array"; }
     for i len(tools) {
-        let nm = str(try tools[i].name catch "");
+        if type(tools[i]) != "map" { errors[len(errors)] = "tool at index " + str(i) + " must be an object"; continue; }
+        let nm = _text(try tools[i].name catch "", "tool name", 128);
         if not _valid_name(nm) { errors[len(errors)] = "invalid tool name at index " + str(i); }
         if (try names[nm] catch false) == true { errors[len(errors)] = "duplicate tool name: " + nm; }
         names[nm] = true;
+        if _text(try tools[i].description catch "", "description", 4096) == "" {
+            warnings[len(warnings)] = "tool " + nm + " has no description";
+        }
+        if not map_has(tools[i], "input_schema") and not map_has(tools[i], "inputSchema") {
+            warnings[len(warnings)] = "tool " + nm + " has no input schema";
+        }
+        if not map_has(tools[i], "annotations") {
+            warnings[len(warnings)] = "tool " + nm + " has no annotations";
+        }
     }
-    return map{ ok: len(errors) == 0, errors: errors, tool_count: len(tools) };
+    return map{ format: "pb_mcp.mcp_manifest_validate.v1", valid: len(errors) == 0,
+        ok: len(errors) == 0, server_name: name, errors: errors,
+        warnings: warnings, tool_count: len(tools) };
+}
+
+fn _integer_value(value, label, minimum, maximum) {
+    if type(value) != "number" or value != num_floor(value) or
+       value < minimum or value > maximum {
+        throw label + " must be an integer in " + str(minimum) + ".." + str(maximum);
+    }
+    return value;
+}
+
+fn _number_value(value, label, minimum, maximum) {
+    if type(value) != "number" or str_lower(str(value)) == "nan" or
+       value < minimum or value > maximum {
+        throw label + " must be a finite number in " + str(minimum) + ".." + str(maximum);
+    }
+    return value;
+}
+
+fn _unique_strings(value, label, maximum, item_maximum) {
+    let rows = _string_array(value, label, maximum, item_maximum);
+    let seen = map{}; let out = [];
+    for i len(rows) {
+        if map_has(seen, rows[i]) { throw label + " contains duplicate entry: " + rows[i]; }
+        seen[rows[i]] = true; out[len(out)] = rows[i];
+    }
+    return out;
+}
+
+fn _tool_entries(value, label, maximum = 2000) {
+    if type(value) != "array" or len(value) > maximum {
+        throw label + " must be an array with at most " + str(maximum) + " tools";
+    }
+    let out = []; let names = map{};
+    for i len(value) {
+        let row = value[i];
+        if type(row) != "map" { throw label + " entry " + str(i) + " must be an object"; }
+        let name = _text(try row.name catch nil, label + " tool name", 128, true);
+        if not _valid_name(name) { throw label + " contains an invalid tool name: " + name; }
+        if map_has(names, name) { throw label + " contains duplicate tool name: " + name; }
+        let encoded = try JSON.stringify(row) catch nil;
+        if encoded == nil or len(encoded) > 65536 { throw label + " tool entry is not bounded JSON"; }
+        names[name] = true;
+        out[len(out)] = map{ name: name, value: row, canonical: encoded };
+    }
+    return out;
+}
+
+fn _entry_index(entries) {
+    let out = map{};
+    for i len(entries) { out[entries[i].name] = entries[i]; }
+    return out;
+}
+
+fn mcp_protocol_negotiate(args) {
+    args = _args(args, ["client_versions", "server_versions"]);
+    let clients = _unique_strings(try args.client_versions catch [], "client_versions", 32, 64);
+    let servers = _unique_strings(try args.server_versions catch
+        ["2025-06-18", "2025-03-26", "2024-11-05"], "server_versions", 32, 64);
+    if len(clients) == 0 { throw "client_versions must not be empty"; }
+    let selected = nil;
+    for si len(servers) {
+        if selected == nil and _contains(clients, servers[si]) { selected = servers[si]; }
+    }
+    return map{ format: "pb_mcp.protocol-negotiate.v1", compatible: selected != nil,
+        selected: selected, client_versions: clients, server_versions: servers,
+        server_preference_order: true, deterministic: true };
+}
+
+fn mcp_capability_negotiate(args) {
+    args = _args(args, ["requested", "available", "required"]);
+    let requested = _unique_strings(try args.requested catch [], "requested", 256, 128);
+    let available = _unique_strings(try args.available catch [], "available", 256, 128);
+    let required = _unique_strings(try args.required catch [], "required", 256, 128);
+    let accepted = []; let missing = []; let optional_missing = [];
+    for i len(requested) {
+        if _contains(available, requested[i]) { accepted[len(accepted)] = requested[i]; }
+        else { optional_missing[len(optional_missing)] = requested[i]; }
+    }
+    for i len(required) {
+        if not _contains(requested, required[i]) { throw "required capability was not requested: " + required[i]; }
+        if not _contains(available, required[i]) { missing[len(missing)] = required[i]; }
+    }
+    return map{ format: "pb_mcp.capability-negotiate.v1", compatible: len(missing) == 0,
+        accepted: accepted, missing_required: missing, missing_optional: optional_missing,
+        least_capability_intersection: true, deterministic: true };
+}
+
+fn mcp_catalog_merge(args) {
+    args = _args(args, ["catalogs"]);
+    let catalogs = try args.catalogs catch nil;
+    if type(catalogs) != "array" or len(catalogs) < 1 or len(catalogs) > 16 {
+        throw "catalogs must contain 1 to 16 tool arrays";
+    }
+    let merged = []; let by_name = map{}; let conflicts = []; let sources = map{};
+    for ci len(catalogs) {
+        let entries = _tool_entries(catalogs[ci], "catalogs[" + str(ci) + "]", 2000);
+        for ei len(entries) {
+            let row = entries[ei];
+            if not map_has(by_name, row.name) {
+                by_name[row.name] = row; sources[row.name] = [ci]; merged[len(merged)] = row.value;
+            } else {
+                sources[row.name][len(sources[row.name])] = ci;
+                if by_name[row.name].canonical != row.canonical {
+                    conflicts[len(conflicts)] = map{ name: row.name,
+                        first_catalog: sources[row.name][0], conflicting_catalog: ci };
+                }
+            }
+        }
+    }
+    return map{ format: "pb_mcp.catalog-merge.v1", tools: merged,
+        tool_count: len(merged), conflicts: conflicts, conflict_count: len(conflicts),
+        compatible: len(conflicts) == 0, first_definition_wins: true, executed: true };
+}
+
+fn mcp_catalog_diff(args) {
+    args = _args(args, ["before", "after"]);
+    let before = _tool_entries(try args.before catch [], "before");
+    let after = _tool_entries(try args.after catch [], "after");
+    let left = _entry_index(before); let right = _entry_index(after);
+    let added = []; let removed = []; let changed = []; let unchanged = [];
+    for i len(after) {
+        if not map_has(left, after[i].name) { added[len(added)] = after[i].name; }
+        elif left[after[i].name].canonical != after[i].canonical { changed[len(changed)] = after[i].name; }
+        else { unchanged[len(unchanged)] = after[i].name; }
+    }
+    for i len(before) { if not map_has(right, before[i].name) { removed[len(removed)] = before[i].name; } }
+    return map{ format: "pb_mcp.catalog-diff.v1", added: array_sort(added),
+        removed: array_sort(removed), changed: array_sort(changed), unchanged: array_sort(unchanged),
+        breaking: len(removed) > 0 or len(changed) > 0, executed: true };
+}
+
+fn mcp_catalog_conflicts(args) {
+    let merged = mcp_catalog_merge(args);
+    return map{ format: "pb_mcp.catalog-conflicts.v1", compatible: merged.compatible,
+        conflicts: merged.conflicts, conflict_count: merged.conflict_count,
+        unique_tool_count: merged.tool_count, executed: true };
+}
+
+fn mcp_retry_schedule(args) {
+    args = _args(args, ["attempts", "base_delay_ms", "maximum_delay_ms", "multiplier"]);
+    let attempts = _integer_value(try args.attempts catch 5, "attempts", 1, 20);
+    let base = _integer_value(try args.base_delay_ms catch 100, "base_delay_ms", 0, 60000);
+    let maximum = _integer_value(try args.maximum_delay_ms catch 30000, "maximum_delay_ms", 0, 3600000);
+    let multiplier = _number_value(try args.multiplier catch 2, "multiplier", 1, 10);
+    if maximum < base { throw "maximum_delay_ms must be at least base_delay_ms"; }
+    let schedule = []; let total = 0; let delay = base;
+    for i attempts {
+        if i == 0 { schedule[len(schedule)] = 0; }
+        else {
+            let bounded = num_floor(num_min(maximum, delay));
+            schedule[len(schedule)] = bounded; total = total + bounded;
+            delay = num_min(maximum, delay * multiplier);
+        }
+    }
+    return map{ format: "pb_mcp.retry-schedule.v1", delays_ms: schedule,
+        total_delay_ms: total, attempts: attempts, deterministic: true, jitter_applied: false };
+}
+
+fn mcp_rate_limit_evaluate(args) {
+    args = _args(args, ["limit", "used", "window_ms", "elapsed_ms", "cost"]);
+    let limit = _integer_value(try args.limit catch nil, "limit", 1, 1000000);
+    let used = _integer_value(try args.used catch nil, "used", 0, 1000000000);
+    let window = _integer_value(try args.window_ms catch nil, "window_ms", 1, 86400000);
+    let elapsed = _integer_value(try args.elapsed_ms catch nil, "elapsed_ms", 0, 86400000);
+    let cost = _integer_value(try args.cost catch 1, "cost", 1, 1000000);
+    let reset = elapsed >= window;
+    let effective = if reset { 0 } else { used };
+    let allowed = effective + cost <= limit;
+    return map{ format: "pb_mcp.rate-limit-evaluate.v1", allowed: allowed,
+        remaining: num_max(0, limit - effective - if allowed { cost } else { 0 }),
+        retry_after_ms: if allowed { 0 } else { num_max(0, window - elapsed) },
+        window_reset: reset, next_used: if allowed { effective + cost } else { effective } };
+}
+
+fn mcp_timeout_allocate(args) {
+    args = _args(args, ["total_ms", "connect_percent", "execute_percent"]);
+    let total = _integer_value(try args.total_ms catch nil, "total_ms", 10, 3600000);
+    let connect = _integer_value(try args.connect_percent catch 20, "connect_percent", 1, 90);
+    let execute = _integer_value(try args.execute_percent catch 70, "execute_percent", 1, 95);
+    if connect + execute > 99 { throw "connect_percent plus execute_percent must be at most 99"; }
+    let connect_ms = num_floor(total * connect / 100);
+    let execute_ms = num_floor(total * execute / 100);
+    return map{ format: "pb_mcp.timeout-allocate.v1", total_ms: total,
+        connect_ms: connect_ms, execute_ms: execute_ms,
+        cleanup_ms: total - connect_ms - execute_ms, exact_total: true };
+}
+
+fn mcp_batch_partition(args) {
+    args = _args(args, ["items", "batch_size"]);
+    let items = try args.items catch nil;
+    if type(items) != "array" or len(items) > 5000 { throw "items must be an array with at most 5000 entries"; }
+    let size = _integer_value(try args.batch_size catch 100, "batch_size", 1, 1000);
+    let batches = []; let current = [];
+    for i len(items) {
+        current[len(current)] = items[i];
+        if len(current) == size { batches[len(batches)] = current; current = []; }
+    }
+    if len(current) > 0 { batches[len(batches)] = current; }
+    return map{ format: "pb_mcp.batch-partition.v1", batches: batches,
+        batch_count: len(batches), item_count: len(items), batch_size: size,
+        order_preserved: true, lossless: true };
+}
+
+fn mcp_error_normalize(args) {
+    args = _args(args, ["code", "message", "source", "retryable"]);
+    let code = _integer_value(try args.code catch -32603, "code", -999999, 999999);
+    let message = _text(try args.message catch "Internal error", "message", 4096, true);
+    let source = _text(try args.source catch "mcp", "source", 128, true);
+    let retryable = try args.retryable catch (code == -32001 or code == -32002);
+    if type(retryable) != "bool" { throw "retryable must be boolean"; }
+    let category = "server";
+    if code == -32700 { category = "parse"; }
+    elif code == -32600 { category = "request"; }
+    elif code == -32601 { category = "method"; }
+    elif code == -32602 { category = "parameters"; }
+    return map{ format: "pb_mcp.error-normalize.v1", error: map{
+        code: code, message: message, category: category, source: source,
+        retryable: retryable }, secrets_exposed: false };
+}
+
+fn mcp_output_redact(args) {
+    args = _args(args, ["text", "secrets"]);
+    let text = _text(try args.text catch nil, "text", 1048576, true);
+    let secrets = _unique_strings(try args.secrets catch [], "secrets", 64, 256);
+    let out = text; let replacements = 0;
+    for i len(secrets) {
+        if len(secrets[i]) < 4 { throw "secret values must contain at least four characters"; }
+        let before = out; out = str_replace_all(out, secrets[i], "[REDACTED]");
+        if out != before { replacements = replacements + 1; }
+    }
+    let lines = str_split(out, "\n");
+    for i len(lines) {
+        let lower = str_lower(str_trim(lines[i]));
+        if str_starts_with(lower, "authorization:") or
+           str_starts_with(lower, "proxy-authorization:") or
+           str_starts_with(lower, "x-api-key:") {
+            let colon = str_index_of(lines[i], ":");
+            lines[i] = str_slice(lines[i], 0, colon + 1) + " [REDACTED]";
+            replacements = replacements + 1;
+        }
+    }
+    return map{ format: "pb_mcp.output-redact.v1", text: str_join(lines, "\n"),
+        redaction_groups: replacements, input_chars: len(text), content_logged: false };
+}
+
+fn _query_terms(query) {
+    let raw = str_split(str_lower(regex_replace_all(query, "[^A-Za-z0-9_.-]+", " ")), " ");
+    let out = []; let seen = map{};
+    for i len(raw) {
+        let term = str_trim(raw[i]);
+        if len(term) > 1 and not map_has(seen, term) { seen[term] = true; out[len(out)] = term; }
+    }
+    return out;
+}
+
+fn mcp_tool_rank(args) {
+    args = _args(args, ["query", "tools", "limit"]);
+    let query = _text(try args.query catch nil, "query", 4096, true);
+    let entries = _tool_entries(try args.tools catch [], "tools", 2000);
+    let limit = _integer_value(try args.limit catch 20, "limit", 1, 200);
+    let terms = _query_terms(query); let ranked = [];
+    for i len(entries) {
+        let row = entries[i].value;
+        let description = _text(try row.description catch "", "tool description", 4096);
+        let hay = str_lower(entries[i].name + " " + description); let score = 0;
+        for ti len(terms) {
+            if str_contains(str_lower(entries[i].name), terms[ti]) { score = score + 10; }
+            elif str_contains(hay, terms[ti]) { score = score + 3; }
+        }
+        let candidate = map{ name: entries[i].name, score: score, ordinal: i };
+        if len(ranked) < limit { ranked[len(ranked)] = candidate; }
+        elif score > ranked[len(ranked) - 1].score { ranked[len(ranked) - 1] = candidate; }
+        else { continue; }
+        // Keep only the requested top-k rows. Equal scores preserve input
+        // order, so ranking remains deterministic without sorting all tools.
+        let pos = len(ranked) - 1;
+        while pos > 0 and ranked[pos].score > ranked[pos - 1].score {
+            let swap = ranked[pos]; ranked[pos] = ranked[pos - 1]; ranked[pos - 1] = swap;
+            pos = pos - 1;
+        }
+    }
+    return map{ format: "pb_mcp.tool-rank.v1", results: ranked,
+        query_terms: terms, deterministic: true, model_used: false };
+}
+
+let INTEROP_TOOLS = [
+    "mcp_protocol_negotiate", "mcp_capability_negotiate",
+    "mcp_catalog_merge", "mcp_catalog_diff", "mcp_catalog_conflicts",
+    "mcp_retry_schedule", "mcp_rate_limit_evaluate", "mcp_timeout_allocate",
+    "mcp_batch_partition", "mcp_error_normalize", "mcp_output_redact",
+    "mcp_tool_rank"
+];
+
+let INTEROP_DESCRIPTIONS = map{
+    mcp_protocol_negotiate: "Negotiate one shared MCP protocol version using explicit server preference order.",
+    mcp_capability_negotiate: "Intersect requested and available capabilities and fail compatibility on missing required capabilities.",
+    mcp_catalog_merge: "Merge bounded MCP tool catalogs by exact name and report conflicting definitions without hiding them.",
+    mcp_catalog_diff: "Compare two bounded MCP tool catalogs and classify added, removed, changed, and unchanged tools.",
+    mcp_catalog_conflicts: "Report incompatible duplicate tool definitions across bounded MCP catalogs.",
+    mcp_retry_schedule: "Build a bounded deterministic exponential retry schedule without sleeping or applying hidden jitter.",
+    mcp_rate_limit_evaluate: "Evaluate one bounded fixed-window rate-limit decision and its retry interval.",
+    mcp_timeout_allocate: "Allocate one exact timeout budget across connect, execute, and cleanup phases.",
+    mcp_batch_partition: "Partition bounded values into lossless ordered batches.",
+    mcp_error_normalize: "Normalize a bounded protocol or server error into a stable structured category.",
+    mcp_output_redact: "Redact explicit secrets and sensitive authorization headers from bounded text without logging content.",
+    mcp_tool_rank: "Rank bounded MCP tool descriptors by deterministic query-term overlap without a model or network call."
+};
+
+fn _schema_string(maximum, minimum = 0) {
+    return map{ type: "string", minLength: minimum, maxLength: maximum };
+}
+fn _schema_integer(minimum, maximum) {
+    return map{ type: "integer", minimum: minimum, maximum: maximum };
+}
+fn _schema_array(items, maximum, minimum = 0, unique = false) {
+    return map{ type: "array", items: items, minItems: minimum,
+        maxItems: maximum, uniqueItems: unique };
+}
+fn _schema_object(properties, required = nil) {
+    return map{ type: "object", properties: properties,
+        required: if required == nil { [] } else { required }, additionalProperties: false };
+}
+fn _tool_schema() {
+    return _schema_object(map{ name: _schema_string(128, 1),
+        description: _schema_string(4096), inputSchema: map{ type: "object" },
+        annotations: map{ type: "object" } }, ["name"]);
+}
+fn _catalog_schema() { return _schema_array(_tool_schema(), 2000); }
+
+fn _interop_schemas() {
+    let strings32 = _schema_array(_schema_string(64, 1), 32, 1, true);
+    let capabilities = _schema_array(_schema_string(128, 1), 256, 0, true);
+    return map{
+        mcp_protocol_negotiate: _schema_object(map{
+            client_versions: strings32, server_versions: strings32
+        }, ["client_versions"]),
+        mcp_capability_negotiate: _schema_object(map{
+            requested: capabilities, available: capabilities, required: capabilities
+        }, ["requested", "available"]),
+        mcp_catalog_merge: _schema_object(map{
+            catalogs: _schema_array(_catalog_schema(), 16, 1)
+        }, ["catalogs"]),
+        mcp_catalog_diff: _schema_object(map{
+            before: _catalog_schema(), after: _catalog_schema()
+        }, ["before", "after"]),
+        mcp_catalog_conflicts: _schema_object(map{
+            catalogs: _schema_array(_catalog_schema(), 16, 1)
+        }, ["catalogs"]),
+        mcp_retry_schedule: _schema_object(map{
+            attempts: _schema_integer(1, 20), base_delay_ms: _schema_integer(0, 60000),
+            maximum_delay_ms: _schema_integer(0, 3600000),
+            multiplier: map{ type: "number", minimum: 1, maximum: 10 }
+        }),
+        mcp_rate_limit_evaluate: _schema_object(map{
+            limit: _schema_integer(1, 1000000), used: _schema_integer(0, 1000000000),
+            window_ms: _schema_integer(1, 86400000), elapsed_ms: _schema_integer(0, 86400000),
+            cost: _schema_integer(1, 1000000)
+        }, ["limit", "used", "window_ms", "elapsed_ms"]),
+        mcp_timeout_allocate: _schema_object(map{
+            total_ms: _schema_integer(10, 3600000),
+            connect_percent: _schema_integer(1, 90), execute_percent: _schema_integer(1, 95)
+        }, ["total_ms"]),
+        mcp_batch_partition: _schema_object(map{
+            items: _schema_array(map{}, 5000), batch_size: _schema_integer(1, 1000)
+        }, ["items"]),
+        mcp_error_normalize: _schema_object(map{
+            code: _schema_integer(-999999, 999999), message: _schema_string(4096, 1),
+            source: _schema_string(128, 1), retryable: map{ type: "boolean" }
+        }),
+        mcp_output_redact: _schema_object(map{
+            text: _schema_string(1048576, 1),
+            secrets: _schema_array(_schema_string(256, 4), 64, 0, true)
+        }, ["text"]),
+        mcp_tool_rank: _schema_object(map{
+            query: _schema_string(4096, 1), tools: _catalog_schema(),
+            limit: _schema_integer(1, 200)
+        }, ["query", "tools"])
+    };
+}
+
+fn catalog_entries() {
+    let schemas = _interop_schemas(); let out = [];
+    for i len(INTEROP_TOOLS) {
+        out[len(out)] = map{ name: INTEROP_TOOLS[i], category: "mcp",
+            profile: "core-code", read_only: true, destructive: false,
+            open_world: false, source: "src/mcp_tools.sapp",
+            description: INTEROP_DESCRIPTIONS[INTEROP_TOOLS[i]],
+            input_schema: schemas[INTEROP_TOOLS[i]] };
+    }
+    return out;
+}
+
+fn functional_records() {
+    let schemas = _interop_schemas(); let out = [];
+    for i len(INTEROP_TOOLS) {
+        out[len(out)] = map{ name: INTEROP_TOOLS[i], status: "complete",
+            input_schema: schemas[INTEROP_TOOLS[i]], public_mcp: true,
+            reason: "bounded deterministic native PBLang MCP interoperability operation",
+            evidence_ids: [
+                "pb_mcp_interop_contract:all_tools_execute",
+                "pb_mcp_interop_contract:exact_schema_and_negative_cases",
+                "pb_mcp_interop_contract:deterministic_bounded_results"
+            ] };
+    }
+    return out;
 }
 
 fn call_mcp(tool, args) {
@@ -125,6 +693,18 @@ fn call_mcp(tool, args) {
     if tool == "mcp_resource_template_validate" { return mcp_resource_template_validate(args); }
     if tool == "mcp_sampling_request_plan" { return mcp_sampling_request_plan(args); }
     if tool == "mcp_manifest_validate" { return mcp_manifest_validate(args); }
+    if tool == "mcp_protocol_negotiate" { return mcp_protocol_negotiate(args); }
+    if tool == "mcp_capability_negotiate" { return mcp_capability_negotiate(args); }
+    if tool == "mcp_catalog_merge" { return mcp_catalog_merge(args); }
+    if tool == "mcp_catalog_diff" { return mcp_catalog_diff(args); }
+    if tool == "mcp_catalog_conflicts" { return mcp_catalog_conflicts(args); }
+    if tool == "mcp_retry_schedule" { return mcp_retry_schedule(args); }
+    if tool == "mcp_rate_limit_evaluate" { return mcp_rate_limit_evaluate(args); }
+    if tool == "mcp_timeout_allocate" { return mcp_timeout_allocate(args); }
+    if tool == "mcp_batch_partition" { return mcp_batch_partition(args); }
+    if tool == "mcp_error_normalize" { return mcp_error_normalize(args); }
+    if tool == "mcp_output_redact" { return mcp_output_redact(args); }
+    if tool == "mcp_tool_rank" { return mcp_tool_rank(args); }
     return nil;
 }
 
@@ -137,10 +717,27 @@ fn implemented_tools() {
         "mcp_resource_template_validate",
         "mcp_sampling_request_plan",
         "mcp_manifest_validate",
+        "mcp_protocol_negotiate",
+        "mcp_capability_negotiate",
+        "mcp_catalog_merge",
+        "mcp_catalog_diff",
+        "mcp_catalog_conflicts",
+        "mcp_retry_schedule",
+        "mcp_rate_limit_evaluate",
+        "mcp_timeout_allocate",
+        "mcp_batch_partition",
+        "mcp_error_normalize",
+        "mcp_output_redact",
+        "mcp_tool_rank",
     ];
 }
 
-export implemented_tools, call_mcp,
+export implemented_tools, call_mcp, catalog_entries, functional_records,
        mcp_env_hints, mcp_tool_spec_generate, mcp_server_config_generate,
        mcp_prompt_template_validate, mcp_resource_template_validate,
-       mcp_sampling_request_plan, mcp_manifest_validate;
+       mcp_sampling_request_plan, mcp_manifest_validate,
+       mcp_protocol_negotiate, mcp_capability_negotiate,
+       mcp_catalog_merge, mcp_catalog_diff, mcp_catalog_conflicts,
+       mcp_retry_schedule, mcp_rate_limit_evaluate, mcp_timeout_allocate,
+       mcp_batch_partition, mcp_error_normalize, mcp_output_redact,
+       mcp_tool_rank;

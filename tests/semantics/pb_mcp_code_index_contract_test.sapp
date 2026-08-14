@@ -1,0 +1,67 @@
+let SEC = import("src/security.sapp");
+let REGISTRY = import("src/functional_registry.sapp");
+
+fn expect(condition, message) { if not condition { throw message; } }
+fn cleanup(root, index_path) {
+    let files = [root + "/a.sapp", root + "/b.sapp", root + "/empty.md",
+        root + "/nested/c.sapp", root + "/ignored.bin", index_path, index_path + ".lock"];
+    for i len(files) { try SEC.remove_project_file(files[i]) catch nil; }
+    try SEC.remove_project_path(root + "/nested") catch nil;
+    try SEC.remove_project_path(root) catch nil;
+}
+
+let token = str_slice(sha256(str(now_ms()) + base64_encode_bytes(random_bytes(8))), 0, 16);
+let namespace = "test-" + token;
+let root = "tests/fixtures/.pb-code-index-" + token;
+let index_path = ".mint-mcp/code-index-" + namespace + ".json";
+cleanup(root, index_path);
+SEC.ensure_project_dir(root + "/nested");
+SEC.write_project_text_atomic(root + "/a.sapp", "fn shared() { return 1; }\nfn alpha() { return 2; }\n");
+SEC.write_project_text_atomic(root + "/b.sapp", "pub fn shared() { return 3; }\npub struct Beta {}\n");
+SEC.write_project_text_atomic(root + "/nested/c.sapp", "async fn gamma() { return 4; }\n");
+SEC.write_project_text_atomic(root + "/empty.md", "documentation without declarations\n");
+fs_write_bytes(root + "/ignored.bin", [0, 1, 2, 255]);
+
+let executable = "../pblang/target/release/pblang";
+if not fs_exists(executable) { executable = "/home/panosboy/.local/bin/pblang"; }
+let common = ["PB_NETWORK_PROFILE=local", "PB_CODEBASE_READ_ENABLE=1",
+    "PB_CODE_INDEX_READ_ENABLE=1", "PB_CODE_INDEX_NAMESPACE=" + namespace,
+    "PB_CODE_INDEX_FIXTURE_ROOT=" + root];
+let build_env = ["PB_CODE_INDEX_WRITE_ENABLE=1"];
+for i len(common) { build_env[len(build_env)] = common[i]; }
+let build_argv = build_env;
+let build_tail = [executable, "run", "tests/fixtures/pb_mcp_code_index_worker.sapp", "--allow-all"];
+for i len(build_tail) { build_argv[len(build_argv)] = build_tail[i]; }
+let build = proc_spawn_wait("/usr/bin/env", build_argv);
+expect(build.exit_code == 0 and str_contains(build.stdout, "pb_mcp_code_index_worker_pass"),
+    "full isolated code-index contract: " + build.stderr);
+
+let read_argv = [];
+for i len(common) { read_argv[len(read_argv)] = common[i]; }
+let read_tail = [executable, "run", "tests/fixtures/pb_mcp_code_index_read_worker.sapp", "--allow-all"];
+for i len(read_tail) { read_argv[len(read_argv)] = read_tail[i]; }
+let read = proc_spawn_wait("/usr/bin/env", read_argv);
+expect(read.exit_code == 0 and str_contains(read.stdout, "pb_mcp_code_index_read_worker_pass"),
+    "read-only persisted-index contract: " + read.stderr);
+
+SEC.write_project_text_atomic(index_path, "{\"format\":\"pb-mcp.code-index.pblang.v2\",\"files\":[{\"path\":\"../escape\",\"symbols\":[]}]}" );
+let corrupt = proc_spawn_wait("/usr/bin/env", read_argv);
+expect(corrupt.exit_code != 0, "corrupted persisted index is rejected");
+
+let denied = proc_spawn_wait("/usr/bin/env", ["PB_NETWORK_PROFILE=local",
+    "PB_CODE_INDEX_NAMESPACE=" + namespace, executable, "run",
+    "tests/fixtures/pb_mcp_code_index_read_worker.sapp", "--allow-all"]);
+expect(denied.exit_code != 0, "index reads are default-deny without capability");
+
+let names = ["code_index_build", "code_index_status", "code_index_search",
+    "code_index_file_symbols", "code_index_paths_prefix", "code_index_path_substring",
+    "code_index_symbol_prefix", "code_index_paths_without_symbols",
+    "code_index_extension_histogram", "code_index_symbol_frequency",
+    "code_index_duplicate_symbols", "code_index_aggregate_stats"];
+for i len(names) {
+    let state = REGISTRY.classify(names[i], true);
+    expect(state.status == "complete" and not state.public_mcp and len(state.evidence_ids) >= 3,
+        names[i] + " must be private, complete, and evidenced");
+}
+cleanup(root, index_path);
+print "pb_mcp_code_index_contract_pass";

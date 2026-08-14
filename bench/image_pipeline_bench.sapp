@@ -1,0 +1,46 @@
+let PIPELINE = import("stdlib:image_pipeline.sapp");
+let BENCH = import("stdlib:benchmark.sapp");
+
+let SOURCE = [];
+for y 16 {
+    let row = [];
+    for x 16 { array_push(row, [num_mod(x * 7, 256), num_mod(y * 11, 256), num_mod((x + y) * 13, 256), 255]); }
+    array_push(SOURCE, row);
+}
+let PNG = PIPELINE.encode_png(SOURCE);
+
+fn transform_batch() {
+    let image = SOURCE;
+    for _i 3 {
+        image = PIPELINE.resize(image, 24, 12);
+        image = PIPELINE.grayscale(image);
+        image = PIPELINE.rotate(image, 90);
+        image = PIPELINE.resize(image, 16, 16);
+    }
+    if len(image) != 16 or len(image[0]) != 16 { throw "image transform benchmark correctness failure"; }
+    return image;
+}
+
+fn codec_batch() {
+    let encoded = [];
+    for _i 3 {
+        let decoded = PIPELINE.decode_png(PNG);
+        encoded = PIPELINE.encode_png(decoded.image);
+    }
+    let checked = PIPELINE.decode_png(encoded);
+    if checked.width != 16 or checked.height != 16 { throw "PNG codec benchmark correctness failure"; }
+    return encoded;
+}
+
+BENCH.warmup(transform_batch, 1); BENCH.warmup(codec_batch, 1);
+let transform = BENCH.run("pblang-rgba-transform-3", transform_batch, 7);
+let codec = BENCH.run("pblang-png-roundtrip-3", codec_batch, 7);
+print json_stringify(map{
+    format: "pb_mcp.image_pipeline_benchmark.v1", pixels: 256,
+    operations_per_sample: 3, transform: transform, codec: codec,
+    transform_median_ms_per_operation: transform.median_ms / 3.0,
+    transform_p95_ms_per_operation: transform.p95_ms / 3.0,
+    codec_median_ms_per_roundtrip: codec.median_ms / 3.0,
+    codec_p95_ms_per_roundtrip: codec.p95_ms / 3.0,
+    external_process: false
+});

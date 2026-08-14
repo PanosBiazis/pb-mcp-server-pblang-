@@ -1,0 +1,30 @@
+let CHECK = import("src/reproducible_lock.sapp");
+let SEC = import("src/security.sapp");
+
+fn expect(condition, message) { if not condition { throw message; } }
+
+fn main() {
+    let current = CHECK.inspect_lock(SEC.read_project_text("pblang.lock", 1000000));
+    expect(current.ok and current.dependency_count == 1 and current.digest_count == 1,
+        "committed lock contains one portable content-addressed dependency");
+    expect(regex_match(current.dependency_digests.stdlib, "^[0-9a-f]{64}$") and
+        current.dependency_paths.stdlib == "../pblang/stdlib",
+        "lock inspector publishes the exact portable stdlib path and digest");
+    let unix_absolute = CHECK.inspect_lock(
+        "manifest_sha256 = \"x\"\n[dependencies.stdlib]\npath = \"/home/user/stdlib\"\nsha256 = \"y\"\n");
+    expect(not unix_absolute.ok and unix_absolute.violations[0].reason == "absolute-dependency-path",
+        "Unix workstation paths fail closed");
+    expect(not CHECK.inspect_lock(
+        "manifest_sha256 = \"x\"\n[dependencies.stdlib]\npath = \"C:\\\\dev\\\\stdlib\"\nsha256 = \"y\"\n").ok,
+        "Windows workstation paths fail closed");
+    expect(not CHECK.inspect_lock(
+        "manifest_sha256 = \"x\"\n[dependencies.stdlib]\npath = \"../pblang/stdlib\"\n").ok,
+        "dependency without a content digest fails closed");
+    let invalid_digest = CHECK.inspect_lock(
+        "manifest_sha256 = \"x\"\n[dependencies.stdlib]\npath = \"../pblang/stdlib\"\nsha256 = \"not-a-digest\"\n");
+    expect(not invalid_digest.ok and invalid_digest.violations[0].reason == "invalid-dependency-sha256",
+        "invalid dependency digest fails closed");
+    print "pb_mcp_reproducible_lock_contract_pass";
+}
+
+main();

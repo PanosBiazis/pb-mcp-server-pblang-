@@ -1,10 +1,13 @@
 # pb-mcp-server for pblang
 
-Current security and functional-completeness evidence is tracked in
-[`docs/SECURITY_QUALITY_REVIEW_2026-08-11.md`](docs/SECURITY_QUALITY_REVIEW_2026-08-11.md).
+Current security, functional-completeness, and dual-implementation evidence is
+tracked in
+[`docs/SECURITY_QUALITY_REVIEW_2026-08-12.md`](docs/SECURITY_QUALITY_REVIEW_2026-08-12.md)
+and
+[`docs/DUAL_IMPLEMENTATION_READINESS_2026-08-12.md`](docs/DUAL_IMPLEMENTATION_READINESS_2026-08-12.md).
 
-This folder is the pblang-native port foundation for the Rust project at
-`tools/rust/pb-mcp-server`.
+This folder is the PBLang-native product and migration target for the retained
+Rust reference at `../../library/tools/rust/pb-mcp-server`.
 
 The Rust server is a large systems MCP daemon with hundreds of handlers, async
 runtime integration, cross-platform process execution, P2P networking, media
@@ -32,6 +35,8 @@ the parts that can run safely and correctly in pblang today:
   cache metrics are included in `server_runtime_status`, and tool names longer
   than 256 bytes are rejected before cache lookup or handler scanning
 - native pblang safe core file/search/text tools
+- one bounded PBLang-native search engine shared by file discovery, grep,
+  snippets, and structural JSON validation
 - native pblang deterministic algorithm tools
 - native pblang read-only codebase/find/extract tools
 - native pblang bounded workspace scratch tools
@@ -54,8 +59,8 @@ the parts that can run safely and correctly in pblang today:
 - native pblang persisted code-index and manifest tools under `.mint-mcp/`
 - native pblang context packing, dry-run debug traces, agent asking, and
   IDE/editor command-plan helpers
-- native pblang deterministic AI fallbacks and small quantum educational
-  simulations
+- native PBLang deterministic AI fallbacks and bounded, phase-accurate quantum
+  state-vector, Grover, and period-finding simulations
 - path guard and network-profile helpers
 - CLI entrypoint
 - local HTTP API
@@ -84,17 +89,20 @@ Run the authenticated local HTTP API:
 
 ```sh
 PB_MCP_HTTP_TOKEN="$(pblang run main.sapp -- token)" \
+PB_MCP_PRINCIPAL=alice \
   pblang run main.sapp --allow-all -- serve 8090
 ```
 
 Standard MCP clients can use either transport:
 
 ```sh
-# Standard newline-delimited JSON-RPC over stdin/stdout.
-pblang run main.sapp --allow-all -- stdio
+# Standard newline-delimited JSON-RPC over stdin/stdout. Set the immutable
+# principal when the client needs users/organizations tools.
+PB_MCP_PRINCIPAL=alice pblang run main.sapp --allow-all -- stdio
 
 # Stateless Streamable HTTP endpoint at http://127.0.0.1:8090/mcp.
 PB_MCP_HTTP_TOKEN="$(pblang run main.sapp -- token)" \
+PB_MCP_PRINCIPAL=alice \
   pblang run main.sapp --allow-all -- serve 8090
 ```
 
@@ -102,10 +110,185 @@ The native protocol layer implements `initialize`, `ping`, `tools/list`,
 `tools/call`, and accepted client notifications. It validates JSON-RPC ids,
 method/parameter shapes, request size, `Content-Type`, `Accept`,
 `MCP-Protocol-Version`, and browser `Origin`; HTTP binds remain loopback-only.
-Live HTTP startup also requires a 32-512 character `PB_MCP_HTTP_TOKEN`, and
-every route requires its exact Bearer value. Keep the token outside source,
-shell history, logs, and client-visible tool arguments. Prefer stdio when the
-client can launch the server directly.
+Live HTTP startup also requires a 32-512 character `PB_MCP_HTTP_TOKEN` and a
+canonical `PB_MCP_PRINCIPAL`, and
+applies authenticated-request admission by default. The bounded defaults are
+120 requests per 60 seconds and can be changed only with valid values in
+`PB_MCP_RATE_LIMIT_MAX_REQUESTS` (1..10000) and
+`PB_MCP_RATE_LIMIT_WINDOW_MS` (100..3600000). Invalid values refuse startup.
+The limiter uses a server-owned authenticated identity, never
+`X-Forwarded-For` or another caller-controlled header. Every live HTTP route
+requires the exact Bearer value. Keep the token outside source, shell history,
+logs, and client-visible tool arguments. Stdio mode does not use this network
+admission layer and remains preferable when the client can launch the server
+directly.
+Invalid Bearer attempts have a separate default budget of eight failures per
+60 seconds, configurable only through valid `PB_MCP_AUTH_MAX_FAILURES` and
+`PB_MCP_AUTH_WINDOW_MS` values. This budget never locks out a request carrying
+the valid token. Every response includes a server-generated `X-Request-Id`,
+`Vary: Origin`, `nosniff`, a deny-by-default CSP, and `no-referrer`; no request
+body or credential is recorded in admission telemetry.
+
+### Users and organizations
+
+The PBLang server now has a real bounded identity domain rather than accepting
+identity labels from tool arguments. It includes users, organizations,
+memberships, `owner`/`admin`/`member`/`viewer` roles, explicit permissions,
+system administrators, user/profile updates, organization updates, global or
+tenant-scoped user listing, tenant-scoped organization listing,
+role-escalation checks, explicit system-admin assignment, user and organization
+lifecycle controls, immediate credential revocation, and last-owner/last-admin
+protection. The generic rules live in PBLang's
+`stdlib:iam.sapp`; `src/identity_tools.sapp` adds private persistence and MCP
+transport integration.
+
+Identity state is stored outside the repository under
+`$XDG_CONFIG_HOME/pb-mcp-server/identity` or
+`$HOME/.config/pb-mcp-server/identity`. Linux storage is opened through held
+directory descriptors, requires verifiable `0700`/`0600` modes, uses a bounded
+advisory lock, and publishes validated JSON atomically. A filesystem that
+cannot preserve those permission postconditions is refused instead of silently
+downgrading security.
+
+The first authenticated principal bootstraps an empty store once through
+`identity_bootstrap`. Start that instance with both explicit mutation
+capabilities:
+
+```sh
+export PB_MCP_HTTP_TOKEN="$(pblang run main.sapp -- token)"
+export PB_MCP_PRINCIPAL=alice
+PB_NETWORK_PROFILE=local PB_IAM_ADMIN_ENABLE=1 PB_IAM_WRITE_ENABLE=1 \
+  pblang run main.sapp --allow-all -- serve 8090
+```
+
+Then call `identity_bootstrap` with `display_name`, `organization_id`, and
+`organization_name`. It creates the first user, the first system administrator,
+and an organization owned by that user. Subsequent calls fail closed. Global
+`user_create` requires both `PB_IAM_ADMIN_ENABLE=1` and the persisted system
+administrator role. Organization and membership mutations require
+`PB_IAM_WRITE_ENABLE=1` plus the appropriate organization role. Read and
+authorization results are scoped to the authenticated principal; schemas reject
+`principal`, `_principal`, tokens, and unknown fields.
+Global identity counts are visible only to a persisted system administrator;
+organization-scoped credentials receive only their organization summary.
+
+`user_update` lets a user change only its own display name; only a persisted
+system administrator with the explicit admin capability may update another
+account. `user_list` returns all users only to a system administrator, while an
+organization-scoped credential receives only that organization's member list.
+`organization_update` requires the `organization.update` permission and remains
+bound to the organization encoded in the authenticated credential. Persisted
+users, organizations, memberships, credentials, timestamps, names, and IDs are
+fully revalidated before each read and atomic publication.
+
+`user_status_set` and `organization_status_set` use reversible soft-disable
+rather than deletion, preserving audit references while immediately denying
+authorization. Disabling a user revokes all of that user's active credentials;
+disabling an organization revokes every active credential scoped to it. A later
+reactivation never revives old tokens. `system_admin_set` explicitly manages
+global administrators. All three operations require global context, a persisted
+system-administrator principal, `PB_IAM_ADMIN_ENABLE=1`, and the normal
+`PB_IAM_WRITE_ENABLE=1` mutation gate. The final active system administrator and
+the final active owner of an active organization cannot be disabled or demoted.
+
+The live HTTP server now supports multiple users and organizations in one
+listener. `identity_credential_create` returns one high-entropy Bearer token
+once; only its SHA-256 digest is persisted. Each credential is bound to one
+user and one organization. `identity_credential_list` exposes only the current
+user's secret-free metadata, and `identity_credential_revoke` invalidates the
+credential immediately. Removing a membership also atomically revokes active
+credentials for that user and organization.
+
+Bootstrap remains an explicit compatibility step: start one loopback instance
+with both `PB_MCP_HTTP_TOKEN` and `PB_MCP_PRINCIPAL`, create the initial identity
+domain, then issue organization-scoped credentials. Restart without those two
+variables to enable multi-user credential resolution. The server derives the
+principal and organization only from the private credential store. It enforces
+`tools.read` for discovery and `tools.execute` for ordinary calls; identity
+operations keep their stricter owner/admin/system-admin rules. A token for one
+organization cannot inspect another organization, even when its user belongs
+to both. The legacy static-token mode remains available only when both variables
+are explicitly configured together.
+
+The pure PBLang example can be run without credentials or filesystem effects:
+
+```sh
+pblang run examples/users_and_organizations/main.sapp --allow-all
+```
+
+Web feeds use the shared `stdlib:feed.sapp` parser. RSS 2.0 and Atom input is
+bounded to 512 KiB and 100 records, field text is normalized deterministically,
+and `DOCTYPE`/`ENTITY` declarations fail closed. `web_rss_fetch` and arXiv
+search use the hardened HTTPS adapter with public-address DNS validation,
+connection pinning, TLS verification and no redirects. arXiv downloads validate
+canonical modern or legacy identifiers and use the same atomic, digest-reported
+publication path as `web_download_file`; all network and download capability
+gates remain required.
+
+`notify_webhook` accepts only a bounded JSON object/array and `POST`, `PUT`, or
+`PATCH`. It uses HTTPS only, rejects credentials in URLs, validates every DNS
+answer as public, pins the selected address, verifies TLS, follows no redirects,
+and has no caller option to weaken SSRF policy. It requires the separate
+`PB_NOTIFY_WEBHOOK_ENABLE=1` capability and never returns the serialized payload.
+
+Local notification effects also use closed PBLang policies. `notify_desktop`
+admits only held `notify-send` with literal `--urgency ... -- title body` argv;
+`notify_email` admits only held `sendmail -t -oi` with bounded stdin and rejects
+mailbox/subject header injection. Both use process-group deadlines and bounded
+output, never invoke a shell, and require `PB_NOTIFY_DESKTOP_ENABLE=1` or
+`PB_NOTIFY_EMAIL_ENABLE=1` respectively.
+
+Web diagnostics are real, private, capability-gated PBLang adapters rather than
+command plans. `web_dns_lookup` validates every resolved address as public and
+uses only a closed `dig` argv shape. `web_tls_inspect` pins a public resolved
+address while retaining SNI, hostname verification, certificate verification,
+bounded output, and process-group deadlines. `web_search` fetches only the
+bounded DuckDuckGo HTML endpoint through the hardened HTTPS transport and
+normalizes redirect targets, titles, snippets, and duplicates without running
+page scripts. They require `PB_WEB_DNS_ENABLE=1`, `PB_WEB_TLS_ENABLE=1`, or
+`PB_WEB_SEARCH_ENABLE=1`; all three remain absent from public MCP discovery.
+
+`web_screenshot_url` uses the same hardened HTTPS fetch and renders the bounded
+HTML snapshot with the PBLang-native flow layout, bitmap font, RGB raster and
+PNG encoder. It executes no page scripts and fetches no subresources, publishes
+atomically with no-replace by default, and returns a SHA-256 digest. This is an
+honest readable native snapshot (`css_dom_pixel_parity=false`), not Chromium
+CSS/DOM/JS pixel parity. It requires `PB_WEB_SCREENSHOT_ENABLE=1` and
+`confirm=true`.
+
+The Rust-compatible `net_dns_lookup` and `net_tls_inspect` names reuse these
+same hardened implementations with their original narrow argument contracts.
+They add no second command path and inherit public-address validation, DNS
+pinning, hostname/certificate checks, process bounds, and private capabilities.
+
+`net_ping` resolves once and passes only the selected IP to a closed bounded
+`ping` argv, then returns Rust-compatible packet-loss and RTT statistics. Public
+targets require `PB_NET_PING_ENABLE=1`. Private LAN targets additionally require
+both `allow_private=true` and `PB_NET_PRIVATE_ENABLE=1`; mixed public/private DNS
+answers fail closed to prevent trust-zone rebinding.
+
+`net_serial_list` is a shell-free Linux inventory over a held `/dev` directory
+handle. It returns only bounded, sorted serial-device name families and never
+expands a glob or exposes unrelated device nodes. It requires
+`PB_NET_SERIAL_ENABLE=1`; non-Linux platforms fail honestly until equivalent
+native directory/SetupAPI/IOKit backends are implemented.
+
+`net_serial_read`, `net_serial_send`, `iot_serial_read`, and
+`iot_serial_write` now use the shared PBLang-native Linux serial backend. It
+opens only an allowlisted device family through a held `/dev` directory
+descriptor with `O_NOFOLLOW`, verifies that the result is a TTY, applies an
+exact supported baud rate in raw nonblocking mode, bounds every transfer to
+65,536 bytes and restores the original termios state before reporting success.
+Reads and writes use four independent default-deny capabilities; writes also
+require `confirm=true`. Binary data is represented losslessly as base64. The
+automated contract uses an isolated PTY and never opens physical hardware.
+
+`net_vpn_status` implements the documented `auto`, `wireguard`, and `openvpn`
+modes with closed, bounded provider probes. Unlike the Rust reference, it never
+returns WireGuard peer endpoints, handshake details, or key material: only
+validated interface and service names are exposed. The private diagnostic
+requires `PB_NET_VPN_ENABLE=1`; unavailable providers are distinguished from
+inactive providers and non-Linux platforms fail honestly.
 It deliberately does not advertise SSE, server-initiated notifications,
 resources, prompts, or stateful sessions. Every generated tool is classified
 as `complete`, `plan-only`, `blocked`, or `missing`. Only evidence-backed tools
@@ -134,8 +317,9 @@ POST `/call` with:
 ```
 
 The HTTP server rejects malformed JSON, missing tool names, and request bodies
-larger than 262,144 Unicode characters before dispatch (at most about 1 MiB for
-valid UTF-8 scalar text). CORS defaults to
+larger than 3,000,000 Unicode characters or 10 MiB of UTF-8 before dispatch.
+The bounded size admits the complete 2 MiB gzip/Base64 tool contract while
+remaining well below an unbounded request surface. CORS defaults to
 `http://127.0.0.1`; set `PB_MCP_ALLOWED_ORIGIN` to one explicit trusted origin
 when a separate local UI needs access. The product runtime is admission policy,
 not a substitute for OS process/RSS/network isolation around untrusted tools.
@@ -166,6 +350,10 @@ The pblang-native handlers currently implemented are:
 - `plan_definition_of_done`
 - `plan_test_strategy`
 - `plan_retrospective`
+- all seven `plan_*` templates above now use the canonical Rust-compatible
+  fields, strict array/text/output bounds, deterministic formatting, and exact
+  public MCP schemas. Direct PBLang callers retain the old handoff/test aliases,
+  while public MCP rejects them to prevent ambiguous contracts.
 - `reasoning_premortem`
 - `reasoning_five_whys`
 - `reasoning_chain`
@@ -182,11 +370,28 @@ The pblang-native handlers currently implemented are:
   frequency/entropy, moving averages, histograms, percentiles, outliers,
   normalization, rolling stats, label distribution, sieve primes, run-length
   encoding, top-k, set operations, text chunking, and dataset-quality summaries.
-- read-only codebase/find/extract tools: `codebase_path_list`, `find_files`,
-  `find_files_by_name`, `codebase_largest_files`, `codebase_duplicate_basenames`,
+- read-only codebase/find/extract tools: `codebase_path_list`, `list_files`,
+  `find_files`, `find_files_by_name`, `grep_code`,
+  `codebase_largest_files`, `codebase_duplicate_basenames`,
   `codebase_index`, `codebase_word_index`, `codebase_cargo_dependency_names`,
-  `codebase_shallow_hash`, `extract_snippets`, `extract_snippets_from_file`, and
-  `grep_snippets`.
+  `codebase_shallow_hash`, `extract_snippets`, `extract_snippets_from_file`,
+  `grep_snippets`, and `json_validate_file`.
+  The eight general search tools share strict schemas, bounded traversal and
+  output, one descriptor-held Linux project root, binary/non-UTF-8 refusal,
+  and backward-compatible array responses unless `detailed=true` is requested.
+  Their `respect_gitignore` compatibility option currently applies the built-in
+  private/VCS/secret/common-generated policy; it does not parse arbitrary
+  repository `.gitignore` syntax. Structural JSON validation never returns
+  values from the inspected file.
+  Codebase inventory is binary-inclusive and descriptor-confined, with a
+  deterministic private/generated-path policy and no per-entry subprocesses.
+  `codebase_shallow_hash` now uses one binary-safe SHA-256 over a
+  length-prefixed path/size/raw-prefix domain instead of text-only DJB2; it remains a drift
+  fingerprint, not a whole-file integrity guarantee. Inspection requires
+  `PB_CODEBASE_READ_ENABLE=1` in a trusted profile. Persisting
+  `codebase_manifest_write` additionally requires
+  `PB_CODE_INDEX_WRITE_ENABLE=1` and atomically publishes a self-excluding
+  JSONL payload with its exact SHA-256.
 - workspace scratch tools under `.mint-mcp/agent-temp`: `workspace_temp_write`,
   `workspace_temp_read`, `workspace_temp_list`, and `workspace_temp_delete`.
 - read-only Git tools: `git_status`, `git_remote_list`, `git_branches`,
@@ -195,15 +400,32 @@ The pblang-native handlers currently implemented are:
   `git_diff`, `git_show`, `git_rev_parse`, `git_merge_base`, `git_log_or_diff`,
   `git_diff_snippets`, `git_blame`, plus safe `gk_git_status`,
   `gk_git_log_or_diff`, and `gk_git_blame` aliases.
+  These operations now use a PBLang-only clean-environment executor with held
+  executable/repository descriptors, literal argv, complete per-subcommand
+  read-only grammar, disabled optional locks/pagers/hooks/external diffs,
+  bounded split output, timeout and process-group termination. Remote inventory
+  returns names only so credentials embedded in URLs cannot escape. The 15
+  mutating or network Git/GitKraken operations remain explicitly blocked.
 - deterministic conversion/data tools: `convert_format`, `convert_encoding`,
-  `convert_binary_hexdump`, `data_json_flatten`, and `db_json_query`.
+  `convert_binary_hexdump`, read-only `convert_archive_list`, capability-gated
+  transactional `convert_archive_extract`, native `compress_gzip_base64` /
+  `decompress_gzip_base64`, `data_json_flatten`, and `db_json_query`.
 - log tools: `log_level_summary`, `log_search`, `log_tail`, `log_parse_json`,
   `log_parse_nginx`, `log_parse_syslog`, `log_error_cluster`,
-  `log_time_range_filter`, `log_export`, and `log_audit_query`.
+  `log_time_range_filter`, `log_export`, and `log_audit_query`. Reads use one
+  bounded descriptor-held snapshot, expose truncation/malformed-record
+  metadata, and require an explicit trusted-profile capability. Export is
+  confined to `.pb-mcp-private/log-exports`, applies CSV formula and Markdown
+  HTML hardening, and uses atomic no-replace creation unless overwrite is
+  explicitly requested. These tools remain absent from public MCP discovery.
 - pure output chart tools: `chart_bar`, `chart_histogram`, `chart_line`,
   `chart_scatter`, `chart_timeseries`, `chart_pie`, `chart_gantt`, and
   `chart_dependency_graph`. These return SVG or DOT text directly; they do not
-  shell out to renderers.
+  shell out to renderers. SVG output is responsive and accessible, with
+  bounded data/series sizes, signed numeric ranges, escaped labels, actual
+  pie/donut sectors, preserved Gantt start offsets, and no external assets.
+  Dependency graphs use Graphviz-specific string escaping and require every
+  edge endpoint to be declared.
 - agent bus tools: `agent_ping`, `agent_bus_status`, `agent_recent`,
   `agent_get_message`, `agent_bus_search`, `agent_inbox`, `agent_multi_inbox`,
   `agent_thread`, `agent_list_topics`, `agent_roster`, `agent_bus_compact`,
@@ -213,7 +435,19 @@ The pblang-native handlers currently implemented are:
   `agent_prompt_pack`, `agent_task_packet`, and `agent_session_summary`.
 - bounded coordination tools: public read-only `agent_inbox_wait` and
   `agent_topic_wait`, plus trusted-only persisted `agent_sync_all_tool` and
-  `agent_sync_confirm_tool`.
+  `agent_sync_confirm_tool`. Confirmations use a versioned HMAC-SHA256
+  transcript over the synchronization identity, participant, snapshot hash,
+  and deadline. Server-generated participant keys live outside the project in
+  a mode-0700 private configuration root with mode-0600 keyring storage; public
+  sync state contains commitments, not private keys.
+- descriptor-confined file previews use a bounded prefix snapshot before UTF-8
+  decoding. Large sources return explicit truncation and source-size metadata
+  without a whole-file allocation; see `examples/bounded_file_read/main.sapp`.
+- all project-facing filesystem tools use the shared descriptor-confined
+  boundary on Linux and macOS; `stdlib:fs.sapp` imports are rejected in product source by a
+  semantic inventory test. Durable JSONL append is bounded, lock-serialized,
+  atomically published, rejects symlink targets, and has a two-process lost-
+  update regression test.
 - authenticated model coordination primitive: `src/model_network_protocol.sapp`
   creates canonical request, answer, and independent-review envelopes, checks
   HMAC-SHA256 tags in constant time, enforces expiry, unique identities and
@@ -227,14 +461,25 @@ The pblang-native handlers currently implemented are:
 - MCP helper tools: `mcp_env_hints`, `mcp_tool_spec_generate`,
   `mcp_server_config_generate`, `mcp_prompt_template_validate`,
   `mcp_resource_template_validate`, `mcp_sampling_request_plan`, and
-  `mcp_manifest_validate`.
+  `mcp_manifest_validate`. Twelve additional PBLang-native interoperability
+  tools provide protocol/capability negotiation, bounded catalog merge/diff/
+  conflict detection, retry/rate/timeout policy, lossless batching, structured
+  error normalization, output redaction, and deterministic tool ranking. They
+  are designed to ingest catalogs from Windows, macOS, Claude-compatible, and
+  other MCP servers without copying unsafe host-specific execution behavior.
+  Run `examples/mcp_interoperability/main.sapp` for a no-I/O example.
 - history/consensus tools: `history_bus_replay`, `history_tool_calls`,
   `history_search_past_calls`, `history_diff_timeline`, `consensus_propose`,
   `consensus_vote`, `consensus_tally`, `consensus_list`, and `consensus_close`.
-- read-only system tools: `system_env_get`, `system_process_list`,
-  `system_disk_usage`, `system_network_interfaces`, `sys_hardware_info`,
-  `sys_cron_list`, `sys_docker_ps`, `sys_docker_logs`, `sys_journal_tail`,
-  `sys_k8s_pods`, and `sys_k8s_logs`.
+- read-only system tools: `system_process_list`, `system_disk_usage`,
+  `sys_hardware_info`, `system_env_get`, `system_network_interfaces`, and
+  `sys_cron_list` are complete trusted-profile tools. Process rows omit argv
+  and environment data; environment values use name/shape redaction without
+  length leakage; network inventory exposes only interface name/state; cron
+  inventory exposes schedules but not commands or assignments. Docker,
+  journal, and Kubernetes probes remain blocked from MCP discovery pending
+  secret-aware structured log filtering. No system adapter constructs shell
+  command strings.
 - app/toolchain/workflow helpers: `ai_inference_integration_guide`,
   `coding_agent_toolchains_catalog`, `gitkraken_cloud_catalog`,
   `gitkraken_hosted_tool_redirect`, `app_agent_mode_plan`,
@@ -250,16 +495,27 @@ The pblang-native handlers currently implemented are:
   `app_task_queue_plan`, `app_tool_recipe`, `app_worktree_session_plan`,
   `workflow_template_generate`, `workflow_validate`, and
   `workflow_execution_plan`.
+  `coding_agent_toolchains_catalog` is a deterministic, effect-free integration
+  reference with Rust-compatible fields plus strict `kind`/`query`/`limit`
+  filters. It explicitly distinguishes compatibility metadata from installed,
+  authenticated, trusted, or executable external products.
   `app_fullstack_spec_generate` returns a complete one-file pblang CLI + GUI +
   web starter. It is side-effect free, defaults to preview and loopback, and a
   live starter selects exactly one blocking surface so concurrent event loops
   cannot freeze the desktop.
+  The six plugin/skill helpers now enforce bounded nested manifests, reject
+  unknown fields and duplicate capabilities, provide stable relevance ranking
+  and deterministic templates/routes, and remain local zero-effect operations;
+  they do not load or execute third-party plugins.
+  Task-queue planning now rejects duplicate/unknown/self/cyclic dependencies
+  and uses deterministic linear adjacency scheduling. Worktree-session plans
+  reject unsafe refs and path traversal and never execute git operations.
 - deterministic review helpers: `review_diff_risk`, `review_focused_review`,
   `review_missing_tests`, `review_pr_packet`, and `review_rulebook_check`.
 - bounded wait helpers: `server_sleep`, `wait_until_timestamp`, and
   `wait_for_path`.
 - project command/intake helpers: `project_cargo_check`, `project_cargo_test`,
-  `project_pytest`, `project_safe_idea_survey`, `project_gap_audit`, and
+  `project_pytest`, `project_pblang_test`, `project_safe_idea_survey`, `project_gap_audit`, and
   `project_gap_compare`. The
   survey tool is read-only and returns metadata-derived ideas for pblang, pbAI,
   pbOS, PBIDE, pb-mcp-server, and PBRemote without reading file contents. The gap-audit
@@ -270,6 +526,8 @@ The pblang-native handlers currently implemented are:
   explicit and returned as suppression evidence, not silently dropped. The
   compare tool accepts caller-provided before/after records and returns a
   `progress_gate` that fails by default on newly introduced audit findings.
+  All three analysis tools are now discoverable PBLang-native extensions with
+  strict path, record, per-text, total-text, finding, and suppression bounds.
 - file/repository/sandbox helpers: `file_info`, `file_stats`,
   `batch_file_info`, `repository_get_file_content`, `sandbox_checksum`, and
   `sandbox_diff`. `repository_get_file_content` is now a verified public MCP
@@ -319,6 +577,10 @@ The pblang-native handlers currently implemented are:
   requires Linux bubblewrap namespaces, an empty network namespace, a
   descriptor-bound read-only workspace, a cleared environment, dropped
   capabilities, disabled nested user namespaces, and `prlimit` resource caps.
+  The outer process now runs through PBLang's `linux_process` supervisor: argv
+  is encoded directly for `execve`, stdout/stderr are file-size and read bounded,
+  cancellation targets the private process group, and termination is verified
+  before the MCP result is returned. No shell or new Rust implementation is used.
   Missing isolation support fails closed; there is no unsandboxed fallback.
   Run `../pblang/target/release/pblang run examples/sandbox_exec/main.sapp --allow-all`.
   `file_stats` is a verified public MCP tool: on Linux it opens the final
@@ -365,22 +627,80 @@ The pblang-native handlers currently implemented are:
   `neural_embed_cosine`, `neural_tensor_stats`, and `neural_inference`.
   Runtime-backed benchmark/inference/conversion tools return validated plans
   until pblang has a native model runtime or audited external wrapper.
-- project command planners: `project_cargo_check`, `project_cargo_test`, and
-  `project_pytest`. These produce bounded argv plans and gate requirements;
-  they do not execute cargo/pytest in the pure pblang port.
+- project test runners: `project_cargo_check`, `project_cargo_test`,
+  `project_pytest`, and `project_pblang_test`. They execute only in a trusted
+  profile with `PB_PROJECT_TEST_ENABLE=1`, terminal execution enabled, and the
+  exact runner in the terminal allowlist. Every runner uses a held executable
+  and cwd, literal argv, bounded output/timeout, and verified process-group
+  completion. `project_pblang_test` honors explicit `PBLANG_BIN`, avoiding a
+  stale system compiler; JavaScript execution is intentionally not hidden
+  behind network-fetching `npx`.
 - deterministic protection helpers: `protect_secret_scan`,
   `protect_file_reputation`, `protect_dependency_audit`,
   `protect_integrity_check`, `protect_yara_scan`, `protect_scan_file`,
   `protect_scan_directory`, `protect_permissions_scan`,
-  `protect_world_writable_find`, and `protect_suid_find`. Permission/SUID scans
-  report an honest unsupported result until pblang exposes portable file-mode
-  metadata.
+  `protect_world_writable_find`, `protect_suid_find`, and the complete
+  `protect_quarantine_file` / `protect_quarantine_list` /
+  `protect_quarantine_restore` / `protect_quarantine_delete` lifecycle. The
+  quarantine uses descriptor-held parents, a PBLang-generated
+  `renameat2(RENAME_NOREPLACE)` helper, SHA-256 metadata, explicit restore and
+  ID-bound delete confirmations, and never silently replaces a destination.
+  On filesystems such as exFAT that cannot persist Unix modes, namespace
+  confinement remains active but confidentiality is explicitly reported as a
+  filesystem mount-policy boundary rather than owner-only mode.
+  `protect_firewall_status` independently probes nftables, iptables-save and
+  UFW through held executables and bounded process groups; inaccessible rules
+  are reported as permission-denied rather than inactive, and policy-allowed
+  ports are never mislabeled as listening sockets. `protect_process_anomaly`
+  collects a bounded descriptor-held Linux process snapshot without argv,
+  environment, raw output, or full executable paths. Its zombie, ephemeral or
+  deleted executable, CPU/memory-pressure, and double-`/proc` visibility results
+  are explicitly heuristic and never claim confirmed malware or a hidden
+  process. `protect_cron_audit` covers the current-user crontab, `/etc/crontab`,
+  `cron.d`, and the standard hourly/daily/weekly/monthly directories. System
+  files use bounded descriptor-held no-follow reads; returned findings contain
+  source, line, reason, and permission evidence but never command text,
+  environment values, or raw process output. `protect_ssh_key_audit` confines
+  inspection to the current `HOME/.ssh`, refuses symlink components, validates
+  authorized-key wire blobs and exact RSA modulus size, checks directory/file
+  permissions and duplicate public-key hashes, and never returns key material,
+  comments, raw lines, or the home path. `protect_network_anomaly` directly
+  snapshots the current network namespace's held procfs TCP/UDP tables with no
+  subprocess. It returns address scopes and ports rather than raw IP addresses
+  or process identities, does not label high ports as C2, and supports explicit
+  expected-listener and denied-remote-port policies. `protect_rootkit_check`
+  completes the 17-tool Protection category with one held filesystem-root
+  walk, redacted `ld.so.preload` state, and the same double-`/proc` visibility
+  contract. It never treats PID gaps as evidence and never claims that a host
+  is clean or compromised. Optional held `rkhunter`, `chkrootkit`, and `unhide`
+  adapters require both inspection and scan capabilities; their bounded,
+  redacted output remains heuristic. The dependency audit
+  parses bounded PBLang, Cargo, npm, and Python manifests/lockfiles, reports
+  reproducibility and lifecycle-hook policy findings, and can match extracted
+  components against a caller-supplied, versioned advisory snapshot. It never
+  claims a vulnerability-clean result when no advisory snapshot was supplied
+  or when any read/parse/budget error occurred. Permission/SUID scans use
+  descriptor-bound Linux metadata and fail closed on platforms where an
+  equivalent directory-handle backend is not yet available. Project-reading
+  protection tools require a trusted profile plus
+  `PB_PROTECT_INSPECT_ENABLE=1`.
+  ClamAV/YARA execution additionally requires `PB_PROTECT_SCAN_ENABLE=1`.
+  Their fixed system binaries run through bounded PBLang process groups with
+  no inherited environment, while targets, YARA rules, and scan lists are
+  passed only as verified write/grow/shrink-sealed Linux `memfd` descriptors.
+  Caller paths and mutable temporary payload files never reach either engine.
+  The fast scanner contract runs YARA on every normal test pass; set
+  `PB_MCP_EXTERNAL_SCANNER_LIVE=1` to add the slower ClamAV file and directory
+  release lane.
 - terminal/GitHub/GitLab probes: `terminal_which`,
   `terminal_program_version`, `terminal_run`, `terminal_run_stdin`,
   `ollama_list_models`, `gh_pr_list`, `gh_pr_view`, `glab_mr_list`, and
-  `glab_mr_show`. `terminal_which` and version probes can execute through the
-  existing gate; run/stdin/Ollama entries currently return validated plans.
-  These are gated by `MINT_TERMINAL_ENABLE`/`PB_TERMINAL_ENABLE` and
+  `glab_mr_show`. All nine are implemented as trusted-profile PBLang tools.
+  They use literal argv without a shell, held executable and working-directory
+  descriptors, separate bounded stdout/stderr, bounded optional stdin, and
+  verified process-group termination. They remain absent from public MCP
+  discovery and are gated by `MINT_TERMINAL_ENABLE`/`PB_TERMINAL_ENABLE` plus
+  the exact bare-program allowlist in
   `MINT_TERMINAL_ALLOW`/`PB_TERMINAL_ALLOW`.
 - persisted code-index tools: `code_index_build`, `code_index_status`,
   `code_index_search`, `code_index_file_symbols`, `code_index_paths_prefix`,
@@ -398,50 +718,110 @@ The pblang-native handlers currently implemented are:
   `cursor_composer_send`, `zed_open_file`, `zed_context_attach`,
   `zed_search_workspace`, `zed_get_diagnostics`, `jetbrains_open_file`,
   `jetbrains_device_list`, `jetbrains_logcat_tail`, `jetbrains_adb_shell`,
-  `jetbrains_lsp_code_action`, and `jetbrains_run_configuration`. External
-  editor/device actions return command plans or gated results rather than
-  silently executing UI/ADB commands.
+  `jetbrains_lsp_code_action`, and `jetbrains_run_configuration`. These are no
+  longer command-plan placeholders. Editor opens and diffs use a closed argv
+  policy, held executable/project descriptors, bounded process groups, and the
+  explicit `PB_IDE_OPEN_ENABLE` capability. Extension inventory/install uses
+  `PB_IDE_INSPECT_ENABLE`/`PB_IDE_EXTENSION_WRITE_ENABLE`; install also requires
+  `confirm=true` and a marketplace identifier, never a local VSIX path. Android
+  inventory, bounded logcat and diagnostic commands use separate
+  `PB_ANDROID_INSPECT_ENABLE`, `PB_ANDROID_LOG_READ_ENABLE`, and
+  `PB_ANDROID_DIAGNOSTIC_ENABLE` gates. The ADB diagnostic grammar admits only
+  a small argument-vector policy and never invokes `sh -c`. JetBrains code
+  actions use the native PBLang diagnostics/formatter instead of an
+  unauthenticated localhost REST endpoint. Saved run configurations require
+  `confirm=true` and `PB_IDE_RUN_CONFIGURATION_ENABLE`.
+  `zed_context_attach` and `zed_search_workspace` are editor-independent,
+  descriptor-confined PBLang operations with hard content/search limits.
+  `cursor_composer_send` keeps content out of argv and the host clipboard.
+  `ide_find_references` and
+  `ide_goto_definition` are complete PBLang-native read tools: they validate an
+  exact identifier, scan descriptor-confined bounded snapshots, enforce one
+  global match/file/byte budget, and avoid substring and duplicate-pattern
+  false positives. `pblang_source_diagnostics`, `vscode_get_diagnostics`, and
+  `zed_get_diagnostics` now run the PBLang self-hosted parser, AST and semantic
+  analyzer instead of returning placeholders. `pblang_format_preview` is a
+  bounded read-only preview; `ide_format_document` uses the native formatter,
+  an explicit `PB_IDE_WRITE_ENABLE` gate, a cooperative writer lock, and atomic
+  no-follow publication. `ide_run_test` is a real bounded runner for PBLang,
+  Rust, Python, JavaScript, and TypeScript under `PB_IDE_TEST_ENABLE` plus the
+  terminal allowlist. They fail closed outside Linux until equivalent handle
+  and process-lifecycle backends exist.
 - deterministic AI fallbacks: `ai_zero_shot_classify`,
   `ai_few_shot_classify`, `ai_semantic_search`, `ai_cluster_texts`,
   `ai_embed_text`, `ai_structured_extract`, `ai_verify_factual`,
   `ai_rewrite_style`, `ai_self_critique`, `ai_chain_of_thought`,
   `ai_debate`, `ai_multi_model_compare`, `ai_context_pack_smart`, and
   `ai_stack_probe`. These are lexical/rule-based pblang fallbacks and do not
-  call Ollama or a provider.
+  call Ollama or a provider. Separately, `ai_ollama_generate` and
+  `ai_ollama_embed` are real local-model operations implemented through the
+  bounded PBLang loopback client. They require a trusted profile plus
+  `PB_AI_MODEL_ENABLE=1`, reject cloud model tags and arbitrary hosts, and are
+  intentionally absent from public MCP discovery.
 - quantum helpers: `quantum_circuit_simulate`, `quantum_grover_search`, and
-  `quantum_shor_factor`. These are small educational simulations/fallbacks, not
-  a high-performance quantum runtime.
-- web/research/notification planners: `web_dns_lookup`, `web_tls_inspect`,
+  `quantum_shor_factor`. The first is a deterministic phase-accurate state-vector
+  simulator for a strict OpenQASM 2 subset (`H/X/Y/Z/S/T/CX`, at most 10 qubits,
+  4096 gates and 100000 shots). Grover is an exact bounded analytic simulation
+  up to 1024 states; Shor uses bounded modular period finding plus an explicit
+  classical fallback up to 1000000. These are verified educational simulators,
+  not quantum hardware or a high-performance quantum runtime.
+- web/research/notification tools: `web_dns_lookup`, `web_tls_inspect`,
   `web_search`, `web_api_call`, `web_download_file`, `web_rss_fetch`,
   `web_screenshot_url`, `research_arxiv_search`, `research_arxiv_download`,
-  `notify_desktop`, `notify_email`, and `notify_webhook`. These validate
-  inputs, build URLs/argv plans, surface public-profile blocking, and mark
-  private-host SSRF risk; they do not make network, mail, desktop, or browser
-  calls yet.
-- media/OCR/speech/screenshot planners: all catalogued `audio_*`, `image_*`,
-  `ocr_*`, `screenshot_*`, and `speech_*` tools now have native pblang
-  handlers. Metadata/info-style tools return file hints and command plans;
-  transform/capture/transcription tools return bounded ffmpeg/ImageMagick/
-  Tesseract/speech-engine plans with gate requirements. They do not execute
-  external binaries yet.
-- network/IoT planners: all catalogued `net_*` and `iot_*` tools now have
-  native pblang handlers. They validate hostnames, ports, interfaces, serial
-  devices, GPIO/I2C/CAN parameters, and produce command/protocol plans with
-  private-host risk markers where useful. They do not scan networks, open
-  sockets, write GPIO/serial state, send SMS, or touch hardware directly.
+  `notify_desktop`, `notify_email`, and `notify_webhook`. All now perform their
+  bounded effect behind an explicit private capability. HTTPS tools pin public
+  DNS answers, follow no redirects,
+  and keep credentials and payloads out of argv; local tools use closed argv,
+  held executable descriptors, deadlines, and bounded output.
+- media/OCR/speech tools: all catalogued `audio_*`, `image_*`, `ocr_*`,
+  `screenshot_*`, and `speech_*` names have PBLang routes. Audio, image, OCR,
+  screenshot, discovery, TTS, STT, language detection, translation,
+  diarization, enhancement, and word-timestamp operations execute bounded
+  native or fixed-adapter behavior. Speech discovery inspects only fixed system
+  roots through held directory descriptors and exposes neither model contents
+  nor absolute paths. Effectful routes remain private, capability-gated, and
+  fail closed when their fixed engine or physical input is unavailable.
+- network/IoT tools: all catalogued `net_*` and `iot_*` tools have native
+  PBLang routes and complete functional records. Verified routes can open
+  bounded sockets, serial devices, I2C buses, provisioned GPIO pins, and CAN
+  sockets only behind independent explicit policies. SMS uses a bounded
+  AT-modem state machine with confirmation. MQTT, SSH/SFTP, packet capture, and
+  quick network discovery have bounded PBLang-native implementations with
+  explicit authorization, address, input, output, and resource limits. Tests
+  use controlled backends where physical hardware is unavailable and do not
+  claim live compatibility with every device.
 - reverse-engineering helpers: all catalogued `re_*` tools now have native
-  pblang handlers. `re_entropy`, `re_strings`, and `re_pattern_search` perform
-  local bounded file analysis; the remaining binary-analysis actions return
-  bounded `file`/`readelf`/`objdump`/`binwalk`/`xxd`/`strace` style plans.
-- sandbox execution planners: `sandbox_docker_run`, `sandbox_eval_code`, and
-  `sandbox_script` validate interpreters, paths, programs, and return gated
-  plans. They do not execute untrusted code. `sandbox_exec`,
-  `sandbox_file_watch`, and `sandbox_network_request` are separately bounded
+  pblang handlers. `re_binary_info` parses bounded ELF, PE/COFF and Mach-O
+  headers, `re_hexdump` performs descriptor-bound random-access reads, and
+  `re_entropy` measures actual bytes and bounded blocks. `re_strings` supports
+  ASCII, strict UTF-8 and UTF-16 with exact byte offsets; `re_pattern_search`
+  uses linear-time overlapping byte search; and `re_diff_binary` provides
+  complete-or-explicitly-partial size/byte comparison with optional SHA-256.
+  These six require a trusted profile plus `PB_RE_INSPECT_ENABLE=1`, use no shell or external
+  binary utilities, and remain private MCP tools. `re_carve` adds bounded
+  preview or atomic no-replace extraction with a separate
+  `PB_RE_WRITE_ENABLE=1` publication capability. `re_struct_parse` decodes a
+  strict bounded format grammar with exact bigint integers, IEEE-754 floats and
+  raw bytes through the same descriptor-confined inspection capability.
+  `re_binwalk_scan`, `re_sections`, `re_dependencies`, `re_symbols`, and
+  `re_disassemble` also parse bounded native binary structures. Linux
+  `re_strace` runs only through the capability-gated namespace/process
+  supervisor. There are no remaining plan-only reverse-engineering actions.
+- sandbox source/container execution: `sandbox_eval_code` and `sandbox_script`
+  execute only PBLang source in the bounded PBLang VM under
+  `PB_SANDBOX_SOURCE_ENABLE`; they expose no host process, filesystem, network,
+  or syscall capability and create no temporary scripts. `sandbox_docker_run`
+  executes only an already-local, explicitly tagged/digested image with
+  literal argv, `--pull=never`, no network or workspace mount, a read-only root,
+  dropped capabilities, no-new-privileges, and CPU/memory/PID/output/deadline
+  limits. It requires `confirm=true`, `PB_SANDBOX_DOCKER_ENABLE`, and the normal
+  Docker terminal admission; shell interpreters are rejected. `sandbox_exec`,
+  `sandbox_file_watch`, and `sandbox_network_request` are the separately bounded
   trusted effects described above; none is published to public MCP discovery.
 - final catalog-completion handlers: the remaining agent wait/sync tools,
-  thinking-session log tools, Ollama plans, advanced `algo_*` helpers,
+  thinking-session log tools, advanced `algo_*` helpers,
   `code_*` heuristics, gzip/archive/PDF/QR/document conversion plans,
-  CSV/JSONL/timeseries/parquet data helpers, SQLite plans, remaining archive
+  CSV/JSONL/timeseries data helpers, SQLite mutation plans, remaining archive
   plans, git write/stash/worktree plans, protection checks, and privileged
   `sys_*` action plans. The generated Rust catalog reports 100% native PBLang
   routing coverage. This is not functional completion.
@@ -464,14 +844,291 @@ measured pblang benchmark shows the VM/JIT is the blocker.
 `pblang run main.sapp --allow-all -- status` reports:
 
 - `generated_tool_count: 556`
-- `native_catalog_tool_count: 556` (`native_tool_catalog_count: 562` includes
-  private product-only tools)
+- `native_catalog_tool_count: 556` for Rust-parity accounting. The larger
+  `native_tool_catalog_count` is currently `635` because it also includes
+  additional PBLang-only tools such as native diagnostics, project analysis,
+  test orchestration, bounded media inspection, and 30 deterministic
+  desktop/device contracts, 20 portable computer-use contracts, and the 12 MCP
+  interoperability operations. There are `644` routed handlers. Anonymous MCP
+  discovery exposes `363` least-privilege public tools; authenticated discovery
+  exposes `670` unique routable names, including the 635 catalog entries plus
+  dedicated server, identity/organization, and native-extension router tools.
+  Private discovery never grants execution by itself: organization
+  `tools.execute`, exact schemas, trusted profiles, and each named capability
+  gate remain mandatory. Dedicated identity and router-native operations explain
+  why authenticated discovery exceeds the 635-entry catalog. Regenerate this
+  inventory with `tools/catalog_inventory.sapp`; the result is machine-readable.
 - `catalog_routing_coverage_percent: 100` (`catalog_completion_percent` remains
   a backward-compatible alias for routing coverage, not functional completion)
 - `functional_completion_measured: true`
 - `functional_classification_coverage_percent: 100`
-- `functional_counts: { complete: 101, plan-only: 133, blocked: 22, missing: 300 }`
-- `functional_completion_percent: 18.165467625899282`
+- Current generated registry (2026-08-14):
+  `556 complete`, `0 plan-only`, `0 blocked`, and `0 missing`, for
+  `100%` measured generated-reference functional completion and `0` remaining
+  reference tools. This is Rust-catalog parity, not a claim that every product
+  backend is production-ready. The exact counts are published in the parity manifest.
+  Regenerate the machine-readable manifest before relying on these values.
+  Regenerate these values with `tools/generate_parity_manifest.sapp`; do not
+  infer functional parity from routing coverage.
+- `generated_registry_ready: true`, while global `production_ready` remains
+  false. Linux and macOS have descriptor-held backends and Windows now has a
+  PBLang-native root-relative `NtCreateFile` backend using the generated packed
+  Win64 ABI bridge. It supports no-reparse traversal, bounded exact/prefix/range
+  reads (including non-zero offsets), atomic handle-relative replacement,
+  exclusive create, metadata/listing, locks, and removal. The remaining blocker
+  is current physical Windows x86-64 execution evidence for the exact stdlib,
+  runtime, bridge, and canonical test digests. Unsupported hosts still fail
+  closed; lexical or path-reopened `CreateFileW` checks are not substitutes.
+- Current clean release evidence (2026-08-14): the bounded semantic matrix
+  passes `235/235` with zero failures and `production_gate_passed=true` for the
+  tested Linux implementation. The report binds 382 PBLang source, semantic
+  test, fixture, release-tool, and lock inputs to SHA-256
+  `5ddefef6b1a3654637334ffce7a98da6ce06d58c2010d3c8e3ca9018dc0340ce`.
+  Eight workers were used only for independent tests; live socket/device,
+  fixed-path, nested-VM, and high-cost crypto contracts ran in exclusive lanes.
+  The run completed in 2,915,441 ms with peak process-group RSS 516,932 KiB.
+  Product-wide `production_ready` remains false solely because the physical
+  Windows evidence report is absent.
+- The 30 PBLang-only `desktop_*`, `device_*`, and `remote_*` tools publish
+  exact responsive geometry, input/Unicode validation, WCAG/accessibility,
+  thermal/power/resource, session, transport, file-transfer, and audio/video
+  policy contracts. They do not capture screens, actuate input, or claim a
+  Windows/macOS backend. Real platform effects remain fail-closed until a
+  native backend and live platform evidence exist.
+- All eleven `ocr_*` tools now execute real bounded PBLang-owned behavior:
+  descriptor-held Tesseract/Poppler adapters receive canonical image or PDF
+  bytes over stdin, TSV and box output is parsed into typed bounded records,
+  PDF calls are capped at 4 MiB and 32 pages, and batch calls are capped at 32
+  images. `ocr_preprocess` is entirely PBLang-native and supports grayscale,
+  threshold, median despeckle, sharpen, and bounded 2x resize. Clipboard and
+  screen OCR remain separate explicit capabilities and no live private screen
+  or clipboard data is used by the normal semantic suite.
+- Four read-only Linux inventory tools now execute instead of publishing plans:
+  `net_arp_scan` reads only the kernel neighbor cache, `net_wifi_scan` requests
+  NetworkManager's cached list with `--rescan no`, `net_bluetooth_scan` lists
+  only already-known devices, and `iot_device_inventory` uses held directory
+  handles for serial, I2C, input, and USB inventories. They never initiate a
+  radio scan, pairing, connection, or hardware write. Independent capabilities
+  keep network, radio, and IoT inventory default-deny. The focused release gate
+  passes with a peak group RSS of 109,904 KiB; deterministic parsing of 384
+  records measures 2.421 ms median and 2.677 ms p95 on this host.
+- The shared PBLang standard library now includes a real bounded Linux
+  character-device handle for exact I2C/GPIO namespaces. Its PTY lifecycle
+  contract verifies no-follow open, binary reads/writes, deadlines, ioctl
+  allowlisting, ceilings, and close semantics. GPIO read/write now execute on
+  explicitly provisioned sysfs pins with separate capabilities, no implicit
+  export, and confirmed writes. Classic CAN receive now uses a native bounded
+  `PF_CAN` socket and typed parser instead of `candump`. I2C address probing and
+  confirmed AT-modem SMS now have bounded protocol-level adapters and focused
+  negative/security evidence. Physical compatibility still depends on the
+  selected bus controller or modem and is not inferred from simulated tests.
+- `net_port_scan` now performs native PBLang nonblocking TCP inspection with
+  per-connection deadlines, DNS pinning, a 64-port ceiling and a second explicit
+  opt-in for private targets. Its contract verifies a real ephemeral open port
+  and a real closed port without touching a public host. `net_ssl_grade` layers
+  deterministic fail-closed protocol/cipher grading over the existing verified,
+  DNS-pinned TLS inspection; an unverified endpoint can never receive a passing
+  grade.
+- `net_whois` no longer depends on a system `whois` executable. It implements
+  bounded TCP/43 exchange in PBLang, starts from the fixed IANA registry,
+  validates and follows at most one public DNS-pinned referral, and caps every
+  response. A new native TCP read-to-EOF primitive has deadline, UTF-8 and byte
+  ceilings with loopback regression coverage. Live `example.com` verification
+  passes. WHOIS remains correctly labeled plaintext and unauthenticated.
+- `net_modbus_read` implements read-only Modbus TCP functions 1, 2, 3, and 4
+  through a PBLang-native MBAP codec and nonblocking client. It validates
+  transaction, protocol, unit, function, lengths, exception frames, DNS pins,
+  and function-specific quantity ceilings while clearly reporting that the
+  transport is plaintext and intended for a trusted network or tunnel.
+- `net_wake_on_lan` constructs the canonical 102-byte magic packet in PBLang
+  and sends exactly one native UDP datagram. It accepts only exact six-octet
+  MAC addresses and explicit local/link-local/limited-broadcast IPv4 targets,
+  has no guessed fallback, and requires `PB_NET_WAKE_ENABLE`. Its tests receive
+  and verify the binary datagram on loopback without waking a real device.
+- `net_http_benchmark` executes exact bounded HTTPS request counts through at
+  most eight supervised PBLang worker processes. Every request independently
+  enforces public-address DNS pinning, TLS verification, no redirects, timeout
+  and response ceilings. Transport failures and non-2xx responses remain
+  distinct, and the public MCP route is private/default-deny behind
+  `PB_NET_HTTP_BENCHMARK_ENABLE`. The deterministic contract uses only injected
+  local fixtures; it does not load-test an external service.
+- `net_traceroute` performs one policy-checked resolution and invokes a fixed
+  descriptor-bound `tracepath` executable only with the selected IP address.
+  It disables reverse DNS, caps paths at 64 hops, bounds time/memory/output,
+  rejects mixed trust zones, and requires separate capability approval for
+  private targets. The contract executes a real loopback path without probing
+  an external network.
+- `net_dns_zone_transfer` is an explicitly confirmed, capability-gated AXFR
+  diagnostic for zones the operator is authorized to assess. It discovers and
+  deterministically selects an NS when omitted, pins one resolved address,
+  invokes fixed `dig` without shell, caps output at 512 KiB/500 records, and
+  recognizes success only with `NOERROR` plus two SOA boundary records. Tests
+  validate policy and parsing but intentionally perform no public AXFR probe.
+- `net_bandwidth_test` replaces the reference plaintext default with bounded
+  HTTPS-only download measurement. It verifies TLS, pins DNS, refuses redirects
+  and private targets, caps transfer size at 8 MiB, discards payload directly
+  to `/dev/null`, and returns only peer-validated byte/time/throughput metrics.
+  It is private/default-deny behind `PB_NET_BANDWIDTH_ENABLE`.
+- The four serial read/write aliases execute one shared Linux-native PBLang
+  implementation with held-directory confinement, no-follow opens, TTY
+  verification, exact baud validation, poll-based deadlines, binary-safe
+  64-KiB ceilings and mandatory termios restoration. Network and IoT aliases
+  have distinct read/write capabilities, and every write requires explicit
+  confirmation. A real bidirectional PTY contract covers all four routes; the
+  focused release gate passed 1/1 with 77,112 KiB peak process-group RSS. A
+  64-byte round trip in each direction measured 0.4430 ms median and 0.5032 ms
+  p95 across 20 warm samples, with 18,656 KiB process peak RSS.
+- `net_mqtt_publish` and `net_mqtt_subscribe` now use a PBLang-native MQTT
+  3.1.1 binary codec and nonblocking TCP client instead of `mosquitto_*`
+  subprocesses. CONNECT/CONNACK, QoS 0/1/2 publish, SUBSCRIBE/SUBACK and inbound
+  QoS 0/1/2 acknowledgement state machines are validated with real loopback
+  broker dialogues. Packet, payload, message-count and deadline bounds are
+  enforced; DNS is resolved once and pinned. Because this slice is plaintext
+  MQTT, it fails closed for public brokers and requires explicit private-target
+  opt-in, an authenticated trusted network/tunnel, and independent publish or
+  subscribe capabilities. Publishing additionally requires `confirm=true`.
+  It does not claim MQTT-over-TLS or broker authentication.
+- `net_nmap_quick` now works without an installed `nmap` binary. It parses a
+  bounded comma/range grammar into at most 128 unique TCP ports, pins one DNS
+  result, applies a deadline to every native nonblocking connection and reads
+  at most 512 passive banner bytes per open service. Active version probes,
+  CIDR ranges, UDP, OS fingerprinting and NSE scripts are deliberately outside
+  this quick scanner. Execution requires `confirm=true`, a dedicated capability
+  and private-target double opt-in where applicable. Its real loopback contract
+  distinguishes an SSH-like open banner endpoint from a closed port.
+- `net_ssh_exec`, `net_sftp_upload`, and `net_sftp_download` now execute through
+  a fixed system OpenSSH transport with PBLang-native policy and orchestration.
+  They require explicit independent capabilities and confirmation, pin one DNS
+  result while retaining strict host-key identity, disable password/agent/proxy/
+  forwarding paths, and pass keys plus known-host data through sealed anonymous
+  mode-0600 kernel objects. SFTP is used directly, outputs and process groups
+  are bounded, downloads default to descriptor-confined no-replace publication,
+  and temporary descriptor/root cleanup is an asserted success postcondition.
+  This does not claim a PBLang-native SSH cryptographic implementation.
+- `net_packet_capture` now performs bounded Linux packet capture through fixed
+  system `tcpdump` with PBLang-native admission, closed protocol/port filters,
+  process and file ceilings, strict classic-PCAP parsing, and data-minimized
+  results. Raw PCAP, payload bytes and source/destination addresses are never
+  returned. The real contract captures two loopback packets only inside an
+  isolated network namespace. Normal endpoints still need an explicitly
+  provisioned least-privilege capture capability or broker.
+
+Screenshot capture is default-deny and privacy-preserving in automated tests. For an
+explicit live verification on a trusted local Linux session, set
+`PB_MCP_SCREENSHOT_LIVE=1`, `PB_SCREEN_CAPTURE_ENABLE=1`,
+`PB_MEDIA_WRITE_ENABLE=1`, and optionally `PB_MCP_SCREENSHOT_LIVE_OUTPUT` before
+running `tests/semantics/pb_mcp_screenshot_live_test.sapp`. The normal release matrix
+never captures the operator's screen.
+
+- `neural_inference` now runs a descriptor-confined ONNX snapshot through the
+  PBLang-native `stdlib/onnx.sapp` CPU executor. It does not invoke Python,
+  ONNX Runtime, or a subprocess. The current deterministic subset covers
+  `Identity`, arithmetic with NumPy-style broadcasting, `Relu`, `Sigmoid`,
+  `Tanh`, rank-2 `MatMul`/`Gemm`, `Softmax`, `Reshape`, `Flatten`, `Transpose`,
+  `Concat`, and tensor `Constant`; malformed protobuf, unknown domains/operators,
+  dynamic shapes without explicit input shape, non-finite values, and exceeded
+  model/tensor/operation limits fail closed. The private capability is
+  `PB_AI_INFERENCE_ENABLE=1`.
+- `ml_convert_to_gguf` converts bounded dense `F32`, `F16`, and `BF16`
+  Safetensors snapshots into deterministic GGUF v3 entirely in PBLang. It
+  validates both container directories, offsets, shapes, alignment, padding,
+  duplicate names, metadata, atomic publication, and the published SHA-256.
+  Architecture-specific tensor naming and metadata remain explicit caller
+  inputs rather than guessed semantics; quantized source tensors currently
+  fail closed. The private capability is `PB_AI_MODEL_CONVERT_ENABLE=1`.
+- `tools/parity_remaining_report.sapp` prints a bounded PBLang-native summary
+  grouped by category and status, without requiring `jq`.
+- `data_parquet_read` uses `stdlib:parquet.sapp` to parse the real Thrift
+  Compact footer and data-page headers from one descriptor-confined snapshot.
+  Its current complete contract is flat REQUIRED columns using uncompressed
+  PLAIN pages, with bounded metadata, rows, columns, strings and file size.
+  Nested/optional/repeated schemas, dictionaries and compressed codecs fail
+  closed; no Python, pandas, DuckDB, SQL interpolation or subprocess is used.
+- `sys_cron_add` validates the complete five-field cron grammar (or a bounded
+  standard macro), gates risky command patterns, and installs through literal
+  `crontab -` argv with bounded stdin. It uses an idempotent content marker,
+  cooperating-writer lock, post-install verification and best-effort rollback.
+  It remains private and default-deny behind `PB_CRON_WRITE_ENABLE=1` plus the
+  explicit terminal/crontab allowlist. The legacy crontab CLI has no portable
+  compare-and-swap primitive against independent external writers.
+- Docker/container, journald, and Kubernetes observation tools now use strict
+  schemas, literal argv, bounded process groups, structured minimized output,
+  and separate capabilities for inventory versus log content. Log bodies are
+  hash-only by default; explicit disclosure redacts credential-shaped lines.
+  `sys_process_kill` no longer follows the Rust reference's `pkill` behavior:
+  it requires `confirm=true` and `PB_PROCESS_CONTROL_ENABLE=1`, rejects PID 1
+  and the server itself, and signals one kernel-held Linux pidfd after checking
+  process name plus start time. There is deliberately no PID-reuse fallback.
+- All 15 Git/GitKraken mutation names share one PBLang implementation instead
+  of duplicated aliases. Local writes require `confirm=true` and
+  `PB_GIT_WRITE_ENABLE=1`; fetch/pull and push use separate capabilities plus
+  `PB_GIT_REMOTE_ALLOW`. Execution uses a closed exact-argv policy, disabled
+  hooks, repository serialization, bounded process groups and operation-specific
+  postconditions. Pull is fast-forward-only and force push is not accepted.
+- `sys_service_control` accepts only bounded systemd unit names and a fixed
+  action enum. `status`, `is-active`, and `is-enabled` use one bounded
+  `systemctl show` snapshot and require only `PB_SYSTEM_INSPECT_ENABLE=1`;
+  mutations require the separate `PB_SERVICE_CONTROL_ENABLE=1`, execute one
+  literal-argv action, suppress command output, and query the resulting unit
+  state before reporting success. Mutations are serialized among cooperating
+  PB-MCP writers and are never exercised against live services by the contract
+  suite. Both paths also require explicit terminal enablement and a
+  `systemctl` allowlist entry.
+- `sys_docker_exec` improves on the reference `sh -c` behavior: callers use a
+  structured argv array or a strictly parsed compatibility string, while shell
+  interpreters, operators, substitutions, redirects and control characters
+  are rejected. The in-container program must appear exactly in
+  `PB_DOCKER_EXEC_ALLOW`; execution additionally requires
+  `PB_DOCKER_EXEC_ENABLE=1`, the trusted profile, and the explicit
+  terminal/docker allowlist. A running-container preflight, in-container
+  TERM/KILL deadline, outer process-group deadline, bounded output and
+  default output redaction are enforced. Output is returned only with
+  `include_output=true`.
+- `sys_docker_build` snapshots a bounded project context through no-follow
+  directory handles, excludes VCS/private/secret/generated roots, normalizes
+  metadata, creates deterministic ustar in PBLang, and sends it to
+  `docker build -` as bounded binary stdin. Build networking is off by default
+  and requires the additional `PB_DOCKER_BUILD_NETWORK_ENABLE=1` opt-in. The
+  tool requires `PB_DOCKER_BUILD_ENABLE=1` plus the terminal/docker allowlist,
+  caps context bytes/entries/depth and wall time, suppresses build logs, and
+  verifies that the returned immutable image ID equals a post-build inspect.
+  The current complete context ceiling is 512 KiB encoded tar; larger contexts
+  fail explicitly instead of switching to a mutable pathname build.
+- `sys_k8s_apply` snapshots one bounded UTF-8 YAML/JSON manifest through a
+  held descriptor and sends the same immutable bytes over stdin to client
+  dry-run, apply, and post-apply `get`. Resource names are parsed into a
+  bounded structured set; manifest contents, kubectl stderr, and free-form
+  output are never returned. It requires `PB_K8S_APPLY_ENABLE=1` plus the
+  terminal/kubectl allowlist. Kubernetes multi-resource apply is not atomic:
+  any failure after mutation reports `partial_apply_possible=true` rather
+  than claiming rollback or transactionality.
+- `convert_document` now extracts bounded text from TXT, Markdown, HTML, RTF,
+  DOCX, and ODT through held project snapshots. `convert_qr_generate` provides
+  PBLang-native L/M/Q/H QR text, SVG, and PNG rendering. `convert_pdf_extract`
+  passes a descriptor-confined PDF snapshot over stdin to a fixed, bounded
+  Linux `pdftotext` process. PDF reads and QR artifact writes remain explicit,
+  default-deny capabilities; no project path is passed to the PDF child.
+- `agent_send`, structured handoff/subagent lifecycle, fan-out and ordered
+  pipeline writes now enforce strict identity/body/recipient bounds and an
+  explicit `PB_AGENT_BUS_WRITE_ENABLE=1` capability. Fan-out and pipeline
+  preflight every row, then publish the entire batch under one descriptor-held
+  lock and one atomic replacement, so an invalid later row cannot leave a
+  partial bus mutation. These six tools are complete but intentionally absent
+  from public MCP discovery.
+- `ai_ollama_generate` and `ai_ollama_embed` use a PBLang-only HTTP/1.0
+  loopback transport with 16 KiB headers, 256 KiB requests, 1 MiB responses,
+  strict JSON/vector validation, socket cleanup, and explicit local-model
+  capability admission. The deterministic transport contracts and a live
+  generation smoke against the local daemon pass; live model loading remains
+  opt-in in the normal test suite.
+- See `release/PB-MCP-rust-pblang-parity.json` for current counts and percentage.
+- `tool_readiness_dashboard` exposes the same canonical counts through bounded
+  status/category/query filters. Its immutable process-local readiness index
+  avoids rebuilding category aggregates on every query.
+- `workflow_template_generate`, `workflow_validate`, and
+  `workflow_execution_plan` now provide five non-executing starter graphs,
+  bounded node/edge schemas, duplicate/dangling-edge detection, cycle rejection,
+  and deterministic sorted parallel levels.
 - `production_ready: false`
 
 These values are derived from the current generated catalog and may only rise
@@ -485,11 +1142,15 @@ resource-blocked evidence, not a completed security audit; the focused
 descriptor/crypto analyses and regression suites do not replace that missing
 whole-program result.
 
-On Linux, project reads now resolve every component with `openat` plus
-`O_NOFOLLOW` and copy at most `max_bytes + 1` into an anonymous `memfd` before
-the VM loads bytes. This prevents symlink/namespace escape and pre-quota whole-
-file allocation. Other operating systems remain lexical-only and are not
-claimed race-resistant. The completed `format_prefix_lines` contract also has
+On Linux and macOS, project reads now resolve every component with `openat` plus
+`O_NOFOLLOW` and copy only the requested byte range into an anonymous descriptor
+before the VM loads it. The same boundary provides held-root listing, metadata,
+atomic replacement, removal and lock-serialized updates. This prevents symlink/
+namespace escape and pre-quota whole-file allocation. Windows and unsupported
+systems fail closed until a native root-relative directory-handle backend exists;
+they do not silently downgrade to lexical-only confinement. macOS still requires
+physical release-host verification. The completed
+`format_prefix_lines` contract also has
 strict schema, Unicode, default-prefix, and bounded-output regression tests.
 
 Fourteen deterministic algorithm tools now have strict schemas and parity
@@ -851,6 +1512,43 @@ the large mean/variance is caused by a single first-sample cache population.
 
 ## Remaining Depth Work
 
+`convert_encoding` and `convert_binary_hexdump` are now complete native PBLang
+tools. Encoding conversion supports strict UTF-8, UTF-16, UTF-32, ASCII,
+ISO-8859-1, Windows-1252, Windows-1251, and IBM437 without `iconv` or silent
+replacement characters. Non-UTF-8 output is returned losslessly as hexadecimal
+and Base64; legacy source text uses a documented one-scalar-per-byte
+U+0000..U+00FF envelope. Binary hexdump reads one bounded prefix from a held
+regular-file descriptor, reports source size and truncation, and never converts
+the input through UTF-8. See `examples/convert_binary/main.sapp` and
+`bench/convert_binary_bench.sapp`.
+
+`convert_archive_list` is also complete for bounded ZIP, TAR, and TGZ parsing
+in pure PBLang. BZip2-, XZ-, and Zstd-compressed TAR streams use fixed absolute
+executables through the shell-free bounded PBLang process supervisor when
+available. Format detection uses magic bytes, not extensions. The result
+publishes duplicate/traversal/absolute/link/special-entry findings, declared
+expansion, limits and truncation without extracting anything. See
+`examples/archive_list/main.sapp`.
+
+`convert_archive_extract` is a private, default-deny local tool requiring
+`PB_NETWORK_PROFILE=local` and `PB_CONVERT_WRITE_ENABLE=1`. It preflights every
+entry, rejects traversal, duplicates, case collisions, links, special files,
+encrypted/inconsistent ZIP records and unsupported ZIP64, then verifies every
+file's size and ZIP CRC before filesystem mutation. On Linux it stages through
+descriptor-held no-follow operations and publishes the destination atomically
+without replacement; failure rolls back the random staging directory. ZIP,
+TAR, TGZ, TAR.BZ2, TAR.XZ, and TAR.Zstd have executable contract coverage. See
+`examples/archive_extract/main.sapp` and `bench/archive_extract_bench.sapp`.
+
+`compress_gzip_base64` and `decompress_gzip_base64` are complete public native
+PBLang tools. Compression accepts exactly one non-empty UTF-8 value or bounded
+project file (256 KiB); file input uses a descriptor-confined Linux snapshot.
+Decompression requires canonical standard Base64 and exactly one GZIP member,
+verifies header flags, optional FHCRC, payload CRC and ISIZE, rejects trailing
+members/data, and caps output at 2 MiB. Non-UTF-8 output uses the Rust-compatible
+JSON Base64 envelope. See `examples/gzip_base64/main.sapp` and
+`bench/gzip_base64_bench.sapp`.
+
 The catalog is now fully covered by native pblang handlers, but not every
 handler has Rust-equivalent execution depth. The remaining work is deeper
 runtime parity:
@@ -858,10 +1556,17 @@ runtime parity:
 1. Replace command-plan handlers with real execution only after pblang has the
    Rust server's command allowlist, argv validation, profile gates, and audit
    logging fully ported.
-2. Move the next coherent low-risk tool group from `missing` to complete only
+2. Move the next coherent low-risk tool group from `missing` or `plan-only` to complete only
    after strict schemas, bounded native behavior, focused tests, and benchmarks.
-3. Add native gzip/archive/PDF/QR/document/SQLite/parquet libraries or audited
-   external-binary wrappers.
+3. Extend the native Parquet reader with pure-PBLang dictionary decoding and
+   bounded Snappy/Zstd/LZ4 codecs, and continue replacing external PDF/document
+   boundaries where a native implementation is viable. SQLite query and schema inspection now use a stable, descriptor-
+   confined snapshot and bounded read-only worker. SQLite mutation uses a
+   separate trusted capability, parameter binding, a private transaction worker,
+   optimistic conflict checks, atomic publication, rollback tests, and remains
+   private to local PBLang callers rather than public MCP.
+   Archive inventory and transactional extraction have bounded native
+   implementations plus fixed-program compressed-TAR adapters.
 4. Add runtime async/task primitives so the completed bounded wait tools can
    suspend without occupying one synchronous VM worker between probes.
 5. Add stronger binary byte APIs for reverse-engineering tools so pblang can
@@ -869,18 +1574,87 @@ runtime parity:
 6. Keep the semantic suite as the gate: no generated catalog entry should ever
    regress to `catalog-only`.
 
-Current verification uses `pblang test semantics` with resource-aware workers.
-Across the complete run and the corrected focused rerun, all 57/57 semantic
-files pass, including forced-cold concurrent publication of the
-PBLang-native crypto worker. The shared PBLang semantic suite also passes
-772/772 from the previous full baseline; the new verified child-descriptor
-handoff additionally passes its focused `linux_dirfs` semantic contract. The dominant
-PB-MCP test cost is still the legacy full-port integration file, not these warm
-algorithms.
-The watcher change test launches a fixed PBLang mutator through `/bin/sh` only
-as test orchestration because the current runtime has no nonblocking process
-handle. Production watcher code never invokes a shell; removing this bootstrap
-exception requires a PBLang runtime process-handle API.
+The read-only media slice no longer shells out for basic inspection.
+`image_info`, `audio_info`, and the PBLang-only `media_info` read at most a
+1 MiB descriptor-held snapshot, retain the same-inode source size, identify
+common image/audio/video/container formats, and decode PNG/JPEG/GIF/BMP/WEBP/
+PSD/ICO dimensions plus WAV/FLAC audio parameters where available. Unknown or
+wrong media kinds are explicit results, and no extension-based or external-tool
+fallback can turn malformed content into a successful inspection.
+
+The ten `image_*` transform and analysis tools are now complete bounded
+operations rather than command plans. PNG decode/encode, resize, crop,
+grayscale, flip, rotation, thumbnailing, histogram, exact comparison, and
+bitmap watermarking execute through `stdlib:image_pipeline.sapp`. Alpha is
+preserved and all dimensions, pixels, input bytes, and output bytes are
+bounded. Non-PNG codecs are optional private Linux effects behind
+`PB_MEDIA_CODEC_ENABLE=1`; they pass descriptor-snapshotted bytes through a
+fixed ImageMagick executable/argument policy with process-group, memory, time,
+thread, and output limits. Caller paths never cross that codec boundary.
+Read, write, and codec permissions are independent and default-deny. The
+current warm 16x16 microbenchmark is documented in
+`bench/results/2026-08-13-image-pipeline/REPORT.md`; it explicitly does not
+claim production-size image throughput.
+
+The thirteen remaining `audio_*` transforms and analyzers are also complete
+bounded operations. `stdlib:audio_pcm.sapp` provides strict PCM16 WAV
+decode/encode, frame-exact segment/trim, saturating volume/mix, channel-safe
+reverse, bounded speed resampling and normalization, compatible merge/split,
+single-pass waveform, and single-pass silence detection. Inputs use
+descriptor-held snapshots and outputs publish atomically. Compressed formats
+and video audio extraction use one fixed ffmpeg byte-stream decode/encode per
+input/output behind `PB_MEDIA_CODEC_ENABLE=1`; project paths never enter codec
+argv. Read, write, and codec permissions remain independent and default-deny.
+Current native microbenchmarks are in
+`bench/results/2026-08-13-audio-pcm/REPORT.md`. This host has no fixed ffmpeg
+binary, so compressed/live video paths are currently verified fail-closed, not
+claimed live-success.
+
+`image_extract_exif` is also a real PBLang implementation. It reads at most a
+4 MiB descriptor-held snapshot, validates little- and big-endian TIFF plus JPEG
+APP1 wrappers, follows bounded IFD graphs, rejects cycles, duplicate EXIF
+segments and malformed offsets, and publishes typed metadata without launching
+an EXIF utility. GPS, timestamps, free-text identity fields, owner/copyright,
+serial/unique identifiers and non-standard undefined vendor payloads are
+redacted before they can leave the tool boundary. XMP presence is reported but
+its untrusted payload is not published. The current parser deliberately does
+not claim HEIF/AVIF EXIF box support or arbitrary XMP parsing.
+
+Current verification uses the PBLang-only process-isolated release runner in
+`tools/run_release_semantic_matrix.sapp`. The historical 2026-08-13 baseline
+passed all 73/73 semantic files in 783,667 ms with no failure, a 510,380 KiB
+peak sampled worker-process-group RSS, and a 453,652 KiB peak coordinator RSS.
+Every worker had a 768 MiB inherited address-space limit, aggregate
+process-group monitoring, bounded retained output, timeout/cancellation, and an
+atomic checkpoint. The current EXIF/media/security slice has a fresh focused report at
+`release/PB-MCP-semantic-matrix-focused.json`; no current full-matrix artifact
+is claimed after an intentionally interrupted full rerun. Neither result
+overrides the incomplete functional-parity registry.
+Filtered runs publish `release/PB-MCP-semantic-matrix-focused.json`, set only
+`focused_gate_passed`, and cannot overwrite or satisfy the complete production
+matrix gate. In-progress full and focused runs use separate `*-checkpoint.json`
+files, so interruption cannot replace a completed gate report.
+The shared PBLang semantic suite passes 772/772 from the previous full baseline;
+focused current runs also pass `linux_dirfs`, legacy PTY, and the extended
+`linux_process` lifecycle contract.
+
+The strict entry audit for the coordination slice reports zero findings and
+zero unresolved module edges across seven modules. Its whole-program result
+still remains fail-closed because recursive JSON and secure-file paths exceed
+the bounded AST budget; the report records 28 recursion skips and therefore
+does not claim semantic or interprocedural completeness. The native DIRFS FFI
+dispatcher accepts only fixed symbol/signature pairs, so caller-controlled
+native-symbol dispatch is not part of this slice's trust boundary.
+Strict entry scans for `terminal_tools.sapp` and `functional_registry.sapp`
+also report zero findings and no malformed suppressions. The dependency-wide
+terminal graph resolves all eight modules and reports zero findings, but its
+linked taint pass reaches the 200,005-step bound; that result therefore remains
+explicitly incomplete and is not presented as a successful whole-program
+security audit.
+The watcher change test still launches a fixed PBLang mutator through `/bin/sh`
+only as legacy test orchestration. Production watcher code never invokes a
+shell. New code should use `stdlib:linux_process.sapp`, which now supplies a
+bounded nonblocking lifecycle and verified process-group cancellation.
 The network semantics contract is deterministic and offline. The opt-in live
 test at `tests/integration/pb_mcp_sandbox_network_live_test.sapp` verifies a
 real pinned TLS POST, JSON body, and custom header round trip; it stays outside

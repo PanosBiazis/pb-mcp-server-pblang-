@@ -1,0 +1,62 @@
+let CONVERT = import("src/convert_tools.sapp");
+let ROUTER = import("src/router.sapp");
+let FUNCTIONAL = import("src/functional_registry.sapp");
+let CATALOG = import("src/catalog.sapp");
+
+let ROOT = ".pb-mcp-json-query-contract";
+let FILE = ROOT + "/data.json";
+let OUTSIDE = ".pb-mcp-json-query-outside.json";
+let LINK = ROOT + "/escape.json";
+
+fn expect(condition, message) { if not condition { throw "FAIL JSON query: " + message; } }
+fn cleanup() {
+    try fs_remove(LINK) catch nil; try fs_remove(FILE) catch nil;
+    try fs_remove(ROOT) catch nil; try fs_remove(OUTSIDE) catch nil;
+}
+
+let text = "{\"users\":[{\"name\":\"Ada\"},{\"name\":null}],\"enabled\":true}";
+expect(CONVERT.db_json_query(map{ text: text, query: "$.users.0.name" }) == "Ada",
+    "object and array navigation must return the exact scalar");
+expect(CONVERT.db_json_query(map{ text: text, path_expr: "users.1.name" }) == nil,
+    "a present JSON null must remain a successful null value");
+expect(CONVERT.db_json_query(map{ text: text, query: "$" }).enabled,
+    "root query must return the complete document");
+for bad in ["users..name", "users.-1", "users.2", "users.name", "enabled.more"] {
+    expect((try CONVERT.db_json_query(map{ text: text, query: bad }) catch "blocked") == "blocked",
+        "invalid or missing path must fail closed: " + bad);
+}
+expect((try CONVERT.db_json_query(map{ text: "{", query: "$" }) catch "blocked") == "blocked",
+    "malformed JSON must fail closed");
+expect((try CONVERT.db_json_query(map{ text: text, path: "x", query: "$" }) catch "blocked") == "blocked" and
+       (try CONVERT.db_json_query(map{ text: text, query: "$", typo: true }) catch "blocked") == "blocked",
+    "direct calls must reject ambiguous and unknown fields");
+
+if platform() == "linux" {
+    cleanup(); fs_mkdirs(ROOT); fs_write(FILE, text);
+    let routed = ROUTER.call("db_json_query", map{ path: FILE, query: "users.0.name" });
+    expect(routed.ok and routed.value == "Ada", "routed project-file query must execute");
+    fs_write(OUTSIDE, text);
+    let linked = proc_spawn_wait("/bin/ln", ["-s", "../" + OUTSIDE, LINK]);
+    if linked.exit_code == 0 {
+        expect((try CONVERT.db_json_query(map{ path: LINK, query: "$" }) catch "blocked") == "blocked",
+            "symlink project input must fail closed");
+    }
+    cleanup();
+}
+
+let state = FUNCTIONAL.classify("db_json_query", true);
+expect(state.status == "complete" and len(state.evidence_ids) == 3,
+    "registry must publish complete focused evidence");
+expect(FUNCTIONAL.validate_arguments("db_json_query", map{ text: text, query: "$" }).ok and
+       FUNCTIONAL.validate_arguments("db_json_query", map{ path: "data.json", query: "$" }).ok,
+    "inline and project-file schemas must both be accepted");
+expect(not FUNCTIONAL.validate_arguments("db_json_query", map{}).ok and
+       not FUNCTIONAL.validate_arguments("db_json_query", map{ text: text, path: "x" }).ok and
+       not FUNCTIONAL.validate_arguments("db_json_query", map{ path: "../secret" }).ok,
+    "missing, ambiguous and traversal inputs must fail schema validation");
+let discovered = CATALOG.find_tool("db_json_query");
+expect(discovered.functional_status == "complete" and discovered.read_only and
+       str_contains(discovered.description, "native PBLang"),
+    "catalog must accurately describe the verified implementation");
+
+print "pb_mcp_json_query_contract_pass";

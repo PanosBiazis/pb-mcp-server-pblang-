@@ -3,15 +3,64 @@
 // No model runtime is invoked here. Provider/model-backed tools remain
 // catalog-only until pblang has a matching native runtime or audited wrapper.
 
-let FS = import("stdlib:fs.sapp");
 let sec = import("src/security.sapp");
 let algo = import("src/algorithm_tools.sapp");
 let text = import("src/text_tools.sapp");
+let ollama = import("stdlib:ollama.sapp");
+let onnx = import("stdlib:onnx.sapp");
+let gguf = import("stdlib:gguf.sapp");
+let sha256_lib = import("stdlib:sha256_pb.sapp");
 
-fn _values(items) {
+fn _strict(args, allowed, tool) {
+    if args == nil { args = map{}; }
+    if type(args) != "map" { throw tool + " arguments must be an object"; }
+    let keys = map_keys(args);
+    for i len(keys) {
+        let known = false; for j len(allowed) { if keys[i] == allowed[j] { known = true; } }
+        if not known { throw tool + " received unknown argument: " + str(keys[i]); }
+    }
+    return args;
+}
+
+fn _integer(value, fallback, minimum, maximum, name) {
+    if value == nil { return fallback; }
+    if type(value) != "number" or num_floor(value) != value or value < minimum or value > maximum {
+        throw name + " must be an integer in " + str(minimum) + ".." + str(maximum);
+    }
+    return value;
+}
+
+fn _model(args, fallback = "llama3.2") {
+    let model = try args.model catch fallback;
+    if type(model) != "string" or len(model) < 1 or len(model) > 128 or
+       not regex_match(model, "^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$") or str_contains(str_lower(model), ":cloud") {
+        throw "model must be a valid local Ollama model name";
+    }
+    let url = try args.ollama_url catch "http://127.0.0.1:11434";
+    if url != "http://127.0.0.1:11434" and url != "http://localhost:11434" { throw "ollama_url must be loopback"; }
+    return model;
+}
+
+fn _bounded_text(value, label, maximum = 65536) {
+    if type(value) != "string" or len(value) < 1 or len(value) > maximum { throw label + " must contain 1.." + str(maximum) + " characters"; }
+    return value;
+}
+
+fn _finite_number(value) {
+    if type(value) != "number" or value != value { return false; }
+    if value != 0 and value == value * 2 { return false; }
+    return num_abs(value) <= 1000000000000;
+}
+
+fn _values(items, label = "values", maximum = 10000) {
+    if type(items) != "array" or len(items) < 1 or len(items) > maximum {
+        throw label + " must contain 1.." + str(maximum) + " numbers";
+    }
     let out = [];
-    let n = sec.clamp(len(items), 0, 200000);
-    for i n { out[len(out)] = items[i] * 1.0; }
+    for i len(items) {
+        if not _finite_number(items[i]) { throw label + " must contain only finite bounded numbers"; }
+        out[len(out)] = items[i] * 1.0;
+    }
     return out;
 }
 
@@ -28,41 +77,88 @@ fn _norm(a) {
 }
 
 fn neural_embed_cosine(args) {
-    if args == nil { args = map{}; }
-    let a = _values(try args.vec_a catch try args.a catch []);
-    let b = _values(try args.vec_b catch try args.b catch []);
-    if len(a) == 0 or len(b) == 0 or len(a) != len(b) {
-        return map{ ok: false, error: "vec_a and vec_b must be non-empty arrays with equal length" };
-    }
+    args = _strict(args, ["vec_a", "vec_b", "a", "b"], "neural_embed_cosine");
+    if map_has(args, "vec_a") and map_has(args, "a") { throw "vec_a and a are aliases; provide one"; }
+    if map_has(args, "vec_b") and map_has(args, "b") { throw "vec_b and b are aliases; provide one"; }
+    let a = _values(try args.vec_a catch try args.a catch nil, "vec_a", 8192);
+    let b = _values(try args.vec_b catch try args.b catch nil, "vec_b", 8192);
+    if len(a) != len(b) { throw "vec_a and vec_b must have equal length"; }
     let denom = _norm(a) * _norm(b);
-    if denom == 0 { return map{ ok: false, error: "zero vector cannot be cosine-normalized" }; }
-    return map{ ok: true, similarity: _dot(a, b) / denom, dimensions: len(a) };
+    if denom == 0 { throw "zero vector cannot be cosine-normalized"; }
+    let similarity = _dot(a, b) / denom;
+    return map{ format: "pb_mcp.neural_embed_cosine.v1", ok: true,
+        similarity: similarity, cosine_similarity: similarity,
+        dimensions: len(a), vector_len: len(a), bounded: true };
 }
 
 fn neural_tensor_stats(args) {
-    if args == nil { args = map{}; }
-    let values = _values(try args.values catch try args.tensor catch []);
-    if len(values) == 0 { return map{ ok: false, error: "values/tensor array is required" }; }
+    args = _strict(args, ["tensor_json", "values", "tensor"], "neural_tensor_stats");
+    let present = 0;
+    if map_has(args, "tensor_json") { present = present + 1; }
+    if map_has(args, "values") { present = present + 1; }
+    if map_has(args, "tensor") { present = present + 1; }
+    if present != 1 { throw "exactly one tensor_json, values, or tensor is required"; }
+    let raw = try args.values catch try args.tensor catch nil;
+    if map_has(args, "tensor_json") {
+        if type(args.tensor_json) != "string" or len(args.tensor_json) > 1000000 {
+            throw "tensor_json must be a JSON string of at most 1000000 characters";
+        }
+        raw = try json_parse(args.tensor_json) catch nil;
+        if raw == nil { throw "tensor_json must be valid JSON"; }
+    }
+    let values = _values(raw, "tensor", 10000);
     let desc = algo.algo_stats_describe(map{ values: values });
-    return map{ ok: true, count: len(values), stats: desc };
+    let population_variance = 0.0;
+    for i len(values) {
+        let delta = values[i] - desc.mean;
+        population_variance = population_variance + delta * delta;
+    }
+    let population_std = num_sqrt(population_variance / len(values));
+    return map{ format: "pb_mcp.neural_tensor_stats.v1", ok: true,
+        count: len(values), elements: len(values), shape: [len(values)],
+        mean: desc.mean, std: population_std, std_dev: population_std,
+        min: desc.min, max: desc.max,
+        range: desc.max - desc.min, stats: desc, bounded: true };
 }
 
-fn ml_token_count(args) {
-    if args == nil { args = map{}; }
-    let s = str(try args.text catch "");
+fn ml_token_count_with(args, post_fn = nil) {
+    args = _strict(args, ["text", "model", "ollama_url", "mode", "max_chars"], "ml_token_count");
+    let s = _bounded_text(try args.text catch nil, "text");
+    let mode = try args.mode catch "exact";
+    if mode != "exact" and mode != "estimate" { throw "mode must be exact or estimate"; }
+    if mode == "exact" {
+        sec.require_trusted("model token counting", "PB_AI_MODEL_ENABLE");
+        let model = _model(args); let result = ollama.tokenize_result(model, s, map{ local_only: true }, post_fn);
+        if not result.ok { throw "local model tokenization failed"; }
+        return map{ format: "pb_mcp.ml_token_count.v1", token_count: result.token_count,
+            chars: len(s), estimation_method: "ollama_api", chars_per_token: if result.token_count == 0 { 0 } else { len(s) / result.token_count },
+            model: model, exact: true, bounded: true };
+    }
     let est = text.summarize_token_estimate(s, try args.max_chars catch sec.MAX_READ_CHARS);
     return map{
-        token_count: est.rough_tokens,
-        chars: est.chars,
+        token_count: est.estimated_tokens,
+        chars: est.character_count,
         estimation_method: "pblang-char-div-4-fallback",
-        chars_per_token: if est.rough_tokens == 0 { 0 } else { est.chars / est.rough_tokens },
+        chars_per_token: if est.estimated_tokens == 0 { 0 }
+                         else { est.character_count / est.estimated_tokens },
     };
 }
+fn ml_token_count(args) { return ml_token_count_with(args, nil); }
 
-fn ml_tokenize(args) {
-    if args == nil { args = map{}; }
-    let s = str(try args.text catch "");
-    let max_tokens = sec.clamp(try args.max_tokens catch 2000, 1, 20000);
+fn ml_tokenize_with(args, post_fn = nil) {
+    args = _strict(args, ["text", "model", "ollama_url", "mode", "max_tokens"], "ml_tokenize");
+    let s = _bounded_text(try args.text catch nil, "text");
+    let max_tokens = _integer(try args.max_tokens catch nil, 2000, 1, 20000, "max_tokens");
+    let mode = try args.mode catch "exact";
+    if mode != "exact" and mode != "estimate" { throw "mode must be exact or estimate"; }
+    if mode == "exact" {
+        sec.require_trusted("model tokenization", "PB_AI_MODEL_ENABLE");
+        let model = _model(args); let result = ollama.tokenize_result(model, s, map{ local_only: true }, post_fn);
+        if not result.ok { throw "local model tokenization failed"; }
+        if result.token_count > max_tokens { throw "tokenized input exceeds max_tokens"; }
+        return map{ format: "pb_mcp.ml_tokenize.v1", tokens: result.tokens,
+            token_count: result.token_count, model: model, method: "ollama_api", exact: true, bounded: true };
+    }
     let tokens = [];
     let i = 0;
     while i < len(s) and len(tokens) < max_tokens {
@@ -73,18 +169,25 @@ fn ml_tokenize(args) {
     }
     return map{ tokens: tokens, token_count: len(tokens), method: "fixed-4-char-fallback" };
 }
+fn ml_tokenize(args) { return ml_tokenize_with(args, nil); }
 
 fn ml_dataset_validate(args) {
-    if args == nil { args = map{}; }
+    args = _strict(args, ["text", "path", "max_lines", "max_tokens", "model"], "ml_dataset_validate");
+    if map_has(args, "text") and map_has(args, "path") { throw "text and path are mutually exclusive"; }
     let raw = try args.text catch nil;
     let path = try args.path catch "";
-    if raw == nil and path != "" { raw = FS.read(sec.safe_rel_path(path, "")); }
-    if raw == nil { raw = ""; }
+    if raw == nil and path != "" {
+        sec.require_trusted("dataset file validation", "PB_AI_CONTEXT_READ_ENABLE");
+        raw = sec.read_project_text(path, sec.MAX_PROJECT_READ_CHARS);
+    }
+    if raw == nil or type(raw) != "string" or len(raw) < 1 { throw "exactly one non-empty text or path is required"; }
     let lines = str_split(str(raw), "\n");
-    let issues = [];
+    let issues = []; let warnings = [];
     let records = 0;
     let empty = 0;
-    let max_lines = sec.clamp(try args.max_lines catch len(lines), 0, 100000);
+    let max_lines = _integer(try args.max_lines catch nil, len(lines), 1, 100000, "max_lines");
+    if max_lines > len(lines) { max_lines = len(lines); }
+    let max_tokens = _integer(try args.max_tokens catch nil, 4096, 1, 131072, "max_tokens");
     for i max_lines {
         let line = str_trim(lines[i]);
         if line == "" { empty = empty + 1; }
@@ -99,28 +202,66 @@ fn ml_dataset_validate(args) {
                 if has_messages == nil and has_prompt == nil {
                     issues[len(issues)] = map{ line: i + 1, issue: "missing messages or prompt field" };
                 }
+                let estimated = num_floor((len(line) + 3) / 4);
+                if estimated > max_tokens { warnings[len(warnings)] = map{ line: i + 1, issue: "estimated token count exceeds max_tokens", estimated_tokens: estimated }; }
+            } else {
+                issues[len(issues)] = map{ line: i + 1, issue: "record must be a JSON object" };
             }
         }
     }
-    return map{ ok: len(issues) == 0, records: records, empty_lines: empty, issues: issues, scanned_lines: max_lines };
+    return map{ format: "pb_mcp.ml_dataset_validate.v1", ok: len(issues) == 0,
+        valid: len(issues) == 0, records: records, total_examples: records,
+        empty_lines: empty, issues: issues, errors: issues, warnings: warnings, scanned_lines: max_lines,
+        race_resistant: true, bounded: true };
 }
 
 fn ml_model_info(args) {
-    if args == nil { args = map{}; }
+    args = _strict(args, ["path"], "ml_model_info");
+    sec.require_trusted("model metadata inspection", "PB_AI_CONTEXT_READ_ENABLE");
     let path = sec.safe_rel_path(try args.path catch "", "");
-    if path == "" { return map{ ok: false, error: "path is required" }; }
+    if path == "" { throw "path is required"; }
     let lower = str_lower(path);
     let format = "unknown";
     if str_ends_with(lower, ".onnx") { format = "onnx"; }
     else if str_ends_with(lower, ".safetensors") { format = "safetensors"; }
     else if str_ends_with(lower, ".pt") or str_ends_with(lower, ".pth") { format = "pytorch"; }
     else if str_ends_with(lower, ".gguf") { format = "gguf"; }
-    return map{ ok: true, path: path, format: format, bytes: try FS.size(path) catch nil, runtime_loaded: false };
+    let bytes = sec.project_file_size(path);
+    let name = path; let slash_parts = str_split(path, "/"); if len(slash_parts) > 0 { name = slash_parts[len(slash_parts) - 1]; }
+    let low_name = str_lower(name); let quantization: any = nil;
+    let quants = ["q2_k", "q3_k_s", "q3_k_m", "q3_k_l", "q4_0", "q4_1", "q4_k_m", "q4_k_s", "q5_0", "q5_1", "q5_k_m", "q5_k_s", "q6_k", "q8_0", "f16", "f32"];
+    for i len(quants) { if str_contains(low_name, quants[i]) { quantization = quants[i]; } }
+    return map{ format_contract: "pb_mcp.ml_model_info.v1", ok: true, path: path,
+        format: format, bytes: bytes, size_bytes: bytes, filename: name,
+        filename_info: map{ quantization: quantization }, runtime_loaded: false,
+        race_resistant: true, bounded: true };
 }
 
-fn neural_model_info(args) { return ml_model_info(args); }
+fn neural_model_info(args) {
+    args = _strict(args, ["model_path", "path"], "neural_model_info");
+    if map_has(args, "model_path") and map_has(args, "path") { throw "model_path and path are aliases; provide one"; }
+    let result = ml_model_info(map{ path: try args.model_path catch try args.path catch nil });
+    result.format_contract = "pb_mcp.neural_model_info.v1";
+    result.model_name = result.filename;
+    return result;
+}
 
-fn neural_tokenize(args) { return ml_tokenize(args); }
+fn neural_tokenize_with(args, post_fn = nil) {
+    args = _strict(args, ["text", "model_name", "model", "ollama_url", "mode", "max_tokens"], "neural_tokenize");
+    if map_has(args, "model_name") and map_has(args, "model") { throw "model_name and model are aliases; provide one"; }
+    let forwarded = map{
+        text: try args.text catch nil,
+        model: try args.model_name catch try args.model catch "llama3.2",
+        ollama_url: try args.ollama_url catch "http://127.0.0.1:11434",
+        mode: try args.mode catch "exact",
+        max_tokens: try args.max_tokens catch 2000
+    };
+    let result = ml_tokenize_with(forwarded, post_fn);
+    result.format = "pb_mcp.neural_tokenize.v1";
+    result.model_name = try result.model catch forwarded.model;
+    return result;
+}
+fn neural_tokenize(args) { return neural_tokenize_with(args, nil); }
 
 fn _token_set_score(text) {
     let s = str_lower(str(text));
@@ -149,109 +290,213 @@ fn _token_set_score(text) {
     return map{ chars: chars, words: count, unique: unique, avg_word: if count == 0 { 0 } else { word_chars / count }, punctuation: punct };
 }
 
-fn ml_perplexity_score(args) {
-    if args == nil { args = map{}; }
-    let s = str(try args.text catch "");
+fn ml_perplexity_score_with(args, post_fn = nil) {
+    args = _strict(args, ["text", "model", "ollama_url", "mode"], "ml_perplexity_score");
+    let s = _bounded_text(try args.text catch nil, "text");
     let st = _token_set_score(s);
-    if st.words == 0 { return map{ ok: false, error: "text is required" }; }
+    if st.words == 0 { throw "text must contain words"; }
     let diversity = st.unique / st.words;
     let repetition = 1.0 - diversity;
     let length_penalty = if st.avg_word > 14 { 8 } else { 0 };
     let punctuation_bonus = if st.punctuation > 0 { 2 } else { 0 };
     let score = 12.0 + repetition * 40.0 + length_penalty - punctuation_bonus;
-    return map{
+    if (try args.mode catch "model") == "heuristic" { return map{
         ok: true,
         perplexity_estimate: score,
         method: "local lexical heuristic, not model logprob",
         words: st.words,
         unique_words: st.unique,
         lower_is_better: true,
-    };
+    }; }
+    if (try args.mode catch "model") != "model" { throw "mode must be model or heuristic"; }
+    sec.require_trusted("model naturalness scoring", "PB_AI_MODEL_ENABLE");
+    let model = _model(args);
+    let generated = ollama.generate_result(model,
+        "Rate this text from 1 to 10 for naturalness. Return only one number.\nText: " + s,
+        map{ max_tokens: 16, temperature: 0.0, local_only: true }, post_fn);
+    if not generated.ok { throw "local model scoring failed"; }
+    let naturalness = try parse_number(str_trim(generated.text)) catch nil;
+    if naturalness == nil or naturalness < 1 or naturalness > 10 { throw "model returned an invalid naturalness score"; }
+    // This remains a documented proxy, not token-logprob perplexity.
+    let proxy = num_pow(10.0, (10.0 - naturalness) / 3.0);
+    return map{ format: "pb_mcp.ml_perplexity_score.v1", ok: true,
+        perplexity: proxy, model: model, text_length: len(s), naturalness: naturalness,
+        method: "model-naturalness-proxy", true_logprob_perplexity: false, bounded: true };
 }
+fn ml_perplexity_score(args) { return ml_perplexity_score_with(args, nil); }
 
-fn ml_benchmark_model(args) {
-    if args == nil { args = map{}; }
-    let prompt = str(try args.prompt catch "hello");
-    let iterations = sec.clamp(try args.iterations catch 3, 1, 100);
-    let tok = ml_token_count(map{ text: prompt });
-    return map{
-        ok: true,
-        executed: false,
-        model: str(try args.model catch "local-model"),
-        prompt_tokens_estimate: tok.token_count,
-        iterations: iterations,
-        plan: ["load model runtime", "warm up once", "run bounded iterations", "measure latency and tokens/sec"],
-        reason: "native pblang port does not invoke external model runtimes yet",
-    };
-}
-
-fn ml_model_compare_benchmark(args) {
-    if args == nil { args = map{}; }
-    let models = try args.models catch [];
-    let prompts = try args.prompts catch [try args.prompt catch "hello"];
-    let max_models = sec.clamp(len(models), 0, 50);
-    let rows = [];
-    for i max_models {
-        let prompt_chars = 0;
-        for j sec.clamp(len(prompts), 0, 50) { prompt_chars = prompt_chars + len(str(prompts[j])); }
-        rows[len(rows)] = map{ model: str(models[i]), prompts: len(prompts), prompt_chars: prompt_chars, executed: false };
+fn ml_benchmark_model_with(args, post_fn = nil) {
+    args = _strict(args, ["model", "prompt", "iterations", "ollama_url"], "ml_benchmark_model");
+    sec.require_trusted("local model benchmark", "PB_AI_MODEL_ENABLE");
+    let model = _model(args); let prompt = _bounded_text(try args.prompt catch "Explain quantum computing in one paragraph.", "prompt");
+    let iterations = _integer(try args.iterations catch nil, 3, 1, 20, "iterations");
+    let rows = []; let total_ms = 0.0; let total_tokens = 0;
+    for i iterations {
+        let started = now_ms();
+        let generated = ollama.generate_result(model, prompt, map{ max_tokens: 512, temperature: 0.1, local_only: true }, post_fn);
+        let elapsed = now_ms() - started; if elapsed < 0 { throw "benchmark clock regressed"; }
+        if not generated.ok { throw "benchmark iteration failed"; }
+        let tokens = num_floor((len(generated.text) + 3) / 4);
+        total_ms = total_ms + elapsed; total_tokens = total_tokens + tokens;
+        rows[len(rows)] = map{ iteration: i + 1, latency_ms: elapsed, estimated_output_tokens: tokens };
     }
-    return map{ ok: true, executed: false, comparisons: rows, reason: "benchmark plan generated without external runtime calls" };
+    let avg_ms = total_ms / iterations;
+    return map{ format: "pb_mcp.ml_benchmark_model.v1", ok: true, executed: true,
+        model: model, avg_latency_ms: avg_ms,
+        avg_tokens_per_sec: if total_ms <= 0 { 0 } else { total_tokens / (total_ms / 1000.0) },
+        iterations: iterations, measurements: rows, bounded: true };
 }
+fn ml_benchmark_model(args) { return ml_benchmark_model_with(args, nil); }
+
+fn ml_model_compare_benchmark_with(args, post_fn = nil) {
+    args = _strict(args, ["models", "prompts", "prompt", "ollama_url"], "ml_model_compare_benchmark");
+    if map_has(args, "prompts") and map_has(args, "prompt") { throw "prompts and prompt are mutually exclusive"; }
+    sec.require_trusted("multi-model benchmark", "PB_AI_MODEL_ENABLE");
+    let models = try args.models catch ["llama3.2"];
+    if type(models) != "array" or len(models) < 1 or len(models) > 8 { throw "models must contain 1..8 entries"; }
+    let prompts = try args.prompts catch [try args.prompt catch "Explain quantum computing in one sentence."];
+    if type(prompts) != "array" or len(prompts) < 1 or len(prompts) > 16 { throw "prompts must contain 1..16 entries"; }
+    let rows = [];
+    for i len(models) {
+        let model = _model(map{ model: models[i], ollama_url: try args.ollama_url catch "http://127.0.0.1:11434" });
+        let details = []; let total_ms = 0.0; let total_tokens = 0;
+        for j len(prompts) {
+            let prompt = _bounded_text(prompts[j], "prompt", 65536);
+            let started = now_ms();
+            let generated = ollama.generate_result(model, prompt, map{ max_tokens: 512, temperature: 0.1, local_only: true }, post_fn);
+            let elapsed = now_ms() - started; if elapsed < 0 { throw "benchmark clock regressed"; }
+            if not generated.ok { throw "model comparison iteration failed"; }
+            let tokens = num_floor((len(generated.text) + 3) / 4);
+            total_ms = total_ms + elapsed; total_tokens = total_tokens + tokens;
+            details[len(details)] = map{ prompt_index: j, latency_ms: elapsed,
+                estimated_tokens: tokens, response_snippet: str_slice(generated.text, 0, if len(generated.text) > 200 { 200 } else { len(generated.text) }) };
+        }
+        rows[len(rows)] = map{ model: model, avg_latency_ms: total_ms / len(prompts),
+            total_tokens: total_tokens, errors: 0, prompt_results: details };
+    }
+    return map{ format: "pb_mcp.ml_model_compare_benchmark.v1", ok: true, executed: true,
+        models_compared: len(models), prompts_used: len(prompts), results: rows, bounded: true };
+}
+fn ml_model_compare_benchmark(args) { return ml_model_compare_benchmark_with(args, nil); }
 
 fn ml_fine_tune_prep(args) {
-    if args == nil { args = map{}; }
+    args = _strict(args, ["conversations", "format", "max_rows", "output_path"], "ml_fine_tune_prep");
     let conversations = try args.conversations catch [];
+    if type(conversations) != "array" or len(conversations) < 1 or len(conversations) > 10000 { throw "conversations must contain 1..10000 entries"; }
     let format = str_lower(str(try args.format catch "openai"));
+    if format != "openai" and format != "llama" and format != "mistral" { throw "format must be openai, llama, or mistral"; }
     let out = [];
-    let max_rows = sec.clamp(try args.max_rows catch len(conversations), 0, 10000);
+    let max_rows = _integer(try args.max_rows catch nil, len(conversations), 1, 10000, "max_rows");
+    if max_rows > len(conversations) { max_rows = len(conversations); }
     for i max_rows {
         let c = conversations[i];
         if type(c) == "map" {
             if format == "openai" {
-                out[len(out)] = json_stringify(map{ messages: try c.messages catch [map{ role: "user", content: str(try c.prompt catch "") }, map{ role: "assistant", content: str(try c.completion catch "") }] });
+                let messages = try c.messages catch [map{ role: "user", content: try c.prompt catch nil }, map{ role: "assistant", content: try c.completion catch nil }];
+                if type(messages) != "array" or len(messages) < 1 or len(messages) > 128 { throw "conversation messages must contain 1..128 entries"; }
+                for mi len(messages) {
+                    if type(messages[mi]) != "map" { throw "invalid conversation message"; }
+                    _bounded_text(try messages[mi].role catch nil, "message role", 32);
+                    _bounded_text(try messages[mi].content catch nil, "message content", 65536);
+                }
+                out[len(out)] = json_stringify(map{ messages: messages });
             } else {
-                out[len(out)] = json_stringify(map{ prompt: str(try c.prompt catch ""), completion: str(try c.completion catch try c.response catch "") });
+                let prompt = _bounded_text(try c.prompt catch nil, "conversation prompt");
+                let completion = _bounded_text(try c.completion catch try c.response catch nil, "conversation completion");
+                if format == "llama" { out[len(out)] = json_stringify(map{ conversations: [map{ from: "human", value: prompt }, map{ from: "gpt", value: completion }] }); }
+                else { out[len(out)] = json_stringify(map{ messages: [map{ role: "user", content: prompt }, map{ role: "assistant", content: completion }] }); }
             }
-        } else {
-            out[len(out)] = json_stringify(map{ prompt: str(c), completion: "" });
-        }
+        } else { throw "conversations entries must be objects"; }
     }
     let text_out = str_join(out, "\n");
     let output_path = try args.output_path catch "";
     let wrote = false;
     if output_path != "" {
+        sec.require_trusted("fine-tune dataset publication", "PB_AI_DATASET_WRITE_ENABLE");
         let path = sec.safe_rel_path(output_path, "");
-        FS.write(path, text_out + if len(out) == 0 { "" } else { "\n" });
+        sec.write_project_text_atomic(path, text_out + if len(out) == 0 { "" } else { "\n" });
         wrote = true;
     }
-    return map{ ok: true, records: len(out), format: format, text: text_out, output_path: output_path, wrote: wrote };
+    return map{ format_contract: "pb_mcp.ml_fine_tune_prep.v1", ok: true,
+        records: len(out), example_count: len(out), format: format, text: text_out,
+        sample_line: if len(out) == 0 { "" } else { out[0] }, output_path: output_path,
+        wrote: wrote, atomic: wrote, bounded: true };
 }
 
 fn ml_convert_to_gguf(args) {
-    if args == nil { args = map{}; }
-    let model_path = sec.safe_rel_path(try args.model_path catch try args.path catch "", "");
+    args = _strict(args, ["input_path", "model_path", "path", "output_path", "architecture", "model_name", "metadata", "tensor_name_map", "overwrite"], "ml_convert_to_gguf");
+    let aliases = 0; if map_has(args, "input_path") { aliases = aliases + 1; } if map_has(args, "model_path") { aliases = aliases + 1; } if map_has(args, "path") { aliases = aliases + 1; }
+    if aliases != 1 { throw "exactly one input_path, model_path, or path is required"; }
+    sec.require_trusted("PBLang-native GGUF conversion", "PB_AI_MODEL_CONVERT_ENABLE");
+    let raw_model_path = "";
+    if map_has(args, "input_path") { raw_model_path = args.input_path; }
+    else if map_has(args, "model_path") { raw_model_path = args.model_path; }
+    else { raw_model_path = args.path; }
+    let model_path = sec.safe_rel_path(raw_model_path, "");
+    if not str_ends_with(str_lower(model_path), ".safetensors") { throw "input model must be a project-relative .safetensors file"; }
     let output_path = sec.safe_rel_path(try args.output_path catch "model.gguf", "model.gguf");
+    if not str_ends_with(str_lower(output_path), ".gguf") or output_path == model_path { throw "output_path must be a distinct project-relative .gguf file"; }
+    let architecture = try args.architecture catch nil; let model_name = architecture;
+    if map_has(args, "model_name") { model_name = args.model_name; }
+    if type(architecture) != "string" or len(architecture) < 1 or len(architecture) > 127 { throw "architecture is required and must contain 1..127 characters"; }
+    if type(model_name) != "string" or len(model_name) < 1 or len(model_name) > 127 { throw "model_name must contain 1..127 characters"; }
+    let source = sec.read_project_bytes_info(model_path, gguf.MAX_FILE_BYTES);
+    if source.truncated { throw "Safetensors input exceeds the " + str(gguf.MAX_FILE_BYTES) + " byte conversion limit"; }
+    let converted = gguf.convert_safetensors(source.bytes, map{
+        architecture: architecture, model_name: model_name,
+        metadata: try args.metadata catch map{}, tensor_name_map: try args.tensor_name_map catch map{}
+    });
+    let overwrite = false; if map_has(args, "overwrite") { overwrite = args.overwrite; }
+    if type(overwrite) != "bool" { throw "overwrite must be boolean"; }
+    let wrote: any = nil;
+    if overwrite { wrote = sec.write_project_bytes_atomic(output_path, converted.bytes, gguf.MAX_FILE_BYTES); }
+    else { wrote = sec.write_project_bytes_new_atomic(output_path, converted.bytes, gguf.MAX_FILE_BYTES); }
+    let published = sec.read_project_bytes_info(output_path, gguf.MAX_FILE_BYTES);
+    let published_digest = sha256_lib.sha256_hex_bytes(published.bytes);
+    if published.truncated or published_digest != sha256_lib.sha256_hex_bytes(converted.bytes) { throw "published GGUF verification failed"; }
+    let verified = gguf.inspect(published.bytes);
     return map{
-        ok: true,
-        executed: false,
-        model_path: model_path,
-        output_path: output_path,
-        command_plan: ["python3", "convert.py", model_path, "--outfile", output_path],
-        reason: "conversion requires llama.cpp convert.py; pblang port returns a bounded plan only",
+        format_contract: "pb_mcp.ml_convert_to_gguf.v1", ok: true, executed: true,
+        model_path: model_path, input_path: model_path, output_path: output_path,
+        architecture: architecture, model_name: model_name, tensor_count: verified.tensor_count,
+        metadata_count: verified.metadata_count, output_bytes: verified.bytes,
+        output_sha256: published_digest, version: verified.version,
+        alignment: verified.alignment, deterministic: converted.deterministic,
+        race_resistant: source.race_resistant and published.race_resistant,
+        atomic: try wrote.atomic catch false, overwrite: overwrite,
+        foreign_runtime: false, subprocess: false, pickle: false, bounded: true
     };
 }
 
 fn neural_inference(args) {
-    if args == nil { args = map{}; }
-    let model_path = sec.safe_rel_path(try args.model_path catch try args.path catch "", "");
-    let input = try args.input_json catch try args.inputs catch map{};
+    args = _strict(args, ["model_path", "path", "input_json", "inputs", "max_operations"], "neural_inference");
+    if map_has(args, "model_path") and map_has(args, "path") { throw "model_path and path are aliases; provide one"; }
+    if map_has(args, "input_json") and map_has(args, "inputs") { throw "input_json and inputs are aliases; provide one"; }
+    sec.require_trusted("PBLang-native ONNX inference", "PB_AI_INFERENCE_ENABLE");
+    let raw_model_path = ""; if map_has(args, "model_path") { raw_model_path = args.model_path; } else if map_has(args, "path") { raw_model_path = args.path; }
+    let model_path = sec.safe_rel_path(raw_model_path, "");
+    if model_path == "" or not str_ends_with(str_lower(model_path), ".onnx") { throw "model_path must identify a project-relative .onnx file"; }
+    let raw_input: any = nil; if map_has(args, "input_json") { raw_input = args.input_json; } else if map_has(args, "inputs") { raw_input = args.inputs; }
+    let input = raw_input;
+    if type(raw_input) == "string" {
+        if len(raw_input) < 2 or len(raw_input) > 4194304 { throw "input_json must contain 2..4194304 characters"; }
+        input = try json_parse(raw_input) catch nil;
+    }
+    if type(input) != "map" or len(map_keys(input)) < 1 or len(map_keys(input)) > 128 {
+        throw "input_json must be an object containing 1..128 named tensors";
+    }
+    let loaded = sec.read_project_bytes_info(model_path, onnx.MAX_MODEL_BYTES);
+    if loaded.truncated { throw "ONNX model exceeds the " + str(onnx.MAX_MODEL_BYTES) + " byte limit"; }
+    let max_operations = _integer(try args.max_operations catch nil, onnx.MAX_OPERATIONS, 1, onnx.MAX_OPERATIONS, "max_operations");
+    let result = onnx.infer(loaded.bytes, input, map{ max_operations: max_operations });
     return map{
-        ok: true,
-        executed: false,
-        model_path: model_path,
-        input_keys: if type(input) == "map" { map_keys(input) } else { [] },
-        reason: "ONNX/runtime inference is catalog-known but not executed by this pure pblang module yet",
+        format_contract: "pb_mcp.neural_inference.v1", ok: true, executed: true,
+        model_path: model_path, input_keys: array_sort(map_keys(input)),
+        outputs: result.outputs, output_tensors: result.tensors,
+        nodes_executed: result.nodes_executed, operations: result.operations,
+        backend: result.backend, deterministic: result.deterministic,
+        supported_ops: result.supported_ops, race_resistant: loaded.race_resistant,
+        bounded: true, foreign_runtime: false, subprocess: false
     };
 }
 
@@ -293,7 +538,10 @@ fn implemented_tools() {
 }
 
 export implemented_tools, call_ml,
-       neural_embed_cosine, neural_tensor_stats, ml_token_count, ml_tokenize,
-       ml_dataset_validate, ml_model_info, neural_model_info, neural_tokenize,
-       ml_perplexity_score, ml_benchmark_model, ml_model_compare_benchmark,
+       neural_embed_cosine, neural_tensor_stats,
+       ml_token_count, ml_token_count_with, ml_tokenize, ml_tokenize_with,
+       ml_dataset_validate, ml_model_info, neural_model_info, neural_tokenize, neural_tokenize_with,
+       ml_perplexity_score, ml_perplexity_score_with,
+       ml_benchmark_model, ml_benchmark_model_with,
+       ml_model_compare_benchmark, ml_model_compare_benchmark_with,
        ml_fine_tune_prep, ml_convert_to_gguf, neural_inference;

@@ -1,0 +1,24 @@
+let PROJECT = import("src/project_tools.sapp");
+
+fn expect(value, message) { if not value { throw "FAIL project test fixture: " + message; } }
+
+fn main() {
+    let expected = env_get("PB_PROJECT_TEST_EXPECTED");
+    let result = try PROJECT.project_pblang_test(map{
+        path: "tests/fixtures", filter: "pb_mcp_ide_test_target", jobs: 1,
+        timeout_ms: 10000, max_output_bytes: 12000
+    }) catch nil;
+    if expected == "allow" {
+        expect(result != nil and result.ok and result.success and result.executed,
+            "enabled project runner must execute: " + json_stringify(result));
+        expect(result.kind == "pblang-test" and result.shell_used == false
+               and result.process_group_terminated,
+            "project runner must preserve bounded process postconditions");
+    } else {
+        expect(result == nil or not result.ok or (try result.blocked catch false),
+            "disabled project runner must fail closed");
+    }
+    print "pb_mcp_project_test_fixture_pass";
+}
+
+main();

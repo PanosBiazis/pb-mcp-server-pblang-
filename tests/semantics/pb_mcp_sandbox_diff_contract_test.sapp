@@ -24,6 +24,17 @@ fn public_call(arguments) {
 }
 
 fn main() {
+    if (try env_get("PB_SANDBOX_DIFF_TEST_CHILD") catch "") != "1" {
+        let child = proc_spawn_wait("/usr/bin/env", [
+            "PB_SANDBOX_DIFF_TEST_CHILD=1", "PB_NETWORK_PROFILE=local",
+            "PB_FILE_EFFECTS_ENABLE=1", "../pblang/target/release/pblang", "run",
+            "tests/semantics/pb_mcp_sandbox_diff_contract_test.sapp", "--allow-all"
+        ]);
+        expect(child.exit_code == 0 and str_contains(child.stdout, "pb_mcp_sandbox_diff_contract_pass"),
+            "isolated sandbox-diff capability contract failed: " + child.stderr);
+        print "pb_mcp_sandbox_diff_contract_pass";
+        return;
+    }
     let replaced = FILES.sandbox_diff(map{ text_a: "a\nb", text_b: "a\nc" });
     expect(replaced.ok and replaced.change_count == 2 and replaced.hunk_count == 1,
         "replacement is one removal plus one addition");

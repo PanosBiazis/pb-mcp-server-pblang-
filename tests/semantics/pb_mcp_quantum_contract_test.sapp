@@ -1,0 +1,91 @@
+let QUANTUM = import("src/quantum_tools.sapp");
+let REGISTRY = import("src/functional_registry.sapp");
+let ROUTER = import("src/router.sapp");
+let PROTOCOL = import("src/mcp_protocol.sapp");
+
+fn expect(condition, message) { if not condition { throw message; } }
+
+fn close(a, b, epsilon) { return num_abs(a - b) <= epsilon; }
+
+fn expect_throw(callable, message) {
+    let failed = try { callable(); false } catch true;
+    expect(failed, message);
+}
+
+fn mcp_call(id, name, arguments) {
+    return PROTOCOL.handle(map{ jsonrpc: "2.0", id: id, method: "tools/call",
+        params: map{ name: name, arguments: arguments } });
+}
+
+fn main() {
+    let bell = QUANTUM.quantum_circuit_simulate(map{
+        circuit_qasm: "OPENQASM 2.0;\nqreg q[2];\nh q[0];\ncx q[0],q[1];",
+        shots: 1000
+    });
+    expect(bell.phase_accurate and bell.deterministic_counts and bell.gate_count == 2,
+        "circuit simulation reports the verified state-vector contract");
+    expect(close(bell.probabilities[0].probability, 0.5, 0.000000001) and
+           close(bell.probabilities[3].probability, 0.5, 0.000000001),
+        "Bell circuit preserves phase-aware entanglement probabilities");
+    expect(bell.results["00"] == 500 and bell.results["11"] == 500,
+        "measurement counts are deterministic and conserve all shots");
+
+    let phase = QUANTUM.quantum_circuit_simulate(map{
+        qasm: "qreg q[1]; h q[0]; z q[0]; h q[0];", shots: 7
+    });
+    expect(close(phase.probabilities[1].probability, 1.0, 0.000000001) and phase.results["1"] == 7,
+        "H-Z-H phase interference equals X rather than a probability-only approximation");
+    expect_throw(fn() { QUANTUM.quantum_circuit_simulate(map{ qasm: "qreg q[2]; cx q[0],q[2];" }); },
+        "out-of-register gates fail closed");
+    expect_throw(fn() { QUANTUM.quantum_circuit_simulate(map{ qasm: "qreg q[1]; rx(1) q[0];" }); },
+        "unsupported gates are rejected instead of ignored");
+    expect_throw(fn() { QUANTUM.quantum_circuit_simulate(map{ qasm: "qreg q[1];", ignored: true }); },
+        "unknown direct arguments fail closed");
+
+    let grover = QUANTUM.quantum_grover_search(map{ space_size: 4, target_value: 2 });
+    expect(grover.target == 2 and grover.iterations_used == 1 and grover.found and
+           close(grover.probability, 1.0, 0.000001),
+        "Grover N=4 uses the analytic reference iteration and probability");
+    let grover_alias = ROUTER.call("quantum_grover_search", map{ size: 16, marked_index: 9 });
+    expect(grover_alias.ok and grover_alias.value.space_size == 16 and grover_alias.value.target == 9,
+        "legacy PBLang names remain compatible through router dispatch");
+    expect_throw(fn() { QUANTUM.quantum_grover_search(map{ size: 4, marked_index: 4 }); },
+        "Grover target must be inside the search space");
+
+    let factor = QUANTUM.quantum_shor_factor(map{ n: 21 });
+    expect(not factor.is_prime and factor.factors[0] * factor.factors[1] == 21 and
+           factor.steps_taken <= 50000,
+        "bounded period finding returns a non-trivial factor pair");
+    let even = QUANTUM.quantum_shor_factor(map{ n: 14 });
+    expect(even.method == "classical" and even.factors[0] == 2 and even.factors[1] == 7,
+        "even composite fast path is exact");
+    let prime = QUANTUM.quantum_shor_factor(map{ number: 97 });
+    expect(prime.is_prime and prime.factors[0] == 1 and prime.factors[1] == 97,
+        "prime classification is explicit and backward-compatible");
+
+    let names = ["quantum_circuit_simulate", "quantum_grover_search", "quantum_shor_factor"];
+    for i len(names) {
+        let status = REGISTRY.classify(names[i], true);
+        expect(status.status == "complete" and status.public_mcp and len(status.evidence_ids) >= 2,
+            names[i] + " is public only with bounded evidence");
+    }
+    expect(not REGISTRY.validate_arguments("quantum_circuit_simulate", map{
+        circuit_qasm: "qreg q[1];", qasm: "qreg q[1];"
+    }).ok, "canonical and compatibility QASM names are mutually exclusive");
+    expect(not REGISTRY.validate_arguments("quantum_shor_factor", map{ n: 1000001 }).ok,
+        "schema enforces the factorization work ceiling");
+
+    let public_result = mcp_call(1, "quantum_circuit_simulate", map{
+        circuit_qasm: "qreg q[1]; x q[0];", shots: 3
+    });
+    expect(not public_result.value.result.isError and
+           public_result.value.result.structuredContent.results["1"] == 3,
+        "verified simulator executes through the public MCP protocol");
+    let invalid_public = mcp_call(2, "quantum_grover_search", map{ space_size: 4, target_value: 4 });
+    expect(invalid_public.value.result.isError,
+        "cross-field target errors become structured MCP failures");
+
+    print "pb_mcp_quantum_contract_pass";
+}
+
+main();

@@ -1,13 +1,17 @@
-// Native pblang translations for tightly-gated terminal/GitHub/GitLab helpers.
+// Bounded, trusted-only terminal/GitHub/GitLab helpers implemented in PBLang.
+// Every command uses a held executable descriptor, held cwd descriptor,
+// explicit argv, bounded output and verified process-group completion.
 
 let sec = import("src/security.sapp");
+let DIRFS = import("stdlib:linux_dirfs.sapp");
+let PROCESS = import("stdlib:linux_process.sapp");
 
-fn _clip(s, max_chars) {
-    max_chars = sec.clamp(max_chars, 1, 120000);
-    s = str(s);
-    if len(s) <= max_chars { return s; }
-    return str_slice(s, 0, max_chars) + "\n... truncated at " + str(max_chars) + " chars";
-}
+let MAX_ARGS = 100;
+let MAX_ARG_BYTES = 4096;
+let MAX_ARG_TOTAL_BYTES = 65536;
+let MAX_STDIN_BYTES = 524288;
+let MAX_OUTPUT_BYTES = 120000;
+let SEARCH_DIRS = ["/usr/local/bin", "/usr/bin", "/usr/sbin", "/bin", "/sbin"];
 
 fn _safe_word(value) {
     let s = str(value);
@@ -24,125 +28,903 @@ fn _enabled() {
 }
 
 fn _allowlist() {
-    let raw = try env_get("MINT_TERMINAL_ALLOW") catch try env_get("PB_TERMINAL_ALLOW") catch "";
+    let raw = try env_get("MINT_TERMINAL_ALLOW") catch nil;
+    if raw == nil or str_trim(str(raw)) == "" {
+        raw = try env_get("PB_TERMINAL_ALLOW") catch "";
+    }
     return str_split(str(raw), ",");
 }
 
 fn _allowed(program) {
     let allow = _allowlist();
-    for i len(allow) {
-        if str_trim(allow[i]) == program { return true; }
-    }
+    for i len(allow) { if str_trim(allow[i]) == program { return true; } }
     return false;
 }
 
 fn _guard(program) {
     program = _safe_word(program);
-    if not _enabled() { return map{ ok: false, blocked: true, error: "terminal tools require MINT_TERMINAL_ENABLE=1 or PB_TERMINAL_ENABLE=1", program: program }; }
-    if not _allowed(program) { return map{ ok: false, blocked: true, error: "program is not in MINT_TERMINAL_ALLOW/PB_TERMINAL_ALLOW", program: program }; }
+    if sec.is_public_profile() {
+        return map{ ok: false, executed: false, blocked: true,
+            error: "terminal execution is disabled on the public profile", program: program };
+    }
+    if not _enabled() {
+        return map{ ok: false, executed: false, blocked: true,
+            error: "terminal tools require MINT_TERMINAL_ENABLE=1 or PB_TERMINAL_ENABLE=1", program: program };
+    }
+    if not _allowed(program) {
+        return map{ ok: false, executed: false, blocked: true,
+            error: "program is not in MINT_TERMINAL_ALLOW/PB_TERMINAL_ALLOW", program: program };
+    }
     return map{ ok: true, program: program };
 }
 
-fn _run(cmd, max_chars) {
-    let out = try exec(cmd) catch nil;
-    if out == nil { return map{ ok: false, command: cmd, stdout: "", error: "command failed or unavailable" }; }
-    return map{ ok: true, command: cmd, stdout: _clip(out, max_chars) };
+fn _integer(value, fallback, minimum, maximum, label) {
+    if value == nil { return fallback; }
+    if type(value) != "number" or value != num_floor(value)
+       or value < minimum or value > maximum {
+        throw label + " must be an integer in " + str(minimum) + ".." + str(maximum);
+    }
+    return value;
+}
+
+fn _argv(args) {
+    let arr = try args.argv catch try args.args catch [];
+    if type(arr) != "array" or len(arr) > MAX_ARGS { throw "argv must contain at most 100 strings"; }
+    let out = []; let total = 0;
+    for i len(arr) {
+        if type(arr[i]) != "string" or str_contains(arr[i], strfromcharcode(0)) {
+            throw "each argv value must be a NUL-free string";
+        }
+        let bytes = len(str_to_bytes(arr[i]));
+        if bytes > MAX_ARG_BYTES { throw "each argv value is limited to 4096 UTF-8 bytes"; }
+        total = total + bytes;
+        if total > MAX_ARG_TOTAL_BYTES { throw "argv exceeds 65536 UTF-8 bytes"; }
+        array_push(out, arr[i]);
+    }
+    return out;
+}
+
+fn _resolve_program(program) {
+    // A developer may select the current self-hosted compiler explicitly.
+    // Keep this narrow: only the allowlisted logical name `pblang` can use
+    // PBLANG_BIN, the value must be absolute, and execution still happens via
+    // a held no-follow descriptor rather than by reopening the path.
+    if program == "pblang" {
+        let configured = try env_get("PBLANG_BIN") catch nil;
+        if configured != nil and str_trim(str(configured)) != "" {
+            let path = str(configured);
+            if not str_starts_with(path, "/") or len(path) > 4096
+               or str_contains(path, strfromcharcode(0)) or path_basename(path) != "pblang" {
+                return map{ ok: false, error: "PBLANG_BIN must be an absolute path to an executable named pblang" };
+            }
+            let root = DIRFS.open_absolute(path_dirname(path), false, false);
+            if not root.ok { return map{ ok: false, error: "PBLANG_BIN parent cannot be held safely" }; }
+            let handoff = DIRFS.child_file_descriptor(root, "pblang");
+            if not handoff.ok {
+                DIRFS.close(root);
+                return map{ ok: false, error: "PBLANG_BIN is unavailable or not a directly held executable" };
+            }
+            return map{ ok: true, root: root, handoff: handoff,
+                path: "/proc/self/fd/" + str(handoff.fd), display_path: path,
+                configured_runtime: true };
+        }
+    }
+    for i len(SEARCH_DIRS) {
+        let root = DIRFS.open_absolute(SEARCH_DIRS[i], false, false);
+        if root.ok {
+            let handoff = DIRFS.child_file_descriptor(root, program);
+            if handoff.ok {
+                return map{ ok: true, root: root, handoff: handoff,
+                    path: "/proc/self/fd/" + str(handoff.fd),
+                    display_path: SEARCH_DIRS[i] + "/" + program };
+            }
+            DIRFS.close(root);
+        }
+    }
+    return map{ ok: false, error: "allowlisted program is unavailable or is not a directly held executable" };
+}
+
+fn _ide_program_paths(program) {
+    if program == "code" { return ["/usr/share/code/bin/code", "/usr/local/bin/code"]; }
+    if program == "cursor" { return ["/usr/share/cursor/bin/cursor", "/usr/local/bin/cursor"]; }
+    if program == "zed" {
+        let home = str(try env_get("HOME") catch "");
+        let paths = ["/usr/local/bin/zed", "/usr/bin/zed"];
+        if str_starts_with(home, "/") and len(home) <= 4096 and not str_contains(home, strfromcharcode(0)) {
+            array_push(paths, home + "/.local/zed.app/bin/zed");
+        }
+        return paths;
+    }
+    if program == "adb" { return ["/usr/lib/android-sdk/platform-tools/adb", "/usr/local/bin/adb"]; }
+    if program == "idea" { return ["/usr/local/bin/idea", "/opt/idea/bin/idea"]; }
+    if program == "android-studio" { return ["/usr/local/bin/android-studio", "/opt/android-studio/bin/studio"]; }
+    if program == "clion" { return ["/usr/local/bin/clion", "/opt/clion/bin/clion"]; }
+    if program == "pycharm" { return ["/usr/local/bin/pycharm", "/opt/pycharm/bin/pycharm"]; }
+    if program == "rustrover" { return ["/usr/local/bin/rustrover", "/opt/rustrover/bin/rustrover"]; }
+    if program == "webstorm" { return ["/usr/local/bin/webstorm", "/opt/webstorm/bin/webstorm"]; }
+    if program == "goland" { return ["/usr/local/bin/goland", "/opt/goland/bin/goland"]; }
+    return [];
+}
+
+fn _resolve_ide_program(program) {
+    let candidates = _ide_program_paths(program);
+    for i len(candidates) {
+        let path = candidates[i];
+        let root = DIRFS.open_absolute(path_dirname(path), false, false);
+        if root.ok {
+            let handoff = DIRFS.child_file_descriptor(root, path_basename(path));
+            if handoff.ok {
+                return map{ ok: true, root: root, handoff: handoff,
+                    path: "/proc/self/fd/" + str(handoff.fd), display_path: path };
+            }
+            DIRFS.close(root);
+        }
+    }
+    return map{ ok: false, error: "supported IDE executable is unavailable as a directly held file" };
+}
+
+fn _clean_ide_value(value, maximum) {
+    if type(value) != "string" or len(value) < 1 or len(value) > maximum
+       or str_contains(value, strfromcharcode(0)) { return false; }
+    for i len(value) {
+        let code = strcharcodeat(value, i);
+        if code < 32 or code == 127 { return false; }
+    }
+    return true;
+}
+
+fn _ide_cli_argv(program, argv) {
+    if type(argv) != "array" { return false; }
+    if program == "code" {
+        if len(argv) == 2 and argv[0] == "--goto" { return _clean_ide_value(argv[1], 4120); }
+        if len(argv) == 3 and argv[0] == "--diff" {
+            return _clean_ide_value(argv[1], 4096) and _clean_ide_value(argv[2], 4096);
+        }
+        if len(argv) == 2 and argv[0] == "--list-extensions" and argv[1] == "--show-versions" { return true; }
+        if len(argv) == 2 and argv[0] == "--install-extension" {
+            return regex_match(argv[1], "^[A-Za-z0-9][A-Za-z0-9_-]{0,127}\\.[A-Za-z0-9][A-Za-z0-9_.-]{0,127}(@[A-Za-z0-9][A-Za-z0-9_.+-]{0,63})?$");
+        }
+        return false;
+    }
+    if program == "cursor" {
+        return len(argv) == 2 and argv[0] == "--goto" and _clean_ide_value(argv[1], 4120);
+    }
+    if program == "zed" {
+        return len(argv) == 2 and argv[0] == "--existing" and _clean_ide_value(argv[1], 4120);
+    }
+    if program == "adb" {
+        let offset = 0;
+        if len(argv) >= 2 and argv[0] == "-s" {
+            if not regex_match(argv[1], "^[A-Za-z0-9._:-]{1,128}$") { return false; }
+            offset = 2;
+        }
+        let remaining = len(argv) - offset;
+        if remaining == 2 and argv[offset] == "devices" and argv[offset + 1] == "-l" { return offset == 0; }
+        if remaining >= 4 and argv[offset] == "logcat" and argv[offset + 1] == "-d"
+           and argv[offset + 2] == "-t" and regex_match(argv[offset + 3], "^[1-9][0-9]{0,4}$") {
+            if parse_number(argv[offset + 3]) > 10000 or remaining > 36 { return false; }
+            for i len(argv) {
+                if i >= offset + 4 and not regex_match(argv[i], "^(\\*|[A-Za-z0-9_.-]{1,64}):[VDIWEFS]$") { return false; }
+            }
+            return true;
+        }
+        if remaining >= 2 and argv[offset] == "shell" {
+            let command = argv[offset + 1];
+            if command == "pwd" or command == "id" { return remaining == 2; }
+            if command == "uname" { return remaining == 2 or (remaining == 3 and argv[offset + 2] == "-a"); }
+            if command == "getprop" {
+                return remaining == 2 or (remaining == 3 and regex_match(argv[offset + 2], "^[A-Za-z0-9._-]{1,128}$"));
+            }
+            if command == "pm" { return remaining == 4 and argv[offset + 2] == "list" and argv[offset + 3] == "packages"; }
+            if command == "dumpsys" {
+                return remaining == 3 and regex_match(argv[offset + 2], "^[A-Za-z0-9._-]{1,64}$");
+            }
+            if command == "ls" or command == "stat" {
+                return remaining == 3 and regex_match(argv[offset + 2], "^/[A-Za-z0-9._/@%+=,:-]+(?:/[A-Za-z0-9._@%+=,:-]+)*$");
+            }
+        }
+        return false;
+    }
+    let jetbrains = program == "idea" or program == "android-studio" or program == "clion"
+        or program == "pycharm" or program == "rustrover" or program == "webstorm" or program == "goland";
+    if jetbrains {
+        if len(argv) == 1 { return _clean_ide_value(argv[0], 4120); }
+        if len(argv) == 2 and (argv[0] == "run" or argv[0] == "debug") {
+            return _clean_ide_value(argv[1], 256) and not str_starts_with(argv[1], "-");
+        }
+    }
+    return false;
+}
+
+// Private, closed-policy bridge for editor integrations. Public callers cannot
+// select arbitrary executables or argv, and each effect remains capability
+// gated by ide_tools.sapp before reaching this function.
+fn ide_cli_run(program, argv, cwd = ".", timeout_ms = 15000, max_output_bytes = 32000) {
+    program = _safe_word(program);
+    let checked = _argv(map{ argv: argv });
+    if not _ide_cli_argv(program, checked) { throw "IDE argv rejected by closed execution policy"; }
+    let safe_cwd = sec.safe_rel_path(cwd, ".");
+    let root = DIRFS.open(safe_cwd, false, false);
+    if not root.ok { return map{ ok: false, executed: false, error: "IDE cwd is unavailable or unsafe" }; }
+    let cwd_handoff = DIRFS.child_descriptor(root);
+    if not cwd_handoff.ok { DIRFS.close(root); return map{ ok: false, executed: false, error: "IDE cwd cannot be held" }; }
+    let resolved = _resolve_ide_program(program);
+    if not resolved.ok {
+        DIRFS.close_child_descriptor(root, cwd_handoff); DIRFS.close(root);
+        return map{ ok: false, executed: false, tool_available: false, error: resolved.error };
+    }
+    timeout_ms = _integer(timeout_ms, 15000, 1, 30000, "timeout_ms");
+    max_output_bytes = _integer(max_output_bytes, 32000, 1, 64000, "max_output_bytes");
+    let result = try PROCESS.run(resolved.path, checked, map{
+        timeout_secs: num_floor((timeout_ms + 999) / 1000),
+        max_output_bytes: max_output_bytes, cwd_fd: cwd_handoff.fd,
+        inherit_environment: true
+    }) catch map{ ok: false, error: "bounded IDE process runner rejected the request" };
+    _close_program(resolved);
+    DIRFS.close_child_descriptor(root, cwd_handoff); DIRFS.close(root);
+    if not result.ok {
+        return map{ ok: false, executed: false, program: program,
+            error: try result.error catch "bounded IDE command failed",
+            timed_out: try result.timed_out catch false };
+    }
+    return map{ ok: true, executed: true, tool_available: true,
+        program: program, executable: resolved.display_path, argv: checked, cwd: safe_cwd,
+        command_ok: result.command_ok, exit_code: result.exit_code, signal: result.signal,
+        timed_out: result.timed_out, stdout: result.stdout, stderr: result.stderr,
+        output_truncated: result.output_truncated,
+        returned_output_bytes: result.returned_output_bytes,
+        max_output_bytes: max_output_bytes,
+        descriptor_bound_cwd: true, descriptor_bound_executable: true,
+        process_group_terminated: result.process_group_terminated,
+        shell_used: false, argv_encoded: true };
+}
+
+fn _close_program(resolved) {
+    if resolved != nil and is_map(resolved) and (try resolved.ok catch false) {
+        DIRFS.close_child_descriptor(resolved.root, resolved.handoff);
+        DIRFS.close(resolved.root);
+    }
+}
+
+fn _execute_core(program, argv, cwd, timeout_ms, max_output_bytes, stdin_bytes,
+                 inherit_environment, require_operator_gate) {
+    let g = if require_operator_gate { _guard(program) }
+            else { map{ ok: true, program: _safe_word(program) } };
+    if not g.ok { return g; }
+    let safe_cwd = sec.safe_rel_path(cwd, ".");
+    timeout_ms = _integer(timeout_ms, 30000, 1, 120000, "timeout_ms");
+    max_output_bytes = _integer(max_output_bytes, 24000, 1, MAX_OUTPUT_BYTES, "max_output_bytes");
+    let cwd_root = DIRFS.open(safe_cwd, false, false);
+    if not cwd_root.ok { return map{ ok: false, executed: false, error: "cwd is unavailable, unsafe, or not a directory" }; }
+    let cwd_handoff = DIRFS.child_descriptor(cwd_root);
+    if not cwd_handoff.ok { DIRFS.close(cwd_root); return map{ ok: false, executed: false, error: "cwd descriptor cannot be inherited" }; }
+    let resolved = _resolve_program(program);
+    if not resolved.ok {
+        DIRFS.close_child_descriptor(cwd_root, cwd_handoff); DIRFS.close(cwd_root);
+        return map{ ok: false, executed: false, error: resolved.error };
+    }
+    let seconds = num_floor((timeout_ms + 999) / 1000);
+    let options = map{ timeout_secs: seconds, max_output_bytes: max_output_bytes,
+        cwd_fd: cwd_handoff.fd, inherit_environment: inherit_environment };
+    if stdin_bytes != nil { options.stdin_bytes = stdin_bytes; }
+    let result = try PROCESS.run(resolved.path, argv, options) catch map{
+        ok: false, error: "bounded process runner rejected the request"
+    };
+    _close_program(resolved);
+    DIRFS.close_child_descriptor(cwd_root, cwd_handoff); DIRFS.close(cwd_root);
+    if not result.ok {
+        return map{ ok: false, executed: false, program: program, argv: argv,
+            error: try result.error catch "bounded process failed", timed_out: try result.timed_out catch false };
+    }
+    return map{ ok: true, format: "pb_mcp.terminal-run.v1", executed: true, blocked: false,
+        program: program, executable: resolved.display_path, argv: argv, cwd: safe_cwd,
+        command_ok: result.command_ok, exit_code: result.exit_code, signal: result.signal,
+        timed_out: result.timed_out, stdout: result.stdout, stderr: result.stderr,
+        stdout_base64: if result.stdout_utf8 { "" } else { base64_encode_bytes(result.stdout_bytes) },
+        stderr_base64: if result.stderr_utf8 { "" } else { base64_encode_bytes(result.stderr_bytes) },
+        stdout_utf8: result.stdout_utf8, stderr_utf8: result.stderr_utf8,
+        output_truncated: result.output_truncated, returned_output_bytes: result.returned_output_bytes,
+        max_output_bytes: max_output_bytes, requested_timeout_ms: timeout_ms,
+        effective_timeout_ms: seconds * 1000, elapsed_ms: result.elapsed_ms,
+        descriptor_bound_cwd: true, descriptor_bound_executable: true,
+        process_group_terminated: result.process_group_terminated,
+        shell_used: false, argv_encoded: true,
+        environment_inherited: inherit_environment };
+}
+
+fn _execute(program, argv, cwd, timeout_ms, max_output_bytes, stdin_bytes) {
+    return _execute_core(program, argv, cwd, timeout_ms, max_output_bytes,
+        stdin_bytes, true, true);
+}
+
+fn _notification_argv(program, argv) {
+    if type(argv) != "array" { return false; }
+    if program == "notify-send" {
+        return len(argv) == 5 and argv[0] == "--urgency" and
+            (argv[1] == "low" or argv[1] == "normal" or argv[1] == "critical") and
+            argv[2] == "--" and type(argv[3]) == "string" and type(argv[4]) == "string" and
+            len(str_to_bytes(argv[3])) >= 1 and len(str_to_bytes(argv[3])) <= 256 and
+            len(str_to_bytes(argv[4])) <= 4096 and
+            not str_contains(argv[3], strfromcharcode(0)) and
+            not str_contains(argv[4], strfromcharcode(0));
+    }
+    if program == "sendmail" { return len(argv) == 2 and argv[0] == "-t" and argv[1] == "-oi"; }
+    return false;
+}
+
+fn notification_run(program, argv, stdin_bytes = nil) {
+    program = _safe_word(program); let checked = _argv(map{ argv: argv });
+    if not _notification_argv(program, checked) { throw "notification argv rejected by closed policy"; }
+    if stdin_bytes != nil and (program != "sendmail" or type(stdin_bytes) != "array" or
+       len(stdin_bytes) > 262144) { throw "notification stdin rejected by closed policy"; }
+    if program == "notify-send" and stdin_bytes != nil { throw "desktop notification stdin is not allowed"; }
+    let result = _execute_core(program, checked, ".", 10000, 8192, stdin_bytes, true, false);
+    result.notification_policy = true; result.command_exposed = false;
+    return result;
+}
+
+fn _web_cli_argv(program, argv) {
+    if type(argv) != "array" { return false; }
+    let host_pattern = "^[A-Za-z0-9][A-Za-z0-9.-]{0,252}$";
+    if program == "dig" {
+        return len(argv) == 5 and regex_match(argv[0], host_pattern) and
+            (argv[1] == "A" or argv[1] == "AAAA" or argv[1] == "MX" or
+             argv[1] == "CNAME" or argv[1] == "TXT" or argv[1] == "NS" or
+             argv[1] == "SOA" or argv[1] == "SRV" or argv[1] == "CAA" or
+             argv[1] == "PTR") and
+            argv[2] == "+short" and argv[3] == "+timeout=5" and argv[4] == "+tries=1";
+    }
+    if program == "openssl" {
+        return len(argv) == 9 and argv[0] == "s_client" and argv[1] == "-connect" and
+            regex_match(argv[2], "^(\\[[0-9A-Fa-f:.]+\\]|[0-9.]+):[1-9][0-9]{0,4}$") and
+            argv[3] == "-servername" and regex_match(argv[4], host_pattern) and
+            argv[5] == "-verify_hostname" and argv[6] == argv[4] and
+            argv[7] == "-verify_return_error" and argv[8] == "-brief";
+    }
+    return false;
+}
+
+fn web_cli_run(program, argv) {
+    program = _safe_word(program); let checked = _argv(map{ argv: argv });
+    if not _web_cli_argv(program, checked) { throw "web diagnostic argv rejected by closed policy"; }
+    let stdin_bytes = nil; if program == "openssl" { stdin_bytes = []; }
+    let result = _execute_core(program, checked, ".", 15000, 32000,
+        stdin_bytes, false, false);
+    result.web_diagnostic_policy = true; result.command_exposed = false;
+    return result;
+}
+
+fn _network_probe_argv(program, argv) {
+    if program != "ping" or type(argv) != "array" or len(argv) != 6 { return false; }
+    let ip = argv[5];
+    return argv[0] == "-n" and argv[1] == "-c" and
+        regex_match(argv[2], "^(?:[1-9]|[1-9][0-9]|100)$") and
+        argv[3] == "-W" and argv[4] == "2" and
+        regex_match(ip, "^(?:[0-9]{1,3}[.]){3}[0-9]{1,3}$|^[0-9A-Fa-f:.]+$");
+}
+
+fn network_probe_run(program, argv) {
+    program = _safe_word(program); let checked = _argv(map{ argv: argv });
+    if not _network_probe_argv(program, checked) { throw "network probe argv rejected by closed policy"; }
+    let count = parse_number(checked[2]);
+    let timeout_ms = (count * 2 + 5) * 1000;
+    if timeout_ms > 120000 { timeout_ms = 120000; }
+    let result = _execute_core(program, checked, ".", timeout_ms, 32000,
+        nil, false, false);
+    result.network_probe_policy = true; result.command_exposed = false;
+    return result;
+}
+
+fn _network_status_argv(program, argv) {
+    if type(argv) != "array" { return false; }
+    if program == "wg" {
+        return _argv_equal(argv, ["show", "interfaces"]);
+    }
+    if program == "systemctl" {
+        return _argv_equal(argv, ["list-units", "--type=service", "--state=running",
+            "--no-legend", "--no-pager", "openvpn.service",
+            "openvpn-client@*.service", "openvpn@*.service"]);
+    }
+    return false;
+}
+
+fn network_status_run(program, argv) {
+    program = _safe_word(program); let checked = _argv(map{ argv: argv });
+    if not _network_status_argv(program, checked) {
+        throw "network status argv rejected by closed policy";
+    }
+    let result = _execute_core(program, checked, ".", 10000, 16384,
+        nil, false, false);
+    result.network_status_policy = true; result.command_exposed = false;
+    return result;
+}
+
+fn _argv_equal(argv, expected) {
+    if len(argv) != len(expected) { return false; }
+    for i len(argv) { if argv[i] != expected[i] { return false; } }
+    return true;
+}
+
+fn _git_clean_value(value, maximum, allow_option_prefix) {
+    if type(value) != "string" or len(value) < 1 or len(value) > maximum
+       or (not allow_option_prefix and str_starts_with(value, "-")) { return false; }
+    for i len(value) {
+        let code = strcharcodeat(value, i);
+        if code < 32 or code == 127 { return false; }
+    }
+    return true;
+}
+
+fn _git_positive_integer(value, maximum) {
+    let parsed = try parse_number(value) catch nil;
+    return parsed != nil and parsed == num_floor(parsed) and parsed >= 1 and parsed <= maximum;
+}
+
+fn _git_log_argv(argv) {
+    let positional = 0; let after_separator = false; let i = 1;
+    while i < len(argv) {
+        let value = argv[i];
+        if after_separator {
+            if i != len(argv) - 1 or not _git_clean_value(value, 4096, true) { return false; }
+        } else if value == "--" {
+            after_separator = true;
+        } else if value == "--no-color" or value == "--oneline"
+                  or value == "--pretty=medium" or value == "--pretty=%s"
+                  or value == "--pretty=%B"
+                  or value == "--pretty=%H%x09%ai%x09%s" {
+            nil;
+        } else if value == "-1" {
+            nil;
+        } else if value == "-n" {
+            i = i + 1;
+            if i >= len(argv) or not _git_positive_integer(argv[i], 200) { return false; }
+        } else if str_starts_with(value, "--since=") or str_starts_with(value, "--until=") {
+            if not _git_clean_value(value, 136, true) { return false; }
+        } else if str_starts_with(value, "--author=") {
+            if not _git_clean_value(value, 265, true) { return false; }
+        } else {
+            if positional >= 1 or not _git_clean_value(value, 256, false) { return false; }
+            positional = positional + 1;
+        }
+        i = i + 1;
+    }
+    return not after_separator or len(argv) >= 3;
+}
+
+fn _git_diff_argv(argv) {
+    let positional = 0; let after_separator = false; let i = 1;
+    while i < len(argv) {
+        let value = argv[i];
+        if after_separator {
+            if i != len(argv) - 1 or not _git_clean_value(value, 4096, true) { return false; }
+        } else if value == "--" {
+            after_separator = true;
+        } else if value == "--stat" or value == "--no-color" or value == "--no-ext-diff"
+                  or value == "--no-textconv" or value == "--cached" {
+            nil;
+        } else {
+            if positional >= 1 or not _git_clean_value(value, 256, false) { return false; }
+            positional = positional + 1;
+        }
+        i = i + 1;
+    }
+    return not after_separator or len(argv) >= 3;
+}
+
+fn _git_readonly_argv(argv) {
+    if len(argv) < 1 { return false; }
+    let command = argv[0];
+    if command == "status" {
+        return _argv_equal(argv, ["status", "--short", "--branch", "--untracked-files=normal"]);
+    }
+    if command == "remote" { return _argv_equal(argv, ["remote"]); }
+    if command == "branch" {
+        return _argv_equal(argv, ["branch", "--all", "--verbose", "--no-abbrev", "--no-color"]);
+    }
+    if command == "tag" {
+        return (len(argv) == 2 or len(argv) == 3) and argv[1] == "--list"
+            and (len(argv) == 2 or _git_clean_value(argv[2], 256, false));
+    }
+    if command == "worktree" { return _argv_equal(argv, ["worktree", "list", "--porcelain"]); }
+    if command == "describe" {
+        return _argv_equal(argv, ["describe", "--tags", "--always", "--dirty"]);
+    }
+    if command == "log" { return _git_log_argv(argv); }
+    if command == "reflog" {
+        return len(argv) == 4 and argv[1] == "--no-color" and argv[2] == "-n"
+            and _git_positive_integer(argv[3], 200);
+    }
+    if command == "shortlog" { return _argv_equal(argv, ["shortlog", "-sn", "HEAD"]); }
+    if command == "ls-files" {
+        return _argv_equal(argv, ["ls-files"])
+            or _argv_equal(argv, ["ls-files", "--others", "--exclude-standard"])
+            or _argv_equal(argv, ["ls-files", "--cached", "--others", "--exclude-standard"]);
+    }
+    if command == "diff" { return _git_diff_argv(argv); }
+    if command == "show" {
+        if len(argv) < 5 or len(argv) > 6 { return false; }
+        if argv[1] != "--no-color" or argv[2] != "--no-ext-diff"
+           or argv[3] != "--no-textconv" { return false; }
+        if len(argv) == 6 and argv[4] != "--stat" { return false; }
+        return _git_clean_value(argv[len(argv) - 1], 256, false);
+    }
+    if command == "cat-file" {
+        return len(argv) == 3 and argv[1] == "-s"
+            and _git_clean_value(argv[2], 8192, false);
+    }
+    if command == "rev-parse" {
+        return len(argv) == 3 and argv[1] == "--verify"
+            and _git_clean_value(argv[2], 256, false);
+    }
+    if command == "merge-base" {
+        return len(argv) == 3 and _git_clean_value(argv[1], 256, false)
+            and _git_clean_value(argv[2], 256, false);
+    }
+    if command == "blame" {
+        if len(argv) != 6 and len(argv) != 7 { return false; }
+        if argv[1] != "--no-progress" or argv[2] != "-L"
+           or not _git_clean_value(argv[3], 32, false) { return false; }
+        let separator = if len(argv) == 6 { 4 } else { 5 };
+        if len(argv) == 7 and not _git_clean_value(argv[4], 256, false) { return false; }
+        return argv[separator] == "--"
+            and _git_clean_value(argv[separator + 1], 4096, true);
+    }
+    if command == "stash" {
+        return len(argv) == 5 and argv[1] == "list" and argv[2] == "--no-color"
+            and argv[3] == "-n" and _git_positive_integer(argv[4], 200);
+    }
+    return false;
+}
+
+fn _git_mutation_argv(argv) {
+    if type(argv) != "array" or len(argv) < 1 or len(argv) > 104 { return false; }
+    let command = argv[0];
+    if command == "add" {
+        if len(argv) < 3 or argv[1] != "--" { return false; }
+        for i len(argv) { if i >= 2 and not _git_clean_value(argv[i], 4096, true) { return false; } }
+        return true;
+    }
+    if command == "commit" {
+        return len(argv) == 4 and argv[1] == "--no-verify" and argv[2] == "-m"
+            and _git_clean_value(argv[3], 8192, true);
+    }
+    if command == "checkout" {
+        return len(argv) == 3 and _git_clean_value(argv[1], 256, false) and argv[2] == "--";
+    }
+    if command == "branch" { return len(argv) == 2 and _git_clean_value(argv[1], 256, false); }
+    if command == "stash" {
+        return _argv_equal(argv, ["stash", "push", "--"])
+            or (len(argv) == 5 and argv[1] == "push" and argv[2] == "-m"
+                and _git_clean_value(argv[3], 8192, true) and argv[4] == "--");
+    }
+    if command == "worktree" {
+        return (len(argv) == 4 or len(argv) == 5) and argv[1] == "add" and argv[2] == "--"
+            and _git_clean_value(argv[3], 4096, true)
+            and (len(argv) == 4 or _git_clean_value(argv[4], 256, false));
+    }
+    if command == "fetch" {
+        return len(argv) == 3 and argv[1] == "--prune" and _git_clean_value(argv[2], 128, false);
+    }
+    if command == "pull" {
+        return len(argv) == 4 and argv[1] == "--ff-only"
+            and _git_clean_value(argv[2], 128, false) and _git_clean_value(argv[3], 256, false);
+    }
+    if command == "push" {
+        return len(argv) == 4 and argv[1] == "--porcelain"
+            and _git_clean_value(argv[2], 128, false) and _git_clean_value(argv[3], 256, false);
+    }
+    if command == "ls-remote" {
+        return len(argv) == 3 and _git_clean_value(argv[1], 128, false)
+            and _git_clean_value(argv[2], 256, false);
+    }
+    return _git_readonly_argv(argv);
+}
+
+// Internal fixed-purpose bridge used by git_tools.sapp. It deliberately does
+// not expose arbitrary programs, does not inherit process environment, and
+// only admits built-in read-only Git subcommands. User values remain distinct
+// argv elements and can never become shell syntax or Git aliases.
+fn git_readonly_run(args) {
+    if args == nil { args = map{}; }
+    let requested = _argv(args);
+    if not _git_readonly_argv(requested) {
+        throw "unsupported or state-changing Git argv rejected by read-only policy";
+    }
+    let argv = ["--no-optional-locks",
+        "-c", "core.pager=",
+        "-c", "color.ui=false",
+        "-c", "core.hooksPath=/dev/null",
+        "-c", "core.fsmonitor=false",
+        "-c", "core.untrackedCache=false",
+        "-c", "diff.external=",
+        "-c", "interactive.diffFilter="];
+    for i len(requested) { array_push(argv, requested[i]); }
+    let result = _execute_core("git", argv, try args.cwd catch ".",
+        try args.timeout_ms catch 30000,
+        try args.max_output_bytes catch try args.max_chars catch 80000,
+        nil, false, false);
+    result.git_subcommand = requested[0];
+    result.git_hardened = true;
+    result.optional_locks_disabled = true;
+    result.command = "git " + str_join(requested, " ");
+    return result;
+}
+
+// Internal exact-policy bridge for git_tools.sapp. It is not publicly routed.
+fn git_mutation_run(args) {
+    if args == nil { args = map{}; }
+    let requested = _argv(args);
+    if not _git_mutation_argv(requested) { throw "unsupported Git mutation argv"; }
+    let argv = ["-c", "core.pager=", "-c", "color.ui=false",
+        "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false",
+        "-c", "core.untrackedCache=false", "-c", "diff.external=",
+        "-c", "interactive.diffFilter="];
+    for i len(requested) { array_push(argv, requested[i]); }
+    let result = _execute_core("git", argv, try args.cwd catch ".",
+        try args.timeout_ms catch 60000, try args.max_output_bytes catch 80000,
+        nil, false, false);
+    result.git_subcommand = requested[0]; result.git_hardened = true;
+    result.hooks_disabled = true; result.shell_used = false;
+    result.command_exposed = false; return result;
 }
 
 fn terminal_which(args) {
     if args == nil { args = map{}; }
     let program = _safe_word(try args.program catch try args.name catch "");
-    let g = _guard(program);
-    if g.ok != true { return g; }
-    return _run("command -v " + program, try args.max_chars catch 40000);
+    let g = _guard(program); if not g.ok { return g; }
+    let resolved = _resolve_program(program);
+    if not resolved.ok { return map{ ok: false, program: program, error: resolved.error }; }
+    let path = resolved.display_path; _close_program(resolved);
+    return map{ ok: true, executed: false, program: program, path: path,
+        descriptor_verified: true, shell_used: false };
 }
 
 fn terminal_program_version(args) {
     if args == nil { args = map{}; }
     let program = _safe_word(try args.program catch try args.name catch "");
-    let g = _guard(program);
-    if g.ok != true { return g; }
-    let r = _run(program + " --version", try args.max_chars catch 40000);
-    if r.ok == true and str_trim(r.stdout) != "" { return r; }
-    r = _run(program + " -V", try args.max_chars catch 40000);
-    if r.ok == true and str_trim(r.stdout) != "" { return r; }
-    return _run(program + " version", try args.max_chars catch 40000);
-}
-
-fn gh_pr_list(args) {
-    if args == nil { args = map{}; }
-    let g = _guard("gh");
-    if g.ok != true { return g; }
-    let limit = sec.clamp(try args.limit catch 20, 1, 100);
-    return _run("gh pr list --limit " + str(limit), try args.max_chars catch 80000);
-}
-
-fn gh_pr_view(args) {
-    if args == nil { args = map{}; }
-    let g = _guard("gh");
-    if g.ok != true { return g; }
-    let number = sec.clamp(try args.number catch try args.pr catch 0, 1, 1000000);
-    return _run("gh pr view " + str(number), try args.max_chars catch 80000);
-}
-
-fn glab_mr_list(args) {
-    if args == nil { args = map{}; }
-    let g = _guard("glab");
-    if g.ok != true { return g; }
-    let limit = sec.clamp(try args.limit catch 20, 1, 100);
-    return _run("glab mr list --per-page " + str(limit), try args.max_chars catch 80000);
-}
-
-fn glab_mr_show(args) {
-    if args == nil { args = map{}; }
-    let g = _guard("glab");
-    if g.ok != true { return g; }
-    let iid = sec.clamp(try args.iid catch try args.number catch 0, 1, 1000000);
-    return _run("glab mr view " + str(iid), try args.max_chars catch 80000);
-}
-
-fn _argv(args) {
-    let arr = try args.argv catch try args.args catch [];
-    let out = [];
-    for i sec.clamp(len(arr), 0, 100) { out[len(out)] = str(arr[i]); }
-    return out;
+    let max_output = _integer(try args.max_output_bytes catch try args.max_chars catch nil,
+        40000, 1, MAX_OUTPUT_BYTES, "max_output_bytes");
+    let attempts = [["--version"], ["-V"], ["version"]]; let last = nil;
+    for i len(attempts) {
+        let result = _execute(program, attempts[i], ".", 10000, max_output, nil);
+        if not result.ok or (result.command_ok and str_trim(result.stdout) != "") { return result; }
+        last = result;
+    }
+    return last;
 }
 
 fn terminal_run(args) {
     if args == nil { args = map{}; }
     let program = _safe_word(try args.program catch try args.cmd catch "");
-    let g = _guard(program);
-    let argv = _argv(args);
-    if g.ok != true {
-        return map{ ok: true, executed: false, blocked: true, program: program, argv: argv, gate: g };
+    return _execute(program, _argv(args), try args.cwd catch ".",
+        try args.timeout_ms catch 30000,
+        try args.max_output_bytes catch try args.max_chars catch 24000, nil);
+}
+
+fn _stdin_bytes(args) {
+    let text = try args.stdin_text catch nil; let path = try args.stdin_path catch nil;
+    let has_text = text != nil and type(text) == "string";
+    let has_path = path != nil and type(path) == "string" and str_trim(path) != "";
+    if has_text and has_path { throw "provide stdin_text or stdin_path, not both"; }
+    if not has_text and not has_path { throw "stdin_text or stdin_path is required"; }
+    if has_text {
+        let bytes = str_to_bytes(text);
+        if len(bytes) > MAX_STDIN_BYTES { throw "stdin_text exceeds 524288 bytes"; }
+        return map{ bytes: bytes, source: "text" };
     }
-    return map{
-        ok: true,
-        executed: false,
-        blocked: false,
-        program: program,
-        argv: argv,
-        cwd: sec.safe_rel_path(try args.cwd catch ".", "."),
-        reason: "terminal_run execution remains a planned pblang port step; terminal_which/version are the only native exec probes",
-    };
+    let safe = sec.safe_rel_path(path, "");
+    let root = DIRFS.open(".", false, false);
+    if not root.ok { throw "project root is unavailable"; }
+    let loaded = DIRFS.read_bytes(root, safe, MAX_STDIN_BYTES);
+    DIRFS.close(root);
+    if not loaded.ok { throw "stdin_path is unavailable, unsafe, or exceeds 524288 bytes"; }
+    return map{ bytes: loaded.bytes, source: "path", path: safe };
 }
 
 fn terminal_run_stdin(args) {
     if args == nil { args = map{}; }
-    let base = terminal_run(args);
-    base.stdin_bytes = len(str(try args.stdin_text catch ""));
-    base.stdin_path = sec.safe_rel_path(try args.stdin_path catch "", "");
-    base.tool = "terminal_run_stdin";
-    return base;
+    let program = _safe_word(try args.program catch try args.cmd catch "");
+    let input = _stdin_bytes(args);
+    let result = _execute(program, _argv(args), try args.cwd catch ".",
+        try args.timeout_ms catch 30000,
+        try args.max_output_bytes catch try args.max_chars catch 24000, input.bytes);
+    result.stdin_source = input.source; result.stdin_bytes = len(input.bytes);
+    if map_has(input, "path") { result.stdin_path = input.path; }
+    result.tool = "terminal_run_stdin"; return result;
+}
+
+// Internal binary-stdin bridge for PBLang product modules. It retains the
+// exact public terminal guard/lifecycle contract but never accepts a path and
+// is intentionally absent from call_terminal()/implemented_tools().
+fn private_run_bytes(program, argv, bytes, cwd = ".", timeout_ms = 30000,
+                     max_output_bytes = 24000) {
+    if type(bytes) != "array" or len(bytes) > MAX_STDIN_BYTES {
+        throw "private terminal stdin must be a byte array up to 524288 bytes";
+    }
+    for i len(bytes) {
+        if type(bytes[i]) != "number" or bytes[i] != num_floor(bytes[i])
+           or bytes[i] < 0 or bytes[i] > 255 { throw "private terminal stdin contains a non-byte"; }
+    }
+    let validated_argv = _argv(map{ argv: argv });
+    return _execute(program, validated_argv, cwd, timeout_ms, max_output_bytes, bytes);
+}
+
+// Private image-codec bridge. Callers cannot select a program, path or general
+// argv. Input and output are bounded byte streams, the executable and cwd are
+// descriptor-held, and the entire process group is supervised.
+fn media_codec_run(mode, target_format, bytes) {
+    if platform() != "linux" { return map{ ok: false, executed: false,
+        error: "bounded media codec currently requires Linux x86-64" }; }
+    if type(bytes) != "array" or len(bytes) < 1 or len(bytes) > 4194304 {
+        throw "media codec input must be 1..4194304 bytes";
+    }
+    for i len(bytes) {
+        if type(bytes[i]) != "number" or bytes[i] != num_floor(bytes[i])
+           or bytes[i] < 0 or bytes[i] > 255 { throw "media codec input contains a non-byte"; }
+    }
+    let argv = [];
+    let limits = ["-limit", "memory", "256MiB", "-limit", "map", "512MiB",
+        "-limit", "disk", "0", "-limit", "thread", "2"];
+    for i len(limits) { array_push(argv, limits[i]); }
+    if mode == "decode" {
+        for value in ["-[0]", "-auto-orient", "-strip", "PNG32:-"] { array_push(argv, value); }
+    } elif mode == "encode" {
+        target_format = str_lower(str(target_format)); let sink = "";
+        if target_format == "png" { sink = "PNG32:-"; }
+        elif target_format == "jpg" or target_format == "jpeg" { sink = "JPEG:-"; }
+        elif target_format == "webp" { sink = "WEBP:-"; }
+        elif target_format == "bmp" { sink = "BMP3:-"; }
+        elif target_format == "ico" { sink = "ICO:-"; }
+        elif target_format == "tiff" { sink = "TIFF:-"; }
+        else { throw "unsupported media codec target format"; }
+        for value in ["PNG32:-", "-strip", sink] { array_push(argv, value); }
+    } else { throw "media codec mode must be decode or encode"; }
+    let cwd_root = DIRFS.open(".", false, false);
+    if not cwd_root.ok { return map{ ok: false, executed: false, error: "media codec cwd is unavailable" }; }
+    let cwd_handoff = DIRFS.child_descriptor(cwd_root);
+    if not cwd_handoff.ok { DIRFS.close(cwd_root); return map{ ok: false, executed: false,
+        error: "media codec cwd cannot be held" }; }
+    let result = try PROCESS.run_fixed([
+        "/usr/bin/magick", "/usr/local/bin/magick",
+        "/usr/bin/convert-im7.q16", "/usr/bin/convert-im7.q16hdri",
+        "/usr/bin/convert-im6.q16", "/usr/bin/convert-im6.q16hdri"
+    ], argv, map{
+        timeout_secs: 30, startup_timeout_ms: 5000, max_output_bytes: 16777216,
+        max_memory_bytes: 536870912, cwd_fd: cwd_handoff.fd,
+        inherit_environment: false, stdin_bytes: bytes
+    }) catch map{ ok: false, error: "bounded media codec rejected the request" };
+    let executable = try result.fixed_candidate catch "";
+    DIRFS.close_child_descriptor(cwd_root, cwd_handoff); DIRFS.close(cwd_root);
+    if not result.ok or not (try result.command_ok catch false) {
+        return map{ ok: false, executed: try result.completed catch false,
+            tool_available: executable != "", error: try result.error catch "media codec failed",
+            exit_code: try result.exit_code catch -1,
+            timed_out: try result.timed_out catch false,
+            output_truncated: try result.output_truncated catch false };
+    }
+    if result.output_truncated { return map{ ok: false, executed: true,
+        error: "media codec output exceeded 16 MiB", output_truncated: true }; }
+    return map{ ok: true, executed: true, bytes: result.stdout_bytes,
+        returned_bytes: len(result.stdout_bytes), executable: executable,
+        descriptor_bound_cwd: true, descriptor_bound_executable: true,
+        process_group_terminated: result.process_group_terminated,
+        memory_limit_enforced: result.memory_limit_enforced,
+        shell_used: false, environment_inherited: false };
+}
+
+// Private audio codec bridge. Project paths never enter argv: callers provide
+// descriptor-snapshotted bytes and receive bounded stdout bytes. All options
+// are selected from fixed PBLang policy, and the whole process group is
+// supervised by linux_process.
+fn audio_codec_run(mode, target_format, bytes) {
+    if platform() != "linux" { return map{ ok: false, executed: false,
+        error: "bounded audio codec currently requires Linux x86-64" }; }
+    if type(bytes) != "array" or len(bytes) < 1 or len(bytes) > 4194304 {
+        throw "audio codec input must be 1..4194304 bytes";
+    }
+    for i len(bytes) {
+        if type(bytes[i]) != "number" or bytes[i] != num_floor(bytes[i])
+           or bytes[i] < 0 or bytes[i] > 255 { throw "audio codec input contains a non-byte"; }
+    }
+    mode = str_lower(str(mode)); target_format = str_lower(str(target_format));
+    let argv = ["-nostdin", "-hide_banner", "-loglevel", "error", "-threads", "2", "-i", "pipe:0"];
+    if mode == "decode" {
+        for value in ["-map", "0:a:0", "-vn", "-acodec", "pcm_s16le", "-f", "wav", "pipe:1"] {
+            array_push(argv, value);
+        }
+    } elif mode == "encode" {
+        let format_args = nil;
+        if target_format == "wav" { format_args = ["-acodec", "pcm_s16le", "-f", "wav"]; }
+        elif target_format == "mp3" { format_args = ["-acodec", "libmp3lame", "-b:a", "192k", "-f", "mp3"]; }
+        elif target_format == "ogg" { format_args = ["-acodec", "libvorbis", "-q:a", "5", "-f", "ogg"]; }
+        elif target_format == "flac" { format_args = ["-acodec", "flac", "-f", "flac"]; }
+        elif target_format == "aac" { format_args = ["-acodec", "aac", "-b:a", "192k", "-f", "adts"]; }
+        elif target_format == "m4a" { format_args = ["-acodec", "aac", "-b:a", "192k", "-f", "ipod"]; }
+        elif target_format == "opus" { format_args = ["-acodec", "libopus", "-b:a", "128k", "-f", "opus"]; }
+        elif target_format == "wma" { format_args = ["-acodec", "wmav2", "-b:a", "192k", "-f", "asf"]; }
+        else { throw "unsupported audio codec target format"; }
+        for i len(format_args) { array_push(argv, format_args[i]); }
+        array_push(argv, "pipe:1");
+    } else { throw "audio codec mode must be decode or encode"; }
+    let cwd_root = DIRFS.open(".", false, false);
+    if not cwd_root.ok { return map{ ok: false, executed: false, error: "audio codec cwd is unavailable" }; }
+    let cwd_handoff = DIRFS.child_descriptor(cwd_root);
+    if not cwd_handoff.ok { DIRFS.close(cwd_root); return map{ ok: false, executed: false,
+        error: "audio codec cwd cannot be held" }; }
+    let result = try PROCESS.run_fixed(["/usr/bin/ffmpeg", "/usr/local/bin/ffmpeg"], argv, map{
+        timeout_secs: 60, startup_timeout_ms: 5000, max_output_bytes: 16777216,
+        max_memory_bytes: 536870912, cwd_fd: cwd_handoff.fd,
+        inherit_environment: false, stdin_bytes: bytes
+    }) catch map{ ok: false, error: "bounded audio codec rejected the request" };
+    let executable = try result.fixed_candidate catch "";
+    DIRFS.close_child_descriptor(cwd_root, cwd_handoff); DIRFS.close(cwd_root);
+    if not result.ok or not (try result.command_ok catch false) {
+        return map{ ok: false, executed: try result.completed catch false,
+            tool_available: executable != "", error: try result.stderr catch try result.error catch "audio codec failed",
+            exit_code: try result.exit_code catch -1, timed_out: try result.timed_out catch false,
+            output_truncated: try result.output_truncated catch false };
+    }
+    if result.output_truncated { return map{ ok: false, executed: true,
+        error: "audio codec output exceeded 16 MiB", output_truncated: true }; }
+    return map{ ok: true, executed: true, bytes: result.stdout_bytes,
+        returned_bytes: len(result.stdout_bytes), executable: executable,
+        descriptor_bound_cwd: true, descriptor_bound_executable: true,
+        process_group_terminated: result.process_group_terminated,
+        memory_limit_enforced: result.memory_limit_enforced,
+        shell_used: false, environment_inherited: false };
+}
+
+fn gh_pr_list(args) {
+    if args == nil { args = map{}; }
+    let limit = _integer(try args.limit catch nil, 20, 1, 100, "limit");
+    return _execute("gh", ["pr", "list", "--limit", str(limit)], try args.cwd catch ".",
+        30000, try args.max_output_bytes catch try args.max_chars catch 80000, nil);
+}
+
+fn gh_pr_view(args) {
+    if args == nil { args = map{}; }
+    let raw = try args.number catch try args.pr catch nil;
+    if raw == nil { throw "number or pr is required"; }
+    let number = _integer(raw, 1, 1, 1000000, "number");
+    return _execute("gh", ["pr", "view", str(number)], try args.cwd catch ".",
+        30000, try args.max_output_bytes catch try args.max_chars catch 80000, nil);
+}
+
+fn glab_mr_list(args) {
+    if args == nil { args = map{}; }
+    let limit = _integer(try args.limit catch nil, 20, 1, 100, "limit");
+    return _execute("glab", ["mr", "list", "--per-page", str(limit)], try args.cwd catch ".",
+        30000, try args.max_output_bytes catch try args.max_chars catch 80000, nil);
+}
+
+fn glab_mr_show(args) {
+    if args == nil { args = map{}; }
+    let raw = try args.iid catch try args.number catch nil;
+    if raw == nil { throw "iid or number is required"; }
+    let iid = _integer(raw, 1, 1, 1000000, "iid");
+    return _execute("glab", ["mr", "view", str(iid)], try args.cwd catch ".",
+        30000, try args.max_output_bytes catch try args.max_chars catch 80000, nil);
+}
+
+fn _parse_ollama_models(text) {
+    let models = []; let lines = str_split(str_trim(text), "\n");
+    let i = 1;
+    while i < len(lines) {
+        let columns = str_split(str_trim(lines[i]), " "); let values = [];
+        for j len(columns) { if columns[j] != "" { array_push(values, columns[j]); } }
+        if len(values) >= 2 {
+            array_push(models, map{ name: values[0], id: values[1], raw: lines[i] });
+        }
+        i = i + 1;
+    }
+    return models;
 }
 
 fn ollama_list_models(args) {
     if args == nil { args = map{}; }
-    let g = _guard("ollama");
-    if g.ok != true {
-        return map{ ok: true, executed: false, blocked: true, program: "ollama", argv: ["list"], gate: g, models: [] };
-    }
-    return map{ ok: true, executed: false, blocked: false, program: "ollama", argv: ["list"], models: [], reason: "model listing is planned until terminal_run output parsing is ported" };
+    let result = _execute("ollama", ["list"], ".", 30000, 80000, nil);
+    result.models = if result.ok and result.command_ok { _parse_ollama_models(result.stdout) } else { [] };
+    result.model_count = len(result.models); return result;
 }
 
 fn call_terminal(tool, args) {
@@ -159,20 +941,17 @@ fn call_terminal(tool, args) {
 }
 
 fn implemented_tools() {
-    return [
-        "terminal_which",
-        "terminal_program_version",
-        "terminal_run",
-        "terminal_run_stdin",
-        "ollama_list_models",
-        "gh_pr_list",
-        "gh_pr_view",
-        "glab_mr_list",
-        "glab_mr_show",
-    ];
+    return ["terminal_which", "terminal_program_version", "terminal_run",
+        "terminal_run_stdin", "ollama_list_models", "gh_pr_list", "gh_pr_view",
+        "glab_mr_list", "glab_mr_show"];
 }
 
-export implemented_tools, call_terminal,
-       terminal_which, terminal_program_version, terminal_run,
-       terminal_run_stdin, ollama_list_models, gh_pr_list, gh_pr_view,
-       glab_mr_list, glab_mr_show;
+export implemented_tools, call_terminal, terminal_which, terminal_program_version,
+       terminal_run, terminal_run_stdin, ollama_list_models, gh_pr_list,
+       gh_pr_view, glab_mr_list, glab_mr_show, git_readonly_run,
+       git_mutation_run, private_run_bytes, media_codec_run, _parse_ollama_models,
+       audio_codec_run,
+       _git_mutation_argv, ide_cli_run, _ide_cli_argv,
+       notification_run, _notification_argv, web_cli_run, _web_cli_argv,
+       network_probe_run, _network_probe_argv,
+       network_status_run, _network_status_argv;

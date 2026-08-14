@@ -1,0 +1,162 @@
+// Process-isolated SQLite reader. The parent supplies one bounded JSON request
+// on stdin; database bytes and SQL never appear in argv or the process list.
+
+let DIRFS = import("stdlib:linux_dirfs.sapp");
+let JSON = import("stdlib:json.sapp");
+let OS = import("stdlib:os.sapp");
+let SHA = import("stdlib:sha256_pb.sapp");
+let WORKER_STAGE = "request-admission";
+
+fn _cleanup(root, name, handle) {
+    if handle != nil { try sqlite_close(handle) catch nil; }
+    if root != nil and (try root.ok catch false) {
+        try DIRFS.remove_file(root, name) catch nil;
+        try DIRFS.remove_file(root, name + "-journal") catch nil;
+        try DIRFS.remove_file(root, name + "-wal") catch nil;
+        try DIRFS.remove_file(root, name + "-shm") catch nil;
+        try DIRFS.close(root) catch nil;
+    }
+}
+
+fn _response(request) {
+    if type(request) != "map" or (try request.format catch "") != "pb_mcp.sqlite-worker.request.v1" {
+        throw "invalid worker request";
+    }
+    WORKER_STAGE = "payload-integrity";
+    let encoded = try request.database_base64 catch "";
+    if type(encoded) != "string" or len(encoded) > 5592408 { throw "database payload exceeds limit"; }
+    let bytes = try base64_decode_bytes(encoded) catch nil;
+    if bytes == nil or len(bytes) < 100 or len(bytes) > 4194304
+       or base64_encode_bytes(bytes) != encoded
+       or sha256(encoded) != (try request.database_digest catch "") {
+        throw "database payload integrity check failed";
+    }
+
+    WORKER_STAGE = "private-workspace";
+    let script_args = OS.script_args();
+    if len(script_args) != 1 { throw "private SQLite workspace capability is missing"; }
+    let inherited_fd = try parse_number(script_args[0]) catch -1;
+    let root = DIRFS.adopt_inherited_directory(inherited_fd, true);
+    if not root.ok { throw "private SQLite workspace is unavailable"; }
+    let name = "snapshot.db";
+    let wrote = DIRFS.write_new_exclusive(root, name, bytes, false);
+    if not wrote.ok { _cleanup(root, name, nil); throw "private SQLite snapshot cannot be created"; }
+    let held = DIRFS.descriptor_path(root);
+    if not held.ok { _cleanup(root, name, nil); throw "private SQLite workspace cannot be held"; }
+
+    WORKER_STAGE = "sqlite-open";
+    let db = try sqlite_open(held.path + "/" + name) catch nil;
+    if db == nil { _cleanup(root, name, nil); throw "SQLite rejected the bounded snapshot"; }
+    let operation = try request.operation catch "";
+    let unlinked = map{ ok: false };
+    if operation != "exec" {
+        unlinked = DIRFS.remove_file(root, name);
+        if not unlinked.ok { _cleanup(root, name, db); throw "SQLite snapshot cannot be unlinked"; }
+    }
+
+    WORKER_STAGE = "sqlite-query-only";
+    let configured = false;
+    if operation == "exec" {
+        configured = try {
+            sqlite_exec(db, "PRAGMA query_only=OFF; PRAGMA trusted_schema=OFF; PRAGMA foreign_keys=ON; PRAGMA journal_mode=DELETE;", nil);
+            true
+        } catch false;
+    } else {
+        configured = try {
+            sqlite_exec(db, "PRAGMA query_only=ON; PRAGMA trusted_schema=OFF; PRAGMA foreign_keys=ON;", nil);
+            let status = sqlite_query(db, "PRAGMA query_only", nil);
+            len(status) == 1 and (try status[0].query_only catch 0) == 1
+        } catch false;
+    }
+    if not configured { _cleanup(root, name, db); throw "SQLite read-only postcondition failed"; }
+
+    WORKER_STAGE = "operation";
+    let value = nil;
+    if operation == "query" {
+        let query = try request.query catch "";
+        let params = try request.params catch [];
+        WORKER_STAGE = "operation-query";
+        let queried = try map{ ok: true, rows: sqlite_query(db, query, params) }
+            catch map{ ok: false };
+        if not queried.ok { _cleanup(root, name, db); throw "SQLite query failed"; }
+        value = map{ rows: queried.rows };
+    } elif operation == "schema" {
+        WORKER_STAGE = "operation-schema";
+        let table_name = try request.table_name catch nil;
+        let schema_sql = "SELECT type,name,tbl_name,sql FROM sqlite_schema "
+            + "WHERE name NOT LIKE 'sqlite_%'";
+        let schema_params = [];
+        if table_name != nil {
+            schema_sql = schema_sql + " AND (name=? OR tbl_name=?)";
+            schema_params = [table_name, table_name];
+        }
+        schema_sql = schema_sql + " ORDER BY type,name LIMIT 512";
+        let objects = sqlite_query(db, schema_sql, schema_params);
+        let tables = [];
+        for i len(objects) {
+            if (try objects[i].type catch "") == "table" {
+                let table = objects[i].name;
+                let columns = sqlite_query(db,
+                    "SELECT cid,name,type,\"notnull\" AS not_null,dflt_value,pk "
+                    + "FROM pragma_table_info(?) ORDER BY cid LIMIT 1024", [table]);
+                let indexes = sqlite_query(db,
+                    "SELECT seq,name,\"unique\" AS is_unique,origin,partial "
+                    + "FROM pragma_index_list(?) ORDER BY seq LIMIT 512", [table]);
+                tables[len(tables)] = map{ name: table, columns: columns, indexes: indexes };
+            }
+        }
+        value = map{ objects: objects, tables: tables };
+    } elif operation == "exec" {
+        WORKER_STAGE = "operation-exec";
+        let statement = try request.statement catch "";
+        let params = try request.params catch [];
+        let mutation = try {
+            sqlite_exec(db, "BEGIN IMMEDIATE", nil);
+            sqlite_exec(db, statement, params);
+            let effect = sqlite_query(db,
+                "SELECT changes() AS changed_rows, last_insert_rowid() AS last_insert_rowid", nil);
+            sqlite_exec(db, "COMMIT", nil);
+            map{ ok: true, effect: effect }
+        } catch map{ ok: false };
+        if not mutation.ok {
+            try sqlite_exec(db, "ROLLBACK", nil) catch nil;
+            _cleanup(root, name, db); throw "SQLite transaction failed";
+        }
+        sqlite_close(db); db = nil;
+        let committed = DIRFS.read_prefix_bytes(root, name, 4194304);
+        if not committed.ok or committed.truncated or len(committed.bytes) < 100 {
+            _cleanup(root, name, nil); throw "committed SQLite database exceeds its output limit";
+        }
+        let committed_base64 = base64_encode_bytes(committed.bytes);
+        value = map{
+            database_base64: committed_base64,
+            database_sha256: SHA.sha256_hex_bytes(committed.bytes),
+            changed_rows: if len(mutation.effect) == 1 {
+                try mutation.effect[0].changed_rows catch 0
+            } else { 0 },
+            last_insert_rowid: if len(mutation.effect) == 1 {
+                try mutation.effect[0].last_insert_rowid catch 0
+            } else { 0 }
+        };
+    } else {
+        _cleanup(root, name, db); throw "unknown SQLite worker operation";
+    }
+
+    WORKER_STAGE = "cleanup";
+    _cleanup(root, name, db);
+    return map{
+        ok: true, format: "pb_mcp.sqlite-worker.response.v1", value: value,
+        query_only: operation != "exec", source_aliased: false,
+        namespace_unlinked_before_query: operation != "exec",
+        transaction_committed: operation == "exec",
+        private_namespace_cleaned: true
+    };
+}
+
+let line = read_line();
+let request = if line == nil { nil } else { try JSON.parse(line) catch nil };
+let result = try _response(request) catch map{
+    ok: false, format: "pb_mcp.sqlite-worker.response.v1",
+    error: "bounded SQLite worker refused or failed the request", stage: WORKER_STAGE
+};
+print JSON.stringify(result);

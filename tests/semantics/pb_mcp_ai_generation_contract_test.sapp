@@ -1,0 +1,69 @@
+let AI = import("src/ai_tools.sapp");
+let F = import("src/functional_registry.sapp");
+
+fn fail(message) { throw "FAIL " + message; }
+fn assert_true(value, message) { if not value { fail(message); } }
+
+fn response_transport(url, body) {
+    assert_true(str_ends_with(url, "/api/generate"), "AI generation uses the bounded local endpoint");
+    if str_contains(body, "Allowed labels") { return "{\"response\":\"security\"}"; }
+    if str_contains(body, "Examples:") { return "{\"response\":\"bug\"}"; }
+    if str_contains(body, "valid JSON object") { return "{\"response\":\"{\\\"name\\\":\\\"pbAI\\\",\\\"kind\\\":\\\"llm\\\"}\"}"; }
+    if str_contains(body, "Evaluate the claim") { return "{\"response\":\"{\\\"verdict\\\":\\\"supported\\\",\\\"evidence\\\":[\\\"reference 1\\\"]}\"}"; }
+    if str_contains(body, "Rewrite the text") { return "{\"response\":\"Concise result.\"}"; }
+    if str_contains(body, "Critique this response") { return "{\"response\":\"The answer lacks evidence.\"}"; }
+    if str_contains(body, "Improve the response") { return "{\"response\":\"Improved evidence-backed answer.\"}"; }
+    if str_contains(body, "reasoning summary") { return "{\"response\":\"1. Check evidence. Conclusion: verified.\"}"; }
+    if str_contains(body, "Argue briefly for") { return "{\"response\":\"Argument for.\"}"; }
+    if str_contains(body, "Argue briefly against") { return "{\"response\":\"Argument against.\"}"; }
+    if str_contains(body, "balanced synthesis") { return "{\"response\":\"Balanced synthesis.\"}"; }
+    return "{\"response\":\"General model result.\"}";
+}
+
+fn main() {
+    if (try env_get("PB_MCP_AI_GENERATION_CHILD") catch "") != "1" {
+        let child = proc_spawn_wait("/usr/bin/env", [
+            "PB_MCP_AI_GENERATION_CHILD=1", "PB_NETWORK_PROFILE=local",
+            "PB_AI_MODEL_ENABLE=1", "../pblang/target/release/pblang", "run",
+            "tests/semantics/pb_mcp_ai_generation_contract_test.sapp", "--allow-all"
+        ]);
+        assert_true(child.exit_code == 0 and str_contains(child.stdout, "pb_mcp_ai_generation_contract_pass"),
+            "isolated AI generation contract failed: " + child.stderr);
+        print "pb_mcp_ai_generation_contract_pass"; return;
+    }
+
+    let zero = AI.ai_zero_shot_classify_with(map{ text: "security issue", labels: ["security", "design"] }, response_transport);
+    assert_true(zero.label == "security" and zero.method == "ollama-exact-label", "zero-shot validates exact model label");
+    let few = AI.ai_few_shot_classify_with(map{ text: "parser panic", examples: [map{ text: "crash", label: "bug" }] }, response_transport);
+    assert_true(few.label == "bug", "few-shot validates an example-owned label");
+    let extracted = AI.ai_structured_extract_with(map{ text: "name pbAI", schema: map{ type: "object" } }, response_transport);
+    assert_true(extracted.data.name == "pbAI", "structured extraction parses strict JSON object output");
+    let verified = AI.ai_verify_factual_with(map{ claim: "pblang native", references: ["reference 1"] }, response_transport);
+    assert_true(verified.verdict == "supported" and verified.evidence[0] == "reference 1", "factual verification validates verdict and evidence shape");
+    let rewritten = AI.ai_rewrite_style_with(map{ text: "Long text", style: "concise" }, response_transport);
+    assert_true(rewritten.rewritten == "Concise result.", "rewrite returns bounded model text");
+    let critique = AI.ai_self_critique_with(map{ original_prompt: "Why?", original_response: "Because." }, response_transport);
+    assert_true(critique.critique == "The answer lacks evidence." and str_contains(critique.improved_response, "evidence-backed"), "self critique performs two bounded passes");
+    let reasoning = AI.ai_chain_of_thought_with(map{ prompt: "Check", steps: 2 }, response_transport);
+    assert_true(reasoning.steps == 2 and not reasoning.hidden_reasoning_exposed, "reasoning publishes a bounded summary, not hidden chain-of-thought");
+    let debate = AI.ai_debate_with(map{ topic: "local AI", rounds: 2 }, response_transport);
+    assert_true(len(debate.debate_log) == 4 and debate.synthesis == "Balanced synthesis.", "debate bounds rounds and synthesizes both sides");
+    let compared = AI.ai_multi_model_compare_with(map{ prompt: "Compare", models: ["llama3.2", "qwen2.5"] }, response_transport);
+    assert_true(len(compared.results) == 2 and compared.external_calls, "multi-model comparison executes every bounded local model");
+
+    let invalid_label = try AI.ai_zero_shot_classify_with(map{ text: "x", labels: ["a", "b"] }, fn(url, body) { return "{\"response\":\"other\"}"; }) catch "refused";
+    assert_true(invalid_label == "refused", "out-of-set labels fail closed");
+    let invalid_json = try AI.ai_structured_extract_with(map{ text: "x", schema: map{} }, fn(url, body) { return "{\"response\":\"not json\"}"; }) catch "refused";
+    assert_true(invalid_json == "refused", "malformed structured output fails closed");
+
+    let names = ["ai_zero_shot_classify", "ai_few_shot_classify", "ai_structured_extract",
+        "ai_verify_factual", "ai_rewrite_style", "ai_self_critique", "ai_chain_of_thought",
+        "ai_debate", "ai_multi_model_compare"];
+    for i len(names) {
+        let record = F.classify(names[i], true);
+        assert_true(record.status == "complete" and not record.public_mcp, names[i] + " is evidence-backed and private");
+    }
+    print "pb_mcp_ai_generation_contract_pass";
+}
+
+main();

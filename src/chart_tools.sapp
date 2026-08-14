@@ -1,169 +1,586 @@
-// Native pblang translations for pure SVG/DOT chart tools.
+// Bounded, deterministic, responsive SVG and Graphviz DOT renderers.
+// These tools are pure: they never open files, start processes, or load remote assets.
 
-let sec = import("src/security.sapp");
 let algo = import("src/algorithm_tools.sapp");
+let math = import("stdlib:math.sapp");
+let date = import("stdlib:date.sapp");
+let validate = import("stdlib:validate.sapp");
 
-fn _esc(s) {
-    s = str_replace_all(str(s), "&", "&amp;");
-    s = str_replace_all(s, "<", "&lt;");
-    s = str_replace_all(s, ">", "&gt;");
-    return str_replace_all(s, "\"", "&quot;");
-}
+let MAX_SCALAR = 1000000000000;
+let MAX_POINTS = 5000;
+let MAX_SERIES = 16;
+let MAX_LABEL = 256;
+let PALETTE = [
+    "#2563eb", "#dc2626", "#059669", "#7c3aed",
+    "#d97706", "#0891b2", "#be185d", "#4d7c0f",
+    "#b91c1c", "#1d4ed8", "#6d28d9", "#0f766e"
+];
 
-fn _max_value(data) {
-    let m = 0.0;
-    for i len(data) {
-        let v = try data[i].value catch try data[i].y catch 0;
-        if v > m { m = v; }
+fn _has_control(value) {
+    for i len(value) {
+        let code = strcharcodeat(value, i);
+        if code < 32 or code == 127 { return true; }
     }
-    if m <= 0 { return 1.0; }
-    return m;
+    return false;
 }
 
-fn _svg_open(w, h) {
-    return "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"" + str(w) + "\" height=\"" + str(h) + "\" viewBox=\"0 0 " + str(w) + " " + str(h) + "\">";
+fn _text(value, label, fallback = nil) {
+    if value == nil {
+        if fallback != nil { return fallback; }
+        throw label + " is required";
+    }
+    if type(value) != "string" or len(value) > MAX_LABEL or _has_control(value) {
+        throw label + " must be a string of at most 256 characters without controls";
+    }
+    return value;
+}
+
+fn _finite(value, label) {
+    let raw = str_lower(str(value));
+    if type(value) != "number" or value != value or str_contains(raw, "inf") or
+       value < 0 - MAX_SCALAR or value > MAX_SCALAR {
+        throw label + " must be a finite number between -1e12 and 1e12";
+    }
+    return value;
+}
+
+fn _integer(value, label, low, high, fallback) {
+    if value == nil { return fallback; }
+    if type(value) != "number" or value != num_floor(value) or value < low or value > high {
+        throw label + " must be an integer between " + str(low) + " and " + str(high);
+    }
+    return value;
+}
+
+fn _strict_args(args, allowed) {
+    if type(args) != "map" { throw "arguments must be an object"; }
+    let keys = map_keys(args);
+    for i len(keys) {
+        let found = false;
+        for j len(allowed) { if keys[i] == allowed[j] { found = true; break; } }
+        if not found { throw "unknown chart argument: " + str(keys[i]); }
+    }
+}
+
+fn _pick_array(args, names, label, maximum) {
+    let found = 0;
+    let value = nil;
+    for i len(names) {
+        if map_has(args, names[i]) { found = found + 1; value = args[names[i]]; }
+    }
+    if found == 0 { throw label + " is required"; }
+    if found > 1 { throw label + " aliases are mutually exclusive"; }
+    if type(value) != "array" or len(value) == 0 or len(value) > maximum {
+        throw label + " must contain 1.." + str(maximum) + " items";
+    }
+    return value;
+}
+
+fn _dimensions(args, default_height = 420) {
+    return map{
+        width: _integer(try args.width catch nil, "width", 320, 2400, 800),
+        height: _integer(try args.height catch nil, "height", 200, 1600, default_height)
+    };
+}
+
+fn _svg_text(value) {
+    let out = str_replace_all(str(value), "&", "&amp;");
+    out = str_replace_all(out, "<", "&lt;");
+    out = str_replace_all(out, ">", "&gt;");
+    out = str_replace_all(out, "\"", "&quot;");
+    return str_replace_all(out, "'", "&#39;");
+}
+
+fn _dot_text(value) {
+    let value = _text(value, "DOT string");
+    let out = str_replace_all(value, "\\", "\\\\");
+    out = str_replace_all(out, "\"", "\\\"");
+    return out;
+}
+
+fn _num(value) {
+    let rounded = math.round_to(value, 3);
+    if rounded == 0 { return "0"; }
+    return str(rounded);
+}
+
+fn _min(a, b) { if a < b { return a; } return b; }
+fn _max(a, b) { if a > b { return a; } return b; }
+
+fn _scale(value, low, high, size) {
+    if high == low { return size / 2; }
+    return ((value - low) / (high - low)) * size;
+}
+
+fn _title(args, fallback) {
+    return _text(try args.title catch nil, "title", fallback);
+}
+
+fn _svg_open(width, height, title) {
+    return "<svg xmlns=\"http://www.w3.org/2000/svg\" role=\"img\" aria-labelledby=\"pb-chart-title\" " +
+        "viewBox=\"0 0 " + str(width) + " " + str(height) + "\" width=\"100%\" height=\"100%\" " +
+        "preserveAspectRatio=\"xMidYMid meet\"><title id=\"pb-chart-title\">" +
+        _svg_text(title) + "</title><rect width=\"100%\" height=\"100%\" fill=\"#ffffff\"/>";
+}
+
+fn _chart_frame(width, height, title, x_label, y_label, left = 68, right = 28, top = 54, bottom = 62) {
+    let plot_w = width - left - right;
+    let plot_h = height - top - bottom;
+    let svg = _svg_open(width, height, title);
+    svg = svg + "<text x=\"" + _num(width / 2) + "\" y=\"28\" text-anchor=\"middle\" " +
+        "font-family=\"system-ui,sans-serif\" font-size=\"18\" font-weight=\"600\" fill=\"#111827\">" +
+        _svg_text(title) + "</text>";
+    svg = svg + "<line x1=\"" + str(left) + "\" y1=\"" + str(top + plot_h) + "\" x2=\"" +
+        str(left + plot_w) + "\" y2=\"" + str(top + plot_h) + "\" stroke=\"#64748b\"/>";
+    svg = svg + "<line x1=\"" + str(left) + "\" y1=\"" + str(top) + "\" x2=\"" +
+        str(left) + "\" y2=\"" + str(top + plot_h) + "\" stroke=\"#64748b\"/>";
+    if x_label != "" {
+        svg = svg + "<text x=\"" + _num(left + plot_w / 2) + "\" y=\"" + str(height - 10) +
+            "\" text-anchor=\"middle\" font-family=\"system-ui,sans-serif\" font-size=\"12\" fill=\"#334155\">" +
+            _svg_text(x_label) + "</text>";
+    }
+    if y_label != "" {
+        svg = svg + "<text x=\"15\" y=\"" + _num(top + plot_h / 2) +
+            "\" transform=\"rotate(-90 15 " + _num(top + plot_h / 2) +
+            ")\" text-anchor=\"middle\" font-family=\"system-ui,sans-serif\" font-size=\"12\" fill=\"#334155\">" +
+            _svg_text(y_label) + "</text>";
+    }
+    return map{ svg: svg, x: left, y: top, width: plot_w, height: plot_h };
+}
+
+fn _svg_result(svg, width, height, extra = nil) {
+    let out = map{
+        format: "pb_mcp.chart.v1", svg: svg + "</svg>", width: width, height: height,
+        responsive: true, external_assets: false, escaped_untrusted_text: true
+    };
+    if extra != nil {
+        let keys = map_keys(extra);
+        for i len(keys) { out[keys[i]] = extra[keys[i]]; }
+    }
+    return out;
+}
+
+fn _label_value_rows(args, maximum) {
+    let rows = _pick_array(args, ["values", "data", "items"], "values", maximum);
+    let out = [];
+    for i len(rows) {
+        if type(rows[i]) != "map" { throw "values items must be objects"; }
+        let keys = map_keys(rows[i]);
+        for k len(keys) {
+            if keys[k] != "label" and keys[k] != "value" { throw "unknown values item field: " + str(keys[k]); }
+        }
+        out[len(out)] = map{
+            label: _text(try rows[i].label catch nil, "values label"),
+            value: _finite(try rows[i].value catch nil, "values value")
+        };
+    }
+    return out;
 }
 
 fn chart_bar(args) {
-    let data = try args.data catch try args.items catch [];
-    let w = sec.clamp(try args.width catch 720, 200, 2400);
-    let h = sec.clamp(try args.height catch 360, 160, 1600);
-    let maxv = _max_value(data);
-    let pad = 40;
-    let bar_w = if len(data) == 0 { 1 } else { (w - pad * 2) / len(data) };
-    let svg = _svg_open(w, h) + "<rect width=\"100%\" height=\"100%\" fill=\"#ffffff\"/>";
-    for i len(data) {
-        let label = _esc(try data[i].label catch str(i));
-        let v = try data[i].value catch 0;
-        let bh = ((h - pad * 2) * v) / maxv;
-        let x = pad + i * bar_w;
-        let y = h - pad - bh;
-        svg = svg + "<rect x=\"" + str(x + 2) + "\" y=\"" + str(y) + "\" width=\"" + str(bar_w - 4) + "\" height=\"" + str(bh) + "\" fill=\"#2563eb\"/>";
-        svg = svg + "<text x=\"" + str(x + bar_w / 2) + "\" y=\"" + str(h - 14) + "\" font-size=\"11\" text-anchor=\"middle\">" + label + "</text>";
+    _strict_args(args, ["values", "data", "items", "title", "width", "height"]);
+    let rows = _label_value_rows(args, 200);
+    let dims = _dimensions(args);
+    let title = _title(args, "Bar Chart");
+    let low = 0.0; let high = 0.0;
+    for i len(rows) { low = _min(low, rows[i].value); high = _max(high, rows[i].value); }
+    if low == high { if high == 0 { high = 1; } else { low = 0; } }
+    let frame = _chart_frame(dims.width, dims.height, title, "", "Value");
+    let svg = frame.svg;
+    let slot = frame.width / len(rows);
+    let bar_w = _max(1, slot * 0.68);
+    let baseline = frame.y + frame.height - _scale(0, low, high, frame.height);
+    svg = svg + "<line x1=\"" + str(frame.x) + "\" y1=\"" + _num(baseline) + "\" x2=\"" +
+        str(frame.x + frame.width) + "\" y2=\"" + _num(baseline) + "\" stroke=\"#475569\" stroke-width=\"1.2\"/>";
+    let label_step = _max(1, num_ceil(len(rows) / 20));
+    for i len(rows) {
+        let scaled = _scale(rows[i].value, low, high, frame.height);
+        let value_y = frame.y + frame.height - scaled;
+        let y = _min(value_y, baseline);
+        let bar_h = math.abs(value_y - baseline);
+        let x = frame.x + i * slot + (slot - bar_w) / 2;
+        let color = PALETTE[i % len(PALETTE)];
+        svg = svg + "<rect x=\"" + _num(x) + "\" y=\"" + _num(y) + "\" width=\"" + _num(bar_w) +
+            "\" height=\"" + _num(bar_h) + "\" fill=\"" + color + "\" rx=\"2\"><title>" +
+            _svg_text(rows[i].label) + ": " + _svg_text(str(rows[i].value)) + "</title></rect>";
+        if i % label_step == 0 {
+            svg = svg + "<text x=\"" + _num(x + bar_w / 2) + "\" y=\"" + str(dims.height - 42) +
+                "\" text-anchor=\"end\" transform=\"rotate(-35 " + _num(x + bar_w / 2) + " " +
+                str(dims.height - 42) + ")\" font-family=\"system-ui,sans-serif\" font-size=\"10\" fill=\"#334155\">" +
+                _svg_text(rows[i].label) + "</text>";
+        }
     }
-    svg = svg + "</svg>";
-    return map{ svg: svg, count: len(data) };
+    return _svg_result(svg, dims.width, dims.height, map{
+        chart_type: "bar", count: len(rows), min: low, max: high, zero_baseline_y: baseline
+    });
 }
 
 fn chart_histogram(args) {
-    let values = try args.values catch [];
-    let bins = sec.clamp(try args.bins catch 10, 1, 100);
+    _strict_args(args, ["values", "bins", "title", "width", "height"]);
+    let values = _pick_array(args, ["values"], "values", 10000);
+    for i len(values) { _finite(values[i], "histogram value"); }
+    let bins = _integer(try args.bins catch nil, "bins", 1, 200, 10);
     let hist = algo.algo_numeric_histogram(map{ values: values, bins: bins });
-    let data = [];
-    for i len(hist.bins) {
-        data[len(data)] = map{ label: str(i), value: hist.bins[i].count };
+    let rows = [];
+    let edges = [];
+    for i hist.bins {
+        let detail = hist.detailed_bins[i];
+        if i == 0 { edges[len(edges)] = detail.start; }
+        edges[len(edges)] = detail.end;
+        rows[len(rows)] = map{ label: _num(detail.start) + ".." + _num(detail.end), value: detail.count };
     }
-    let r = chart_bar(map{ data: data, width: try args.width catch 720, height: try args.height catch 360 });
-    r.bin_edges = hist.bins;
-    return r;
+    let rendered = chart_bar(map{
+        values: rows, title: _title(args, "Histogram"),
+        width: _integer(try args.width catch nil, "width", 320, 2400, 800),
+        height: _integer(try args.height catch nil, "height", 200, 1600, 420)
+    });
+    rendered.chart_type = "histogram";
+    rendered.bin_edges = edges;
+    rendered.bin_counts = hist.counts;
+    rendered.sample_count = len(values);
+    return rendered;
+}
+
+fn _point(value, label) {
+    if type(value) != "map" { throw label + " must be an object"; }
+    let keys = map_keys(value);
+    for i len(keys) {
+        if keys[i] != "x" and keys[i] != "y" and keys[i] != "label" {
+            throw "unknown point field: " + str(keys[i]);
+        }
+    }
+    let point_label = _text(try value.label catch nil, label + ".label", "");
+    if len(point_label) > 64 { throw label + ".label must be at most 64 characters"; }
+    return map{
+        x: _finite(try value.x catch nil, label + ".x"),
+        y: _finite(try value.y catch nil, label + ".y"),
+        label: point_label
+    };
+}
+
+fn _line_render(series, args, chart_type, x_label, y_label) {
+    if type(series) != "array" or len(series) == 0 or len(series) > MAX_SERIES {
+        throw "series must contain 1..16 items";
+    }
+    let normalized = [];
+    let total = 0;
+    let x_min = nil; let x_max = nil; let y_min = nil; let y_max = nil;
+    for si len(series) {
+        if type(series[si]) != "map" { throw "series items must be objects"; }
+        let keys = map_keys(series[si]);
+        for k len(keys) {
+            if keys[k] != "label" and keys[k] != "values" { throw "unknown series field: " + str(keys[k]); }
+        }
+        let label = _text(try series[si].label catch nil, "series label", "Series " + str(si + 1));
+        let values = try series[si].values catch nil;
+        if type(values) != "array" or len(values) == 0 { throw "series values must not be empty"; }
+        total = total + len(values);
+        if total > MAX_POINTS { throw "line chart exceeds 5000 total points"; }
+        let points = [];
+        for i len(values) {
+            let point = _point(values[i], "series point");
+            points[len(points)] = point;
+            if x_min == nil or point.x < x_min { x_min = point.x; }
+            if x_max == nil or point.x > x_max { x_max = point.x; }
+            if y_min == nil or point.y < y_min { y_min = point.y; }
+            if y_max == nil or point.y > y_max { y_max = point.y; }
+        }
+        normalized[len(normalized)] = map{ label: label, values: points };
+    }
+    let dims = _dimensions(args);
+    let title = _title(args, if chart_type == "timeseries" { "Time Series" } else { "Line Chart" });
+    let frame = _chart_frame(dims.width, dims.height, title, x_label, y_label);
+    let svg = frame.svg;
+    let xr = if x_min == x_max { 1 } else { x_max - x_min };
+    let yr = if y_min == y_max { 1 } else { y_max - y_min };
+    for si len(normalized) {
+        let points_text = "";
+        let values = normalized[si].values;
+        for i len(values) {
+            let px = frame.x + ((values[i].x - x_min) / xr) * frame.width;
+            let py = frame.y + frame.height - ((values[i].y - y_min) / yr) * frame.height;
+            points_text = points_text + _num(px) + "," + _num(py) + " ";
+        }
+        let color = PALETTE[si % len(PALETTE)];
+        svg = svg + "<polyline points=\"" + points_text + "\" fill=\"none\" stroke=\"" + color +
+            "\" stroke-width=\"2\" stroke-linejoin=\"round\" stroke-linecap=\"round\"><title>" +
+            _svg_text(normalized[si].label) + "</title></polyline>";
+        let legend_y = frame.y + 14 + si * 18;
+        svg = svg + "<line x1=\"" + str(frame.x + 10) + "\" y1=\"" + str(legend_y) + "\" x2=\"" +
+            str(frame.x + 28) + "\" y2=\"" + str(legend_y) + "\" stroke=\"" + color + "\" stroke-width=\"3\"/>" +
+            "<text x=\"" + str(frame.x + 34) + "\" y=\"" + str(legend_y + 4) +
+            "\" font-family=\"system-ui,sans-serif\" font-size=\"11\" fill=\"#334155\">" +
+            _svg_text(normalized[si].label) + "</text>";
+    }
+    return _svg_result(svg, dims.width, dims.height, map{
+        chart_type: chart_type, series_count: len(normalized), point_count: total,
+        x_min: x_min, x_max: x_max, y_min: y_min, y_max: y_max
+    });
 }
 
 fn chart_line(args) {
-    let series = try args.series catch [];
-    if len(series) == 0 { series = [map{ label: "series", values: try args.values catch [] }]; }
-    let w = sec.clamp(try args.width catch 720, 200, 2400);
-    let h = sec.clamp(try args.height catch 360, 160, 1600);
-    let pad = 40;
-    let maxy = 1.0;
-    let maxn = 1;
-    for si len(series) {
-        let vals = try series[si].values catch [];
-        if len(vals) > maxn { maxn = len(vals); }
-        for i len(vals) {
-            let yv = try vals[i].y catch vals[i];
-            if yv > maxy { maxy = yv; }
-        }
-    }
-    let svg = _svg_open(w, h) + "<rect width=\"100%\" height=\"100%\" fill=\"#ffffff\"/>";
-    let colors = ["#2563eb", "#dc2626", "#16a34a", "#9333ea"];
-    for si len(series) {
-        let vals = try series[si].values catch [];
-        let pts = "";
-        for i len(vals) {
-            let yv = try vals[i].y catch vals[i];
-            let x = pad + ((w - pad * 2) * i) / _max(1, maxn - 1);
-            let y = h - pad - ((h - pad * 2) * yv) / maxy;
-            pts = pts + str(x) + "," + str(y) + " ";
-        }
-        svg = svg + "<polyline points=\"" + pts + "\" fill=\"none\" stroke=\"" + colors[si % len(colors)] + "\" stroke-width=\"2\"/>";
-    }
-    svg = svg + "</svg>";
-    return map{ svg: svg, series: len(series) };
+    _strict_args(args, ["series", "title", "x_label", "y_label", "width", "height"]);
+    if not map_has(args, "series") { throw "series is required"; }
+    return _line_render(args.series, args, "line",
+        _text(try args.x_label catch nil, "x_label", "X"),
+        _text(try args.y_label catch nil, "y_label", "Y"));
 }
 
-fn _max(a, b) { if a > b { return a; } return b; }
-
 fn chart_scatter(args) {
-    let points = try args.points catch try args.data catch [];
-    let w = sec.clamp(try args.width catch 720, 200, 2400);
-    let h = sec.clamp(try args.height catch 360, 160, 1600);
-    let pad = 40;
-    let maxx = 1.0;
-    let maxy = 1.0;
-    for i len(points) {
-        if points[i].x > maxx { maxx = points[i].x; }
-        if points[i].y > maxy { maxy = points[i].y; }
+    _strict_args(args, ["points", "data", "title", "x_label", "y_label", "width", "height"]);
+    let source = _pick_array(args, ["points", "data"], "points", MAX_POINTS);
+    let points = [];
+    let x_min = nil; let x_max = nil; let y_min = nil; let y_max = nil;
+    for i len(source) {
+        let point = _point(source[i], "point");
+        points[len(points)] = point;
+        if x_min == nil or point.x < x_min { x_min = point.x; }
+        if x_max == nil or point.x > x_max { x_max = point.x; }
+        if y_min == nil or point.y < y_min { y_min = point.y; }
+        if y_max == nil or point.y > y_max { y_max = point.y; }
     }
-    let svg = _svg_open(w, h) + "<rect width=\"100%\" height=\"100%\" fill=\"#ffffff\"/>";
+    let dims = _dimensions(args);
+    let title = _title(args, "Scatter Plot");
+    let frame = _chart_frame(dims.width, dims.height, title,
+        _text(try args.x_label catch nil, "x_label", "X"),
+        _text(try args.y_label catch nil, "y_label", "Y"));
+    let svg = frame.svg;
+    let xr = if x_min == x_max { 1 } else { x_max - x_min };
+    let yr = if y_min == y_max { 1 } else { y_max - y_min };
     for i len(points) {
-        let x = pad + ((w - pad * 2) * points[i].x) / maxx;
-        let y = h - pad - ((h - pad * 2) * points[i].y) / maxy;
-        svg = svg + "<circle cx=\"" + str(x) + "\" cy=\"" + str(y) + "\" r=\"4\" fill=\"#2563eb\"/>";
+        let px = frame.x + ((points[i].x - x_min) / xr) * frame.width;
+        let py = frame.y + frame.height - ((points[i].y - y_min) / yr) * frame.height;
+        svg = svg + "<circle cx=\"" + _num(px) + "\" cy=\"" + _num(py) +
+            "\" r=\"4\" fill=\"#2563eb\" fill-opacity=\"0.72\"><title>" +
+            _svg_text(if points[i].label == "" { str(points[i].x) + ", " + str(points[i].y) } else { points[i].label }) +
+            "</title></circle>";
     }
-    svg = svg + "</svg>";
-    return map{ svg: svg, count: len(points) };
+    return _svg_result(svg, dims.width, dims.height, map{
+        chart_type: "scatter", count: len(points), x_min: x_min, x_max: x_max, y_min: y_min, y_max: y_max
+    });
 }
 
 fn chart_timeseries(args) {
-    let data = try args.data catch [];
-    let vals = [];
-    for i len(data) { vals[len(vals)] = map{ x: i, y: try data[i].value catch 0 }; }
-    return chart_line(map{ series: [map{ label: "time", values: vals }], width: try args.width catch 720, height: try args.height catch 360 });
+    _strict_args(args, ["values", "data", "window", "moving_average_window", "title", "width", "height"]);
+    let source = _pick_array(args, ["values", "data"], "values", MAX_POINTS);
+    let window_found = (if map_has(args, "window") { 1 } else { 0 }) +
+        (if map_has(args, "moving_average_window") { 1 } else { 0 });
+    if window_found > 1 { throw "window aliases are mutually exclusive"; }
+    let window = _integer(try args.window catch try args.moving_average_window catch nil,
+        "window", 1, _min(1000, len(source)), _min(5, len(source)));
+    let raw_points = [];
+    let ma_points = [];
+    let timestamps = [];
+    let running = 0.0;
+    for i len(source) {
+        if type(source[i]) != "map" { throw "time-series items must be objects"; }
+        let keys = map_keys(source[i]);
+        for k len(keys) {
+            if keys[k] != "timestamp" and keys[k] != "value" { throw "unknown time-series field: " + str(keys[k]); }
+        }
+        let timestamp = _text(try source[i].timestamp catch nil, "timestamp");
+        if len(timestamp) > 64 { throw "timestamp must be at most 64 characters"; }
+        let value = _finite(try source[i].value catch nil, "time-series value");
+        timestamps[len(timestamps)] = timestamp;
+        raw_points[len(raw_points)] = map{ x: i, y: value };
+        running = running + value;
+        if i >= window { running = running - raw_points[i - window].y; }
+        ma_points[len(ma_points)] = map{ x: i, y: running / _min(i + 1, window) };
+    }
+    let result = _line_render([
+        map{ label: "Value", values: raw_points },
+        map{ label: "Moving average (" + str(window) + ")", values: ma_points }
+    ], map{ title: _title(args, "Time Series"), width: _integer(try args.width catch nil, "width", 320, 2400, 800),
+            height: _integer(try args.height catch nil, "height", 200, 1600, 420) }, "timeseries", "Time", "Value");
+    result.timestamps = timestamps;
+    result.moving_average = [];
+    for i len(ma_points) { result.moving_average[len(result.moving_average)] = ma_points[i].y; }
+    result.window = window;
+    return result;
 }
 
 fn chart_pie(args) {
-    let data = try args.data catch try args.items catch [];
+    _strict_args(args, ["values", "data", "items", "title", "donut", "width", "height"]);
+    let rows = _label_value_rows(args, 100);
     let total = 0.0;
-    for i len(data) { total = total + (try data[i].value catch 0); }
-    if total <= 0 { total = 1.0; }
-    let y = 20;
-    let svg = _svg_open(520, 40 + len(data) * 26) + "<rect width=\"100%\" height=\"100%\" fill=\"#ffffff\"/>";
-    let colors = ["#2563eb", "#dc2626", "#16a34a", "#9333ea", "#ea580c", "#0891b2"];
-    for i len(data) {
-        let v = try data[i].value catch 0;
-        let pct = (v * 100) / total;
-        svg = svg + "<rect x=\"20\" y=\"" + str(y) + "\" width=\"" + str(pct * 3) + "\" height=\"18\" fill=\"" + colors[i % len(colors)] + "\"/>";
-        svg = svg + "<text x=\"340\" y=\"" + str(y + 14) + "\" font-size=\"12\">" + _esc(try data[i].label catch str(i)) + " " + str(num_floor(pct)) + "%</text>";
-        y = y + 26;
+    for i len(rows) {
+        if rows[i].value < 0 { throw "pie values must be non-negative"; }
+        total = total + rows[i].value;
     }
-    svg = svg + "</svg>";
-    return map{ svg: svg, total: total, note: "pblang port renders pie data as proportional SVG legend bars" };
+    if total <= 0 { throw "pie total must be positive"; }
+    let donut = try args.donut catch false;
+    if type(donut) != "bool" { throw "donut must be boolean"; }
+    let dims = _dimensions(args, 500);
+    let title = _title(args, if donut { "Donut Chart" } else { "Pie Chart" });
+    let svg = _svg_open(dims.width, dims.height, title) +
+        "<text x=\"" + _num(dims.width / 2) + "\" y=\"28\" text-anchor=\"middle\" font-family=\"system-ui,sans-serif\" font-size=\"18\" font-weight=\"600\" fill=\"#111827\">" + _svg_text(title) + "</text>";
+    let cx = dims.width * 0.38;
+    let cy = dims.height * 0.52;
+    let radius = _min(dims.width * 0.28, dims.height * 0.34);
+    if len(rows) == 1 {
+        svg = svg + "<circle cx=\"" + _num(cx) + "\" cy=\"" + _num(cy) + "\" r=\"" + _num(radius) +
+            "\" fill=\"" + PALETTE[0] + "\"><title>" + _svg_text(rows[0].label) + ": 100%</title></circle>";
+        if donut { svg = svg + "<circle cx=\"" + _num(cx) + "\" cy=\"" + _num(cy) + "\" r=\"" + _num(radius * 0.55) + "\" fill=\"#ffffff\"/>"; }
+    } else {
+        let angle = 0 - math.PI / 2;
+        for i len(rows) {
+            if rows[i].value > 0 {
+                let next = angle + (rows[i].value / total) * math.TAU;
+                let x1 = cx + radius * math.cos(angle); let y1 = cy + radius * math.sin(angle);
+                let x2 = cx + radius * math.cos(next); let y2 = cy + radius * math.sin(next);
+                let large = if next - angle > math.PI { 1 } else { 0 };
+                let path = "M " + _num(cx) + " " + _num(cy) + " L " + _num(x1) + " " + _num(y1) +
+                    " A " + _num(radius) + " " + _num(radius) + " 0 " + str(large) + " 1 " + _num(x2) + " " + _num(y2) + " Z";
+                svg = svg + "<path d=\"" + path + "\" fill=\"" + PALETTE[i % len(PALETTE)] + "\"><title>" +
+                    _svg_text(rows[i].label) + ": " + _num(rows[i].value * 100 / total) + "%</title></path>";
+                angle = next;
+            }
+        }
+        if donut { svg = svg + "<circle cx=\"" + _num(cx) + "\" cy=\"" + _num(cy) + "\" r=\"" + _num(radius * 0.55) + "\" fill=\"#ffffff\"/>"; }
+    }
+    let legend_step = _max(1, num_ceil(len(rows) / 18));
+    let legend_row = 0;
+    for i len(rows) {
+        if i % legend_step == 0 {
+            let ly = 60 + legend_row * 22;
+            svg = svg + "<rect x=\"" + _num(dims.width * 0.71) + "\" y=\"" + str(ly) +
+                "\" width=\"12\" height=\"12\" rx=\"2\" fill=\"" + PALETTE[i % len(PALETTE)] + "\"/>" +
+                "<text x=\"" + _num(dims.width * 0.71 + 18) + "\" y=\"" + str(ly + 11) +
+                "\" font-family=\"system-ui,sans-serif\" font-size=\"11\" fill=\"#334155\">" +
+                _svg_text(rows[i].label) + "</text>";
+            legend_row = legend_row + 1;
+        }
+    }
+    return _svg_result(svg, dims.width, dims.height, map{
+        chart_type: if donut { "donut" } else { "pie" }, count: len(rows), total: total
+    });
+}
+
+fn _time_value(value, label) {
+    if type(value) == "number" { return _finite(value, label); }
+    let text = _text(value, label);
+    let iso = text;
+    if regex_match(text, "^[0-9]{8}T[0-9]{6}Z?$") {
+        iso = str_slice(text, 0, 4) + "-" + str_slice(text, 4, 6) + "-" + str_slice(text, 6, 8) +
+            "T" + str_slice(text, 9, 11) + ":" + str_slice(text, 11, 13) + ":" + str_slice(text, 13, 15) + "Z";
+    }
+    if validate.is_iso_date(iso) { iso = iso + "T00:00:00Z"; }
+    if not regex_match(iso, "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z?$") or
+       not validate.is_iso_datetime(iso) {
+        throw label + " must be a numeric instant or a UTC ISO-8601 date/time";
+    }
+    return date.parse_unix(iso);
+}
+
+fn _color(value, fallback) {
+    if value == nil { return fallback; }
+    if type(value) != "string" or not regex_match(value, "^#[0-9A-Fa-f]{6}$") {
+        throw "task color must be #RRGGBB";
+    }
+    return value;
 }
 
 fn chart_gantt(args) {
-    let tasks = try args.tasks catch [];
-    let data = [];
+    _strict_args(args, ["tasks", "title", "width", "height"]);
+    let tasks = _pick_array(args, ["tasks"], "tasks", 200);
+    let rows = [];
+    let min_time = nil; let max_time = nil;
     for i len(tasks) {
-        let start = try tasks[i].start_time catch try tasks[i].start catch 0;
-        let end = try tasks[i].end_time catch try tasks[i].end catch start + 1;
-        data[len(data)] = map{ label: try tasks[i].name catch str(i), value: end - start };
+        if type(tasks[i]) != "map" { throw "tasks items must be objects"; }
+        let keys = map_keys(tasks[i]);
+        for k len(keys) {
+            if keys[k] != "name" and keys[k] != "start_time" and keys[k] != "end_time" and
+               keys[k] != "start" and keys[k] != "end" and keys[k] != "color" {
+                throw "unknown task field: " + str(keys[k]);
+            }
+        }
+        let start_aliases = (if map_has(tasks[i], "start_time") { 1 } else { 0 }) + (if map_has(tasks[i], "start") { 1 } else { 0 });
+        let end_aliases = (if map_has(tasks[i], "end_time") { 1 } else { 0 }) + (if map_has(tasks[i], "end") { 1 } else { 0 });
+        if start_aliases != 1 or end_aliases != 1 { throw "each task requires exactly one start and one end field"; }
+        let start_raw = try tasks[i].start_time catch tasks[i].start;
+        let end_raw = try tasks[i].end_time catch tasks[i].end;
+        let start = _time_value(start_raw, "task start");
+        let end = _time_value(end_raw, "task end");
+        if end < start { throw "task end must not precede start"; }
+        let row = map{
+            name: _text(try tasks[i].name catch nil, "task name"), start: start, end: end,
+            start_label: str(start_raw), end_label: str(end_raw),
+            color: _color(try tasks[i].color catch nil, PALETTE[i % len(PALETTE)])
+        };
+        rows[len(rows)] = row;
+        if min_time == nil or start < min_time { min_time = start; }
+        if max_time == nil or end > max_time { max_time = end; }
     }
-    return chart_bar(map{ data: data, width: try args.width catch 720, height: try args.height catch 360 });
+    let requested_h = try args.height catch nil;
+    let natural_h = 90 + len(rows) * 34;
+    let dims = map{
+        width: _integer(try args.width catch nil, "width", 420, 2400, 900),
+        height: _integer(requested_h, "height", _min(200, natural_h), 1600, _min(1600, _max(240, natural_h)))
+    };
+    let title = _title(args, "Gantt Chart");
+    let left = _min(240, _max(120, dims.width * 0.24));
+    let top = 54; let bottom = 24; let right = 28;
+    let plot_w = dims.width - left - right;
+    let plot_h = dims.height - top - bottom;
+    let row_h = plot_h / len(rows);
+    let time_range = if max_time == min_time { 1 } else { max_time - min_time };
+    let svg = _svg_open(dims.width, dims.height, title) +
+        "<text x=\"" + _num(dims.width / 2) + "\" y=\"28\" text-anchor=\"middle\" font-family=\"system-ui,sans-serif\" font-size=\"18\" font-weight=\"600\" fill=\"#111827\">" + _svg_text(title) + "</text>";
+    for i len(rows) {
+        let y = top + i * row_h;
+        let x = left + ((rows[i].start - min_time) / time_range) * plot_w;
+        let width = _max(1, ((rows[i].end - rows[i].start) / time_range) * plot_w);
+        svg = svg + "<line x1=\"" + str(left) + "\" y1=\"" + _num(y + row_h) + "\" x2=\"" +
+            str(left + plot_w) + "\" y2=\"" + _num(y + row_h) + "\" stroke=\"#e2e8f0\"/>" +
+            "<text x=\"" + str(left - 10) + "\" y=\"" + _num(y + row_h / 2 + 4) +
+            "\" text-anchor=\"end\" font-family=\"system-ui,sans-serif\" font-size=\"11\" fill=\"#334155\">" +
+            _svg_text(rows[i].name) + "</text>" +
+            "<rect x=\"" + _num(x) + "\" y=\"" + _num(y + 4) + "\" width=\"" + _num(width) +
+            "\" height=\"" + _num(_max(4, row_h - 8)) + "\" rx=\"3\" fill=\"" + rows[i].color + "\"><title>" +
+            _svg_text(rows[i].name + ": " + rows[i].start_label + " to " + rows[i].end_label) + "</title></rect>";
+    }
+    return _svg_result(svg, dims.width, dims.height, map{
+        chart_type: "gantt", count: len(rows), min_time: min_time, max_time: max_time,
+        preserves_start_offsets: true
+    });
 }
 
 fn chart_dependency_graph(args) {
-    let nodes = try args.nodes catch [];
-    let edges = try args.edges catch [];
-    let dot = "digraph dependencies {\n";
-    for i len(nodes) { dot = dot + "  \"" + _esc(nodes[i]) + "\";\n"; }
+    _strict_args(args, ["nodes", "edges", "title"]);
+    let nodes = _pick_array(args, ["nodes"], "nodes", 1000);
+    let edges = try args.edges catch nil;
+    if type(edges) != "array" or len(edges) > 5000 { throw "edges must contain 0..5000 items"; }
+    let names = map{};
+    let ordered = [];
+    for i len(nodes) {
+        let node = _text(nodes[i], "node");
+        if map_has(names, node) { throw "duplicate dependency node: " + node; }
+        names[node] = true; ordered[len(ordered)] = node;
+    }
+    let title = _title(args, "Dependency Graph");
+    let dot = "digraph \"" + _dot_text(title) + "\" {\n  graph [rankdir=LR, bgcolor=\"transparent\"];\n" +
+        "  node [shape=box, style=\"rounded,filled\", fillcolor=\"#f8fafc\", color=\"#64748b\", fontname=\"sans-serif\"];\n" +
+        "  edge [color=\"#475569\", fontname=\"sans-serif\"];\n";
+    for i len(ordered) { dot = dot + "  \"" + _dot_text(ordered[i]) + "\";\n"; }
     for i len(edges) {
-        dot = dot + "  \"" + _esc(edges[i].from) + "\" -> \"" + _esc(edges[i].to) + "\"";
-        let label = try edges[i].label catch "";
-        if label != "" { dot = dot + " [label=\"" + _esc(label) + "\"]"; }
+        if type(edges[i]) != "map" { throw "edges items must be objects"; }
+        let keys = map_keys(edges[i]);
+        for k len(keys) {
+            if keys[k] != "from" and keys[k] != "to" and keys[k] != "label" { throw "unknown edge field: " + str(keys[k]); }
+        }
+        let from = _text(try edges[i].from catch nil, "edge from");
+        let to = _text(try edges[i].to catch nil, "edge to");
+        if not map_has(names, from) or not map_has(names, to) { throw "edge endpoint is not declared in nodes"; }
+        dot = dot + "  \"" + _dot_text(from) + "\" -> \"" + _dot_text(to) + "\"";
+        let label = try edges[i].label catch nil;
+        if label != nil { dot = dot + " [label=\"" + _dot_text(_text(label, "edge label")) + "\"]"; }
         dot = dot + ";\n";
     }
     dot = dot + "}\n";
-    return map{ dot: dot, nodes: len(nodes), edges: len(edges) };
+    return map{
+        format: "graphviz.dot", dot: dot, nodes: len(nodes), edges: len(edges),
+        escaped_untrusted_text: true, external_rendering_required: true
+    };
 }
 
 fn call_chart(tool, args) {
@@ -181,14 +598,8 @@ fn call_chart(tool, args) {
 
 fn implemented_tools() {
     return [
-        "chart_bar",
-        "chart_histogram",
-        "chart_line",
-        "chart_scatter",
-        "chart_timeseries",
-        "chart_pie",
-        "chart_gantt",
-        "chart_dependency_graph",
+        "chart_bar", "chart_histogram", "chart_line", "chart_scatter",
+        "chart_timeseries", "chart_pie", "chart_gantt", "chart_dependency_graph"
     ];
 }
 

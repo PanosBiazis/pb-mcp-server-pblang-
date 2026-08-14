@@ -1,0 +1,40 @@
+let PIPELINE = import("stdlib:image_pipeline.sapp");
+let BENCH = import("stdlib:benchmark.sapp");
+
+let SOURCE = [];
+for y 64 {
+    let row = [];
+    for x 64 { array_push(row, [num_mod(x * 7, 256), num_mod(y * 11, 256), num_mod((x + y) * 13, 256), 255]); }
+    array_push(SOURCE, row);
+}
+let SOURCE_PNG = PIPELINE.encode_png(SOURCE);
+let OTHER = PIPELINE.annotate(PIPELINE.decode_png(SOURCE_PNG).image, [map{
+    text: "PB", x: 4, y: 12, width: 40, height: 30, color: "red"
+}]).image;
+
+fn compare_batch() {
+    let result = nil;
+    for _i 5 { result = PIPELINE.compare(SOURCE, OTHER); }
+    if result.differing_pixels < 1 { throw "screenshot compare benchmark correctness failure"; }
+    return result;
+}
+
+fn annotate_batch() {
+    let result = nil;
+    for _i 5 { result = PIPELINE.annotate(PIPELINE.decode_png(SOURCE_PNG).image, [map{
+        text: "PB", x: 4, y: 12, width: 40, height: 30, color: "blue"
+    }]); }
+    if result.annotation_count != 1 { throw "screenshot annotate benchmark correctness failure"; }
+    return result;
+}
+
+BENCH.warmup(compare_batch, 1); BENCH.warmup(annotate_batch, 1);
+let compared = BENCH.run("pblang-screenshot-compare-5", compare_batch, 9);
+let annotated = BENCH.run("pblang-screenshot-annotate-5", annotate_batch, 9);
+print json_stringify(map{ format: "pb_mcp.screenshot_pipeline_benchmark.v1",
+    pixels: 4096, operations_per_sample: 5,
+    compare_median_ms_per_operation: compared.median_ms / 5.0,
+    compare_p95_ms_per_operation: compared.p95_ms / 5.0,
+    annotate_median_ms_per_operation: annotated.median_ms / 5.0,
+    annotate_p95_ms_per_operation: annotated.p95_ms / 5.0,
+    external_process: false, screen_capture: false });

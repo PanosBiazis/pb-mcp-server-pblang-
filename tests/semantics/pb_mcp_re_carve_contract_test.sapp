@@ -1,0 +1,43 @@
+let RE = import("src/re_tools.sapp");
+let REGISTRY = import("src/functional_registry.sapp");
+
+fn expect(condition, message) { if not condition { throw message; } }
+fn fails(callable) { return try { callable(); false } catch true; }
+
+let root = "tests/fixtures/.pb-mcp-re-carve"; fs_mkdirs(root);
+let source = []; for i 2048 { source[i] = (i * 17 + 3) % 256; }
+fs_write_bytes(root + "/source.bin", source);
+
+let preview = RE.re_carve(map{ path: root + "/source.bin", offset: 1900, length: 100 });
+expect(not preview.published and preview.carved_bytes == 100 and not preview.range_truncated and
+       preview.preview_bytes == 100 and len(preview.preview_rows) == 7 and
+       preview.preview_rows[0].offset == 1900 and preview.descriptor_bound and not preview.shell_used,
+       "read-only carve returns a bounded descriptor-confined preview");
+
+let suffix = RE.re_carve(map{ path: root + "/source.bin", offset: 2000, length: 100 });
+expect(suffix.carved_bytes == 48 and suffix.range_truncated and not suffix.require_exact,
+       "default carve reports a short EOF range explicitly");
+expect(fails(fn() { RE.re_carve(map{ path: root + "/source.bin", offset: 2000,
+    length: 100, require_exact: true }); }), "exact carve rejects a short EOF range");
+expect(fails(fn() { RE.re_carve(map{ path: root + "/source.bin", offset: 3000, length: 1 }); }),
+       "carve offset beyond EOF fails closed");
+
+let output = root + "/carved.bin";
+let written = RE.re_carve(map{ path: root + "/source.bin", offset: 700,
+    length: 512, output: output, require_exact: true });
+expect(written.published and written.carved_bytes == 512 and written.publication_atomic and
+       written.publication_no_replace and fs_read_bytes(output) == slice(source, 700, 1212),
+       "carved bytes publish atomically to a new file without replacement");
+expect(fails(fn() { RE.re_carve(map{ path: root + "/source.bin", offset: 0,
+    length: 4, output: output }); }), "existing output is never overwritten");
+expect(fs_read_bytes(output) == slice(source, 700, 1212),
+       "failed collision preserves the previously published artifact");
+expect(fails(fn() { RE.re_carve(map{ path: root + "/source.bin", offset: 0,
+    length: 4, output: "../escape.bin" }); }), "output traversal fails closed");
+
+let state = REGISTRY.classify("re_carve", true);
+expect(state.status == "complete" and not state.public_mcp and len(state.evidence_ids) == 3,
+       "re_carve is evidence-backed and private capability-gated");
+
+fs_remove(output); fs_remove(root + "/source.bin"); fs_remove(root);
+print "pb_mcp_re_carve_contract_pass";

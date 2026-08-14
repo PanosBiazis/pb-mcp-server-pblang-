@@ -1,0 +1,52 @@
+let PCM = import("stdlib:audio_pcm.sapp");
+let BENCH = import("stdlib:benchmark.sapp");
+
+let SOURCE = map{ format: PCM.FORMAT, sample_rate: 8000, channels: 1, samples: [] };
+for i 800 {
+    array_push(SOURCE.samples, if i < 200 or i >= 600 { 0 } else { (num_mod(i, 20) - 10) * 1000 });
+}
+let WAV = PCM.encode_wav(SOURCE);
+
+fn transform_batch() {
+    let output = nil;
+    for _i 10 {
+        output = PCM.reverse(PCM.volume(PCM.segment(SOURCE, 0.025, 0.05), 1.5));
+    }
+    if len(output.samples) != 400 { throw "audio transform benchmark correctness failure"; }
+    return output;
+}
+
+fn analysis_batch() {
+    let wave = nil; let silent = nil;
+    for _i 10 {
+        wave = PCM.waveform(SOURCE, 20);
+        silent = PCM.silence_regions(SOURCE, 0.02, -60);
+    }
+    if wave.sample_count != 20 or silent.region_count != 2 {
+        throw "audio analysis benchmark correctness failure";
+    }
+    return silent;
+}
+
+fn codec_batch() {
+    let encoded = nil;
+    for _i 10 { encoded = PCM.encode_wav(PCM.decode_wav(WAV)); }
+    if len(PCM.decode_wav(encoded).samples) != 800 { throw "WAV benchmark correctness failure"; }
+    return encoded;
+}
+
+BENCH.warmup(transform_batch, 1); BENCH.warmup(analysis_batch, 1); BENCH.warmup(codec_batch, 1);
+let transform = BENCH.run("pblang-pcm-transform-10", transform_batch, 9);
+let analysis = BENCH.run("pblang-pcm-analysis-10", analysis_batch, 9);
+let codec = BENCH.run("pblang-wav-roundtrip-10", codec_batch, 9);
+print json_stringify(map{
+    format: "pb_mcp.audio_pcm_benchmark.v1", frames: 800, operations_per_sample: 10,
+    transform: transform, analysis: analysis, codec: codec,
+    transform_median_ms_per_operation: transform.median_ms / 10,
+    transform_p95_ms_per_operation: transform.p95_ms / 10,
+    analysis_median_ms_per_operation: analysis.median_ms / 10,
+    analysis_p95_ms_per_operation: analysis.p95_ms / 10,
+    wav_roundtrip_median_ms_per_operation: codec.median_ms / 10,
+    wav_roundtrip_p95_ms_per_operation: codec.p95_ms / 10,
+    external_process: false
+});

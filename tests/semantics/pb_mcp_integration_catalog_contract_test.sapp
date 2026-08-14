@@ -1,0 +1,100 @@
+let APP = import("src/app_tools.sapp");
+let AI = import("src/ai_tools.sapp");
+let REGISTRY = import("src/functional_registry.sapp");
+let PROTOCOL = import("src/mcp_protocol.sapp");
+
+fn expect(condition, message) {
+    if not condition { throw "FAIL pb_mcp_integration_catalog: " + message; }
+}
+fn rejects(work, message) {
+    if not (try { work(); false } catch true) { throw "FAIL pb_mcp_integration_catalog: " + message; }
+}
+fn public_call(name, args) {
+    return PROTOCOL.handle(map{ jsonrpc: "2.0", id: 8, method: "tools/call",
+        params: map{ name: name, arguments: args } });
+}
+
+let guide = APP.ai_inference_integration_guide(map{});
+expect(guide.format == "pb-mcp.ai_inference_integration_guide.v1"
+    and guide.version == "1.1.0" and guide.read_only and not guide.external_calls
+    and len(guide.integration_types) == 3 and len(guide.prohibited_claims) == 3,
+    "AI guide must publish a versioned, bounded and honest integration boundary");
+rejects(fn() { APP.ai_inference_integration_guide(map{ provider: "hidden" }); },
+    "AI guide accepted unknown or effect-like arguments");
+
+let catalog = APP.gitkraken_cloud_catalog(map{});
+expect(catalog.hosted_tool_count == 11 and len(catalog.tools) == 11
+    and catalog.hosted_tools[0] == "pull_request_list"
+    and not catalog.provider_authenticated and not catalog.hosted_execution_performed,
+    "GitKraken catalog must expose stable structured metadata without hosted claims");
+for i len(catalog.tools) {
+    expect(catalog.tools[i].authentication_required
+        and (catalog.tools[i].effect == "read" or catalog.tools[i].effect == "write"),
+        "every hosted tool requires auth and an explicit effect class");
+}
+rejects(fn() { APP.gitkraken_cloud_catalog(map{ authenticate: true }); },
+    "catalog accepted an effect-like field");
+
+let redirect = APP.gitkraken_hosted_tool_redirect(map{ tool_name: "pull_request_create" });
+expect(redirect.known and redirect.metadata.effect == "write" and redirect.redirect_only
+    and not redirect.external_calls and not redirect.authentication_performed,
+    "known hosted redirect lost security/effect metadata");
+let unknown = APP.gitkraken_hosted_tool_redirect(map{ name: "not-a-tool" });
+expect(not unknown.known and len(unknown.available_tools) == 11
+    and unknown.redirect_only and not unknown.external_calls,
+    "unknown redirect must fail closed with bounded inventory");
+rejects(fn() { APP.gitkraken_hosted_tool_redirect(map{}); },
+    "redirect accepted a missing tool name");
+rejects(fn() { APP.gitkraken_hosted_tool_redirect(map{ name: "a", tool: "b" }); },
+    "redirect aliases were not exclusive");
+rejects(fn() { APP.gitkraken_hosted_tool_redirect(map{ tool: "bad\nname" }); },
+    "redirect accepted control characters");
+
+let denied = AI.ai_stack_probe(map{ stack_type: "toolchain" });
+expect(denied.format == "pb-mcp.ai_stack_probe.v2"
+    and denied.probe_results.summary.version_probes_attempted == 0
+    and denied.probe_results.summary.available_on_path == 0
+    and denied.probe_results.summary.available_but_version_blocked_by_gate
+        == denied.probe_results.summary.programs_checked,
+    "default AI probe must report an honest fully blocked state");
+for i len(denied.probe_results.tools) {
+    expect(denied.probe_results.tools[i].status == "probe_blocked_by_gate"
+        and not denied.probe_results.tools[i].available_on_path
+        and not denied.probe_results.tools[i].version_probe_allowed,
+        "blocked probes must not fabricate path availability");
+}
+rejects(fn() { AI.ai_stack_probe(map{ stack_type: "unknown" }); },
+    "AI probe accepted unknown stack type");
+rejects(fn() { AI.ai_stack_probe(map{ stack_type: "ai", execute: true }); },
+    "AI probe accepted unknown effect-like arguments");
+
+let runtime = "../pblang/target/release/pblang";
+let live = proc_spawn_wait("/usr/bin/env", [
+    "PB_NETWORK_PROFILE=local", "PB_TERMINAL_ENABLE=1", "PB_TERMINAL_ALLOW=git",
+    runtime, "run", "tests/fixtures/pb_mcp_ai_stack_probe_enabled_fixture.sapp", "--allow-all"
+]);
+expect(live.exit_code == 0
+    and str_contains(live.stdout, "pb_mcp_ai_stack_probe_enabled_fixture_pass"),
+    "real gated AI probe fixture failed: " + live.stderr);
+
+let completed_names = ["ai_inference_integration_guide", "gitkraken_cloud_catalog",
+    "gitkraken_hosted_tool_redirect", "ai_stack_probe"];
+for ni len(completed_names) {
+    let name = completed_names[ni];
+    let state = REGISTRY.classify(name, true);
+    expect(state.status == "complete" and state.public_mcp and len(state.evidence_ids) == 3,
+        str(name) + " does not have complete public evidence");
+}
+expect(not REGISTRY.validate_arguments("gitkraken_hosted_tool_redirect",
+    map{ name: "a", tool: "b" }).ok,
+    "public schema did not enforce exact alias selection");
+expect(not REGISTRY.validate_arguments("ai_stack_probe", map{ stack_type: "bad" }).ok,
+    "public schema did not enforce stack type enum");
+let response = public_call("gitkraken_hosted_tool_redirect", map{ tool: "issues_list" });
+expect(not response.value.result.isError and response.value.result.structuredContent.known,
+    "strict redirect is not callable through public MCP");
+let rejected = public_call("ai_stack_probe", map{ execute: true });
+expect(rejected.value.error.code == -32602,
+    "public MCP accepted an effect-like AI probe extension");
+
+print "pb_mcp_integration_catalog_contract_pass";

@@ -1,0 +1,101 @@
+let SYSTEM = import("src/system_tools.sapp");
+let FUNCTIONAL = import("src/functional_registry.sapp");
+
+fn fail(message) { throw "FAIL service control: " + message; }
+fn expect(value, message) { if not value { fail(message); } }
+fn rejected(callable) { return try { callable(); false } catch true; }
+
+fn process_result(command_ok, stdout = "", stderr = "", exit_code = 0) {
+    return map{ ok: true, completed: true, process_group_terminated: true,
+        output_truncated: false, stdout_utf8: true, stderr_utf8: true,
+        command_ok: command_ok, stdout: stdout, stderr: stderr, exit_code: exit_code };
+}
+
+fn backend(active = "inactive", unit_file = "disabled", mode = "normal") {
+    let state = map{ load: "loaded", active: active, sub: "dead", unit_file: unit_file,
+        calls: 0, shows: 0, mutations: 0, last_argv: [] };
+    let runner = fn(argv, ignored) {
+        state.calls = state.calls + 1; state.last_argv = argv;
+        if len(argv) > 0 and argv[0] == "show" {
+            state.shows = state.shows + 1;
+            return process_result(true, "LoadState=" + state.load + "\nActiveState=" + state.active
+                + "\nSubState=" + state.sub + "\nUnitFileState=" + state.unit_file + "\n");
+        }
+        state.mutations = state.mutations + 1;
+        if mode == "command-fail" { return process_result(false, "secret-output", "private-error", 1); }
+        if mode != "mismatch" {
+            if argv[0] == "start" or argv[0] == "restart" or argv[0] == "reload" {
+                state.active = "active"; state.sub = "running";
+            }
+            if argv[0] == "stop" { state.active = "inactive"; state.sub = "dead"; }
+            if argv[0] == "enable" { state.unit_file = "enabled"; }
+            if argv[0] == "disable" { state.unit_file = "disabled"; }
+        }
+        return process_result(true, "private-command-output");
+    };
+    return map{ state: state, runner: runner };
+}
+
+for valid in ["ssh.service", "user@1000.service", "dbus-org.example:agent.service"] {
+    expect(SYSTEM._service_name(valid) == valid, "valid bounded unit must survive: " + valid);
+}
+for invalid in ["", "--now", "../ssh.service", "bad unit", "unit/service", "x\n.service"] {
+    expect(rejected(fn() { SYSTEM._service_name(invalid); }), "unsafe unit must fail: " + invalid);
+}
+for action in ["start", "stop", "restart", "reload", "enable", "disable",
+               "status", "is-active", "is-enabled"] {
+    expect(SYSTEM._service_action(action) == action, "supported action must normalize: " + action);
+}
+expect(rejected(fn() { SYSTEM._service_action("mask"); }), "unpublished destructive action must fail");
+
+let inspect = backend("active", "enabled");
+let status = SYSTEM._service_control_transaction("fixture.service", "status", inspect.runner);
+expect(status.ok and status.verified and not status.changed and status.predicate
+       and inspect.state.shows == 1 and inspect.state.mutations == 0
+       and not status.raw_output_exposed,
+    "status must use one bounded state query and no mutation");
+let active = SYSTEM._service_control_transaction("fixture.service", "is-active", inspect.runner);
+let enabled = SYSTEM._service_control_transaction("fixture.service", "is-enabled", inspect.runner);
+expect(active.predicate and enabled.predicate and inspect.state.mutations == 0,
+    "boolean inspections must remain side-effect free");
+
+for action in ["start", "restart", "reload", "stop", "enable", "disable"] {
+    let initial_active = if action == "stop" { "active" } else { "inactive" };
+    let initial_file = if action == "disable" { "enabled" } else { "disabled" };
+    let effect = backend(initial_active, initial_file);
+    let result = SYSTEM._service_control_transaction("fixture.service", action, effect.runner);
+    expect(result.ok and result.changed and result.verified and effect.state.shows == 2
+           and effect.state.mutations == 1 and not result.raw_output_exposed
+           and result.literal_argv and not result.shell_used,
+        "mutation must execute once and verify post-state: " + action);
+}
+
+let failed = backend("inactive", "disabled", "command-fail");
+let failed_result = SYSTEM._service_control_transaction("fixture.service", "start", failed.runner);
+expect(not failed_result.ok and not failed_result.changed and not failed_result.verified
+       and not str_contains(json_stringify(failed_result), "secret-output")
+       and not str_contains(json_stringify(failed_result), "private-error"),
+    "command failure must be redacted and cannot claim success");
+
+let mismatch = backend("inactive", "disabled", "mismatch");
+let mismatch_result = SYSTEM._service_control_transaction("fixture.service", "start", mismatch.runner);
+expect(not mismatch_result.ok and not mismatch_result.changed and not mismatch_result.verified,
+    "post-state mismatch must fail closed");
+
+let absent = backend(); absent.state.load = "not-found";
+let absent_result = SYSTEM._service_control_transaction("absent.service", "status", absent.runner);
+expect(not absent_result.ok and absent.state.mutations == 0,
+    "missing unit must fail before executing an action");
+
+let registry = FUNCTIONAL.classify("sys_service_control", true);
+expect(registry.status == "complete" and not registry.public_mcp and len(registry.evidence_ids) == 5,
+    "registry publishes exact private completion evidence");
+expect(FUNCTIONAL.validate_arguments("sys_service_control", map{
+    service: "fixture.service", action: "restart"
+}).ok and not FUNCTIONAL.validate_arguments("sys_service_control", map{
+    service: "fixture.service", action: "restart", typo: true
+}).ok and not FUNCTIONAL.validate_arguments("sys_service_control", map{
+    service: "../fixture.service", action: "restart"
+}).ok, "registry enforces exact systemd schema");
+
+print "pb_mcp_service_control_contract_pass";
