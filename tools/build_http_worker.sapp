@@ -1,0 +1,27 @@
+// Build and attest the import-free PBCK used by the live HTTP process executor.
+
+let FREEZE = import("stdlib:freeze.sapp");
+let JSON = import("stdlib:json.sapp");
+
+let SOURCE = "src/http_worker.sapp";
+let ARTIFACT = "release/PB-MCP-http-worker.pbck";
+let METADATA = "release/PB-MCP-http-worker.json";
+
+let built = FREEZE.build_project(SOURCE, ARTIFACT, ".");
+if not built.ok { throw "HTTP worker build failed: " + str(try built.error catch built.stage); }
+let report = map{
+    format: "pb_mcp.http-worker-build.v1", source: SOURCE, artifact: ARTIFACT,
+    artifact_sha256: built.sha256, worker_fingerprint: built.sha256,
+    input_graph_sha256: built.input_graph_sha256,
+    manifest_sha256: built.manifest_sha256,
+    dependency_digests: built.dependency_digests,
+    module_order: built.module_order, modules: built.modules,
+    bytes: built.bytes, execution_gate: true
+};
+let staged = METADATA + ".tmp-" + str_slice(sha256(str(now_ms()) +
+    base64_encode_bytes(random_bytes(16))), 0, 20);
+fs_write(staged, JSON.stringify(report));
+if not (try { fs_rename(staged, METADATA); true } catch false) {
+    try fs_remove(staged) catch nil; throw "HTTP worker metadata publication failed";
+}
+print JSON.stringify(report);

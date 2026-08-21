@@ -84,8 +84,22 @@ fn main() {
     expect(sync.ok and sync.status == "pending" and sync.participants == [a, b] and
            sync.confirmed_count == 0 and sync.participant_count == 2 and
            sync.snapshot_sha256 == sha256("{\"revision\":1}") and
-           sync.persisted and sync.atomic and sync.lock_serialized,
+           sync.persisted and sync.atomic and sync.lock_serialized and
+           not sync.initiator_identity_authenticated and
+           sync.confirmation_identity_authenticated and sync.caller_asserted_identity_accepted,
         "sync all must persist deterministic bounded two-phase state");
+
+    let scoped_initiator = "agent-" + repeat("a", 32);
+    let v2_mac = coordination.confirmation_mac(sync.sync_id, a, sync.snapshot_sha256,
+        sync.deadline_ms, key_a);
+    let v3_mac = coordination.confirmation_mac(sync.sync_id, a, sync.snapshot_sha256,
+        sync.deadline_ms, key_a, "alpha_org", scoped_initiator);
+    let cross_org_mac = coordination.confirmation_mac(sync.sync_id, a, sync.snapshot_sha256,
+        sync.deadline_ms, key_a, "beta_org", scoped_initiator);
+    let cross_initiator_mac = coordination.confirmation_mac(sync.sync_id, a, sync.snapshot_sha256,
+        sync.deadline_ms, key_a, "alpha_org", "agent-" + repeat("b", 32));
+    expect(v3_mac != v2_mac and v3_mac != cross_org_mac and v3_mac != cross_initiator_mac,
+        "v3 confirmation MAC binds organization and authenticated initiator without colliding with v2");
 
     let outsider = try coordination.agent_sync_confirm_tool(map{
         sync_id: sync.sync_id, agent: "outsider-" + suffix,

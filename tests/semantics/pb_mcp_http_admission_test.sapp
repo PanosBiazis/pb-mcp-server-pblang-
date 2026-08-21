@@ -58,6 +58,51 @@ fn req(token = nil) {
 }
 
 let token = "0123456789abcdef0123456789abcdef";
+let preflight_denied = SERVER.transport_preflight_authenticated(req(), token);
+expect(not preflight_denied.allowed and preflight_denied.response.status == 401,
+       "transport preflight rejects a missing bearer before body admission");
+let admitted_request = req(token);
+let retained_request = admitted_request;
+let preflight_allowed = SERVER.transport_preflight_authenticated(admitted_request, token);
+expect(preflight_allowed.allowed,
+       "transport preflight explicitly admits a valid bearer");
+expect(type(try admitted_request._pb_mcp_context catch nil) == "map" and
+       admitted_request._pb_mcp_context.identity_mode == "legacy" and
+       admitted_request._pb_mcp_context.tools_read,
+       "transport preflight binds server-owned authorization context to the request");
+expect(type(try retained_request._pb_mcp_context catch nil) == "map" and
+       retained_request._pb_mcp_context.tools_read,
+       "preflight authorization context survives the bounded server's retained request alias");
+let wrong_type = req(token);
+wrong_type.headers["Content-Type"] = "text/plain";
+let preflight_type = SERVER.transport_preflight_authenticated(wrong_type, token);
+expect(not preflight_type.allowed and preflight_type.response.status == 415,
+       "transport preflight rejects an invalid MCP content type before body admission");
+let preflight_gate = ADMISSION.create(map{
+    max_requests: 10, window_ms: 60000, max_identities: 1,
+    auth_max_failures: 1, auth_window_ms: 60000
+});
+expect(SERVER.transport_preflight_authenticated(req(), token, preflight_gate).response.status == 401,
+       "transport preflight accounts the first invalid bearer");
+let preflight_throttled = SERVER.transport_preflight_authenticated(req(), token, preflight_gate);
+expect(preflight_throttled.response.status == 429 and
+       map_has(preflight_throttled.response.headers, "Retry-After"),
+       "transport preflight throttles repeated invalid bearers before body admission");
+let options = map{ method: "OPTIONS", path: "/mcp", headers: map{} };
+expect(SERVER.transport_preflight_authenticated(options, token).allowed,
+       "body-free CORS preflight remains available without authentication");
+options.headers["Content-Length"] = "0";
+expect(SERVER.transport_preflight_authenticated(options, token).allowed,
+       "explicitly empty CORS preflight remains available");
+options.headers["Content-Length"] = "1";
+let options_body = SERVER.transport_preflight_authenticated(options, token);
+expect(not options_body.allowed and options_body.response.status == 400,
+       "unauthenticated CORS preflight cannot reserve a request body");
+expect(SERVER.LIVE_HTTP_MAX_BODY_BYTES < SERVER.MAX_REQUEST_BODY_BYTES,
+       "live native transport publishes its stricter verified body ceiling");
+expect(SERVER.live_http_inflight_limit(true) == 2 and
+       SERVER.live_http_inflight_limit(false) == 8,
+       "memory-heavy isolated workers use the verified two-request concurrency cap");
 let live_gate = ADMISSION.create(map{ max_requests: 1, window_ms: 60000, max_identities: 1 });
 expect(SERVER.handler_authenticated_limited(req(), token, live_gate).status == 401,
        "unauthenticated traffic is denied before consuming authenticated quota");

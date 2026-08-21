@@ -1,0 +1,355 @@
+let IDENTITY = import("src/identity_tools.sapp");
+let SERVER = import("src/server.sapp");
+let RESOURCE = import("src/resource_store.sapp");
+let COORD = import("src/agent_coordination_tools.sapp");
+let AGENT_IDENTITY = import("src/agent_identity.sapp");
+let DIRFS = import("stdlib:linux_dirfs.sapp");
+
+fn expect(value, message) { if not value { throw "FAIL agent tenant isolation: " + message; } }
+
+fn request(token, tool, args = nil) {
+    if args == nil { args = map{}; }
+    return map{ method: "POST", path: "/call", headers: map{
+        Authorization: "Bearer " + token, "Content-Type": "application/json"
+    }, body: json_stringify(map{ tool: tool, args: args }) };
+}
+
+fn mcp_request(token, tool, args = nil) {
+    if args == nil { args = map{}; }
+    return map{ method: "POST", path: "/mcp", headers: map{
+        Authorization: "Bearer " + token, "Content-Type": "application/json",
+        Accept: "application/json, text/event-stream", "MCP-Protocol-Version": "2025-06-18"
+    }, body: json_stringify(map{ jsonrpc: "2.0", id: 7, method: "tools/call",
+        params: map{ name: tool, arguments: args } }) };
+}
+
+fn call(token, storage, tool, args = nil) {
+    return SERVER.handler_identity_authenticated(request(token, tool, args), storage);
+}
+
+fn remove_context(context, sync_id = nil) {
+    let root = try RESOURCE.open_context(context, false) catch nil;
+    if root == nil { return; }
+    try DIRFS.remove_file(root, "agent-bus.jsonl") catch nil;
+    try DIRFS.remove_file(root, "agent-bus.lock") catch nil;
+    try DIRFS.remove_file(root, "audit-log.jsonl") catch nil;
+    try DIRFS.remove_file(root, "audit-log.lock") catch nil;
+    if sync_id != nil {
+        try DIRFS.remove_file(root, "agent-sync/" + sync_id + ".json") catch nil;
+        try DIRFS.remove_file(root, "agent-sync/state.lock") catch nil;
+        try DIRFS.remove(root, "agent-sync") catch nil;
+    }
+    DIRFS.close(root);
+    try fs_remove(context.root) catch nil;
+}
+
+fn main() {
+    if (try env_get("PB_MCP_TENANT_TEST_CHILD") catch "") != "1" {
+        let child = proc_spawn_wait("/usr/bin/env", [
+            "PB_MCP_TENANT_TEST_CHILD=1", "PB_NETWORK_PROFILE=local",
+            "PB_IAM_WRITE_ENABLE=1", "PB_IAM_ADMIN_ENABLE=1",
+            "PB_AGENT_BUS_WRITE_ENABLE=1", "PB_AGENT_SYNC_ENABLE=1",
+            "PB_HISTORY_READ_ENABLE=1", "PB_LOG_AUDIT_READ_ENABLE=1",
+            "PB_PROJECT_TEST_ENABLE=1", "PB_SYNC_TEST_MAX_FILES=2",
+            "PB_SYNC_TEST_MAX_BYTES=1200",
+            "../pblang/target/release/pblang", "run",
+            "tests/semantics/pb_mcp_agent_tenant_isolation_contract_test.sapp", "--allow-all"
+        ]);
+        expect(child.exit_code == 0 and
+            str_contains(child.stdout, "pb_mcp_agent_tenant_isolation_contract_pass"),
+            "isolated contract failed: " + child.stderr);
+        print "pb_mcp_agent_tenant_isolation_contract_pass";
+        return;
+    }
+
+    let suffix = str_slice(sha256(str(now_ms()) + base64_encode_bytes(random_bytes(16))), 0, 20);
+    let config_root = "/tmp/pb-mcp-tenant-" + suffix;
+    let storage = IDENTITY.store(config_root + "/identity");
+    IDENTITY.call_with_store("identity_bootstrap", map{
+        display_name: "Alice", organization_id: "alpha_org", organization_name: "Alpha"
+    }, "alice", storage);
+    IDENTITY.call_with_store("organization_create", map{
+        organization_id: "beta_org", name: "Beta"
+    }, "alice", storage);
+    IDENTITY.call_with_store("organization_create", map{
+        organization_id: "gamma_org", name: "Gamma"
+    }, "alice", storage);
+    IDENTITY.call_with_store("user_create", map{ user_id: "bob", display_name: "Bob" }, "alice", storage);
+    IDENTITY.call_with_store("user_create", map{ user_id: "eve", display_name: "Eve" }, "alice", storage);
+    IDENTITY.call_with_store("organization_member_set", map{
+        organization_id: "alpha_org", user_id: "bob", role: "member"
+    }, "alice", storage);
+    IDENTITY.call_with_store("organization_member_set", map{
+        organization_id: "alpha_org", user_id: "eve", role: "viewer"
+    }, "alice", storage);
+    let alpha_issued = IDENTITY.call_with_store("identity_credential_create", map{
+        organization_id: "alpha_org", label: "Alpha session"
+    }, "alice", storage);
+    let beta_issued = IDENTITY.call_with_store("identity_credential_create", map{
+        organization_id: "beta_org", label: "Beta session"
+    }, "alice", storage);
+    let gamma_issued = IDENTITY.call_with_store("identity_credential_create", map{
+        organization_id: "gamma_org", label: "Gamma session"
+    }, "alice", storage);
+    let bob_issued = IDENTITY.call_with_store("identity_credential_create", map{
+        organization_id: "alpha_org", user_id: "bob", label: "Bob alpha session"
+    }, "alice", storage);
+    let eve_issued = IDENTITY.call_with_store("identity_credential_create", map{
+        organization_id: "alpha_org", user_id: "eve", label: "Eve alpha session"
+    }, "alice", storage);
+    let alpha_token = alpha_issued.value.token; let beta_token = beta_issued.value.token;
+    let gamma_token = gamma_issued.value.token; let bob_token = bob_issued.value.token;
+    let eve_token = eve_issued.value.token;
+    let alice_alpha_agent = AGENT_IDENTITY.derive("alice", "alpha_org");
+    let alice_beta_agent = AGENT_IDENTITY.derive("alice", "beta_org");
+    let bob_alpha_agent = AGENT_IDENTITY.derive("bob", "alpha_org");
+
+    let stateless = call(gamma_token, storage, "agent_patch_plan", map{
+        goal: "verify stateless routing", files: ["src/router.sapp"],
+        changes: ["keep helpers context-free"], verification: ["run contract"]
+    });
+    let playbook = call(gamma_token, storage, "agent_coordination_playbook", map{});
+    let gamma_context = RESOURCE.context(storage, "gamma_org");
+    let gamma_root = try RESOURCE.open_context(gamma_context, false) catch nil;
+    if gamma_root != nil { DIRFS.close(gamma_root); }
+    expect(stateless.status == 200 and stateless.json.ok and playbook.json.ok and gamma_root == nil,
+        "stateless agent helpers remain usable without creating an organization resource directory");
+
+    let alpha_write = call(alpha_token, storage, "agent_send", map{
+        from_agent: alice_alpha_agent, to_agent: "worker", topic: "private-alpha",
+        message: "alpha-only-body"
+    });
+    let beta_write = call(beta_token, storage, "agent_send", map{
+        from_agent: alice_beta_agent, to_agent: "worker", topic: "private-beta",
+        message: "beta-only-body"
+    });
+    expect(alpha_write.status == 200 and alpha_write.json.ok and
+           beta_write.status == 200 and beta_write.json.ok and
+           alpha_write.json.authenticated_agent_id == alice_alpha_agent and
+           beta_write.json.authenticated_agent_id == alice_beta_agent,
+        "both organizations can publish to their own private bus");
+    let impersonation = call(bob_token, storage, "agent_send", map{
+        from_agent: alice_alpha_agent, to_agent: "worker", topic: "forged",
+        message: "caller asserted another principal's agent identity"
+    });
+    let mcp_impersonation = SERVER.handler_identity_authenticated(
+        mcp_request(bob_token, "agent_send", map{
+            from_agent: alice_alpha_agent, to_agent: "worker", topic: "forged-mcp",
+            message: "MCP caller asserted another principal's agent identity"
+        }), storage);
+    let bob_write = call(bob_token, storage, "agent_send", map{
+        from_agent: bob_alpha_agent, to_agent: "worker", topic: "private-bob",
+        message: "authenticated bob message"
+    });
+    expect(not impersonation.json.ok and mcp_impersonation.json.result.isError and
+           bob_write.json.ok and
+           bob_write.json.value.from_agent == bob_alpha_agent,
+        "both HTTP tool endpoints prevent one principal publishing as another in one organization");
+    let alpha_id = alpha_write.json.value.id;
+
+    let alpha_recent = call(alpha_token, storage, "agent_recent", map{ limit: 20 });
+    let beta_recent = call(beta_token, storage, "agent_recent", map{ limit: 20 });
+    let alpha_text = json_stringify(alpha_recent.json);
+    let beta_text = json_stringify(beta_recent.json);
+    expect(str_contains(alpha_text, "alpha-only-body") and not str_contains(alpha_text, "beta-only-body") and
+           str_contains(beta_text, "beta-only-body") and not str_contains(beta_text, "alpha-only-body"),
+        "recent messages are isolated by server-owned organization scope");
+    let bob_recent = call(bob_token, storage, "agent_recent", map{ limit: 20 });
+    expect(str_contains(json_stringify(bob_recent.json), "alpha-only-body") and
+           not str_contains(json_stringify(bob_recent.json), "beta-only-body"),
+        "different authenticated principals in one organization share only that organization namespace");
+
+    let asked = call(alpha_token, storage, "ask_agents", map{
+        question: "organization-private-question", from_agent: alice_alpha_agent,
+        topic: "private-question", timeout_ms: 0
+    });
+    let beta_after_ask = call(beta_token, storage, "agent_recent", map{ limit: 50 });
+    expect(asked.status == 200 and asked.json.ok and
+           not str_contains(json_stringify(beta_after_ask.json), "organization-private-question"),
+        "ask_agents preserves the private bus context through its polling query");
+
+    let beta_exact = call(beta_token, storage, "agent_get_message", map{ message_id: alpha_id });
+    expect(beta_exact.status == 200 and beta_exact.json.ok and not beta_exact.json.value.found,
+        "exact message lookup does not reveal another organization's identifier");
+    let beta_mcp = SERVER.handler_identity_authenticated(
+        mcp_request(beta_token, "agent_recent", map{ limit: 20 }), storage);
+    expect(beta_mcp.status == 200 and not beta_mcp.json.result.isError and
+           str_contains(json_stringify(beta_mcp.json), "beta-only-body") and
+           not str_contains(json_stringify(beta_mcp.json), "alpha-only-body"),
+        "MCP tools/call preserves the same organization resource scope");
+    let alpha_history = call(alpha_token, storage, "history_bus_replay", map{ limit: 20 });
+    let beta_history = call(beta_token, storage, "history_bus_replay", map{ limit: 20 });
+    expect(str_contains(json_stringify(alpha_history.json), "alpha-only-body") and
+           not str_contains(json_stringify(alpha_history.json), "beta-only-body") and
+           str_contains(json_stringify(beta_history.json), "beta-only-body") and
+           not str_contains(json_stringify(beta_history.json), "alpha-only-body"),
+        "history replay uses the same organization namespace as agent queries");
+
+    let forged_path = call(beta_token, storage, "agent_recent", map{
+        _bus_path: ".mint-mcp/agent-bus.jsonl", limit: 20
+    });
+    let forged_org = call(beta_token, storage, "agent_recent", map{
+        organization_id: "alpha_org", limit: 20
+    });
+    let forged_history = call(beta_token, storage, "history_bus_replay", map{
+        path: ".mint-mcp/agent-bus.jsonl", limit: 20
+    });
+    let generic_legacy = call(beta_token, storage, "read_file", map{
+        path: ".mint-mcp/agent-bus.jsonl"
+    });
+    let alias_diff = call(beta_token, storage, "sandbox_diff", map{
+        from: ".mint-mcp/agent-bus.jsonl", to: "README.md"
+    });
+    let alias_convert = call(beta_token, storage, "convert_document", map{
+        input: ".pb-mcp-private/private.txt", output_format: "txt"
+    });
+    let nested_alias = call(beta_token, storage, "workflow_validate", map{
+        workflow: map{ nodes: [map{ id: "node-1", metadata: map{
+            sources: [".\\.mint-mcp\\agent-bus.jsonl"]
+        } }] }
+    });
+    expect(not forged_path.json.ok and not forged_org.json.ok and not forged_history.json.ok and
+           not generic_legacy.json.ok and not alias_diff.json.ok and not alias_convert.json.ok and
+           not nested_alias.json.ok and str_contains(nested_alias.json.error, "private or legacy"),
+        "all nested path aliases deny generic access to legacy private resources");
+
+    let alpha_context = RESOURCE.context(storage, "alpha_org");
+    let filler_line = json_stringify(map{ format: "pb_mcp.organization-audit.v1",
+        request_id: "filler", timestamp_ms: 1, phase: "finished",
+        agent_id: "principal-filler", principal_fingerprint: "principal-filler",
+        tool_name: "agent_handoff", result_status: "ok", padding: str_repeat("x", 900) }) + "\n";
+    let filler = str_repeat(filler_line, 240);
+    RESOURCE.append_journal(alpha_context, "audit-log.jsonl", "audit-log.lock",
+        str_to_bytes(filler), 1048576);
+    let alpha_handoff = call(alpha_token, storage, "agent_handoff", map{
+        from_agent: alice_alpha_agent, to_agent: "worker", headline: "private handoff",
+        body: "alpha handoff body"
+    });
+    expect(alpha_handoff.json.ok and alpha_handoff.json.audit_persisted,
+        "alpha effectful call returns success only after private audit completion");
+    let alpha_audit = call(alpha_token, storage, "log_audit_query", map{
+        tool_name: "agent_handoff", limit: 20
+    });
+    let beta_audit = call(beta_token, storage, "log_audit_query", map{
+        tool_name: "agent_handoff", limit: 20
+    });
+    let alpha_calls = call(alpha_token, storage, "history_tool_calls", map{ limit: 100 });
+    let actor_id = "principal-" + str_slice(sha256(
+        "pb-mcp-principal.v2\nalpha_org\nalice"), 0, 24);
+    let beta_actor_id = "principal-" + str_slice(sha256(
+        "pb-mcp-principal.v2\nbeta_org\nalice"), 0, 24);
+    let actor_audit = call(alpha_token, storage, "log_audit_query", map{
+        agent_id: actor_id, tool_name: "agent_handoff", limit: 20
+    });
+    let viewer_audit = call(eve_token, storage, "log_audit_query", map{ limit: 20 });
+    let viewer_history = call(eve_token, storage, "history_tool_calls", map{ limit: 20 });
+    let viewer_search = call(eve_token, storage, "history_search_past_calls", map{
+        query: "agent_handoff", limit: 20
+    });
+    let audit_before_denied_identity = call(alpha_token, storage, "log_audit_query", map{ limit: 100 });
+    let denied_identity_mutation = call(eve_token, storage, "organization_update", map{
+        organization_id: "alpha_org", name: "Unauthorized rename"
+    });
+    let audit_after_denied_identity = call(alpha_token, storage, "log_audit_query", map{ limit: 100 });
+    let started_id = ""; let finished_id = "";
+    for ai len(alpha_audit.json.value.entries) {
+        let entry = alpha_audit.json.value.entries[ai];
+        if (try entry.phase catch "") == "started" { started_id = try entry.request_id catch ""; }
+        if (try entry.phase catch "") == "finished" { finished_id = try entry.request_id catch ""; }
+    }
+    let projected_timestamp = "";
+    for hi len(alpha_calls.json.value.entries) {
+        let entry = alpha_calls.json.value.entries[hi];
+        if (try entry.tool_name catch "") == "agent_handoff" { projected_timestamp = str(try entry.timestamp catch ""); }
+    }
+    expect(alpha_audit.json.ok and alpha_audit.json.value.organization_private and
+           alpha_audit.json.value.total == 20 and alpha_audit.json.value.result_truncated and
+           alpha_audit.json.value.selected_from_tail and beta_audit.json.value.total == 0 and
+           alpha_audit.json.value.entries[19].request_id == alpha_handoff.json.audit_request_id and
+           alpha_audit.json.value.entries[19].phase == "finished",
+        "recent raw audit records remain visible and isolated after a journal exceeds the response window");
+    expect(actor_id != beta_actor_id and actor_audit.json.value.total >= 2 and
+           started_id != "" and started_id == finished_id,
+        "audit records retain one tenant-local actor/request id without cross-organization correlation");
+    expect(projected_timestamp != "" and alpha_calls.json.value.selected_from_tail and
+           str_contains(json_stringify(alpha_calls.json), "agent_handoff"),
+        "projected history selects recent records and preserves millisecond timestamps");
+    expect(not viewer_audit.json.ok and not viewer_history.json.ok and not viewer_search.json.ok,
+        "viewer role cannot read raw, projected, or searched audit data without audit.read");
+    expect(not denied_identity_mutation.json.ok and
+           audit_before_denied_identity.json.value.total == audit_after_denied_identity.json.value.total,
+        "denied identity mutations cannot churn the organization dispatch journal");
+
+    let beta_context = RESOURCE.context(storage, "beta_org");
+    let forged_sync_initiator = try {
+        COORD.call_agent_coordination_scoped("agent_sync_all_tool", map{
+            from_agent: "caller-selected-agent", participants: ["worker"],
+            state_snapshot: "{}", timeout_ms: 30000
+        }, alpha_context, alice_alpha_agent, "alpha_org");
+        false
+    } catch true;
+    expect(forged_sync_initiator,
+        "authenticated scoped synchronization rejects a caller-selected initiator before key access");
+    let key = "0123456789abcdef0123456789abcdef";
+    let sync = COORD.agent_sync_all_tool(map{
+        _resource_context: alpha_context, _identity_keys: map{ worker: key },
+        from_agent: "alpha-agent", participants: ["worker"],
+        state_snapshot: "{\"revision\":1}", timeout_ms: 30000
+    });
+    let sync_snapshot = RESOURCE.snapshot(alpha_context, "agent-sync/" + sync.sync_id + ".json", 262144);
+    expect(str_starts_with(sync.state_path, "organization-private:/agent-sync/") and
+           sync_snapshot.exists and sync_snapshot.race_resistant,
+        "scoped sync publishes through the private mode-0600 resource contract and reports a logical path");
+    let quota_rejected = try {
+        COORD.agent_sync_all_tool(map{
+            _resource_context: alpha_context, _identity_keys: map{ worker: key },
+            from_agent: "alpha-agent", participants: ["worker"],
+            state_snapshot: "{\"revision\":2}", timeout_ms: 30000
+        });
+        false
+    } catch true;
+    expect(quota_rejected,
+        "per-organization aggregate byte quota rejects growth after bounded cleanup");
+    let baseline_payload_size = len("{\"revision\":1}");
+    let padding_size = 1200 - sync_snapshot.size_bytes - 32 + baseline_payload_size;
+    if padding_size < 1 { padding_size = 1; }
+    let beta_sync = COORD.agent_sync_all_tool(map{
+        _resource_context: beta_context, _identity_keys: map{ worker: key },
+        from_agent: "beta-agent", participants: ["worker"],
+        state_snapshot: str_repeat("q", padding_size), timeout_ms: 30000
+    });
+    let beta_mac = COORD.confirmation_mac(beta_sync.sync_id, "worker", beta_sync.snapshot_sha256,
+        beta_sync.deadline_ms, key);
+    let rewrite_quota_rejected = try {
+        COORD.agent_sync_confirm_tool(map{
+            _resource_context: beta_context, _identity_keys: map{ worker: key },
+            sync_id: beta_sync.sync_id, agent: "worker", confirmation_mac: beta_mac
+        });
+        false
+    } catch true;
+    expect(rewrite_quota_rejected,
+        "confirmation rewrite cannot grow a private sync state past the aggregate byte quota");
+    let mac = COORD.confirmation_mac(sync.sync_id, "worker", sync.snapshot_sha256,
+        sync.deadline_ms, key);
+    let cross_sync = try {
+        COORD.agent_sync_confirm_tool(map{
+            _resource_context: beta_context, _identity_keys: map{ worker: key },
+            sync_id: sync.sync_id, agent: "worker", confirmation_mac: mac
+        });
+        false
+    } catch true;
+    expect(cross_sync, "sync state is inaccessible from another organization namespace");
+
+    remove_context(alpha_context, sync.sync_id); remove_context(beta_context, beta_sync.sync_id);
+    remove_context(gamma_context);
+    try fs_remove(config_root + "/identity/resources") catch nil;
+    let identity_root = DIRFS.open_absolute(storage.root, false, true);
+    if identity_root.ok {
+        DIRFS.remove_file(identity_root, "iam.json"); DIRFS.remove_file(identity_root, "iam.lock");
+        DIRFS.close(identity_root);
+    }
+    try fs_remove(storage.root) catch nil; try fs_remove(config_root) catch nil;
+    print "pb_mcp_agent_tenant_isolation_contract_pass";
+}
+
+main();

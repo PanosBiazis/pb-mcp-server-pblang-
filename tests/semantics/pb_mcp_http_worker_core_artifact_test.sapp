@@ -1,0 +1,84 @@
+let PROCESS = import("stdlib:linux_process.sapp");
+let JSON = import("stdlib:json.sapp");
+let PATH = import("stdlib:path.sapp");
+
+fn expect(value, message) {
+    if not value { throw "FAIL core worker artifact: " + message; }
+}
+
+let metadata = JSON.parse(fs_read("release/PB-MCP-http-worker-core.json"));
+let runtime = try env_get("PBLANG_BIN") catch "";
+expect(str_starts_with(runtime, "/"), "current PBLang runtime path must be absolute");
+
+fn request_id() {
+    return str_slice(sha256(str(now_ms()) +
+        base64_encode_bytes(random_bytes(16))), 0, 24);
+}
+
+fn envelope(tool_name = "text_stats", deadline_ms = nil) {
+    let id = request_id();
+    if deadline_ms == nil { deadline_ms = num_floor(now_ms() + 10000); }
+    return map{
+    format: "pb_mcp.http-worker.request.v2", deadline_ms: deadline_ms,
+    shard_id: metadata.shard_id, generation_digest: metadata.generation_digest,
+    worker_fingerprint: metadata.worker_fingerprint,
+    context: map{ format: "pb_mcp.http-context.v2", request_id: id,
+        options: false, identity_mode: "legacy", principal: "worker_test",
+        organization_id: nil, credential_id: nil,
+        tools_read: true, tools_execute: false },
+    call: map{ format: "pb_mcp.worker-call.v1", tool_name: tool_name,
+        arguments: map{ text: "one two two" }, protocol_id: "direct-v1",
+        request_id: id }
+    };
+}
+
+fn run_worker(request, expected_fingerprint = nil) {
+    if expected_fingerprint == nil { expected_fingerprint = metadata.worker_fingerprint; }
+    let started = PROCESS.start_fixed([runtime],
+    [PATH.absolute("release/PB-MCP-http-worker-core.pbck"), "--allow-all"], map{
+        timeout_secs: 10, max_output_bytes: 65536, max_file_bytes: 1048576,
+        max_memory_bytes: 536870912, max_cpu_seconds: 10,
+        max_open_files: 64, max_processes: 2048, startup_timeout_ms: 5000,
+        stdin_bytes: str_to_bytes(JSON.stringify(request) + "\n"),
+        environment: map{
+            PB_MCP_WORKER_FINGERPRINT: expected_fingerprint,
+            PB_MCP_LEGACY_WORKER: "1"
+        }, inherit_environment: false
+    });
+    expect(started.ok, "bounded fixed worker process must start: " +
+        str(try started.error catch "unknown launcher error"));
+    let result = PROCESS.finish(started, 12000);
+    expect(result.ok and result.command_ok and result.process_group_terminated and
+           not result.output_truncated and result.stderr == "",
+        "worker process must finish cleanly within all resource bounds");
+    return JSON.parse(str_trim(result.stdout));
+}
+
+fn expect_refused(response, label) {
+    expect(not response.ok and response.format == "pb_mcp.http-worker.response.v2" and
+           response.error == "isolated HTTP worker refused or failed the request" and
+           not map_has(response, "output"), label + " must fail closed without details");
+}
+
+let response = run_worker(envelope());
+expect(response.ok and response.format == "pb_mcp.http-worker.response.v2" and
+       response.output.ok and response.output.tool == "text_stats" and
+       response.output.shard_id == metadata.shard_id and
+       response.output.generation_digest == metadata.generation_digest and
+       response.output.value.rough_words == 3,
+    "frozen core shard must execute one exact allowlisted call");
+
+let wrong_shard = envelope();
+wrong_shard.shard_id = "other-read-v1";
+expect_refused(run_worker(wrong_shard), "wrong shard identity");
+
+expect_refused(run_worker(envelope("system_exec")), "tool outside shard allowlist");
+
+let wrong_fingerprint = envelope();
+wrong_fingerprint.worker_fingerprint = sha256("different-worker-artifact");
+expect_refused(run_worker(wrong_fingerprint), "wrong artifact fingerprint");
+
+expect_refused(run_worker(envelope("text_stats", num_floor(now_ms() - 1))),
+    "expired deadline");
+
+print "pb_mcp_http_worker_core_artifact_pass";

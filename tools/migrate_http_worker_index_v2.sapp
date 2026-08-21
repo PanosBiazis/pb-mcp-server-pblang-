@@ -1,0 +1,130 @@
+// Migrate one externally anchored v1 worker index to authenticated v2 payload
+// geometry without rebuilding or rewriting the already verified launcher.
+
+let JSON = import("stdlib:json.sapp");
+let SECURE = import("stdlib:secure_file.sapp");
+let DIRFS = import("stdlib:linux_dirfs.sapp");
+let RECOVERY = import("src/http_worker_runtime_recovery.sapp");
+
+let INDEX_PATH = "release/PB-MCP-http-workers.json";
+let MAX_INDEX_BYTES = RECOVERY.MAX_INDEX_BYTES;
+
+let release_fs = nil;
+let release_lock = nil;
+
+fn close_release_guard() {
+    let ok = true;
+    if release_fs != nil and release_lock != nil and
+       (try release_lock.active catch false) and
+       not DIRFS.release_lock(release_fs, release_lock) { ok = false; }
+    release_lock = nil;
+    if release_fs != nil and (try release_fs.ok catch false) and
+       not DIRFS.close(release_fs) { ok = false; }
+    release_fs = nil;
+    return ok;
+}
+
+fn fail(message) {
+    close_release_guard();
+    throw "HTTP worker index migration failed: " + message;
+}
+fn digest(bytes) { return sha256(base64_encode_bytes(bytes)); }
+fn hex_digest(value) {
+    return type(value) == "string" and regex_match(value, "^[0-9a-f]{64}$");
+}
+
+let anchor = try env_get("PB_MCP_PREVIOUS_WORKER_INDEX_SHA256") catch "";
+if not hex_digest(anchor) { fail("a lowercase external v1 index anchor is required"); }
+release_fs = DIRFS.open("release", false, false);
+if not release_fs.ok { fail("release directory cannot be opened securely"); }
+let release_meta = DIRFS.metadata(release_fs, "root");
+if not release_meta.ok or release_meta.kind != "directory" or
+   bit_and(release_meta.mode, 18) != 0 {
+    fail("release directory must not be group- or world-writable");
+}
+release_lock = DIRFS.acquire_lock(release_fs,
+    ".http-worker-release.lock", 300000, 10);
+if not release_lock.ok { fail("release migration lock is unavailable"); }
+let before = DIRFS.read_bytes(release_fs,
+    "PB-MCP-http-workers.json", MAX_INDEX_BYTES);
+if not before.ok or digest(before.bytes) != anchor {
+    fail("current worker index does not match the external v1 anchor");
+}
+let index = try JSON.parse(bytes_to_str(before.bytes)) catch nil;
+if type(index) != "map" or (try index.format catch "") != "pb_mcp.http-worker-index.v1"
+   or (try index.digest_encoding catch "") != "sha256(base64(bytes))"
+   or type(try index.shards catch nil) != "array" or len(index.shards) != 1 {
+    fail("only one strict v1 worker shard can be migrated");
+}
+
+let temporary_root = "/tmp/pb-mcp-index-v2-migration-" +
+    str_slice(sha256(base64_encode_bytes(random_bytes(32))), 0, 32);
+let private_temporary = SECURE.create_private_directory_new(temporary_root);
+if type(private_temporary) != "map" or not private_temporary.ok {
+    fail("private migration directory could not be created");
+}
+let temporary = temporary_root + "/runtime";
+let report = nil;
+try { report = RECOVERY.recover(anchor, temporary); }
+catch {
+    try SECURE.remove_file(temporary, false) catch nil;
+    try SECURE.remove(temporary_root, false) catch nil;
+    fail("anchored v1 launcher recovery verification failed");
+}
+let removed = SECURE.remove_file(temporary, false);
+if type(removed) != "map" or not removed.ok {
+    fail("v1 migration verification output could not be removed cleanly");
+}
+let directory_removed = SECURE.remove(temporary_root, false);
+if type(directory_removed) != "map" or not directory_removed.ok {
+    fail("private migration directory could not be removed cleanly");
+}
+if type(report) != "map" or not (try report.ok catch false)
+   or (try report.source_index_format catch "") != "pb_mcp.http-worker-index.v1"
+   or not (try report.legacy_scan catch false) {
+    fail("v1 migration verification output could not be removed cleanly");
+}
+
+let current = DIRFS.read_bytes(release_fs,
+    "PB-MCP-http-workers.json", MAX_INDEX_BYTES);
+if not current.ok or digest(current.bytes) != anchor {
+    fail("worker index changed during migration verification");
+}
+let shard = index.shards[0];
+let runtime_bytes = report.bytes;
+let core_bytes = shard.launcher_bytes - report.core_offset;
+if report.runtime_offset < 0 or runtime_bytes < 4
+   or report.runtime_offset + runtime_bytes != report.core_offset
+   or core_bytes < 5 or report.core_offset + core_bytes != shard.launcher_bytes {
+    fail("verified v1 payload geometry is inconsistent");
+}
+index.format = "pb_mcp.http-worker-index.v2";
+shard.embedded_runtime_offset = report.runtime_offset;
+shard.embedded_runtime_bytes = runtime_bytes;
+shard.embedded_core_offset = report.core_offset;
+shard.embedded_core_bytes = core_bytes;
+let migrated = str_to_bytes(JSON.stringify(index));
+let published = DIRFS.write_atomic(release_fs,
+    "PB-MCP-http-workers.json", migrated, false);
+if type(published) != "map" or not published.ok {
+    fail("v2 worker index could not be published atomically");
+}
+if not (try published.durability_verified catch false) {
+    fail("v2 worker index could not be published atomically");
+}
+let verified = DIRFS.read_bytes(release_fs,
+    "PB-MCP-http-workers.json", MAX_INDEX_BYTES);
+if not verified.ok or verified.bytes != migrated {
+    fail("published v2 worker index failed read-back verification");
+}
+let result = map{ok:true,format:"pb_mcp.http-worker-index-migration.v1",
+    from:"pb_mcp.http-worker-index.v1",to:index.format,index:INDEX_PATH,
+    index_sha256:digest(migrated),launcher_rewritten:false,
+    launcher_sha256:shard.launcher_sha256,launcher_bytes:shard.launcher_bytes,
+    runtime_offset:report.runtime_offset,runtime_bytes:runtime_bytes,
+    core_offset:report.core_offset,core_bytes:core_bytes,
+    external_trust_anchor_required:true,temporary_runtime_removed:true,
+    private_temporary_directory_removed:true,
+    bounded_memory:true,release_lock_held:true,durability_verified:true};
+if not close_release_guard() { fail("release lock could not be closed cleanly"); }
+print JSON.stringify(result);

@@ -1,0 +1,22 @@
+// Recover the exact privacy-checked runtime from an externally anchored
+// self-contained worker launcher. Intended only for deterministic re-bundling
+// when the PBCK payload changes but the runtime payload does not.
+
+let JSON = import("stdlib:json.sapp");
+let SECURE = import("stdlib:secure_file.sapp");
+let RECOVERY = import("src/http_worker_runtime_recovery.sapp");
+
+let expected_anchor = try env_get("PB_MCP_PREVIOUS_WORKER_INDEX_SHA256") catch "";
+let output = try env_get("PB_MCP_RECOVERED_RUNTIME_OUTPUT") catch "";
+let create_parent = try env_get("PB_MCP_CREATE_PRIVATE_RECOVERY_PARENT") catch "";
+if create_parent != "" and create_parent != "0" and create_parent != "1" {
+    throw "PB_MCP_CREATE_PRIVATE_RECOVERY_PARENT must be empty, 0 or 1";
+}
+if create_parent == "1" {
+    let parent = try path_dirname(output) catch "";
+    let created = SECURE.create_private_directory_new(parent);
+    if type(created) != "map" or not created.ok {
+        throw "recovery output parent must be absent and exclusively creatable as mode 0700";
+    }
+}
+print JSON.stringify(RECOVERY.recover(expected_anchor, output));

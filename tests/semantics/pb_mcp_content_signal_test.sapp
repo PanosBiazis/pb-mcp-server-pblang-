@@ -1,0 +1,169 @@
+let Tools = import("../../src/content_signal_tools.sapp");
+let Router = import("../../src/router.sapp");
+let Functional=import("../../src/functional_registry.sapp");
+let MCP=import("../../src/mcp_protocol.sapp");
+let Pipeline = import("stdlib:image_pipeline.sapp");
+
+fn require(value, message) { if not value { throw "content signal MCP test failed: " + message; } }
+
+let caps = Router.call("content_signal_capabilities", map{});
+require(caps.ok and caps.value.implementation == "pblang"
+    and not caps.value.filesystem_effects, "capabilities must be routed and side-effect free");
+
+let source = str_to_bytes("MCP" + strfromcharcode(8203) + " sample");
+let args = map{ filename: "sample.txt", data_base64: base64_encode_bytes(source) };
+let inspected = Router.call("content_signal_inspect", args);
+require(inspected.ok and inspected.value.ok and inspected.value.suspicious,
+    "router inspection must detect hidden Unicode");
+require(not str_contains(json_stringify(inspected.value), "MCP sample"),
+    "inspection reports must not expose source or cleaned text");
+
+let cleaned = Router.call("content_signal_clean", args);
+require(cleaned.ok and cleaned.value.ok and cleaned.value.verified
+    and cleaned.value.attribution_preserved,
+    "router cleaning must return verified conservative output");
+require(bytes_to_str(base64_decode_bytes(cleaned.value.data_base64)) == "MCP sample",
+    "router output must contain cleaned bytes");
+require(not map_has(cleaned.value, "bytes"), "MCP output must not expose raw numeric byte arrays");
+require(not str_contains(json_stringify(cleaned.value.before), "MCP sample")
+    and not str_contains(json_stringify(cleaned.value.after), "MCP sample"),
+    "cleaning evidence must not duplicate content outside the explicit output field");
+
+let batch=Router.call("content_signal_batch",map{operation:"clean",items:[
+    map{filename:"first.txt",data_base64:base64_encode_bytes(source)},
+    map{filename:"second.txt",data_base64:base64_encode_bytes(source)}
+],options:map{mode:"conservative"},stop_on_error:true});
+require(batch.ok and batch.value.ok and batch.value.processed==2 and batch.value.passed==2
+    and batch.value.policy_reused and not batch.value.filesystem_effects
+    and not batch.value.network_effects and not batch.value.process_effects,
+    "bounded batch must reuse policy without external effects");
+require(bytes_to_str(base64_decode_bytes(batch.value.reports[0].data_base64))=="MCP sample"
+    and not map_has(batch.value.reports[0],"bytes") and not batch.value.content_exposed,
+    "batch outputs must remain canonical and private");
+require(not map_has(batch.value.reports[0],"input_digest")
+    and not str_contains(json_stringify(batch.value.reports[0].before),"MCP sample"),
+    "batch reports must not expose content fingerprints or text");
+
+let evaluated = Router.call("content_signal_rewrite_evaluate", map{
+    source: "Process 42 files in 8 seconds.",
+    candidate: "In 8 seconds, process all 42 files."
+});
+require(evaluated.ok and evaluated.value.ok and evaluated.value.numbers_preserved,
+    "rewrite evidence tool must preserve numeric facts without side effects");
+require(not evaluated.value.content_exposed and not map_has(evaluated.value,"candidate"),
+    "rewrite evidence must not reflect candidate content");
+require(not Router.call("content_signal_rewrite", map{
+    filename: "x.txt", data_base64: base64_encode_bytes(str_to_bytes("Rewrite 42 files.")),
+    options: map{ model: "local-model", candidates: 1 }
+}).ok, "live rewrite must require explicit local-network opt-in");
+let selected = Router.call("content_signal_rewrite_select", map{
+    filename: "x.txt", data_base64: base64_encode_bytes(str_to_bytes("Process 42 files in 8 seconds.")),
+    candidates: ["Everything finished.", "In 8 seconds, process all 42 files."], options: map{}
+});
+require(selected.ok and selected.value.ok and not selected.value.network_access,
+    "candidate rewrite must execute without a model or network access");
+require(not selected.value.content_exposed and not map_has(selected.value,"text")
+    and not map_has(selected.value.selected,"candidate"),
+    "candidate rewrite report must expose only the explicit output byte field");
+
+let hook_args=map{filename:"x.txt",data_base64:base64_encode_bytes(str_to_bytes("Process 42 files in 8 seconds.")),
+    options:map{mode:"technical",candidates:1}};
+require(not Router.call("content_signal_rewrite_hook_create",hook_args).ok,
+    "Codex handoff must require explicit content-sharing confirmation");
+hook_args.confirm_external_content_sharing=true;
+let hook_created=Router.call("content_signal_rewrite_hook_create",hook_args);
+require(hook_created.ok and hook_created.value.ok and not hook_created.value.credentials_exposed
+    and not map_has(hook_created.value,"request"),"privacy-reviewed Codex hook request");
+let hook_request=json_parse(bytes_to_str(base64_decode_bytes(hook_created.value.request_json_base64)));
+let hook_response=map{format:"pbwatermarks.model-hook-response.v1",request_id:hook_request.request_id,
+    source_digest:hook_request.source_digest,candidates:["In 8 seconds, process all 42 files."]};
+let hook_accepted=Router.call("content_signal_rewrite_hook_accept",map{
+    request_json_base64:hook_created.value.request_json_base64,
+    response_json_base64:base64_encode_bytes(str_to_bytes(json_stringify(hook_response))),options:map{}
+});
+require(hook_accepted.ok and hook_accepted.value.ok and not hook_accepted.value.content_exposed
+    and bytes_to_str(base64_decode_bytes(hook_accepted.value.data_base64))=="In 8 seconds, process all 42 files.",
+    "digest-bound Codex hook response must be selected without report content leakage");
+
+let password_probe=Router.call("content_signal_inspect",map{filename:"sample.txt",data_base64:base64_encode_bytes(source),
+    options:map{pdf_password:"synthetic-sensitive-password"}});
+require(password_probe.ok and password_probe.value.policy.pdf_password_redacted
+    and not str_contains(json_stringify(password_probe),"synthetic-sensitive-password"),
+    "MCP result must not reflect a supplied PDF password");
+
+fn solid(width, height, color) {
+    let image = []; let y = 0;
+    while y < height {
+        let row = []; let x = 0;
+        while x < width { array_push(row, slice(color, 0, 4)); x = x + 1; }
+        array_push(image, row); y = y + 1;
+    }
+    return image;
+}
+let image = solid(3, 3, [20, 80, 180, 255]); image[1][1] = [255, 0, 0, 255];
+let mask = solid(3, 3, [0, 0, 0, 255]); mask[1][1] = [255, 255, 255, 255];
+let image_base64 = base64_encode_bytes(Pipeline.encode_png(image));
+let inpainted = Router.call("content_signal_inpaint", map{
+    filename: "sample.png", data_base64: image_base64,
+    mask_base64: base64_encode_bytes(Pipeline.encode_png(mask)),
+    options: map{ max_pixels: 9 }
+});
+require(inpainted.ok and inpainted.value.ok and inpainted.value.masked_pixels == 1
+    and inpainted.value.unmasked_pixels_preserved,
+    "inpaint route must execute and return verified canonical image data");
+let regenerated = Router.call("content_signal_regenerate", map{
+    filename: "sample.png", data_base64: image_base64,
+    options: map{ max_pixels: 9, strength: 0.25, passes: 1 }
+});
+require(regenerated.ok and regenerated.value.ok and regenerated.value.changed
+    and regenerated.value.structure_verified,
+    "regeneration route must execute and verify its encoded result");
+let external_image = solid(3, 3, [20, 80, 180, 255]);
+external_image[1][1] = [100, 20, 120, 255];
+let selected_regeneration = Router.call("content_signal_regenerate_select", map{
+    filename: "sample.png", data_base64: image_base64,
+    candidates_base64: [base64_encode_bytes(Pipeline.encode_png(external_image))],
+    options: map{ max_pixels: 9, maximum_mean_absolute_error: 64.0 }
+});
+require(selected_regeneration.ok and selected_regeneration.value.ok
+    and selected_regeneration.value.provider_independent,
+    "external regeneration candidate must pass bounded visual-integrity verification");
+let mask_options = map{ mode: "color", region: map{ x: 0, y: 0, width: 3, height: 3 },
+    color: [255, 0, 0], tolerance: 0, dilate_radius: 0, max_pixels: 9 };
+let generated_mask = Router.call("content_signal_mask", map{
+    filename: "sample.png", data_base64: image_base64, options: mask_options
+});
+require(generated_mask.ok and generated_mask.value.ok
+    and generated_mask.value.selected_pixels == 1,
+    "mask tool must execute bounded criterion-based selection");
+let auto_inpainted = Router.call("content_signal_auto_inpaint", map{
+    filename: "sample.png", data_base64: image_base64, mask_options: mask_options,
+    options: map{ max_pixels: 9, max_mask_fraction: 0.5 }
+});
+require(auto_inpainted.ok and auto_inpainted.value.ok
+    and auto_inpainted.value.mask.selected_pixels == 1,
+    "auto-inpaint tool must generate and apply its bounded mask");
+
+require(not Router.call("content_signal_inspect",
+    map{ filename: "../private.txt", data_base64: "QQ==" }).ok,
+    "path-shaped filenames must fail through structured router error");
+require(not Router.call("content_signal_clean",
+    map{ filename: "x.txt", data_base64: "A===" }).ok,
+    "noncanonical base64 must fail through structured router error");
+
+require(len(Tools.tool_list()) == 14, "extended tool surface must remain explicit");
+for name in Tools.tool_list() {
+    let state=Functional.classify(name,true);
+    require(state.status=="complete" and (name=="content_signal_capabilities" or not state.public_mcp),
+        "every content-signal route must have an evidence-backed private schema");
+}
+let anonymous=MCP.handle(map{jsonrpc:"2.0",id:91,method:"tools/call",params:map{
+    name:"content_signal_clean",arguments:args
+}});
+require(map_has(anonymous.value,"error"),"anonymous MCP callers must not invoke private content processing");
+let authenticated=MCP.handle_as(map{jsonrpc:"2.0",id:92,method:"tools/call",params:map{
+    name:"content_signal_clean",arguments:args
+}},"test-principal");
+require(not authenticated.value.result.isError and authenticated.value.result.structuredContent.verified,
+    "authenticated MCP callers must reach the exact-schema content engine");
+print "pb_mcp_content_signal_pass";

@@ -1,0 +1,50 @@
+let AUTH = import("src/http_worker_auth.sapp");
+let IDENTITY = import("src/identity_tools.sapp");
+let DIRFS = import("stdlib:linux_dirfs.sapp");
+
+fn expect(value, message) { if not value { throw "FAIL HTTP worker auth: " + message; } }
+
+let suffix = str_slice(sha256(str(now_ms()) +
+    base64_encode_bytes(random_bytes(16))), 0, 20);
+let root = "/tmp/pb-mcp-worker-auth-" + suffix;
+let storage = IDENTITY.store(root);
+fn cleanup() {
+    let held = DIRFS.open_absolute(root, false, true);
+    if held.ok {
+        DIRFS.remove_file(held, "iam.json"); DIRFS.remove_file(held, "iam.lock");
+        DIRFS.close(held);
+    }
+    try fs_remove(root) catch nil;
+}
+cleanup();
+
+IDENTITY.call_with_store("identity_bootstrap", map{
+    display_name: "Alice", organization_id: "acme", organization_name: "Acme"
+}, "alice", storage);
+let issued = IDENTITY.call_with_store("identity_credential_create", map{
+    organization_id: "acme", label: "Worker test"
+}, "alice", storage);
+let credential_id = issued.value.credential.id;
+
+fn context() {
+    return map{ format: "pb_mcp.http-context.v2",
+        request_id: "0123456789abcdef01234567", options: false,
+        identity_mode: "multi-user", principal: "alice",
+        organization_id: "acme", credential_id: credential_id,
+        tools_read: false, tools_execute: false };
+}
+
+let active = AUTH.resolve(context(), root);
+expect(active.ok and active.tools_read and active.tools_execute and
+       active.principal == "alice" and active.organization_id == "acme" and
+       active.iam_revision != nil,
+    "fresh IAM state overrides stale parent permission booleans");
+let forged = context(); forged.organization_id = "other_org";
+expect(not AUTH.resolve(forged, root).ok, "cross-organization credential substitution rejected");
+IDENTITY.call_with_store("identity_credential_revoke", map{
+    credential_id: credential_id
+}, "alice", storage);
+expect(not AUTH.resolve(context(), root).ok, "credential revocation wins before worker execution");
+
+cleanup();
+print "pb_mcp_http_worker_auth_pass";

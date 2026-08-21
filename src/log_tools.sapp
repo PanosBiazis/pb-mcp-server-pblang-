@@ -2,6 +2,7 @@
 
 let JSON = import("stdlib:json.sapp");
 let sec = import("src/security.sapp");
+let RESOURCE = import("src/resource_store.sapp");
 
 let MAX_SOURCE_CHARS = 200000;
 let MAX_LINES = 20000;
@@ -70,6 +71,22 @@ fn _lines(text) {
     let out = [];
     for i count { out[len(out)] = split[i]; }
     return out;
+}
+
+// Keep the newest complete JSONL records inside the response character and
+// line budgets. Selecting whole lines avoids partial UTF-8/JSON records.
+fn _tail_window(text, max_chars) {
+    let all = _lines(text);
+    let reverse = []; let chars = 0; let i = len(all) - 1;
+    while i >= 0 and len(reverse) < MAX_LINES {
+        let cost = len(all[i]) + 1;
+        if chars + cost > max_chars { break; }
+        reverse[len(reverse)] = all[i]; chars = chars + cost; i = i - 1;
+    }
+    let lines = [];
+    for ri len(reverse) { lines[len(lines)] = reverse[len(reverse) - ri - 1]; }
+    return map{ lines: lines, chars: chars, source_line_count: len(all),
+        omitted: i >= 0, line_budget_truncated: len(all) > len(lines) };
 }
 
 fn _snapshot(args, capability = "PB_LOG_ACCESS_ENABLE", fixed_path = nil) {
@@ -573,12 +590,13 @@ fn _optional_filter(value, label) {
     return _text(value, label, 256);
 }
 
-fn log_audit_query(args) {
+fn _log_audit_query(args, resource_context = nil) {
     _strict(args, ["agent_id", "tool_name", "since_ms", "limit", "max_chars"]);
     let agent = _optional_filter(try args.agent_id catch nil, "agent_id");
     let tool = _optional_filter(try args.tool_name catch nil, "tool_name");
     let since = _integer(try args.since_ms catch nil, "since_ms", 0, 9007199254740991, 0);
     let limit = _integer(try args.limit catch nil, "limit", 1, MAX_RESULTS, 100);
+    let max_chars = _integer(try args.max_chars catch nil, "max_chars", 1, MAX_SOURCE_CHARS, MAX_SOURCE_CHARS);
     let audit_path = AUDIT_PATH;
     if sec.bool_env("PB_PROJECT_TEST_ENABLE", false) {
         let test_path = try env_get("PB_LOG_AUDIT_TEST_PATH") catch nil;
@@ -586,9 +604,33 @@ fn log_audit_query(args) {
             audit_path = sec.safe_rel_path(str(test_path), "");
         }
     }
-    let snapshot = _snapshot(args, "PB_LOG_AUDIT_READ_ENABLE", audit_path);
-    let rows = []; let matched = 0; let invalid = 0;
-    for i snapshot.process_line_count {
+    let snapshot = map{};
+    let loaded = nil;
+    if resource_context == nil {
+        sec.require_trusted("log read", "PB_LOG_AUDIT_READ_ENABLE");
+        loaded = sec.read_project_text_info(audit_path, sec.MAX_PROJECT_READ_CHARS);
+    } else {
+        sec.require_trusted("log read", "PB_LOG_AUDIT_READ_ENABLE");
+        RESOURCE.validate(resource_context);
+        let private_loaded = RESOURCE.snapshot(resource_context, "audit-log.jsonl", sec.MAX_PROJECT_READ_CHARS);
+        loaded = map{ text: if private_loaded.exists { bytes_to_str(private_loaded.bytes) } else { "" },
+            path: private_loaded.path, size_bytes: private_loaded.size_bytes,
+            truncated: private_loaded.truncated, race_resistant: private_loaded.race_resistant };
+    }
+    let tail = _tail_window(loaded.text, max_chars);
+    let visible_text = str_join(tail.lines, "\n");
+    snapshot = map{
+        path: loaded.path, lines: tail.lines, source_chars: len(visible_text),
+        source_bytes: len(str_to_bytes(visible_text)), source_size_bytes: loaded.size_bytes,
+        source_truncated: loaded.truncated or tail.omitted,
+        line_budget_truncated: tail.line_budget_truncated,
+        visible_line_count: len(tail.lines), process_line_count: len(tail.lines),
+        source_line_count: tail.source_line_count,
+        race_resistant: loaded.race_resistant, bounded_prefix: false, bounded_tail: true
+    };
+    let reverse = []; let matched = 0; let invalid = 0;
+    let i = snapshot.process_line_count - 1;
+    while i >= 0 {
         let entry = try JSON.parse(str_trim(snapshot.lines[i])) catch nil;
         if type(entry) != "map" { if str_trim(snapshot.lines[i]) != "" { invalid = invalid + 1; } }
         else {
@@ -599,14 +641,36 @@ fn log_audit_query(args) {
                 type(timestamp) == "number" and timestamp >= since;
             if accepted {
                 matched = matched + 1;
-                if len(rows) < limit { rows[len(rows)] = entry; }
+                if len(reverse) < limit { reverse[len(reverse)] = entry; }
             }
         }
+        i = i - 1;
     }
+    let rows = [];
+    for ri len(reverse) { rows[len(rows)] = reverse[len(reverse) - ri - 1]; }
     let out = _meta(snapshot, rows, matched, limit);
     out.format = "pb_mcp.log_audit_query.v1"; out.entries = rows; out.total = len(rows);
-    out.invalid_lines = invalid; out.fixed_audit_path = audit_path == AUDIT_PATH;
+    out.invalid_lines = invalid; out.fixed_audit_path = resource_context == nil and audit_path == AUDIT_PATH;
+    out.organization_private = resource_context != nil;
+    out.selected_from_tail = true;
     return out;
+}
+
+fn log_audit_query(args) { return _log_audit_query(args, nil); }
+
+fn call_log_scoped(tool, args, resource_context) {
+    if tool != "log_audit_query" { return nil; }
+    if args == nil { args = map{}; }
+    if type(args) != "map" { throw "log arguments must be an object"; }
+    let scoped = map{}; let keys = map_keys(args);
+    for i len(keys) {
+        if str_starts_with(keys[i], "_") or keys[i] == "organization_id" or
+           keys[i] == "tenant_id" or keys[i] == "resource_root" {
+            throw "audit resource scope is server-owned and cannot be supplied in arguments";
+        }
+        scoped[keys[i]] = args[keys[i]];
+    }
+    return _log_audit_query(scoped, resource_context);
 }
 
 fn call_log(tool, args) {
@@ -632,7 +696,7 @@ fn implemented_tools() {
     ];
 }
 
-export implemented_tools, call_log,
+export implemented_tools, call_log, call_log_scoped,
        log_level_summary, log_search, log_tail, log_parse_json,
        log_parse_nginx, log_parse_syslog, log_error_cluster,
        log_time_range_filter, log_export, log_audit_query;

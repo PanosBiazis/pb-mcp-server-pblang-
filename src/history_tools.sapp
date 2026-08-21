@@ -3,6 +3,7 @@
 let JSON = import("stdlib:json.sapp");
 let sec = import("src/security.sapp");
 let git = import("src/git_tools.sapp");
+let RESOURCE = import("src/resource_store.sapp");
 
 fn _args(args, allowed) {
     if args == nil { args = map{}; }
@@ -33,12 +34,24 @@ fn _text(value, label, maximum, required = false) {
     return value;
 }
 
-fn _jsonl(path) {
+fn _jsonl(path, resource_context = nil) {
     sec.require_trusted("history JSONL read", "PB_HISTORY_READ_ENABLE");
-    path = sec.safe_rel_path(path, "");
-    if path == "" { throw "history path is required"; }
-    let loaded = sec.read_project_text_info(path, sec.MAX_PROJECT_READ_CHARS);
-    let lines = str_split(loaded.text, "\n");
+    let text = ""; let loaded_path = path; let source_size = 0;
+    let source_truncated = false; let race_resistant = false;
+    if resource_context == nil {
+        path = sec.safe_rel_path(path, "");
+        if path == "" { throw "history path is required"; }
+        let loaded = sec.read_project_text_info(path, sec.MAX_PROJECT_READ_CHARS);
+        text = loaded.text; loaded_path = loaded.path; source_size = loaded.size_bytes;
+        source_truncated = loaded.truncated; race_resistant = loaded.race_resistant;
+    } else {
+        RESOURCE.validate(resource_context);
+        let loaded = RESOURCE.snapshot(resource_context, path, sec.MAX_PROJECT_READ_CHARS);
+        text = if loaded.exists { bytes_to_str(loaded.bytes) } else { "" };
+        loaded_path = loaded.path; source_size = loaded.size_bytes;
+        source_truncated = loaded.truncated; race_resistant = loaded.race_resistant;
+    }
+    let lines = str_split(text, "\n");
     let out = [];
     let malformed = 0;
     let oversized = 0;
@@ -54,8 +67,8 @@ fn _jsonl(path) {
         }
     }
     return map{ rows: out, malformed_lines: malformed, oversized_lines: oversized,
-        source_truncated: loaded.truncated, source_size_bytes: loaded.size_bytes,
-        race_resistant: loaded.race_resistant, path: path };
+        source_truncated: source_truncated, source_size_bytes: source_size,
+        race_resistant: race_resistant, path: loaded_path };
 }
 
 fn _safe_value(value, maximum) {
@@ -70,7 +83,8 @@ fn _safe_value(value, maximum) {
 
 fn _tool_projection(row) {
     return map{
-        timestamp: _safe_value(try row.timestamp_iso catch try row.timestamp catch try row.ts_ms catch "", 128),
+        timestamp: _safe_value(try row.timestamp_iso catch try row.timestamp catch
+            try row.timestamp_ms catch try row.ts_ms catch "", 128),
         agent_id: _safe_value(try row.agent_id catch try row.agent catch "", 256),
         tool_name: _safe_value(try row.tool_name catch try row.tool catch "", 256),
         status: _safe_value(try row.result_status catch try row.status catch try row.ok catch "", 128)
@@ -88,12 +102,16 @@ fn _bus_projection(row) {
     };
 }
 
-fn history_bus_replay(args) {
-    args = _args(args, ["path", "since", "since_ts_ms", "agent", "agent_id", "limit"]);
+fn _history_bus_replay(args, resource_context = nil) {
+    let allowed = if resource_context == nil {
+        ["path", "since", "since_ts_ms", "agent", "agent_id", "limit"]
+    } else { ["since", "since_ts_ms", "agent", "agent_id", "limit"] };
+    args = _args(args, allowed);
     if map_has(args, "since") and map_has(args, "since_ts_ms") { throw "since aliases are mutually exclusive"; }
     if map_has(args, "agent") and map_has(args, "agent_id") { throw "agent aliases are mutually exclusive"; }
-    let path = try args.path catch ".mint-mcp/agent-bus.jsonl";
-    let parsed = _jsonl(path); let rows = parsed.rows;
+    let path = if resource_context == nil { try args.path catch ".mint-mcp/agent-bus.jsonl" }
+        else { "agent-bus.jsonl" };
+    let parsed = _jsonl(path, resource_context); let rows = parsed.rows;
     let out = [];
     let limit = _limit(try args.limit catch nil, 100, 500);
     let agent = try args.agent_id catch try args.agent catch nil;
@@ -113,43 +131,63 @@ fn history_bus_replay(args) {
         race_resistant: parsed.race_resistant, sensitive_fields_omitted: true };
 }
 
-fn history_tool_calls(args) {
-    args = _args(args, ["agent_id", "limit", "_path"]);
-    let path = try args._path catch ".mint-mcp/audit/audit-log.jsonl";
-    let parsed = _jsonl(path); let rows = parsed.rows;
-    let out = [];
+fn history_bus_replay(args) { return _history_bus_replay(args, nil); }
+
+fn _history_tool_calls(args, resource_context = nil) {
+    args = _args(args, if resource_context == nil { ["agent_id", "limit", "_path"] }
+        else { ["agent_id", "limit"] });
+    let path = if resource_context == nil { try args._path catch ".mint-mcp/audit/audit-log.jsonl" }
+        else { "audit-log.jsonl" };
+    let parsed = _jsonl(path, resource_context); let rows = parsed.rows;
+    let reverse = [];
     let limit = _limit(try args.limit catch nil, 50, 500);
     let agent = try args.agent_id catch nil;
-    for i len(rows) {
+    let i = len(rows) - 1;
+    while i >= 0 and len(reverse) < limit {
         if agent == nil or str(try rows[i].agent_id catch try rows[i].agent catch "") == str(agent) {
-            if len(out) < limit { out[len(out)] = _tool_projection(rows[i]); }
+            reverse[len(reverse)] = _tool_projection(rows[i]);
         }
+        i = i - 1;
     }
+    let out = [];
+    for ri len(reverse) { out[len(out)] = reverse[len(reverse) - ri - 1]; }
     return map{ format: "pb_mcp.history_tool_calls.v1", calls: out,
         entries: out, total: len(out), limit: limit, malformed_lines: parsed.malformed_lines,
         oversized_lines: parsed.oversized_lines, source_truncated: parsed.source_truncated,
-        race_resistant: parsed.race_resistant, sensitive_fields_omitted: true };
+        race_resistant: parsed.race_resistant, selected_from_tail: true,
+        sensitive_fields_omitted: true };
 }
 
-fn history_search_past_calls(args) {
-    args = _args(args, ["query", "needle", "limit", "_path"]);
+fn history_tool_calls(args) { return _history_tool_calls(args, nil); }
+
+fn _history_search_past_calls(args, resource_context = nil) {
+    args = _args(args, if resource_context == nil { ["query", "needle", "limit", "_path"] }
+        else { ["query", "needle", "limit"] });
     if map_has(args, "query") and map_has(args, "needle") { throw "query aliases are mutually exclusive"; }
-    let path = try args._path catch ".mint-mcp/audit/audit-log.jsonl";
-    let parsed = _jsonl(path); let rows = parsed.rows;
+    let path = if resource_context == nil { try args._path catch ".mint-mcp/audit/audit-log.jsonl" }
+        else { "audit-log.jsonl" };
+    let parsed = _jsonl(path, resource_context); let rows = parsed.rows;
     let needle = str_lower(_text(try args.query catch try args.needle catch "", "query", 256, true));
-    let out = [];
+    let reverse = [];
     let limit = _limit(try args.limit catch nil, 20, 500);
-    for i len(rows) {
+    let i = len(rows) - 1;
+    while i >= 0 and len(reverse) < limit {
         let projected = _tool_projection(rows[i]);
         let searchable = str_lower(projected.agent_id + " " + projected.tool_name + " " + projected.status);
-        if str_contains(searchable, needle) and len(out) < limit { out[len(out)] = projected; }
+        if str_contains(searchable, needle) { reverse[len(reverse)] = projected; }
+        i = i - 1;
     }
+    let out = [];
+    for ri len(reverse) { out[len(out)] = reverse[len(reverse) - ri - 1]; }
     return map{ format: "pb_mcp.history_search_past_calls.v1", query: needle,
         results: out, entries: out, total: len(out), limit: limit,
         malformed_lines: parsed.malformed_lines, oversized_lines: parsed.oversized_lines,
         source_truncated: parsed.source_truncated, race_resistant: parsed.race_resistant,
+        selected_from_tail: true,
         searched_fields: ["agent_id", "tool_name", "status"], sensitive_fields_omitted: true };
 }
+
+fn history_search_past_calls(args) { return _history_search_past_calls(args, nil); }
 
 fn history_diff_timeline(args) {
     args = _args(args, ["path", "count", "limit", "max_count"]);
@@ -184,6 +222,25 @@ fn call_history(tool, args) {
     return nil;
 }
 
+fn call_history_scoped(tool, args, resource_context) {
+    RESOURCE.validate(resource_context);
+    if args == nil { args = map{}; }
+    if type(args) != "map" { throw "history arguments must be an object"; }
+    let keys = map_keys(args);
+    for i len(keys) {
+        if str_starts_with(keys[i], "_") or keys[i] == "path" or keys[i] == "organization_id" or
+           keys[i] == "tenant_id" or keys[i] == "resource_root" {
+            if tool != "history_diff_timeline" or keys[i] != "path" {
+                throw "history resource scope is server-owned and cannot be supplied in arguments";
+            }
+        }
+    }
+    if tool == "history_bus_replay" { return _history_bus_replay(args, resource_context); }
+    if tool == "history_tool_calls" { return _history_tool_calls(args, resource_context); }
+    if tool == "history_search_past_calls" { return _history_search_past_calls(args, resource_context); }
+    return nil;
+}
+
 fn implemented_tools() {
     return [
         "history_bus_replay",
@@ -193,6 +250,6 @@ fn implemented_tools() {
     ];
 }
 
-export implemented_tools, call_history,
+export implemented_tools, call_history, call_history_scoped,
        history_bus_replay, history_tool_calls, history_search_past_calls,
        history_diff_timeline;

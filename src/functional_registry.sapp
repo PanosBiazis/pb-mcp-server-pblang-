@@ -4,17 +4,17 @@
 // fail-closed state: complete, plan-only, blocked, or missing. A complete entry
 // must carry an exact schema and test evidence. Unknown entries are missing.
 
-let web = import("src/web_tools.sapp");
-let media = import("src/media_tools.sapp");
-let net_iot = import("src/net_iot_tools.sapp");
-let sandbox = import("src/sandbox_tools.sapp");
-let ide = import("src/ide_tools.sapp");
-let project = import("src/project_tools.sapp");
-let system = import("src/system_tools.sapp");
-let security = import("src/security.sapp");
-let desktopdevice = import("src/desktop_device_tools.sapp");
-let computeruse = import("src/computer_use_tools.sapp");
-let mcp = import("src/mcp_tools.sapp");
+let WEB_TOOLS = import("src/web_tools.sapp");
+let MEDIA_TOOLS = import("src/media_tools.sapp");
+let NET_IOT_TOOLS = import("src/net_iot_tools.sapp");
+let SANDBOX_TOOLS = import("src/sandbox_tools.sapp");
+let IDE_TOOLS = import("src/ide_tools.sapp");
+let PROJECT_TOOLS = import("src/project_tools.sapp");
+let SYSTEM_TOOLS = import("src/system_tools.sapp");
+let SECURITY = import("src/security.sapp");
+let DESKTOP_DEVICE_TOOLS = import("src/desktop_device_tools.sapp");
+let COMPUTER_USE_TOOLS = import("src/computer_use_tools.sapp");
+let MCP_TOOLS = import("src/mcp_tools.sapp");
 
 let STATES = ["complete", "plan-only", "blocked", "missing"];
 
@@ -107,6 +107,29 @@ fn _app_skill_manifest_schema() {
         tools: _array(_string(map{ minLength: 1, maxLength: 128 }), map{ maxItems: 128 }),
         triggers: _array(_string(map{ minLength: 1, maxLength: 256 }), map{ maxItems: 128 })
     }), [["instructions", "body"]]);
+}
+
+fn _app_skill_document_schema() {
+    return _object(map{
+        document: _string(map{ minLength: 1, maxLength: 131072 }),
+        directory_name: _string(map{ maxLength: 64,
+            pattern: "^[a-z0-9]+(-[a-z0-9]+)*$" })
+    }, ["document"]);
+}
+
+fn _app_portable_skill_manifest_schema() {
+    return _object(map{
+        name: _string(map{ minLength: 1, maxLength: 64,
+            pattern: "^[a-z0-9]+(-[a-z0-9]+)*$" }),
+        description: _string(map{ minLength: 1, maxLength: 1024 }),
+        license: _string(map{ maxLength: 256 }),
+        compatibility: _string(map{ maxLength: 500 }),
+        metadata: _object(map{}, [], true),
+        "allowed-tools": map{ oneOf: [
+            _string(map{ maxLength: 65536 }),
+            _array(_string(map{ minLength: 1, maxLength: 512 }), map{ maxItems: 128 })
+        ] }
+    }, ["name", "description"]);
 }
 
 fn _app_manifest_input_schema(manifest_schema) {
@@ -495,8 +518,116 @@ fn _serial_baud_schema() {
         3500000,4000000] });
 }
 
+fn _content_options(properties) { return _object(properties); }
+fn _content_source(properties=nil,required_extra=nil) {
+    let props=map{
+        filename:_string(map{minLength:1,maxLength:255,pattern:"^[^/\\\\]+$"}),
+        data_base64:_string(map{maxLength:11184812})
+    };
+    if properties!=nil { for key in map_keys(properties) { props[key]=properties[key]; } }
+    let required=["filename","data_base64"];
+    if required_extra!=nil { for key in required_extra { array_push(required,key); } }
+    return _object(props,required);
+}
+fn _content_clean_options() {
+    return _content_options(map{
+        mode:_string(map{enum:["inspect","conservative","privacy"]}),
+        max_findings:_integer(map{minimum:1,maximum:2048}),
+        aggressive_confusables:_boolean(),normalize_spaces:_boolean(),
+        strip_private_use:_boolean(),strip_emoji_glue:_boolean(),
+        pdf_password:_string(map{maxLength:127})
+    });
+}
+fn _content_mask_options() {
+    let region=_object(map{x:_integer(map{minimum:0,maximum:4095}),y:_integer(map{minimum:0,maximum:4095}),
+        width:_integer(map{minimum:1,maximum:4096}),height:_integer(map{minimum:1,maximum:4096})},
+        ["x","y","width","height"]);
+    return _content_options(map{
+        mode:_string(map{enum:["regions","luminance","color","alpha"]}),region:region,
+        regions:_array(region,map{minItems:1,maxItems:64}),minimum:_integer(map{minimum:0,maximum:255}),
+        maximum:_integer(map{minimum:0,maximum:255}),color:_array(_integer(map{minimum:0,maximum:255}),map{minItems:3,maxItems:3}),
+        tolerance:_integer(map{minimum:0,maximum:255}),dilate_radius:_integer(map{minimum:0,maximum:4}),
+        max_pixels:_integer(map{minimum:1,maximum:4194304}),max_mask_fraction:_number(map{minimum:0,maximum:0.9})
+    });
+}
+fn _content_inpaint_options() {
+    return _content_options(map{threshold:_integer(map{minimum:0,maximum:255}),
+        max_pixels:_integer(map{minimum:1,maximum:4194304}),max_iterations:_integer(map{minimum:1,maximum:8192}),
+        max_mask_fraction:_number(map{minimum:0,maximum:0.9})});
+}
+fn _content_private(name,schema,evidence) {
+    return _complete_private(name,schema,evidence,
+        "private authenticated in-memory content processing; payloads and credentials are never public MCP data");
+}
+
 fn _verified() {
     return [
+        _complete("content_signal_capabilities",_object(map{}),[
+            "pb_mcp_content_signal:capability_contract","pb_mcp_content_signal:no_effects"
+        ]),
+        _content_private("content_signal_inspect",_content_source(map{options:_content_clean_options()}),[
+            "pb_mcp_content_signal:bounded_inspection","pb_mcp_content_signal:credential_redaction"
+        ]),
+        _content_private("content_signal_clean",_content_source(map{options:_content_clean_options()}),[
+            "pb_mcp_content_signal:verified_clean_output","pb_mcp_content_signal:no_paths"
+        ]),
+        _content_private("content_signal_rewrite_evaluate",_object(map{
+            source:_string(map{minLength:1,maxLength:65536}),candidate:_string(map{minLength:1,maxLength:65536})
+        },["source","candidate"]),["pb_mcp_content_signal:semantic_guards","pb_mcp_content_signal:private_evidence"]),
+        _content_private("content_signal_rewrite",_content_source(map{options:_content_options(map{
+            model:_string(map{minLength:1,maxLength:128}),mode:_string(map{enum:["paraphrase","humanize","backtranslate","technical"]}),
+            candidates:_integer(map{minimum:1,maximum:8}),max_tokens:_integer(map{minimum:32,maximum:4096}),
+            temperature:_number(map{minimum:0,maximum:1.5})
+        })}),["pb_mcp_content_signal:explicit_local_model_gate","pb_mcp_content_signal:private_output"]),
+        _content_private("content_signal_rewrite_select",_content_source(map{
+            candidates:_array(_string(map{minLength:1,maxLength:65536}),map{minItems:1,maxItems:16}),
+            options:_content_options(map{minimum_score:_number(map{minimum:-1,maximum:1})})
+        },["candidates"]),["pb_mcp_content_signal:model_free_selection","pb_mcp_content_signal:semantic_guards"]),
+        _content_private("content_signal_rewrite_hook_create",_content_source(map{
+            confirm_external_content_sharing:_boolean(map{enum:[true]}),
+            options:_content_options(map{
+                mode:_string(map{enum:["paraphrase","humanize","backtranslate","technical"]}),
+                candidates:_integer(map{minimum:1,maximum:8}),privacy_mode:_string(map{enum:["block","redact"]}),
+                custom_sensitive_terms:_array(_string(map{minLength:1,maxLength:256}),map{maxItems:64})
+            })
+        },["confirm_external_content_sharing"]),[
+            "pb_mcp_content_signal:explicit_external_sharing","pb_mcp_content_signal:privacy_guard"
+        ]),
+        _content_private("content_signal_rewrite_hook_accept",_object(map{
+            request_json_base64:_string(map{minLength:4,maxLength:1048576}),
+            response_json_base64:_string(map{minLength:4,maxLength:1048576}),
+            options:_content_options(map{minimum_score:_number(map{minimum:-1,maximum:1})})
+        },["request_json_base64","response_json_base64"]),[
+            "pb_mcp_content_signal:digest_bound_response","pb_mcp_content_signal:privacy_guard"
+        ]),
+        _content_private("content_signal_inpaint",_content_source(map{
+            mask_base64:_string(map{minLength:4,maxLength:8388608}),
+            options:_content_inpaint_options()
+        },["mask_base64"]),["pb_mcp_content_signal:bounded_inpainting","pb_mcp_content_signal:unmasked_preservation"]),
+        _content_private("content_signal_regenerate",_content_source(map{options:_content_options(map{
+            strength:_number(map{minimum:0,maximum:0.75}),passes:_integer(map{minimum:1,maximum:3}),
+            max_pixels:_integer(map{minimum:1,maximum:4194304})
+        })}),["pb_mcp_content_signal:deterministic_regeneration","pb_mcp_content_signal:structure_verification"]),
+        _content_private("content_signal_regenerate_select",_content_source(map{
+            candidates_base64:_array(_string(map{minLength:4,maxLength:11184812}),map{minItems:1,maxItems:8}),
+            options:_content_options(map{max_pixels:_integer(map{minimum:1,maximum:4194304}),
+                minimum_changed_fraction:_number(map{minimum:0,maximum:1}),maximum_changed_fraction:_number(map{minimum:0,maximum:1}),
+                maximum_mean_absolute_error:_number(map{minimum:0,maximum:255}),preserve_alpha:_boolean()})
+        },["candidates_base64"]),["pb_mcp_content_signal:provider_independent_candidates","pb_mcp_content_signal:pixel_integrity"]),
+        _content_private("content_signal_mask",_content_source(map{options:_content_mask_options()}),[
+            "pb_mcp_content_signal:bounded_mask_generation","pb_mcp_content_signal:roi_required"
+        ]),
+        _content_private("content_signal_auto_inpaint",_content_source(map{
+            mask_options:_content_mask_options(),options:_content_inpaint_options()
+        },["mask_options"]),["pb_mcp_content_signal:bounded_auto_inpaint","pb_mcp_content_signal:verified_output"]),
+        _content_private("content_signal_batch",_object(map{
+            operation:_string(map{enum:["inspect","clean"]}),
+            items:_array(_content_source(),map{minItems:1,maxItems:32}),
+            options:_content_clean_options(),stop_on_error:_boolean()
+        },["operation","items"]),[
+            "pb_mcp_content_signal:bounded_batch","pb_mcp_content_signal:shared_policy",
+            "pb_mcp_content_signal:no_filesystem_network_or_process_effects"
+        ]),
         _complete("tool_status", _object(map{}), ["pb_mcp_port:status", "pb_mcp_runtime_guard:status"]),
         _complete("tools_runtime_status", _object(map{}), [
             "pb_mcp_tools_runtime_status:profile_counts_and_fail_closed_states",
@@ -1374,6 +1505,95 @@ fn _verified() {
             "pb_mcp_media_info_contract:bounded_descriptor_snapshot",
             "pb_mcp_media_info_contract:kind_and_schema_policy"
         ]),
+        _complete_private("media_generation_capabilities", _object(map{}), [
+            "pblang_media_generation:honest_native_and_model_boundary",
+            "pb_mcp_media_generation_contract:credential_free_capability_inventory"
+        ], "complete private read-only inventory of deterministic native generators and explicit model hooks"),
+        _complete_private("image_generate", _mutually_exclusive(_object(map{
+            prompt: _string(map{ minLength: 1, maxLength: 4096 }),
+            width: _integer(map{ minimum: 16, maximum: 1024 }),
+            height: _integer(map{ minimum: 16, maximum: 1024 }),
+            style: _string(map{ enum: ["gradient", "checker", "mosaic", "noise", "waves"] }),
+            output: _string(map{ minLength: 1, maxLength: 4096, format: "project-relative-path" }),
+            output_path: _string(map{ minLength: 1, maxLength: 4096, format: "project-relative-path" })
+        }, ["prompt"]), [["output", "output_path"]]), [
+            "pblang_media_generation:bounded_deterministic_rgba_image",
+            "pb_mcp_media_generation_contract:atomic_png_and_no_semantic_overclaim",
+            "pb_mcp_media_generation_contract:default_deny_write_capabilities"
+        ], "complete private bounded procedural image generator; requires PB_MEDIA_GENERATE_ENABLE and PB_MEDIA_WRITE_ENABLE"),
+        _complete_private("audio_tone_generate", _mutually_exclusive(_object(map{
+            frequency: _number(map{ minimum: 20, maximum: 20000 }),
+            duration_secs: _number(map{ minimum: 0.01, maximum: 30 }),
+            wave: _string(map{ enum: ["sine", "square", "triangle", "saw", "noise"] }),
+            sample_rate: _integer(map{ minimum: 8000, maximum: 48000 }),
+            volume: _number(map{ minimum: 0, maximum: 1 }),
+            channels: _integer(map{ minimum: 1, maximum: 2 }),
+            output: _string(map{ minLength: 1, maxLength: 4096, format: "project-relative-path" }),
+            output_path: _string(map{ minLength: 1, maxLength: 4096, format: "project-relative-path" })
+        }), [["output", "output_path"]]), [
+            "pblang_media_generation:bounded_pcm16_oscillator",
+            "pb_mcp_media_generation_contract:validated_atomic_wav"
+        ], "complete private bounded tone generator; requires PB_MEDIA_GENERATE_ENABLE and PB_MEDIA_WRITE_ENABLE"),
+        _complete_private("audio_sound_effect_generate", _mutually_exclusive(_object(map{
+            preset: _string(map{ enum: ["confirm", "notify", "alert", "error", "click", "sweep"] }),
+            duration_secs: _number(map{ minimum: 0.05, maximum: 5 }),
+            sample_rate: _integer(map{ minimum: 8000, maximum: 48000 }),
+            volume: _number(map{ minimum: 0, maximum: 1 }),
+            output: _string(map{ minLength: 1, maxLength: 4096, format: "project-relative-path" }),
+            output_path: _string(map{ minLength: 1, maxLength: 4096, format: "project-relative-path" })
+        }), [["output", "output_path"]]), [
+            "pblang_media_generation:bounded_deterministic_sound_effects",
+            "pb_mcp_media_generation_contract:validated_atomic_wav"
+        ], "complete private bounded UI sound generator; requires PB_MEDIA_GENERATE_ENABLE and PB_MEDIA_WRITE_ENABLE"),
+        _complete_private("music_generate", _mutually_exclusive(_object(map{
+            prompt: _string(map{ minLength: 1, maxLength: 4096 }),
+            duration_secs: _number(map{ minimum: 1, maximum: 20 }),
+            bpm: _integer(map{ minimum: 40, maximum: 240 }),
+            style: _string(map{ enum: ["ambient", "arcade", "minimal", "pulse", "calm"] }),
+            sample_rate: _integer(map{ minimum: 8000, maximum: 48000 }),
+            volume: _number(map{ minimum: 0, maximum: 1 }),
+            output: _string(map{ minLength: 1, maxLength: 4096, format: "project-relative-path" }),
+            output_path: _string(map{ minLength: 1, maxLength: 4096, format: "project-relative-path" })
+        }, ["prompt"]), [["output", "output_path"]]), [
+            "pblang_media_generation:bounded_procedural_composition",
+            "pb_mcp_media_generation_contract:instrumental_and_nonsemantic_contract",
+            "pb_mcp_media_generation_contract:validated_atomic_wav"
+        ], "complete private bounded procedural instrumental generator; requires PB_MEDIA_GENERATE_ENABLE and PB_MEDIA_WRITE_ENABLE"),
+        _complete_private("video_generate", _mutually_exclusive(_object(map{
+            prompt: _string(map{ minLength: 1, maxLength: 4096 }),
+            width: _integer(map{ minimum: 16, maximum: 640 }),
+            height: _integer(map{ minimum: 16, maximum: 360 }),
+            duration_secs: _number(map{ minimum: 0.1, maximum: 10 }),
+            fps: _integer(map{ minimum: 1, maximum: 30 }),
+            style: _string(map{ enum: ["motion", "bars", "pulse", "noise"] }),
+            output: _string(map{ minLength: 1, maxLength: 4096, format: "project-relative-path" }),
+            output_path: _string(map{ minLength: 1, maxLength: 4096, format: "project-relative-path" })
+        }, ["prompt"]), [["output", "output_path"]]), [
+            "pblang_media_generation:bounded_yuv444_video_stream",
+            "pb_mcp_media_generation_contract:frame_byte_budget_and_atomic_y4m",
+            "pb_mcp_media_generation_contract:no_prompt_to_video_overclaim"
+        ], "complete private bounded procedural Y4M video generator; requires PB_MEDIA_GENERATE_ENABLE and PB_MEDIA_WRITE_ENABLE"),
+        _complete_private("media_generation_hook_create", _object(map{
+            kind: _string(map{ enum: ["image-generate", "image-edit", "audio-generate", "music-generate", "video-generate"] }),
+            prompt: _string(map{ minLength: 1, maxLength: 4096 }),
+            options: _object(map{}, [], true),
+            input_path: _string(map{ minLength: 1, maxLength: 4096, format: "project-relative-path" }),
+            confirm_external_content_sharing: _boolean()
+        }, ["kind", "prompt", "confirm_external_content_sharing"]), [
+            "pblang_media_generation:consent_and_digest_bound_model_request",
+            "pb_mcp_media_generation_contract:no_network_no_credentials_and_private_prompt",
+            "pb_mcp_media_generation_contract:bounded_optional_canonical_png_input"
+        ], "complete private credential-free model handoff creation; requires explicit consent and PB_MEDIA_MODEL_HOOK_ENABLE"),
+        _complete_private("media_generation_hook_accept", _mutually_exclusive(_object(map{
+            request_json_base64: _string(map{ minLength: 1, maxLength: 24000000 }),
+            response_json_base64: _string(map{ minLength: 1, maxLength: 24000000 }),
+            output: _string(map{ minLength: 1, maxLength: 4096, format: "project-relative-path" }),
+            output_path: _string(map{ minLength: 1, maxLength: 4096, format: "project-relative-path" })
+        }, ["request_json_base64", "response_json_base64"]), [["output", "output_path"]]), [
+            "pblang_media_generation:digest_mime_structure_and_size_validation",
+            "pb_mcp_media_generation_contract:atomic_validated_artifact_publication",
+            "pb_mcp_media_generation_contract:unknown_fields_and_replay_fail_closed"
+        ], "complete private model handoff acceptance; requires PB_MEDIA_MODEL_HOOK_ENABLE and PB_MEDIA_WRITE_ENABLE"),
         _complete("image_extract_exif", _mutually_exclusive(_exactly_one_required(_object(map{
             path: _string(map{ minLength: 1, maxLength: 4096, format: "project-relative-path" }),
             input_path: _string(map{ minLength: 1, maxLength: 4096, format: "project-relative-path" })
@@ -4290,6 +4510,56 @@ fn _verified() {
             "pb_mcp_app_plugin_skill_contract:strict_template_contract",
             "pb_mcp_app_plugin_skill_contract:zero_effect_outputs"
         ]),
+        _complete("app_skill_document_parse", _app_skill_document_schema(), [
+            "pb_mcp_agent_skill_interop_contract:bounded_frontmatter_and_body",
+            "pb_mcp_agent_skill_interop_contract:strict_name_directory_and_metadata",
+            "pb_mcp_agent_skill_interop_contract:public_zero_effect_parse"
+        ]),
+        _complete("app_skill_compatibility_matrix", _app_skill_document_schema(), [
+            "pb_mcp_agent_skill_interop_contract:four_target_compatibility",
+            "pb_mcp_agent_skill_interop_contract:lossy_vendor_field_reporting",
+            "pb_mcp_agent_skill_interop_contract:public_zero_effect_compatibility"
+        ]),
+        _complete("app_skill_security_review", _app_skill_document_schema(), [
+            "pb_mcp_agent_skill_interop_contract:effectful_skill_findings",
+            "pb_mcp_agent_skill_interop_contract:invalid_document_fail_closed",
+            "pb_mcp_agent_skill_interop_contract:bounded_pattern_disclaimer"
+        ]),
+        _complete("app_skill_bundle_generate", _object(map{
+            manifest: _app_portable_skill_manifest_schema(),
+            body: _string(map{ minLength: 1, maxLength: 100000 }),
+            targets: _array(_string(map{ enum: ["codex", "claude-code", "opencode", "agent-skills"] }),
+                map{ minItems: 1, maxItems: 4, uniqueItems: true })
+        }, ["manifest", "body"]), [
+            "pb_mcp_agent_skill_interop_contract:portable_bundle_generation",
+            "pb_mcp_agent_skill_interop_contract:deterministic_target_paths",
+            "pb_mcp_agent_skill_interop_contract:no_filesystem_writes"
+        ]),
+        _complete("app_agent_extension_catalog", _object(map{
+            platform: _string(map{ enum: ["all", "codex", "claude-code", "opencode"] })
+        }), [
+            "pb_mcp_agent_skill_interop_contract:extension_surface_catalog",
+            "pb_mcp_agent_skill_interop_contract:effect_boundary_classification",
+            "pb_mcp_agent_skill_interop_contract:strict_platform_filter"
+        ]),
+        _complete("app_skill_pack_catalog", _object(map{
+            query: _string(map{ maxLength: 256 }),
+            category: _string(map{ maxLength: 64 })
+        }), [
+            "pb_mcp_agent_skill_interop_contract:curated_pack_catalog",
+            "pb_mcp_agent_skill_interop_contract:stable_pack_filtering",
+            "pb_mcp_agent_skill_interop_contract:no_vendor_prompt_copy"
+        ]),
+        _complete("app_skill_pack_generate", _object(map{
+            name: _string(map{ minLength: 1, maxLength: 64,
+                pattern: "^[a-z0-9]+(-[a-z0-9]+)*$" }),
+            targets: _array(_string(map{ enum: ["codex", "claude-code", "opencode", "agent-skills"] }),
+                map{ minItems: 1, maxItems: 4, uniqueItems: true })
+        }, ["name"]), [
+            "pb_mcp_agent_skill_interop_contract:curated_pack_generation",
+            "pb_mcp_agent_skill_interop_contract:explicit_required_tools",
+            "pb_mcp_agent_skill_interop_contract:no_embedded_tool_grants"
+        ]),
         _complete("app_task_queue_plan", _object(map{
             tasks: _array(_exactly_one_required_set(_mutually_exclusive(_object(map{
                 id: _string(map{ minLength: 1, maxLength: 128 }),
@@ -5355,12 +5625,12 @@ fn _append_names(target, names) {
 
 fn _plan_only_names() {
     let out = map{};
-    _append_names(out, web.implemented_tools());
-    _append_names(out, media.implemented_tools());
-    _append_names(out, net_iot.implemented_tools());
-    _append_names(out, sandbox.implemented_tools());
-    _append_names(out, ide.implemented_tools());
-    _append_names(out, project.implemented_tools());
+    _append_names(out, WEB_TOOLS.implemented_tools());
+    _append_names(out, MEDIA_TOOLS.implemented_tools());
+    _append_names(out, NET_IOT_TOOLS.implemented_tools());
+    _append_names(out, SANDBOX_TOOLS.implemented_tools());
+    _append_names(out, IDE_TOOLS.implemented_tools());
+    _append_names(out, PROJECT_TOOLS.implemented_tools());
     return out;
 }
 
@@ -5369,7 +5639,7 @@ fn _blocked_names() {
     // These groups can execute subprocesses, inspect host processes, or expose
     // environment data. Keep them off the public protocol until each command
     // has a strict schema, capability policy, and dedicated regression evidence.
-    _append_names(out, system.implemented_tools());
+    _append_names(out, SYSTEM_TOOLS.implemented_tools());
     return out;
 }
 
@@ -5385,11 +5655,11 @@ fn _verified_map() {
     let out = map{};
     let entries = _verified();
     for i len(entries) { out[entries[i].name] = entries[i]; }
-    let native_desktop_device = desktopdevice.functional_records();
+    let native_desktop_device = DESKTOP_DEVICE_TOOLS.functional_records();
     for i len(native_desktop_device) { out[native_desktop_device[i].name] = native_desktop_device[i]; }
-    let native_computer_use = computeruse.functional_records();
+    let native_computer_use = COMPUTER_USE_TOOLS.functional_records();
     for i len(native_computer_use) { out[native_computer_use[i].name] = native_computer_use[i]; }
-    let native_mcp = mcp.functional_records();
+    let native_mcp = MCP_TOOLS.functional_records();
     for i len(native_mcp) { out[native_mcp[i].name] = native_mcp[i]; }
     _verified_cache = out;
     _verified_ready = true;
@@ -5541,7 +5811,7 @@ fn _validate_value(value, schema, path) {
             if not matched { return map{ ok: false, error: path + " does not match required pattern" }; }
         }
         if (try schema.format catch "") == "project-relative-path" {
-            let normalized = try security.safe_rel_path(value, "") catch nil;
+            let normalized = try SECURITY.safe_rel_path(value, "") catch nil;
             if normalized == nil or normalized == "" {
                 return map{ ok: false, error: path + " must be a project-relative path without traversal" };
             }
@@ -5566,7 +5836,7 @@ fn _validate_value(value, schema, path) {
     if wanted == "array" {
         if map_has(schema, "minItems") and len(value) < schema.minItems { return map{ ok: false, error: path + " has too few items" }; }
         if map_has(schema, "maxItems") and len(value) > schema.maxItems { return map{ ok: false, error: path + " has too many items" }; }
-        if (try schema.uniqueItems catch false) == true {
+        if try schema.uniqueItems catch false {
             for i len(value) { for j i {
                 if value[i] == value[j] { return map{ ok: false, error: path + " must contain unique items" }; }
             } }
@@ -5596,7 +5866,9 @@ fn _validate_value(value, schema, path) {
         let at_most_one = try schema.atMostOne catch nil;
         if at_most_one != nil {
             let present = 0;
-            for i len(at_most_one) { if map_has(value, at_most_one[i]) { present = present + 1; } }
+            for at_index len(at_most_one) {
+                if map_has(value, at_most_one[at_index]) { present = present + 1; }
+            }
             if present > 1 { return map{ ok: false, error: path + " contains mutually exclusive properties" }; }
         }
         let exclusive_groups = try schema.mutuallyExclusiveGroups catch nil;

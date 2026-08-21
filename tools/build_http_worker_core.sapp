@@ -1,0 +1,39 @@
+// Build and attest the first statically linked PB-MCP HTTP worker shard.
+
+let FREEZE = import("stdlib:freeze.sapp");
+let JSON = import("stdlib:json.sapp");
+let CORE = import("src/core_tools.sapp");
+
+let SOURCE = "src/http_worker_core.sapp";
+let ARTIFACT = "release/PB-MCP-http-worker-core.pbck";
+let METADATA = "release/PB-MCP-http-worker-core.json";
+let SHARD_ID = "core-read-v1";
+let OWNED_TOOLS = CORE.implemented_tools();
+let GENERATION_DIGEST = sha256("pb_mcp.worker-shard.v1\n" + SHARD_ID + "\n" +
+    str_join(OWNED_TOOLS, "\n"));
+
+let built = FREEZE.build_project(SOURCE, ARTIFACT, ".");
+if not built.ok {
+    throw "core HTTP worker build failed: " + str(try built.error catch built.stage) +
+        "; diagnostics=" + JSON.stringify(try built.diagnostics catch []) +
+        "; module_order=" + JSON.stringify(try built.module_order catch []);
+}
+let report = map{
+    format: "pb_mcp.http-worker-shard-build.v1", shard_id: SHARD_ID,
+    permission: "tools.read", owned_tools: OWNED_TOOLS,
+    generation_digest: GENERATION_DIGEST, source: SOURCE, artifact: ARTIFACT,
+    artifact_sha256: built.sha256, worker_fingerprint: built.sha256,
+    input_graph_sha256: built.input_graph_sha256,
+    manifest_sha256: built.manifest_sha256,
+    dependency_digests: built.dependency_digests,
+    module_order: built.module_order, modules: built.modules,
+    bytes: built.bytes, execution_gate: true
+};
+let staged = METADATA + ".tmp-" + str_slice(sha256(str(now_ms()) +
+    base64_encode_bytes(random_bytes(16))), 0, 20);
+fs_write(staged, JSON.stringify(report));
+if not (try { fs_rename(staged, METADATA); true } catch false) {
+    try fs_remove(staged) catch nil;
+    throw "core HTTP worker metadata publication failed";
+}
+print JSON.stringify(report);

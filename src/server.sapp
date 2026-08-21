@@ -7,10 +7,23 @@ let router = import("src/router.sapp");
 let MCP = import("src/mcp_protocol.sapp");
 let ADMISSION = import("src/http_admission.sapp");
 let IDENTITY = import("src/identity_tools.sapp");
+let WORKER_AUTH = import("src/http_worker_auth.sapp");
+let TOOL_IDENTITY = import("src/tool_identity.sapp");
+let HTTP_EXECUTOR = import("src/http_executor.sapp");
 // The character cap admits one maximum 2 MiB gzip result encoded as Base64;
 // the independent byte cap bounds non-ASCII JSON to the Rust gateway's 10 MiB.
 let MAX_REQUEST_BODY_CHARS = 3000000;
 let MAX_REQUEST_BODY_BYTES = 10485760;
+let LIVE_HTTP_MAX_BODY_BYTES = 917504;
+let LIVE_HTTP_MAX_RESPONSE_BYTES = 1048576;
+
+fn live_http_inflight_limit(partial_isolation) {
+    if type(partial_isolation) != "bool" {
+        throw "live HTTP isolation mode must be boolean";
+    }
+    if partial_isolation { return 2; }
+    return 8;
+}
 
 fn request_body_size_allowed(character_count, byte_count) {
     return type(character_count) == "number" and num_floor(character_count) == character_count and
@@ -75,6 +88,63 @@ fn _empty(status, request_id) {
         body: "",
         headers: _headers(request_id)
     };
+}
+
+fn _worker_admit(call, context) {
+    if type(context) != "map" or not (try context.tools_read catch false) {
+        return map{ ok: false, code: -32001, error: "tools.read permission is required" };
+    }
+    let admitted = router.preflight_call(call.tool, call.args,
+        try context.principal catch nil);
+    if not admitted.ok { return admitted; }
+    if admitted.permission == "tools.execute" and
+       not (try context.tools_execute catch false) {
+        return map{ ok: false, code: -32001,
+            error: "organization role lacks tools.execute permission" };
+    }
+    return admitted;
+}
+
+fn _worker_text(value) {
+    if type(value) == "string" { return value; }
+    return try JSON.stringify(value) catch str(value);
+}
+
+fn _worker_success(call, output) {
+    let request_id = try call.request_id catch _request_id();
+    if call.protocol == "call-v1" {
+        return _json(200, map{ ok: true, tool: call.tool, value: output.value }, request_id);
+    }
+    let structured = if type(output.value) == "map" { output.value }
+        else { map{ value: output.value } };
+    return _json(200, map{ jsonrpc: "2.0", id: call.response_id,
+        result: map{ content: [map{ type: "text", text: _worker_text(output.value) }],
+            structuredContent: structured, isError: false } }, request_id);
+}
+
+fn _worker_failure(call, reason) {
+    let request_id = try call.request_id catch _request_id();
+    let code = try reason.code catch -32603;
+    let message = if code == -32602 or code == -32001 {
+        str(try reason.error catch "request refused")
+    }
+        else { "isolated worker refused or failed the request" };
+    let status = if code == -32602 { 400 } else { if code == -32001 { 403 } else { 500 } };
+    if call.protocol == "call-v1" {
+        let response = _json(status, map{ ok: false, error: message }, request_id);
+        if (try env_get("PB_MCP_HTTP_DIAGNOSTICS") catch "") == "1" and
+           type(try reason.stage catch nil) == "string" {
+            response.headers["X-PB-MCP-Executor-Stage"] = reason.stage;
+        }
+        return response;
+    }
+    let response = _json(status, map{ jsonrpc: "2.0", id: call.response_id,
+        error: map{ code: code, message: message } }, request_id);
+    if (try env_get("PB_MCP_HTTP_DIAGNOSTICS") catch "") == "1" and
+       type(try reason.stage catch nil) == "string" {
+        response.headers["X-PB-MCP-Executor-Stage"] = reason.stage;
+    }
+    return response;
 }
 
 fn _request_json(req) {
@@ -179,7 +249,7 @@ fn _mcp(req, request_id, principal = nil, tools_execute = true,
     }
     if (try parsed.value.method catch "") == "tools/call" and not tools_execute {
         let name = try parsed.value.params.name catch "";
-        if not _identity_tool(name) {
+        if not _identity_tool(name) and router.required_permission(name) == "tools.execute" {
             return _json(403, map{ jsonrpc: "2.0", id: try parsed.value.id catch nil,
                 error: map{ code: -32001,
                     message: "organization role lacks tools.execute permission" } }, request_id);
@@ -193,6 +263,63 @@ fn _mcp(req, request_id, principal = nil, tools_execute = true,
 
 fn _loopback_addr(addr) {
     return str_starts_with(addr, "127.0.0.1:") or str_starts_with(addr, "[::1]:");
+}
+
+fn _dispatch_authorized(req, request_id, principal, tools_read, tools_execute,
+        credential_store, organization_scope) {
+    let method = try req.method catch "GET";
+    let path = _path_only(try req.path catch "/");
+    if method == "OPTIONS" { return _json(200, map{ ok: true }, request_id); }
+    if not tools_read {
+        return _json(403, map{ ok: false,
+            error: "organization role lacks tools.read permission" }, request_id);
+    }
+    if path == "/mcp" { return _mcp(req, request_id, principal, tools_execute,
+        credential_store, organization_scope); }
+    if path == "/" {
+        return _json(200, map{
+            name: "pb-mcp-server-pblang",
+            endpoints: ["/mcp", "/health", "/tools", "/tools/search?q=...", "/call"],
+            status: catalog.status(),
+        }, request_id);
+    }
+    if path == "/health" {
+        return _json(200, map{ ok: true, status: catalog.status() }, request_id);
+    }
+    if path == "/tools" {
+        return _json(200, map{ ok: true, tools: catalog.tool_catalog() }, request_id);
+    }
+    if path == "/tools/implemented" {
+        return _json(200, map{ ok: true, tools: catalog.implemented_catalog() }, request_id);
+    }
+    if path == "/tools/search" {
+        let q = try req.query.q catch "";
+        return _json(200, map{ ok: true, query: q, tools: catalog.search_tools(q) }, request_id);
+    }
+    if path == "/call" {
+        if method != "POST" { return _json(405, map{ ok: false, error: "POST required" }, request_id); }
+        if not str_starts_with(str_lower(http.content_type(req)), "application/json") {
+            return _json(415, map{ ok: false,
+                error: "Content-Type must be application/json" }, request_id);
+        }
+        let parsed = _request_json(req);
+        if parsed.ok != true { return _json(parsed.status, map{ ok: false, error: parsed.error }, request_id); }
+        let body = parsed.value;
+        let parsed_tool = TOOL_IDENTITY.parse(try body.tool catch nil);
+        if not parsed_tool.ok {
+            return _json(400, map{ ok: false, error: parsed_tool.error }, request_id);
+        }
+        let tool = parsed_tool.name;
+        if not tools_execute and not _identity_tool(tool) and
+           router.required_permission(tool) == "tools.execute" {
+            return _json(403, map{ ok: false,
+                error: "organization role lacks tools.execute permission" }, request_id);
+        }
+        let args = try body.args catch map{};
+        return _json(200, router.call_as(tool, args, principal, credential_store,
+            organization_scope), request_id);
+    }
+    return _json(404, map{ ok: false, error: "not found" }, request_id);
 }
 
 fn _handler(req, required_token, admission = nil, principal = nil, credential_store = nil) {
@@ -245,48 +372,92 @@ fn _handler(req, required_token, admission = nil, principal = nil, credential_st
             return denied;
         }
     }
-    if not tools_read {
-        return _json(403, map{ ok: false,
-            error: "organization role lacks tools.read permission" }, request_id);
+    return _dispatch_authorized(req, request_id, principal, tools_read,
+        tools_execute, credential_store, organization_scope);
+}
+
+fn _transport_preflight(req, required_token, credential_store = nil, admission = nil,
+        configured_principal = nil) {
+    let request_id = _request_id();
+    if not _origin_allowed(req) {
+        return map{ allowed: false,
+            response: _json(403, map{ ok: false, error: "Origin refused" }, request_id) };
     }
-    if path == "/mcp" { return _mcp(req, request_id, principal, tools_execute,
-        credential_store, organization_scope); }
-    if path == "/" {
-        return _json(200, map{
-            name: "pb-mcp-server-pblang",
-            endpoints: ["/mcp", "/health", "/tools", "/tools/search?q=...", "/call"],
-            status: catalog.status(),
-        }, request_id);
-    }
-    if path == "/health" {
-        return _json(200, map{ ok: true, status: catalog.status() }, request_id);
-    }
-    if path == "/tools" {
-        return _json(200, map{ ok: true, tools: catalog.tool_catalog() }, request_id);
-    }
-    if path == "/tools/implemented" {
-        return _json(200, map{ ok: true, tools: catalog.implemented_catalog() }, request_id);
-    }
-    if path == "/tools/search" {
-        let q = try req.query.q catch "";
-        return _json(200, map{ ok: true, query: q, tools: catalog.search_tools(q) }, request_id);
-    }
-    if path == "/call" {
-        if method != "POST" { return _json(405, map{ ok: false, error: "POST required" }, request_id); }
-        let parsed = _request_json(req);
-        if parsed.ok != true { return _json(parsed.status, map{ ok: false, error: parsed.error }, request_id); }
-        let body = parsed.value;
-        let tool = str_trim(str(try body.tool catch ""));
-        if tool == "" { return _json(400, map{ ok: false, error: "non-empty tool is required" }, request_id); }
-        if not tools_execute and not _identity_tool(tool) {
-            return _json(403, map{ ok: false,
-                error: "organization role lacks tools.execute permission" }, request_id);
+    if (try req.method catch "GET") == "OPTIONS" {
+        let declared = try http.req_header(req, "Content-Length") catch nil;
+        if declared != nil and str_trim(str(declared)) != "0" {
+            return map{ allowed: false, response: _json(400, map{ ok: false,
+                error: "OPTIONS request body is not allowed" }, request_id) };
         }
-        let args = try body.args catch map{};
-        return _json(200, router.call_as(tool, args, principal, credential_store,
-            organization_scope), request_id);
+        req._pb_mcp_context = map{ format: "pb_mcp.http-context.v2",
+            request_id: request_id, options: true, identity_mode: "options",
+            principal: nil, organization_id: nil, credential_id: nil,
+            tools_read: true, tools_execute: false };
+        return map{ allowed: true };
     }
-    return _json(404, map{ ok: false, error: "not found" }, request_id);
+    let authenticated = false; let resolved = map{};
+    if credential_store != nil {
+        let supplied = _bearer_token(req);
+        let authenticated_identity = if supplied == nil { nil }
+            else { try IDENTITY.authenticate_token_with_store(supplied, credential_store) catch nil };
+        if authenticated_identity != nil { resolved = authenticated_identity; authenticated = true; }
+    } elif required_token != nil {
+        authenticated = _bearer_allowed(req, required_token);
+        if authenticated { resolved = map{ principal: configured_principal,
+            organization_id: nil, tools_read: true, tools_execute: true }; }
+    }
+    if not authenticated {
+        if admission != nil {
+            let failure = ADMISSION.check_auth_failure(admission, "loopback-peer");
+            if not failure.allowed {
+                let throttled = _json(429, map{ ok: false,
+                    error: failure.reason }, request_id);
+                throttled.headers["Retry-After"] = str(num_ceil(failure.retry_after_ms / 1000));
+                return map{ allowed: false, response: throttled };
+            }
+        }
+        let denied = _json(401, map{ ok: false,
+            error: "Bearer authentication required" }, request_id);
+        denied.headers["WWW-Authenticate"] = "Bearer";
+        return map{ allowed: false, response: denied };
+    }
+    if admission != nil {
+        let decision = ADMISSION.check(admission,
+            if (try resolved.principal catch nil) == nil { "authenticated-http" }
+            else { resolved.principal });
+        if not decision.allowed {
+            let denied = _json(decision.status, map{ ok: false, error: decision.reason }, request_id);
+            denied.headers["Retry-After"] = str(num_ceil(decision.retry_after_ms / 1000));
+            return map{ allowed: false, response: denied };
+        }
+    }
+    if not (try resolved.tools_read catch false) {
+        return map{ allowed: false, response: _json(403, map{ ok: false,
+            error: "organization role lacks tools.read permission" }, request_id) };
+    }
+    let method = try req.method catch "GET";
+    let path = _path_only(try req.path catch "/");
+    if method == "POST" and (path == "/mcp" or path == "/call") and
+       not str_starts_with(str_lower(http.content_type(req)), "application/json") {
+        return map{ allowed: false, response: _json(415, map{ ok: false,
+            error: "Content-Type must be application/json" }, request_id) };
+    }
+    req._pb_mcp_context = map{ format: "pb_mcp.http-context.v2",
+        request_id: request_id, options: false,
+        identity_mode: if credential_store == nil { "legacy" } else { "multi-user" },
+        principal: try resolved.principal catch nil,
+        organization_id: try resolved.organization_id catch nil,
+        credential_id: try resolved.credential_id catch nil,
+        tools_read: try resolved.tools_read catch false,
+        tools_execute: try resolved.tools_execute catch false };
+    return map{ allowed: true };
+}
+
+fn transport_preflight_authenticated(req, token, admission = nil) {
+    if not _token_valid(token) {
+        throw "HTTP authentication token must contain 32-512 characters";
+    }
+    return _transport_preflight(req, token, nil, admission, nil);
 }
 
 // Pure unauthenticated adapter for deterministic unit tests. Live HTTP never
@@ -320,6 +491,59 @@ fn handler_identity_authenticated(req, storage, admission = nil) {
     return _handler(req, nil, admission, nil, storage);
 }
 
+fn _exact_keys(value, allowed, maximum) {
+    if type(value) != "map" { return false; }
+    let keys = map_keys(value);
+    if len(keys) > maximum { return false; }
+    for i len(keys) {
+        let known = false;
+        for j len(allowed) { if keys[i] == allowed[j] { known = true; } }
+        if not known { return false; }
+    }
+    return true;
+}
+
+// Entry used only by the prebuilt process-isolated HTTP worker. The parent has
+// already authenticated the transport, but current IAM state is re-read here
+// immediately before dispatch so revocation wins over an in-flight request.
+fn worker_handle(envelope) {
+    if not _exact_keys(envelope,
+        ["format", "deadline_ms", "request", "context", "worker_fingerprint"], 5)
+       or (try envelope.format catch "") != "pb_mcp.http-worker.request.v1" {
+        throw "invalid HTTP worker envelope";
+    }
+    let deadline = try envelope.deadline_ms catch nil;
+    if type(deadline) != "number" or num_floor(deadline) != deadline
+       or deadline < now_ms() or deadline > now_ms() + 60000 {
+        throw "invalid or expired HTTP worker deadline";
+    }
+    let fingerprint = try envelope.worker_fingerprint catch "";
+    if type(fingerprint) != "string" or len(fingerprint) != 64
+       or not regex_match(fingerprint, "^[0-9a-f]{64}$") {
+        throw "invalid HTTP worker fingerprint";
+    }
+    let req = try envelope.request catch nil;
+    if not _exact_keys(req, ["method", "path", "version", "headers", "body"], 5)
+       or type(req.method) != "string" or len(req.method) < 1 or len(req.method) > 32
+       or type(req.path) != "string" or len(req.path) < 1 or len(req.path) > 4096
+       or type(req.headers) != "map" or len(map_keys(req.headers)) > 128
+       or type(req.body) != "string" or len(req.body) > LIVE_HTTP_MAX_BODY_BYTES {
+        throw "invalid bounded HTTP worker request";
+    }
+    if map_has(req.headers, "authorization") or map_has(req.headers, "Authorization") {
+        throw "HTTP worker request must not contain credentials";
+    }
+    let context = try envelope.context catch nil;
+    let authorization = WORKER_AUTH.resolve(context);
+    if not authorization.ok { throw authorization.error; }
+    if authorization.options {
+        return _dispatch_authorized(req, context.request_id, nil, true, false, nil, nil);
+    }
+    return _dispatch_authorized(req, context.request_id, authorization.principal,
+        authorization.tools_read, authorization.tools_execute,
+        authorization.storage, authorization.organization_id);
+}
+
 fn serve(addr) {
     if not _loopback_addr(addr) { throw "pb-mcp-server refuses non-loopback HTTP binds"; }
     let token = try env_get("PB_MCP_HTTP_TOKEN") catch nil;
@@ -331,13 +555,43 @@ fn serve(addr) {
     }
     let credential_store = if compatibility { nil } else { IDENTITY.store() };
     let admission = ADMISSION.from_environment();
+    let index_anchor = try env_get("PB_MCP_WORKER_INDEX_SHA256") catch nil;
+    let partial_enabled = (try env_get("PB_MCP_HTTP_PARTIAL_ISOLATION") catch "") == "1";
+    if (index_anchor == nil) != (not partial_enabled) {
+        throw "partial HTTP worker isolation requires both its explicit opt-in and index trust anchor";
+    }
+    let server_options = map{
+        request_timeout_ms: 2000, write_timeout_ms: 2000,
+        accept_poll_ms: 5,
+        max_inflight: live_http_inflight_limit(partial_enabled),
+        max_header_bytes: 65536, max_body_bytes: LIVE_HTTP_MAX_BODY_BYTES,
+        max_response_bytes: LIVE_HTTP_MAX_RESPONSE_BYTES,
+        preflight: fn(req) {
+            return _transport_preflight(req, token, credential_store, admission, principal);
+        }
+    };
+    if partial_enabled {
+        server_options.executor = HTTP_EXECUTOR.create(map{
+            index_sha256: index_anchor,
+            identity_root: if credential_store == nil { nil } else { credential_store.root },
+            fallback: fn(req) { return _handler(req, token, admission, principal, credential_store); },
+            admit: _worker_admit,
+            format_success: _worker_success,
+            format_failure: _worker_failure
+        });
+        server_options.request_timeout_ms = 5000;
+    }
     // pblang-security-ignore-next-line: network.plaintext-http reason=loopback-only listener with mandatory constant-time bearer authentication
     print "pb-mcp-server pblang API: http://" + addr + "/";
-    http.serve_forever(addr, fn(req) {
+    http.serve_forever_timeout(addr, fn(req) {
         return _handler(req, token, admission, principal, credential_store);
-    });
+    }, server_options);
 }
 
 export handler, handler_authenticated, handler_authenticated_limited,
        handler_authenticated_as, handler_identity_authenticated,
-       request_body_size_allowed, serve;
+       worker_handle,
+       transport_preflight_authenticated, request_body_size_allowed,
+       MAX_REQUEST_BODY_CHARS, MAX_REQUEST_BODY_BYTES,
+       LIVE_HTTP_MAX_BODY_BYTES, LIVE_HTTP_MAX_RESPONSE_BYTES,
+       live_http_inflight_limit, serve;
