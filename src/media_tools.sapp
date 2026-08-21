@@ -19,6 +19,7 @@ let speech_dsp = import("stdlib:speech_dsp.sapp");
 let speech_tts = import("stdlib:speech_tts.sapp");
 let speech_stt = import("stdlib:speech_stt.sapp");
 let speech_translation = import("stdlib:speech_translation.sapp");
+let generation = import("stdlib:media_generation.sapp");
 let DIRFS = import("stdlib:linux_dirfs.sapp");
 let PROCESS = import("stdlib:linux_process.sapp");
 
@@ -57,6 +58,12 @@ let SPEECH_TOOLS = [
     "speech_text_to_speech", "speech_text_to_speech_ssml",
     "speech_transcribe_file", "speech_transcribe_microphone",
     "speech_transcribe_stream", "speech_translate",
+];
+
+let GENERATION_TOOLS = [
+    "media_generation_capabilities", "image_generate", "audio_tone_generate",
+    "audio_sound_effect_generate", "music_generate", "video_generate",
+    "media_generation_hook_create", "media_generation_hook_accept",
 ];
 
 fn _contains(arr, value) {
@@ -199,8 +206,9 @@ fn _integer_arg(args, key, minimum, maximum) {
 }
 
 fn _number_arg(args, key, minimum, maximum) {
+    let encoded = if map_has(args, key) { try json_stringify(args[key]) catch "" } else { "" };
     if not map_has(args, key) or type(args[key]) != "number"
-       or args[key] != args[key] or args[key] < minimum or args[key] > maximum {
+       or encoded == "" or encoded == "null" or args[key] < minimum or args[key] > maximum {
         throw key + " must be a finite bounded number";
     }
     return args[key];
@@ -227,7 +235,8 @@ fn _derived_output(input, suffix, extension, explicit) {
     if extension == "" { extension = pathutil.extension(input); }
     extension = str_lower(extension); if extension == "" { extension = "png"; }
     let name = base + suffix + "." + extension;
-    return if parent == "" or parent == "." { name } else { parent + "/" + name };
+    if parent == "" or parent == "." { return name; }
+    return parent + "/" + name;
 }
 
 fn _decode_image(path) {
@@ -241,7 +250,7 @@ fn _decode_image(path) {
     if not native {
         let allowed = format == "JPEG" or format == "GIF" or format == "BMP"
             or format == "TIFF" or format == "ICO" or format == "WEBP";
-        if not allowed { throw "image format is not accepted by the bounded raster policy"; }
+        if allowed { } else { throw "image format is not accepted by the bounded raster policy"; }
         sec.require_trusted("decode image through fixed codec", "PB_MEDIA_CODEC_ENABLE");
         let converted = terminal.media_codec_run("decode", "png", loaded.bytes);
         if not converted.ok { throw "bounded image decode failed: " + str(converted.error); }
@@ -297,7 +306,8 @@ fn _audio_output(input, suffix, explicit, format = nil) {
     let extension = if format == nil { str_lower(pathutil.extension(input)) } else { format };
     if extension == "" { extension = "wav"; }
     let parent = pathutil.dirname(input); let name = pathutil.stem(input) + suffix + "." + extension;
-    return if parent == "" or parent == "." { name } else { parent + "/" + name };
+    if parent == "" or parent == "." { return name; }
+    return parent + "/" + name;
 }
 
 fn _index3(value) {
@@ -385,8 +395,8 @@ fn _screen_output(args, fallback) {
 fn _screen_capture_gate(action, capability = "PB_SCREEN_CAPTURE_ENABLE") {
     sec.require_trusted(action, capability);
     let status = screen.status();
-    if not status.available { throw "native screen capture backend is unavailable on this platform"; }
-    return true;
+    if status.available { return true; }
+    throw "native screen capture backend is unavailable on this platform";
 }
 
 fn _speech_tts_with_backend(tool,args,backend){
@@ -402,6 +412,161 @@ fn _speech_tts_with_backend(tool,args,backend){
     if str_lower(pathutil.extension(output))!="wav"{throw "speech TTS output must use .wav";}
     let result=speech_tts.synthesize_with_backend(text,voice,rate,pitch,ssml,backend);
     result.tool=tool;result.output_path=output;result.public_mcp=false;return result;
+}
+
+fn _generated_output(args, fallback, extension) {
+    sec.require_trusted("publish generated media", "PB_MEDIA_WRITE_ENABLE");
+    if map_has(args, "output") and map_has(args, "output_path") {
+        throw "provide output or output_path, not both";
+    }
+    let output = _safe_path(_s(args, "output", _s(args, "output_path", fallback)), fallback);
+    if str_lower(pathutil.extension(output)) != extension {
+        throw "generated " + extension + " output must use ." + extension;
+    }
+    let parent = pathutil.dirname(output);
+    if parent != "" and parent != "." { sec.ensure_project_dir(parent); }
+    return output;
+}
+
+fn _publish_generated_audio(tool, generated, output) {
+    let bytes = pcm.encode_wav(generated.audio);
+    sec.write_project_bytes_atomic(output, bytes, 16777216);
+    return map{ ok: true, executed: true, tool: tool, format: generated.format,
+        generation_mode: generated.generation_mode, output_path: output,
+        output_format: "wav", output_bytes: len(bytes), sample_rate: generated.audio.sample_rate,
+        channels: generated.audio.channels, duration_secs: generated.duration_secs,
+        deterministic: generated.deterministic, semantic_prompt_interpretation:
+            try generated.semantic_prompt_interpretation catch nil,
+        prompt_sha256: try generated.prompt_sha256 catch nil,
+        preset: try generated.preset catch nil, wave: try generated.wave catch nil,
+        bpm: try generated.bpm catch nil, style: try generated.style catch nil,
+        atomic_write: true, shell_used: false, external_process: false,
+        capability: "PB_MEDIA_GENERATE_ENABLE", public_mcp: false };
+}
+
+fn _hook_extension(mime) {
+    if mime == "image/png" { return "png"; }
+    if mime == "audio/wav" { return "wav"; }
+    if mime == "video/x-yuv4mpeg" { return "y4m"; }
+    if mime == "video/mp4" { return "mp4"; }
+    if mime == "video/webm" { return "webm"; }
+    throw "hook artifact MIME type has no supported output extension";
+}
+
+fn _decorate_hook_result(result, tool) {
+    result.tool = tool; result.confirmed_external_content_sharing = true;
+    result.capability = "PB_MEDIA_MODEL_HOOK_ENABLE"; result.public_mcp = false;
+    return result;
+}
+
+fn generation_tool(tool, args) {
+    if args == nil { args = map{}; }
+    if tool == "media_generation_capabilities" {
+        _strict(args, [], tool); let result = generation.capabilities();
+        result.tool = tool; result.public_mcp = false; return result;
+    }
+    if tool == "image_generate" {
+        _strict(args, ["prompt", "width", "height", "style", "output", "output_path"], tool);
+        sec.require_trusted("generate and publish an image", "PB_MEDIA_GENERATE_ENABLE");
+        let made = generation.generate_image(_s(args, "prompt", ""), try args.width catch 512,
+            try args.height catch 512, _s(args, "style", "gradient"));
+        let output = _generated_output(args, ".mint-mcp/generated/image.png", "png");
+        let bytes = pipeline.encode_png(made.image);
+        sec.write_project_bytes_atomic(output, bytes, 16777216);
+        return map{ ok: true, executed: true, tool: tool, format: made.format,
+            generation_mode: made.generation_mode, semantic_prompt_interpretation: false,
+            prompt_sha256: made.prompt_sha256, style: made.style, width: made.width,
+            height: made.height, output_path: output, output_format: "png",
+            output_bytes: len(bytes), deterministic: true, atomic_write: true,
+            shell_used: false, external_process: false,
+            capability: "PB_MEDIA_GENERATE_ENABLE", public_mcp: false };
+    }
+    if tool == "audio_tone_generate" {
+        _strict(args, ["frequency", "duration_secs", "wave", "sample_rate", "volume",
+            "channels", "output", "output_path"], tool);
+        sec.require_trusted("generate and publish oscillator audio", "PB_MEDIA_GENERATE_ENABLE");
+        let made = generation.generate_tone(try args.frequency catch 440,
+            try args.duration_secs catch 1.0, _s(args, "wave", "sine"),
+            try args.sample_rate catch 24000, try args.volume catch 0.5,
+            try args.channels catch 1);
+        return _publish_generated_audio(tool, made,
+            _generated_output(args, ".mint-mcp/generated/tone.wav", "wav"));
+    }
+    if tool == "audio_sound_effect_generate" {
+        _strict(args, ["preset", "duration_secs", "sample_rate", "volume",
+            "output", "output_path"], tool);
+        sec.require_trusted("generate and publish a sound effect", "PB_MEDIA_GENERATE_ENABLE");
+        let made = generation.generate_sound_effect(_s(args, "preset", "confirm"),
+            try args.duration_secs catch 0.6, try args.sample_rate catch 24000,
+            try args.volume catch 0.55);
+        return _publish_generated_audio(tool, made,
+            _generated_output(args, ".mint-mcp/generated/effect.wav", "wav"));
+    }
+    if tool == "music_generate" {
+        _strict(args, ["prompt", "duration_secs", "bpm", "style", "sample_rate", "volume",
+            "output", "output_path"], tool);
+        sec.require_trusted("generate and publish procedural music", "PB_MEDIA_GENERATE_ENABLE");
+        let made = generation.generate_music(_s(args, "prompt", ""),
+            try args.duration_secs catch 8, try args.bpm catch 110,
+            _s(args, "style", "ambient"), try args.sample_rate catch 24000,
+            try args.volume catch 0.45);
+        return _publish_generated_audio(tool, made,
+            _generated_output(args, ".mint-mcp/generated/music.wav", "wav"));
+    }
+    if tool == "video_generate" {
+        _strict(args, ["prompt", "width", "height", "duration_secs", "fps", "style",
+            "output", "output_path"], tool);
+        sec.require_trusted("generate and publish procedural video", "PB_MEDIA_GENERATE_ENABLE");
+        let made = generation.generate_video(_s(args, "prompt", ""), try args.width catch 160,
+            try args.height catch 90, try args.duration_secs catch 2,
+            try args.fps catch 12, _s(args, "style", "motion"));
+        let output = _generated_output(args, ".mint-mcp/generated/video.y4m", "y4m");
+        sec.write_project_bytes_atomic(output, made.bytes, generation.MAX_VIDEO_BYTES);
+        return map{ ok: true, executed: true, tool: tool, format: made.format,
+            generation_mode: made.generation_mode, semantic_prompt_interpretation: false,
+            prompt_sha256: made.prompt_sha256, style: made.style, width: made.width,
+            height: made.height, frames: made.frames, fps: made.fps,
+            duration_secs: made.duration_secs, output_path: output, output_format: "y4m",
+            output_bytes: len(made.bytes), deterministic: true, atomic_write: true,
+            shell_used: false, external_process: false,
+            capability: "PB_MEDIA_GENERATE_ENABLE", public_mcp: false };
+    }
+    if tool == "media_generation_hook_create" {
+        _strict(args, ["kind", "prompt", "options", "input_path",
+            "confirm_external_content_sharing"], tool);
+        sec.require_trusted("create a model media handoff", "PB_MEDIA_MODEL_HOOK_ENABLE");
+        let confirmed = try args.confirm_external_content_sharing catch false;
+        if confirmed { } else { throw "confirm_external_content_sharing=true is required"; }
+        let kind = _s(args, "kind", "");
+        if map_has(args, "input_path") {
+            sec.require_trusted("read image for external model handoff", "PB_MEDIA_READ_ENABLE");
+            let loaded = _decode_image(_required_path(args, "input_path"));
+            return _decorate_hook_result(generation.create_hook_request(kind,
+                _s(args, "prompt", ""), try args.options catch map{},
+                pipeline.encode_png(loaded.image), "image/png"), tool);
+        }
+        return _decorate_hook_result(generation.create_hook_request(kind,
+            _s(args, "prompt", ""), try args.options catch map{}, nil, ""), tool);
+    }
+    if tool == "media_generation_hook_accept" {
+        _strict(args, ["request_json_base64", "response_json_base64", "output", "output_path"], tool);
+        sec.require_trusted("accept a model-generated media artifact", "PB_MEDIA_MODEL_HOOK_ENABLE");
+        sec.require_trusted("publish a model-generated media artifact", "PB_MEDIA_WRITE_ENABLE");
+        let accepted = generation.accept_hook_response(_s(args, "request_json_base64", ""),
+            _s(args, "response_json_base64", ""));
+        let extension = _hook_extension(accepted.mime_type);
+        let fallback = ".mint-mcp/generated/model-output." + extension;
+        let output = _generated_output(args, fallback, extension);
+        sec.write_project_bytes_atomic(output, accepted.bytes, generation.MAX_HOOK_OUTPUT_BYTES);
+        return map{ ok: true, executed: true, tool: tool, format: accepted.format,
+            generation_mode: "validated-model-handoff", kind: accepted.kind,
+            request_digest: accepted.request_digest, mime_type: accepted.mime_type,
+            output_path: output, output_bytes: accepted.output_bytes,
+            artifact_validated: true, atomic_write: true, credentials_consumed: false,
+            prompt_exposed: false, shell_used: false,
+            capability: "PB_MEDIA_MODEL_HOOK_ENABLE", public_mcp: false };
+    }
+    return nil;
 }
 
 fn _stt_model(args){
@@ -450,18 +615,21 @@ fn _speech_transcribe_audio(tool,audio,model,backend,segment_seconds=nil){
 fn _speech_detect_language_audio(audio,candidates,backend){
     if type(candidates)!="array" or len(candidates)<2 or len(candidates)>8{
         throw "language detection requires 2..8 model candidates";}
-    let seen=map{};let scores=[];let best=nil;let second=nil;
+    let seen=map{};let scores=[];let best=map{};let second=map{};
+    let best_found=false;let second_found=false;
     for i len(candidates){let language=_s(candidates[i],"language","");
         if not regex_match(language,"^[A-Za-z][A-Za-z0-9_-]{1,15}$") or map_has(seen,str_lower(language)){
             throw "language candidates must have unique bounded identifiers";}
         seen[str_lower(language)]=true;let decoded=speech_stt.transcribe_with_backend(audio,candidates[i],backend);
         if decoded.ok{let score=decoded.probability;array_push(scores,map{language:language,score:score,
             word_count:decoded.word_count});
-            if best==nil or score>best.score{second=best;best=map{language:language,score:score};}
-            elif second==nil or score>second.score {second=map{language:language,score:score};}}
+            if best_found {
+                if score>best.score{second=best;second_found=true;best=map{language:language,score:score};}
+                elif not second_found or score>second.score {second=map{language:language,score:score};second_found=true;}
+            } else {best=map{language:language,score:score};best_found=true;}}
         else {array_push(scores,map{language:language,error:"decoder rejected candidate"});}}
-    if best==nil{return map{ok:false,executed:true,error:"no language model decoded the audio",scores:scores};}
-    let margin=if second==nil{nil}else{best.score-second.score};
+    if best_found { } else {return map{ok:false,executed:true,error:"no language model decoded the audio",scores:scores};}
+    let margin=nil;if second_found{margin=best.score-second.score;}
     return map{ok:true,executed:true,format:"pb_mcp.speech-language-detection.v1",
         language:best.language,score:best.score,score_margin:margin,scores:scores,
         candidate_count:len(candidates),transcript_exposed:false,method:"multi-model-decoder-score",
@@ -568,7 +736,9 @@ fn audio_tool(tool, args) {
         let output = _required_path(args, "output"); let merged = pcm.merge(audio);
         let result = _publish_audio(tool, loaded[0], merged, output, map{ input_count: len(loaded) });
         result.inputs = args.paths; result.race_resistant_reads = true;
-        for i len(loaded) { if not loaded[i].race_resistant_read { result.race_resistant_reads = false; } }
+        for i len(loaded) {
+            if loaded[i].race_resistant_read { } else { result.race_resistant_reads = false; }
+        }
         return result;
     }
     if tool == "audio_mix" {
@@ -597,7 +767,7 @@ fn audio_tool(tool, args) {
             let segment = pcm.segment(loaded.audio, i * seconds, seconds);
             let extension = str_lower(pathutil.extension(loaded.source_path)); if extension == "" { extension = "wav"; }
             let name = pathutil.stem(loaded.source_path) + "_" + _index3(i) + "." + extension;
-            let output = if output_dir == "" or output_dir == "." { name } else { output_dir + "/" + name };
+            let output = name;if output_dir != "" and output_dir != "."{output=output_dir+"/"+name;}
             let item = _encode_audio(segment, _audio_format(extension));
             array_push(outputs, output); array_push(encoded, item.bytes);
         }
@@ -1217,7 +1387,6 @@ fn speech_tool(tool, args) {
         return result;
     }
     let input = _file_meta(_s(args, "path", _s(args, "audio_path", "")));
-    let output = _out(args, "speech-output.wav");
     if tool == "speech_transcribe_microphone" {
         return _media_result(tool, "speech", map{ microphone: true }, "", "rec+stt-engine", ["rec", "-d", str(_num(args, "duration", 5, 1, 600)), "mic.wav"], map{ duration: _num(args, "duration", 5, 1, 600) });
     }
@@ -1241,6 +1410,7 @@ fn call_media(tool, args) {
     if _contains(OCR_TOOLS, tool) { return ocr_tool(tool, args); }
     if _contains(SCREENSHOT_TOOLS, tool) { return screenshot_tool(tool, args); }
     if _contains(SPEECH_TOOLS, tool) { return speech_tool(tool, args); }
+    if _contains(GENERATION_TOOLS, tool) { return generation_tool(tool, args); }
     return nil;
 }
 
@@ -1251,6 +1421,7 @@ fn implemented_tools() {
     for i len(OCR_TOOLS) { out[len(out)] = OCR_TOOLS[i]; }
     for i len(SCREENSHOT_TOOLS) { out[len(out)] = SCREENSHOT_TOOLS[i]; }
     for i len(SPEECH_TOOLS) { out[len(out)] = SPEECH_TOOLS[i]; }
+    for i len(GENERATION_TOOLS) { out[len(out)] = GENERATION_TOOLS[i]; }
     return out;
 }
 
@@ -1260,9 +1431,32 @@ fn catalog_entries() {
         read_only: true, destructive: false, open_world: false,
         source: "src/media_tools.sapp",
         description: "Inspect media metadata from one race-resistant bounded PBLang snapshot without external programs."
-    }];
+    }, map{ name: "media_generation_capabilities", category: "media-generation", profile: "local-power",
+        read_only: true, destructive: false, open_world: false, source: "src/media_tools.sapp",
+        description: "Report native procedural generators and credential-free model handoff formats without probing or calling a provider." },
+    map{ name: "image_generate", category: "image", profile: "local-power",
+        read_only: false, destructive: false, open_world: false, source: "src/media_tools.sapp",
+        description: "Generate a bounded deterministic procedural PNG in PBLang and publish it atomically." },
+    map{ name: "audio_tone_generate", category: "audio", profile: "local-power",
+        read_only: false, destructive: false, open_world: false, source: "src/media_tools.sapp",
+        description: "Generate bounded PCM16 oscillator audio in PBLang and publish a WAV atomically." },
+    map{ name: "audio_sound_effect_generate", category: "audio", profile: "local-power",
+        read_only: false, destructive: false, open_world: false, source: "src/media_tools.sapp",
+        description: "Generate a bounded deterministic UI sound effect in PBLang and publish a WAV atomically." },
+    map{ name: "music_generate", category: "music", profile: "local-power",
+        read_only: false, destructive: false, open_world: false, source: "src/media_tools.sapp",
+        description: "Generate a bounded deterministic instrumental composition in PBLang without claiming semantic model inference." },
+    map{ name: "video_generate", category: "video", profile: "local-power",
+        read_only: false, destructive: false, open_world: false, source: "src/media_tools.sapp",
+        description: "Generate a bounded deterministic YUV4MPEG2 video stream in PBLang and publish it atomically." },
+    map{ name: "media_generation_hook_create", category: "media-generation", profile: "local-power",
+        read_only: true, destructive: false, open_world: false, source: "src/media_tools.sapp",
+        description: "Create an explicit-consent, digest-bound, credential-free request for external semantic image, edit, audio, music, or video generation." },
+    map{ name: "media_generation_hook_accept", category: "media-generation", profile: "local-power",
+        read_only: false, destructive: false, open_world: false, source: "src/media_tools.sapp",
+        description: "Validate a digest-bound model handoff artifact by MIME and structure, then publish it atomically without accepting credentials." }];
 }
 
 export implemented_tools, catalog_entries, call_media, audio_tool, image_tool, ocr_tool,
-       screenshot_tool, speech_tool, _speech_tts_with_backend, _speech_transcribe_audio,
+       screenshot_tool, speech_tool, generation_tool, _speech_tts_with_backend, _speech_transcribe_audio,
        _speech_detect_language_audio, _speech_translate_audio, _capture_microphone;

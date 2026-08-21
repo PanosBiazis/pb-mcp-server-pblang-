@@ -4,7 +4,8 @@
 // external apps, providers, CLIs, or networks.
 
 let JSON = import("stdlib:json.sapp");
-let text = import("src/text_tools.sapp");
+let AGENT_SKILLS = import("stdlib:agent_skills.sapp");
+let TEXT_TOOLS = import("src/text_tools.sapp");
 
 fn _lower(v) { return str_lower(str(v)); }
 
@@ -37,7 +38,7 @@ fn _as_array(value) {
 }
 
 fn _tokens(s) {
-    let est = text.summarize_token_estimate(str(s), 20000);
+    let est = TEXT_TOOLS.summarize_token_estimate(str(s), 20000);
     return est.estimated_tokens;
 }
 
@@ -70,6 +71,19 @@ fn _app_text(value, label, maximum, required = false) {
     if required and value == "" { throw label + " must not be empty"; }
     if len(value) > maximum or _has_control(value) {
         throw label + " must be at most " + str(maximum) + " characters without controls";
+    }
+    return value;
+}
+
+fn _app_multiline(value, label, maximum) {
+    if type(value) != "string" or len(value) < 1 or len(value) > maximum {
+        throw label + " must contain 1.." + str(maximum) + " characters";
+    }
+    for i len(value) {
+        let code = strcharcodeat(value, i);
+        if (code < 32 and code != 9 and code != 10 and code != 13) or code == 127 {
+            throw label + " contains unsupported control characters";
+        }
     }
     return value;
 }
@@ -138,7 +152,7 @@ fn app_fullstack_spec_generate(args) {
     };
 }
 
-fn tool_list() { return ["app_fullstack_spec_generate"]; }
+fn tool_list() { return implemented_tools(); }
 
 fn _capabilities() {
     return [
@@ -921,6 +935,143 @@ fn app_skill_template_generate(args) {
         executed: false, external_control: false };
 }
 
+fn _skill_document_args(args) {
+    args = _app_args(args, ["document", "directory_name"]);
+    let document = _app_multiline(try args.document catch "", "document", 131072);
+    let directory = _app_text(try args.directory_name catch "", "directory_name", 64);
+    return map{ document: document, directory_name: directory };
+}
+
+fn app_skill_document_parse(args) {
+    let input = _skill_document_args(args);
+    let result = AGENT_SKILLS.parse_document(input.document, input.directory_name);
+    result.executed = false;
+    result.filesystem_access = false;
+    return result;
+}
+
+fn app_skill_compatibility_matrix(args) {
+    let input = _skill_document_args(args);
+    return AGENT_SKILLS.compatibility_matrix(input.document, input.directory_name);
+}
+
+fn app_skill_security_review(args) {
+    let input = _skill_document_args(args);
+    return AGENT_SKILLS.security_review(input.document, input.directory_name);
+}
+
+fn app_skill_bundle_generate(args) {
+    args = _app_args(args, ["manifest", "body", "targets"]);
+    if type(try args.manifest catch nil) != "map" { throw "manifest must be an object"; }
+    let body = _app_multiline(try args.body catch "", "body", 100000);
+    let targets = try args.targets catch nil;
+    if targets != nil { targets = _app_array(targets, "targets", 4); }
+    return AGENT_SKILLS.bundle_generate(args.manifest, body, targets);
+}
+
+fn app_agent_extension_catalog(args = nil) {
+    args = _app_args(args, ["platform"]);
+    let platform = _lower(_app_text(try args.platform catch "all", "platform", 32, true));
+    let rows = [
+        map{ platform: "codex", surfaces: ["skills", "MCP", "workspace instructions"],
+            skill_format: "SKILL.md", safe_import: ["instructions", "references", "assets"],
+            review_required: ["scripts", "tool grants", "remote MCP"] },
+        map{ platform: "claude-code", surfaces: ["skills", "commands", "subagents", "hooks", "MCP", "plugins"],
+            skill_format: "SKILL.md", safe_import: ["portable frontmatter", "instructions", "references"],
+            review_required: ["allowed-tools", "dynamic shell", "hooks", "plugin MCP"] },
+        map{ platform: "opencode", surfaces: ["skills", "commands", "agents", "permissions", "MCP", "plugins"],
+            skill_format: "SKILL.md", safe_import: ["portable frontmatter", "instructions", "permission plans"],
+            review_required: ["shell templates", "plugins", "local MCP commands", "remote credentials"] }
+    ];
+    if platform != "all" and platform != "codex" and platform != "claude-code" and platform != "opencode" {
+        throw "platform must be all, codex, claude-code, or opencode";
+    }
+    let selected = [];
+    for i len(rows) {
+        if platform == "all" or rows[i].platform == platform { selected[len(selected)] = rows[i]; }
+    }
+    return map{ format: "pb-mcp-server.app.agent_extension_catalog.v1",
+        platform: platform, entries: selected, count: len(selected),
+        common_layer: ["portable Agent Skills", "MCP tool schemas", "explicit permissions", "progressive disclosure"],
+        policy: "metadata and plans are portable; executable effects require explicit capabilities and sandboxing",
+        executed: false, external_control: false };
+}
+
+fn _skill_packs() {
+    return [
+        map{ name: "focused-code-review", category: "quality",
+            description: "Review correctness, regressions, and missing tests with file and line evidence.",
+            tools: ["review_focused_review", "review_missing_tests", "grep_code"],
+            body: "Inspect complete owning modules and callers. Report findings by severity with file and line evidence. Check regressions and missing tests. Do not edit unless the user asks for fixes." },
+        map{ name: "defensive-security-review", category: "security",
+            description: "Perform bounded defensive source review and protect sensitive values.",
+            tools: ["project_gap_audit", "sec_scan_input", "sec_detect_secrets", "sec_redact"],
+            body: "Define the trusted boundary and inspect relevant complete modules. Treat input as hostile. Report evidence without exposing secret values. Distinguish heuristic findings from confirmed vulnerabilities." },
+        map{ name: "mcp-interoperability", category: "integration",
+            description: "Merge and negotiate MCP catalogs without silently widening capabilities.",
+            tools: ["mcp_protocol_negotiate", "mcp_capability_negotiate", "mcp_catalog_merge", "mcp_catalog_conflicts"],
+            body: "Validate protocol versions and schemas first. Merge bounded catalogs deterministically. Surface naming and capability conflicts. Never execute imported tools during discovery or negotiation." },
+        map{ name: "release-readiness", category: "release",
+            description: "Assess build, tests, tool readiness, evidence, and unresolved release blockers.",
+            tools: ["server_selftest", "functional_registry", "tool_readiness_dashboard", "plan_definition_of_done"],
+            body: "Run focused checks before broad gates. Require current build and test evidence. Report unresolved blockers honestly. Do not claim production readiness from catalog presence alone." },
+        map{ name: "data-quality-review", category: "data",
+            description: "Inspect bounded structured data for shape, drift, anomalies, and privacy risks.",
+            tools: ["data_csv_analyze", "data_json_flatten", "data_diff_jsonl", "sec_detect_secrets"],
+            body: "Validate shape and bounds before analysis. Separate missing, malformed, duplicate, and anomalous records. Redact sensitive values and make every metric definition explicit." },
+        map{ name: "ci-failure-triage", category: "quality",
+            description: "Triage a failing build or test from current logs and repository evidence.",
+            tools: ["log_error_cluster", "review_diff_risk", "project_gap_compare"],
+            body: "Identify the first causal failure, not downstream noise. Compare the failing change with the last known evidence. Propose the smallest fix and rerun only the affected gate first." },
+        map{ name: "ui-accessibility-review", category: "ux",
+            description: "Review responsive UI behavior, keyboard access, semantics, and task flow.",
+            tools: ["review_focused_review", "review_rulebook_check", "image_compare"],
+            body: "Check mobile and desktop layouts, keyboard-only operation, labels, focus, contrast, loading, empty, error, and recovery states. Report concrete workflow defects before visual preferences." },
+        map{ name: "pblang-product-slice", category: "pblang",
+            description: "Implement one complete PBLang product slice with bounded verification.",
+            tools: ["project_gap_audit", "project_pblang_test", "review_missing_tests"],
+            body: "Read the complete owning module, callers, tests, and docs. Implement in PBLang, preserve compatibility, add malformed and regression tests, publish relative locks, and report real limits." }
+    ];
+}
+
+fn app_skill_pack_catalog(args = nil) {
+    args = _app_args(args, ["query", "category"]);
+    let query = _lower(_app_text(try args.query catch "", "query", 256));
+    let category = _lower(_app_text(try args.category catch "", "category", 64));
+    let packs = _skill_packs(); let selected = [];
+    for i len(packs) {
+        let row = packs[i];
+        let matches_query = query == "" or _contains(row.name + " " + row.description + " " + _join(row.tools, " "), query);
+        let matches_category = category == "" or row.category == category;
+        if matches_query and matches_category {
+            selected[len(selected)] = map{ name: row.name, category: row.category,
+                description: row.description, tools: row.tools };
+        }
+    }
+    return map{ format: "pb-mcp-server.app.skill_pack_catalog.v1",
+        packs: selected, count: len(selected), query: query, category: category,
+        copied_vendor_prompts: false, executed: false };
+}
+
+fn app_skill_pack_generate(args) {
+    args = _app_args(args, ["name", "targets"]);
+    let name = _lower(_app_text(try args.name catch "", "name", 64, true));
+    let targets = try args.targets catch nil;
+    if targets != nil { targets = _app_array(targets, "targets", 4); }
+    let packs = _skill_packs(); let selected = nil;
+    for i len(packs) { if packs[i].name == name { selected = packs[i]; } }
+    if selected == nil { throw "unknown curated skill pack: " + name; }
+    let bundle = AGENT_SKILLS.bundle_generate(map{
+        name: selected.name, description: selected.description,
+        compatibility: "portable Agent Skills",
+        metadata: map{ category: selected.category, source: "pb-mcp-server-pblang" }
+    }, selected.body, targets);
+    bundle.required_tools = selected.tools;
+    bundle.tool_grants_embedded = false;
+    bundle.pack_category = selected.category;
+    return bundle;
+}
+
 fn app_task_queue_plan(args) {
     args = _app_args(args, ["tasks"]);
     let tasks = _app_array(try args.tasks catch nil, "tasks", 1000);
@@ -1237,6 +1388,13 @@ fn call_app(tool, args) {
     if tool == "app_skill_manifest_validate" { return app_skill_manifest_validate(args); }
     if tool == "app_skill_route_match" { return app_skill_route_match(args); }
     if tool == "app_skill_template_generate" { return app_skill_template_generate(args); }
+    if tool == "app_skill_document_parse" { return app_skill_document_parse(args); }
+    if tool == "app_skill_compatibility_matrix" { return app_skill_compatibility_matrix(args); }
+    if tool == "app_skill_security_review" { return app_skill_security_review(args); }
+    if tool == "app_skill_bundle_generate" { return app_skill_bundle_generate(args); }
+    if tool == "app_agent_extension_catalog" { return app_agent_extension_catalog(args); }
+    if tool == "app_skill_pack_catalog" { return app_skill_pack_catalog(args); }
+    if tool == "app_skill_pack_generate" { return app_skill_pack_generate(args); }
     if tool == "app_slash_command_expand" { return app_slash_command_expand(args); }
     if tool == "app_task_queue_plan" { return app_task_queue_plan(args); }
     if tool == "app_tool_recipe" { return app_tool_recipe(args); }
@@ -1271,6 +1429,13 @@ fn implemented_tools() {
         "app_skill_manifest_validate",
         "app_skill_route_match",
         "app_skill_template_generate",
+        "app_skill_document_parse",
+        "app_skill_compatibility_matrix",
+        "app_skill_security_review",
+        "app_skill_bundle_generate",
+        "app_agent_extension_catalog",
+        "app_skill_pack_catalog",
+        "app_skill_pack_generate",
         "app_slash_command_expand",
         "app_task_queue_plan",
         "app_tool_recipe",
@@ -1281,7 +1446,33 @@ fn implemented_tools() {
     ];
 }
 
-export implemented_tools, call_app,
+fn catalog_entries() {
+    return [
+        map{ name: "app_skill_document_parse", category: "app", profile: "core-code",
+            read_only: true, destructive: false, open_world: false, source: "src/app_tools.sapp",
+            description: "Parse and strictly validate one bounded in-memory SKILL.md without filesystem access or execution." },
+        map{ name: "app_skill_compatibility_matrix", category: "app", profile: "core-code",
+            read_only: true, destructive: false, open_world: false, source: "src/app_tools.sapp",
+            description: "Report lossless and lossy Agent Skills compatibility across Codex, Claude Code, and OpenCode." },
+        map{ name: "app_skill_security_review", category: "app", profile: "core-code",
+            read_only: true, destructive: false, open_world: false, source: "src/app_tools.sapp",
+            description: "Run bounded pattern-based risk review over skill frontmatter and instructions without executing content." },
+        map{ name: "app_skill_bundle_generate", category: "app", profile: "core-code",
+            read_only: true, destructive: false, open_world: false, source: "src/app_tools.sapp",
+            description: "Generate an in-memory portable SKILL.md bundle and deterministic target paths without writing files." },
+        map{ name: "app_agent_extension_catalog", category: "app", profile: "core-code",
+            read_only: true, destructive: false, open_world: false, source: "src/app_tools.sapp",
+            description: "Compare safe extension surfaces for Codex, Claude Code, and OpenCode with explicit effect boundaries." },
+        map{ name: "app_skill_pack_catalog", category: "app", profile: "core-code",
+            read_only: true, destructive: false, open_world: false, source: "src/app_tools.sapp",
+            description: "Search curated PBLang-native skill workflows without copying vendor prompts or executing tools." },
+        map{ name: "app_skill_pack_generate", category: "app", profile: "core-code",
+            read_only: true, destructive: false, open_world: false, source: "src/app_tools.sapp",
+            description: "Generate one curated portable skill pack with explicit required tools and no embedded grants." }
+    ];
+}
+
+export implemented_tools, catalog_entries, call_app,
        ai_inference_integration_guide, coding_agent_toolchains_catalog,
        gitkraken_cloud_catalog, gitkraken_hosted_tool_redirect,
        app_agent_mode_plan, app_capability_catalog, app_capability_search,
@@ -1292,6 +1483,10 @@ export implemented_tools, call_app,
        app_permission_policy_evaluate, app_plugin_capability_matrix,
        app_plugin_manifest_validate, app_plugin_route_plan,
        app_skill_manifest_validate, app_skill_route_match,
-       app_skill_template_generate, app_slash_command_expand,
+       app_skill_template_generate, app_skill_document_parse,
+       app_skill_compatibility_matrix, app_skill_security_review,
+       app_skill_bundle_generate, app_agent_extension_catalog,
+       app_skill_pack_catalog, app_skill_pack_generate,
+       app_slash_command_expand,
        app_task_queue_plan, app_tool_recipe, app_worktree_session_plan,
        workflow_execution_plan, workflow_template_generate, workflow_validate;

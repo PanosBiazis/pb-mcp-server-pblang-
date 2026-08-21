@@ -1,0 +1,45 @@
+let JSON = import("stdlib:json.sapp");
+let SECURE = import("stdlib:secure_file.sapp");
+
+fn expect(value, message) {
+    if not value { throw "FAIL PB-MCP HTTP worker bundle cache: " + message; }
+}
+
+let compiler = try env_get("PBLANG_BIN") catch "";
+let runtime = try env_get("PB_MCP_WORKER_RUNTIME_PATH") catch compiler;
+expect(type(compiler) == "string" and str_starts_with(compiler, "/") and
+       type(runtime) == "string" and str_starts_with(runtime, "/"),
+    "test requires an explicit absolute current PBLANG_BIN");
+let index = SECURE.read_bytes("release/PB-MCP-http-workers.json", 1048576);
+expect(index.ok, "worker index must be available");
+let anchor = sha256(base64_encode_bytes(index.bytes));
+let started = now_ms();
+let warm = proc_spawn_wait("/usr/bin/env", [
+    "PBLANG_BIN=" + compiler,
+    "PB_MCP_WORKER_RUNTIME_PATH=" + runtime,
+    "PB_MCP_WORKER_WARM_ONLY=1",
+    "PB_MCP_PREVIOUS_WORKER_INDEX_SHA256=" + anchor,
+    compiler, "run", "tools/build_http_worker_core_bundle.sapp", "--allow-all"
+]);
+let elapsed_ms = num_floor(now_ms() - started);
+let result = try JSON.parse(str_trim(warm.stdout)) catch nil;
+expect(warm.exit_code == 0 and type(result) == "map" and result.ok and
+       result.reused and result.index_sha256 == anchor and
+       result.launcher_digest_verification ==
+           "mandatory-at-descriptor-bound-execution",
+    "anchored current release must take the verified warm path");
+
+let refused = proc_spawn_wait("/usr/bin/env", [
+    "PBLANG_BIN=" + compiler,
+    "PB_MCP_WORKER_RUNTIME_PATH=" + runtime,
+    "PB_MCP_WORKER_WARM_ONLY=1",
+    "PB_MCP_PREVIOUS_WORKER_INDEX_SHA256=" +
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    compiler, "run", "tools/build_http_worker_core_bundle.sapp", "--allow-all"
+]);
+expect(refused.exit_code != 0,
+    "a mismatched previous index trust anchor must fail closed");
+
+print JSON.stringify(map{ ok: true,
+    format: "pb_mcp.http-worker-bundle-cache-test.v1",
+    warm_elapsed_ms: elapsed_ms, index_sha256: anchor });

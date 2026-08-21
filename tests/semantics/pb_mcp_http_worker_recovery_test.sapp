@@ -1,0 +1,63 @@
+let JSON = import("stdlib:json.sapp");
+let SECURE = import("stdlib:secure_file.sapp");
+let RECOVERY = import("src/http_worker_runtime_recovery.sapp");
+let LIMITS = import("src/http_worker_limits.sapp");
+
+fn expect(value, message) {
+    if not value { throw "FAIL PB-MCP HTTP worker recovery: " + message; }
+}
+
+fn digest(bytes) { return sha256(base64_encode_bytes(bytes)); }
+
+let index_bytes = SECURE.read_bytes("release/PB-MCP-http-workers.json", 1048576);
+expect(index_bytes.ok, "release index must be readable through the nofollow backend");
+let index = JSON.parse(bytes_to_str(index_bytes.bytes));
+expect(type(index) == "map" and type(index.shards) == "array" and len(index.shards) == 1,
+    "release index must contain exactly one supported shard");
+expect(index.format == "pb_mcp.http-worker-index.v2",
+    "current release must publish authenticated payload geometry");
+
+let output_root = "/tmp/pb-mcp-recovery-test-" +
+    str_slice(sha256(base64_encode_bytes(random_bytes(32))), 0, 32);
+let private_root = SECURE.create_private_directory_new(output_root);
+expect(private_root.ok and private_root.owned_by_current_uid and private_root.mode == "700",
+    "recovery fixture must use a dedicated private output directory");
+let output = output_root + "/runtime";
+let report = RECOVERY.recover(digest(index_bytes.bytes), output);
+let recovered = SECURE.open_immutable_reader(output, 67108864, false);
+let recovered_digest = if recovered.ok {
+    SECURE.immutable_reader_base64_sha256(recovered, 0, recovered.size)
+} else { map{ok:false}; };
+let collision_rejected = false;
+try { RECOVERY.recover(digest(index_bytes.bytes), output); }
+catch { collision_rejected = true; }
+let bad_anchor_rejected = false;
+try { RECOVERY.recover(str_repeat("0", 64), output + "-bad-anchor"); }
+catch { bad_anchor_rejected = true; }
+if recovered.ok { SECURE.close_immutable_reader(recovered); }
+let removed = SECURE.remove_file(output);
+let root_removed = SECURE.remove(output_root);
+
+expect(report.ok and report.index_anchor_verified and
+       report.launcher_digest_verified and report.core_digest_verified and
+       report.runtime_digest_verified and report.immutable_launcher_snapshot and
+       report.streaming_recovery and report.bounded_memory and
+       report.atomic_no_replace_publication and report.durability_verified and
+       report.private_output_parent_verified and
+       report.sticky_temporary_container_verified,
+    "recovery report must confirm every trust-chain layer");
+expect(recovered.ok and recovered.size == index.shards[0].embedded_runtime_bytes,
+    "recovery tool must publish a bounded runtime payload");
+expect(recovered_digest.ok and
+       recovered_digest.sha256 == index.shards[0].embedded_runtime_sha256,
+    "recovered runtime must match the anchored digest");
+expect(collision_rejected, "recovery must reject an existing destination");
+expect(bad_anchor_rejected, "recovery must reject a mismatched external anchor");
+expect(removed.ok, "recovery fixture must remove its temporary runtime");
+expect(root_removed.ok, "recovery fixture must remove its private output directory");
+let limits = LIMITS.status();
+expect(limits.shared_by_publisher_recovery_executor and
+       index.shards[0].launcher_bytes <= limits.max_launcher_bytes,
+    "current release must satisfy the shared launcher ceiling");
+
+print "pb_mcp_http_worker_recovery_pass";

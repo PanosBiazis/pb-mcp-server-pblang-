@@ -1,0 +1,84 @@
+let ROUTER = import("src/router.sapp");
+let REGISTRY = import("src/functional_registry.sapp");
+let CATALOG = import("src/catalog.sapp");
+
+let ROOT = ".pb-mcp-media-generation-test";
+fn expect(value, message) { if not value { throw "FAIL MCP media generation: " + message; } }
+fn cleanup() {
+    for name in ["image.png", "tone.wav", "effect.wav", "music.wav", "video.y4m", "hook.png"] {
+        try fs_remove(ROOT + "/" + name) catch nil;
+    }
+    try fs_remove(ROOT) catch nil;
+}
+
+cleanup(); fs_mkdirs(ROOT);
+
+let capabilities = ROUTER.call("media_generation_capabilities", map{});
+expect(capabilities.ok and capabilities.value.deterministic_native_generation
+    and not capabilities.value.semantic_native_model
+    and not capabilities.value.external_request_automatic,
+    "capabilities must distinguish native generation from external model execution");
+
+let image = ROUTER.call("image_generate", map{ prompt: "compact blue geometry", width: 32,
+    height: 24, style: "mosaic", output: ROOT + "/image.png" });
+expect(image.ok and image.value.executed and image.value.output_bytes > 32
+    and not image.value.semantic_prompt_interpretation and fs_exists(ROOT + "/image.png"),
+    "image generation publishes a real bounded procedural PNG");
+
+let tone = ROUTER.call("audio_tone_generate", map{ frequency: 440, duration_secs: 0.02,
+    sample_rate: 8000, wave: "sine", output: ROOT + "/tone.wav" });
+let effect = ROUTER.call("audio_sound_effect_generate", map{ preset: "confirm",
+    duration_secs: 0.05, sample_rate: 8000, output: ROOT + "/effect.wav" });
+let music = ROUTER.call("music_generate", map{ prompt: "short calm theme", duration_secs: 1,
+    sample_rate: 8000, bpm: 120, style: "calm", output: ROOT + "/music.wav" });
+expect(tone.ok and effect.ok and music.ok and fs_exists(ROOT + "/tone.wav")
+    and fs_exists(ROOT + "/effect.wav") and fs_exists(ROOT + "/music.wav")
+    and not music.value.semantic_prompt_interpretation,
+    "tone, sound-effect, and procedural music generators publish valid WAV files");
+
+let video = ROUTER.call("video_generate", map{ prompt: "moving color field", width: 16,
+    height: 16, duration_secs: 0.1, fps: 1, style: "motion", output: ROOT + "/video.y4m" });
+expect(video.ok and video.value.frames == 1 and fs_exists(ROOT + "/video.y4m")
+    and bytes_to_str(slice(fs_read_bytes(ROOT + "/video.y4m"), 0, 8)) == "YUV4MPEG",
+    "video generation publishes a real YUV4MPEG2 stream");
+
+let hook = ROUTER.call("media_generation_hook_create", map{ kind: "image-generate",
+    prompt: "semantic skyline", options: map{ width: 32, height: 24 },
+    confirm_external_content_sharing: true });
+expect(hook.ok and hook.value.operator_handoff_required and not hook.value.external_request_sent
+    and not hook.value.credentials_required,
+    "model hook creation is explicit, credential-free, and does not silently call a provider");
+let response = map{ request_digest: hook.value.request_digest, mime_type: "image/png",
+    data_base64: base64_encode_bytes(fs_read_bytes(ROOT + "/image.png")) };
+let accepted = ROUTER.call("media_generation_hook_accept", map{
+    request_json_base64: hook.value.request_json_base64,
+    response_json_base64: base64_encode_bytes(str_to_bytes(json_stringify(response))),
+    output: ROOT + "/hook.png" });
+expect(accepted.ok and accepted.value.artifact_validated and fs_exists(ROOT + "/hook.png")
+    and not accepted.value.credentials_consumed and not accepted.value.prompt_exposed,
+    "model hook acceptance validates binding and artifact structure before publication");
+
+expect(not ROUTER.call("media_generation_hook_accept", map{
+        request_json_base64: hook.value.request_json_base64,
+        response_json_base64: base64_encode_bytes(str_to_bytes(json_stringify(map{
+            request_digest: "wrong", mime_type: "image/png", data_base64: response.data_base64
+        }))),
+        output: ROOT + "/replay.png" }).ok and not fs_exists(ROOT + "/replay.png"),
+    "unbound hook responses fail closed without publishing output");
+
+for name in ["media_generation_capabilities", "image_generate", "audio_tone_generate",
+    "audio_sound_effect_generate", "music_generate", "video_generate",
+    "media_generation_hook_create", "media_generation_hook_accept"] {
+    let record = REGISTRY.classify(name, true); let discovered = CATALOG.find_tool(name);
+    expect(record.status == "complete" and not record.public_mcp,
+        name + " must be complete and private");
+    expect(discovered != nil and discovered.native_pblang and discovered.functional_status == "complete",
+        name + " must be discoverable as a complete native PBLang tool");
+}
+expect(REGISTRY.validate_arguments("image_generate", map{ prompt: "x", width: 32, height: 32 }).ok
+    and not REGISTRY.validate_arguments("image_generate", map{ prompt: "x", width: 1 }).ok
+    and not REGISTRY.validate_arguments("media_generation_hook_create", map{
+        kind: "image-generate", prompt: "x" }).ok,
+    "public schemas enforce generation bounds and explicit sharing confirmation");
+
+cleanup(); print "pb_mcp_media_generation_contract_pass";

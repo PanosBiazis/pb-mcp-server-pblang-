@@ -1,0 +1,39 @@
+// Remove an operator-supplied private build prefix from a bootstrap ELF.
+
+let JSON = import("stdlib:json.sapp");
+let SECURE = import("stdlib:secure_file.sapp");
+let DIRFS = import("stdlib:linux_dirfs.sapp");
+let PRIVACY = import("src/release_privacy.sapp");
+
+let MAX_RUNTIME_BYTES = 67108864;
+fn fail(message) { throw "runtime privacy publication failed: " + message; }
+
+let input = try env_get("PBLANG_RUNTIME_INPUT") catch "";
+let output = try env_get("PBLANG_RUNTIME_OUTPUT") catch "";
+let private_prefix = try env_get("PBLANG_PRIVATE_BUILD_PREFIX") catch "";
+if type(input) != "string" or type(output) != "string" or
+   not str_starts_with(input, "/") or not str_starts_with(output, "/") or
+   input == output or len(input) > 4096 or len(output) > 4096 {
+    fail("input and distinct output must be bounded absolute paths");
+}
+let loaded = SECURE.read_bytes(input, MAX_RUNTIME_BYTES);
+if not loaded.ok or loaded.size < 4 or loaded.bytes[0] != 0x7F or
+   loaded.bytes[1] != 0x45 or loaded.bytes[2] != 0x4C or loaded.bytes[3] != 0x46 {
+    fail("bounded input is not an ELF runtime");
+}
+let redacted = PRIVACY.replace_exact(loaded.bytes, private_prefix,
+    "/usr/src/pblang-build-redacted", 16);
+if not redacted.ok or not redacted.length_preserved {
+    fail(try redacted.error catch "length-preserving redaction failed");
+}
+let published = SECURE.write_atomic(output, redacted.bytes, false, false);
+if not published.ok { fail("sanitized runtime could not be published atomically"); }
+let parent = DIRFS.open_absolute(path_dirname(output), false, false);
+let protected = if parent.ok { DIRFS.protect_executable(parent, path_basename(output)) }
+    else { map{ ok: false } };
+if parent.ok { DIRFS.close(parent); }
+if not protected.ok { fail("sanitized runtime executable mode could not be protected"); }
+print JSON.stringify(map{ ok: true, format: "pblang.release-runtime-privacy.v1",
+    bytes: len(redacted.bytes), replacements: redacted.replacements,
+    sha256: sha256(base64_encode_bytes(redacted.bytes)),
+    private_prefix_persisted: false, length_preserved: true });

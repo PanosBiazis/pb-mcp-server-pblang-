@@ -1,0 +1,102 @@
+let EXECUTOR = import("src/http_executor.sapp");
+let HTTP = import("stdlib:http_server.sapp");
+let TCP = import("stdlib:native_tcp.sapp");
+let SECURE = import("stdlib:secure_file.sapp");
+let JSON = import("stdlib:json.sapp");
+
+fn expect(value, message) {
+    if not value { throw "FAIL PB-MCP HTTP executor concurrency: " + message; }
+}
+
+if not TCP.available().ok {
+    print "pb_mcp_http_executor_concurrency_unsupported_pass";
+    return;
+}
+
+let index = SECURE.read_bytes("release/PB-MCP-http-workers.json", 1048576);
+expect(index.ok, "release index must be readable through the nofollow backend");
+let anchor = sha256(base64_encode_bytes(index.bytes));
+
+fn fallback(req) {
+    return map{ status: 200, body: "fallback-ready", content_type: "text/plain" };
+}
+fn admit(call, context) {
+    return map{ ok: context.principal == "concurrency_test", permission: "tools.read" };
+}
+fn success(call, output) {
+    return map{ status: 200,
+        body: "isolated-text-stats-" + str(output.value.rough_words),
+        content_type: "text/plain" };
+}
+fn failure(call, reason) {
+    return map{ status: 500, json: map{ ok: false,
+        error: try reason.error catch "isolated execution failed" } };
+}
+
+let prepared_started = now_ms();
+let executor = EXECUTOR.create(map{ index_sha256: anchor, fallback: fallback,
+    admit: admit, format_success: success, format_failure: failure });
+let prepared_elapsed = now_ms() - prepared_started;
+expect(executor.launcher_verification == "startup-held-descriptor",
+    "launcher integrity must be established before the listener starts");
+
+let listener = TCP.listen_ipv4("127.0.0.1", 0, 4);
+expect(listener.ok, "concurrency fixture must bind loopback");
+let endpoint_port = listener.port;
+let endpoint = "127.0.0.1:" + str(endpoint_port);
+let replies = channel();
+let client = spawn(fn() {
+    let owned_body = JSON.stringify(map{ tool: "text_stats",
+        args: map{ text: "one two two" } });
+    let owned = tcp_connect(endpoint);
+    tcp_write(owned, "POST /call HTTP/1.1\r\nHost: localhost\r\nContent-Length: " +
+        str(len(str_to_bytes(owned_body))) + "\r\n\r\n" + owned_body);
+
+    let fallback_body = JSON.stringify(map{ tool: "system_exec", args: map{} });
+    let direct_started = now_ms();
+    let direct = tcp_connect(endpoint);
+    tcp_write(direct, "POST /call HTTP/1.1\r\nHost: localhost\r\nContent-Length: " +
+        str(len(str_to_bytes(fallback_body))) + "\r\n\r\n" + fallback_body);
+
+    let direct_response = tcp_read_until(direct, "fallback-ready", 8192);
+    let direct_elapsed = now_ms() - direct_started; tcp_close(direct);
+    let owned_response = tcp_read_until(owned, "isolated-text-stats-3", 8192);
+    tcp_close(owned);
+    send(replies.sender, map{ direct: direct_response, owned: owned_response,
+        direct_elapsed_ms: direct_elapsed });
+});
+
+let request_counter = 0;
+let served = HTTP.serve_bounded_listener(listener, fn(req) {
+    return map{ status: 500, body: "unexpected synchronous handler" };
+}, map{
+    request_timeout_ms: 10000, write_timeout_ms: 1000, accept_poll_ms: 1,
+    max_inflight: 2, max_connections: 2, max_header_bytes: 4096,
+    max_body_bytes: 4096, max_response_bytes: 8192,
+    preflight: fn(req) {
+        request_counter = request_counter + 1;
+        req._pb_mcp_context = map{ format: "pb_mcp.http-context.v2",
+            request_id: str_slice(sha256("concurrency-" + str(request_counter)), 0, 24),
+            options: false, identity_mode: "legacy", principal: "concurrency_test",
+            organization_id: nil, credential_id: nil,
+            tools_read: true, tools_execute: false };
+        return map{ allowed: true };
+    }, executor: executor
+});
+TCP.close(listener);
+let observed = recv_timeout(replies.receiver, 3000); join(client);
+
+expect(served.accepted == 2 and served.completed == 2 and request_counter == 2,
+    "both clients must complete through one bounded listener");
+expect(type(served.executor_closed) == "map" and served.executor_closed.ok and
+       served.executor_closed.prepared_launchers == 1,
+    "listener shutdown must close the one startup-held launcher descriptor");
+expect(str_contains(observed.direct, "fallback-ready") and
+       observed.direct_elapsed_ms < 5000,
+    "unowned request must remain responsive through explicit parent fallback");
+expect(str_contains(observed.owned, "isolated-text-stats-3"),
+    "owned request must complete in the isolated worker");
+expect(prepared_elapsed >= 0 and prepared_elapsed < 10000,
+    "startup verification must remain bounded without entering request handling");
+
+print "pb_mcp_http_executor_concurrency_pass";

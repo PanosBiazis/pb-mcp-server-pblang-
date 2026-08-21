@@ -1,12 +1,12 @@
 // Native pblang translations for IDE/editor planning and local symbol search.
 
-let sec = import("src/security.sapp");
-let core = import("src/core_tools.sapp");
-let system = import("src/system_tools.sapp");
-let terminal = import("src/terminal_tools.sapp");
-let formatter = import("stdlib:compiler/formatter.sapp");
-let diagnostics = import("stdlib:diagnostics.sapp");
-let sha = import("stdlib:sha256_pb.sapp");
+let SECURITY = import("src/security.sapp");
+let CORE_TOOLS = import("src/core_tools.sapp");
+let SYSTEM_TOOLS = import("src/system_tools.sapp");
+let TERMINAL_TOOLS = import("src/terminal_tools.sapp");
+let FORMATTER = import("stdlib:compiler/formatter.sapp");
+let DIAGNOSTICS = import("stdlib:diagnostics.sapp");
+let SHA256 = import("stdlib:sha256_pb.sapp");
 
 let MAX_SOURCE_CHARS = 500000;
 let MAX_DIAGNOSTICS = 400;
@@ -14,13 +14,13 @@ let MAX_EDITOR_OUTPUT = 64000;
 
 fn _clip(s, max_chars) {
     s = str(s);
-    max_chars = sec.clamp(max_chars, 1, 120000);
+    max_chars = SECURITY.clamp(max_chars, 1, 120000);
     if len(s) <= max_chars { return s; }
     return str_slice(s, 0, max_chars) + "\n... truncated at " + str(max_chars) + " chars";
 }
 
 fn _safe_path(path) {
-    return sec.safe_rel_path(path, "");
+    return SECURITY.safe_rel_path(path, "");
 }
 
 fn _strict(args, allowed, tool) {
@@ -49,26 +49,26 @@ fn _bounded_text(value, minimum, maximum, label) {
 fn _project_file(path) {
     path = _safe_path(path);
     if path == "" { throw "path is required"; }
-    let info = sec.project_path_info(path);
+    let info = SECURITY.project_path_info(path);
     if not info.ok or (try info.kind catch "") != "file" { throw "path must identify a confined regular project file"; }
     return path;
 }
 
 fn _editor_target(path, line, column) {
-    line = sec.clamp(line, 1, 1000000);
-    column = sec.clamp(column, 1, 1000000);
+    line = SECURITY.clamp(line, 1, 1000000);
+    column = SECURITY.clamp(column, 1, 1000000);
     return path + ":" + str(line) + ":" + str(column);
 }
 
 fn _open_editor(editor, path, line, column) {
     path = _project_file(path);
     let target = _editor_target(path, line, column);
-    sec.require_trusted("open project file in " + editor, "PB_IDE_OPEN_ENABLE");
+    SECURITY.require_trusted("open project file in " + editor, "PB_IDE_OPEN_ENABLE");
     let argv = if editor == "zed" { ["--existing", target] } else { ["--goto", target] };
-    let result = terminal.ide_cli_run(editor, argv, ".", 15000, 16000);
+    let result = TERMINAL_TOOLS.ide_cli_run(editor, argv, ".", 15000, 16000);
     result.format = "pb_mcp.ide-open.v1"; result.editor = editor;
-    result.path = path; result.line = sec.clamp(line, 1, 1000000);
-    result.column = sec.clamp(column, 1, 1000000);
+    result.path = path; result.line = SECURITY.clamp(line, 1, 1000000);
+    result.column = SECURITY.clamp(column, 1, 1000000);
     result.opened = result.ok and result.command_ok;
     return result;
 }
@@ -77,7 +77,7 @@ fn ide_find_references(args) {
     if args == nil { args = map{}; }
     let symbol = str(try args.symbol catch try args.query catch "");
     let dir = try args.path catch try args.dir catch ".";
-    let result = core.symbol_search(symbol, dir, try args.max_matches catch 50, false);
+    let result = CORE_TOOLS.symbol_search(symbol, dir, try args.max_matches catch 50, false);
     return map{ ok: true, format: "pb_mcp.ide-symbol-search.v1", symbol: result.symbol,
         references: result.matches, total_returned: result.returned,
         scanned_files: result.scanned_files, scanned_bytes: result.scanned_bytes,
@@ -89,7 +89,7 @@ fn ide_goto_definition(args) {
     if args == nil { args = map{}; }
     let symbol = str(try args.symbol catch try args.query catch "");
     let dir = try args.path catch try args.dir catch ".";
-    let result = core.symbol_search(symbol, dir, try args.max_matches catch 50, true);
+    let result = CORE_TOOLS.symbol_search(symbol, dir, try args.max_matches catch 50, true);
     return map{ ok: true, format: "pb_mcp.ide-symbol-search.v1", symbol: result.symbol,
         definitions: result.matches, total_returned: result.returned,
         scanned_files: result.scanned_files, scanned_bytes: result.scanned_bytes,
@@ -124,8 +124,8 @@ fn _detect_from_process_rows(rows, maximum) {
 
 fn ide_detect(args) {
     if args == nil { args = map{}; }
-    let maximum = sec.clamp(try args.max_entries catch 50, 1, 200);
-    let snapshot = system.system_process_list(map{ max_entries: 200 });
+    let maximum = SECURITY.clamp(try args.max_entries catch 50, 1, 200);
+    let snapshot = SYSTEM_TOOLS.system_process_list(map{ max_entries: 200 });
     if not snapshot.ok or not snapshot.command_ok {
         return map{ ok: false, executed: try snapshot.executed catch false,
             blocked: try snapshot.blocked catch false,
@@ -144,17 +144,17 @@ fn ide_format_document(args) {
     let path = _safe_path(try args.path catch "");
     let selected = str_lower(str(try args.formatter catch "pblang"));
     if selected != "pblang" and selected != "auto" { throw "formatter must be pblang or auto"; }
-    let max_chars = sec.clamp(try args.max_chars catch 200000, 1, MAX_SOURCE_CHARS);
-    let max_line_length = sec.clamp(try args.max_line_length catch 120, 40, 240);
-    sec.require_trusted("PBLang source formatting", "PB_IDE_WRITE_ENABLE");
-    let transform = fn(source) { return formatter.format_source(source, max_line_length); };
-    let result = sec.update_project_text_atomic(path, max_chars, transform);
+    let max_chars = SECURITY.clamp(try args.max_chars catch 200000, 1, MAX_SOURCE_CHARS);
+    let max_line_length = SECURITY.clamp(try args.max_line_length catch 120, 40, 240);
+    SECURITY.require_trusted("PBLang source formatting", "PB_IDE_WRITE_ENABLE");
+    let transform = fn(source) { return FORMATTER.format_source(source, max_line_length); };
+    let result = SECURITY.update_project_text_atomic(path, max_chars, transform);
     return map{ ok: true, format: "pb_mcp.pblang-format.v1", executed: true,
         path: path, formatter: "pblang", changed: result.changed, atomic: result.atomic,
         race_resistant: true, original_bytes: result.original_bytes,
         formatted_bytes: result.updated_bytes,
-        original_sha256: sha.sha256_hex(result.original),
-        formatted_sha256: sha.sha256_hex(result.updated),
+        original_sha256: SHA256.sha256_hex(result.original),
+        formatted_sha256: SHA256.sha256_hex(result.updated),
         max_chars: max_chars, max_line_length: max_line_length,
         cooperative_writer_serialization: result.cooperative_writer_serialization,
         external_writer_conflict_detection: result.external_writer_conflict_detection };
@@ -163,12 +163,12 @@ fn ide_format_document(args) {
 fn pblang_format_preview(args) {
     if args == nil { args = map{}; }
     let path = _safe_path(try args.path catch "");
-    let max_chars = sec.clamp(try args.max_chars catch 200000, 1, MAX_SOURCE_CHARS);
-    let max_line_length = sec.clamp(try args.max_line_length catch 120, 40, 240);
-    let preview_chars = sec.clamp(try args.preview_chars catch 12000, 1, 100000);
-    let loaded = sec.read_project_text_info(path, max_chars);
+    let max_chars = SECURITY.clamp(try args.max_chars catch 200000, 1, MAX_SOURCE_CHARS);
+    let max_line_length = SECURITY.clamp(try args.max_line_length catch 120, 40, 240);
+    let preview_chars = SECURITY.clamp(try args.preview_chars catch 12000, 1, 100000);
+    let loaded = SECURITY.read_project_text_info(path, max_chars);
     if loaded.truncated { throw "source exceeds max_chars; formatting a partial file is refused"; }
-    let formatted = formatter.format_source(loaded.text, max_line_length);
+    let formatted = FORMATTER.format_source(loaded.text, max_line_length);
     if len(formatted) > MAX_SOURCE_CHARS { throw "formatted source exceeds the output limit"; }
     let preview = formatted;
     let preview_truncated = len(preview) > preview_chars;
@@ -177,7 +177,7 @@ fn pblang_format_preview(args) {
         path: path, formatter: "pblang", changed: formatted != loaded.text,
         preview: preview, preview_truncated: preview_truncated,
         original_bytes: loaded.returned_bytes, formatted_bytes: len(str_to_bytes(formatted)),
-        original_sha256: sha.sha256_hex(loaded.text), formatted_sha256: sha.sha256_hex(formatted),
+        original_sha256: SHA256.sha256_hex(loaded.text), formatted_sha256: SHA256.sha256_hex(formatted),
         max_chars: max_chars, max_line_length: max_line_length,
         race_resistant: loaded.race_resistant, bounded_prefix: loaded.bounded_prefix };
 }
@@ -189,11 +189,11 @@ fn pblang_source_diagnostics(args, client = "pblang") {
     if severity != "all" and severity != "error" and severity != "warning" and severity != "hint" {
         throw "severity must be all, error, warning, or hint";
     }
-    let max_chars = sec.clamp(try args.max_chars catch 200000, 1, MAX_SOURCE_CHARS);
-    let max_diagnostics = sec.clamp(try args.max_diagnostics catch 200, 1, MAX_DIAGNOSTICS);
-    let loaded = sec.read_project_text_info(path, max_chars);
+    let max_chars = SECURITY.clamp(try args.max_chars catch 200000, 1, MAX_SOURCE_CHARS);
+    let max_diagnostics = SECURITY.clamp(try args.max_diagnostics catch 200, 1, MAX_DIAGNOSTICS);
+    let loaded = SECURITY.read_project_text_info(path, max_chars);
     if loaded.truncated { throw "source exceeds max_chars; diagnostics on partial source are refused"; }
-    let report = diagnostics.diagnose(loaded.text);
+    let report = DIAGNOSTICS.diagnose(loaded.text);
     let selected = [];
     let total_matching = 0;
     for i len(report.diagnostics) {
@@ -225,11 +225,11 @@ fn ide_run_test(args) {
        and language != "javascript" and language != "typescript" {
         throw "language must be pblang, rust, python/py, javascript/js, or typescript/ts";
     }
-    sec.require_trusted("IDE test execution", "PB_IDE_TEST_ENABLE");
+    SECURITY.require_trusted("IDE test execution", "PB_IDE_TEST_ENABLE");
     let program = "pblang"; let argv = [];
     if language == "pblang" {
         if str_ends_with(path, ".sapp") { argv = ["run", argv_path]; }
-        else { argv = ["test", argv_path, "--quiet", "--jobs", str(sec.clamp(try args.jobs catch 1, 1, 16))]; }
+        else { argv = ["test", argv_path, "--quiet", "--jobs", str(SECURITY.clamp(try args.jobs catch 1, 1, 16))]; }
     } else if language == "rust" {
         program = "cargo"; argv = ["test", "--message-format", "short"];
         let filter = str(try args.filter catch "");
@@ -248,16 +248,16 @@ fn ide_run_test(args) {
         // network. An operator-installed, allowlisted `jest` is deterministic.
         program = "jest"; argv = [argv_path, "--runInBand"];
     }
-    let result = terminal.terminal_run(map{
+    let result = TERMINAL_TOOLS.terminal_run(map{
         program: program, argv: argv, cwd: try args.cwd catch ".",
-        timeout_ms: sec.clamp(try args.timeout_ms catch 120000, 1, 120000),
-        max_output_bytes: sec.clamp(try args.max_output_bytes catch 80000, 1, 120000)
+        timeout_ms: SECURITY.clamp(try args.timeout_ms catch 120000, 1, 120000),
+        max_output_bytes: SECURITY.clamp(try args.max_output_bytes catch 80000, 1, 120000)
     });
     result.format = "pb_mcp.ide-test.v1";
     result.language = language; result.path = path;
     result.success = result.ok and result.command_ok;
     result.output = _clip((try result.stdout catch "") + (try result.stderr catch ""),
-        sec.clamp(try args.max_output_bytes catch 80000, 1, 120000));
+        SECURITY.clamp(try args.max_output_bytes catch 80000, 1, 120000));
     result.runner_network_fetch = false;
     return result;
 }
@@ -290,10 +290,10 @@ fn jetbrains_open_file(args) {
     args = _strict(args, ["path", "ide", "line", "column"], "jetbrains_open_file");
     let ide = _jetbrains_ide(try args.ide catch "idea");
     let path = _project_file(try args.path catch "");
-    let line = sec.clamp(try args.line catch 1, 1, 1000000);
-    let column = sec.clamp(try args.column catch 1, 1, 1000000);
-    sec.require_trusted("open project file in JetBrains IDE", "PB_IDE_OPEN_ENABLE");
-    let result = terminal.ide_cli_run(ide, [_editor_target(path, line, column)], ".", 15000, 16000);
+    let line = SECURITY.clamp(try args.line catch 1, 1, 1000000);
+    let column = SECURITY.clamp(try args.column catch 1, 1, 1000000);
+    SECURITY.require_trusted("open project file in JetBrains IDE", "PB_IDE_OPEN_ENABLE");
+    let result = TERMINAL_TOOLS.ide_cli_run(ide, [_editor_target(path, line, column)], ".", 15000, 16000);
     result.format = "pb_mcp.ide-open.v1"; result.editor = ide; result.path = path;
     result.line = line; result.column = column; result.opened = result.ok and result.command_ok;
     return result;
@@ -303,8 +303,8 @@ fn vscode_open_diff(args) {
     args = _strict(args, ["left", "right", "path_a", "path_b"], "vscode_open_diff");
     let left = _project_file(try args.left catch try args.path_a catch "");
     let right = _project_file(try args.right catch try args.path_b catch "");
-    sec.require_trusted("open project diff in VS Code", "PB_IDE_OPEN_ENABLE");
-    let result = terminal.ide_cli_run("code", ["--diff", left, right], ".", 15000, 16000);
+    SECURITY.require_trusted("open project diff in VS Code", "PB_IDE_OPEN_ENABLE");
+    let result = TERMINAL_TOOLS.ide_cli_run("code", ["--diff", left, right], ".", 15000, 16000);
     result.format = "pb_mcp.ide-diff.v1"; result.editor = "code";
     result.left = left; result.right = right; result.opened = result.ok and result.command_ok;
     return result;
@@ -318,7 +318,7 @@ fn cursor_composer_send(args) {
     let opened = nil;
     if str(path) != "" { opened = cursor_open_file(map{ path: path, line: 1, column: 1 }); }
     return map{ ok: true, executed: true, format: "pb_mcp.cursor-composer-context.v1",
-        content: content, content_sha256: sha.sha256_hex(content), content_chars: len(content),
+        content: content, content_sha256: SHA256.sha256_hex(content), content_chars: len(content),
         instruction: instruction, path: if str(path) == "" { nil } else { _safe_path(path) },
         editor_open: opened, context_ready: true, automatically_pasted: false,
         privacy: "content is returned only to the authenticated caller and is never placed in argv or host clipboard" };
@@ -331,12 +331,12 @@ fn zed_context_attach(args) {
     if role != "reference" and role != "source" and role != "test" and role != "documentation" {
         throw "role must be reference, source, test, or documentation";
     }
-    let max_chars = sec.clamp(try args.max_chars catch 8000, 1, 32000);
-    let loaded = sec.read_project_text_info(path, max_chars);
+    let max_chars = SECURITY.clamp(try args.max_chars catch 8000, 1, 32000);
+    let loaded = SECURITY.read_project_text_info(path, max_chars);
     return map{ ok: true, executed: true, attached: true,
         format: "pb_mcp.zed-context.v1", path: path, role: role,
         context_reference: "@" + path, content: loaded.text,
-        content_sha256: sha.sha256_hex(loaded.text), returned_bytes: loaded.returned_bytes,
+        content_sha256: SHA256.sha256_hex(loaded.text), returned_bytes: loaded.returned_bytes,
         truncated: loaded.truncated, race_resistant: loaded.race_resistant,
         editor_required: false, engine: "pblang-descriptor-confined-context" };
 }
@@ -345,8 +345,8 @@ fn zed_search_workspace(args) {
     args = _strict(args, ["query", "path", "dir", "max_matches"], "zed_search_workspace");
     let query = _bounded_text(str(try args.query catch ""), 1, 256, "query");
     let root = try args.path catch try args.dir catch ".";
-    let maximum = sec.clamp(try args.max_matches catch 100, 1, 400);
-    let matches = core.grep_code(query, root, maximum);
+    let maximum = SECURITY.clamp(try args.max_matches catch 100, 1, 400);
+    let matches = CORE_TOOLS.grep_code(query, root, maximum);
     return map{ ok: true, executed: true, format: "pb_mcp.workspace-search.v1",
         query: query, root: _safe_path(root), results: matches, returned: len(matches),
         max_matches: maximum, truncated: len(matches) >= maximum,
@@ -364,8 +364,8 @@ fn zed_get_diagnostics(args) {
 
 fn vscode_list_extensions(args) {
     _strict(args, [], "vscode_list_extensions");
-    sec.require_trusted("inspect installed VS Code extensions", "PB_IDE_INSPECT_ENABLE");
-    let result = terminal.ide_cli_run("code", ["--list-extensions", "--show-versions"], ".", 30000, MAX_EDITOR_OUTPUT);
+    SECURITY.require_trusted("inspect installed VS Code extensions", "PB_IDE_INSPECT_ENABLE");
+    let result = TERMINAL_TOOLS.ide_cli_run("code", ["--list-extensions", "--show-versions"], ".", 30000, MAX_EDITOR_OUTPUT);
     let extensions = [];
     if result.ok and result.command_ok {
         let lines = str_split(result.stdout, "\n");
@@ -392,8 +392,8 @@ fn vscode_install_extension(args) {
         throw "extension_id must be a marketplace publisher.name identifier with optional version";
     }
     if not (try args.confirm catch false) { throw "confirm=true is required to install an extension"; }
-    sec.require_trusted("install VS Code extension", "PB_IDE_EXTENSION_WRITE_ENABLE");
-    let result = terminal.ide_cli_run("code", ["--install-extension", extension], ".", 30000, MAX_EDITOR_OUTPUT);
+    SECURITY.require_trusted("install VS Code extension", "PB_IDE_EXTENSION_WRITE_ENABLE");
+    let result = TERMINAL_TOOLS.ide_cli_run("code", ["--install-extension", extension], ".", 30000, MAX_EDITOR_OUTPUT);
     result.format = "pb_mcp.vscode-extension-install.v1"; result.extension_id = extension;
     result.installed = result.ok and result.command_ok;
     return result;
@@ -401,8 +401,8 @@ fn vscode_install_extension(args) {
 
 fn jetbrains_device_list(args) {
     _strict(args, [], "jetbrains_device_list");
-    sec.require_trusted("inspect connected Android devices", "PB_ANDROID_INSPECT_ENABLE");
-    let result = terminal.ide_cli_run("adb", ["devices", "-l"], ".", 15000, 32000);
+    SECURITY.require_trusted("inspect connected Android devices", "PB_ANDROID_INSPECT_ENABLE");
+    let result = TERMINAL_TOOLS.ide_cli_run("adb", ["devices", "-l"], ".", 15000, 32000);
     let devices = [];
     if result.ok and result.command_ok {
         let lines = str_split(result.stdout, "\n");
@@ -430,13 +430,13 @@ fn jetbrains_device_list(args) {
 
 fn jetbrains_logcat_tail(args) {
     args = _strict(args, ["device", "n", "lines", "filter", "max_output_bytes"], "jetbrains_logcat_tail");
-    sec.require_trusted("read bounded Android logcat", "PB_ANDROID_LOG_READ_ENABLE");
+    SECURITY.require_trusted("read bounded Android logcat", "PB_ANDROID_LOG_READ_ENABLE");
     let argv = []; let device = str(try args.device catch "");
     if device != "" {
         if not regex_match(device, "^[A-Za-z0-9._:-]{1,128}$") { throw "device serial is invalid"; }
         array_push(argv, "-s"); array_push(argv, device);
     }
-    let count = sec.clamp(try args.n catch try args.lines catch 100, 1, 10000);
+    let count = SECURITY.clamp(try args.n catch try args.lines catch 100, 1, 10000);
     array_push(argv, "logcat"); array_push(argv, "-d"); array_push(argv, "-t"); array_push(argv, str(count));
     let filter = str_trim(str(try args.filter catch ""));
     if filter != "" {
@@ -447,8 +447,8 @@ fn jetbrains_logcat_tail(args) {
             array_push(argv, filters[i]);
         }
     }
-    let maximum = sec.clamp(try args.max_output_bytes catch 64000, 1, MAX_EDITOR_OUTPUT);
-    let result = terminal.ide_cli_run("adb", argv, ".", 30000, maximum);
+    let maximum = SECURITY.clamp(try args.max_output_bytes catch 64000, 1, MAX_EDITOR_OUTPUT);
+    let result = TERMINAL_TOOLS.ide_cli_run("adb", argv, ".", 30000, maximum);
     let lines = if result.ok and result.command_ok { str_split(str_trim(result.stdout), "\n") } else { [] };
     result.format = "pb_mcp.android-logcat.v1"; result.lines = lines;
     result.returned = if len(lines) == 1 and lines[0] == "" { 0 } else { len(lines) };
@@ -474,9 +474,9 @@ fn jetbrains_adb_shell(args) {
         let value = _bounded_text(str(words[i]), 1, 256, "ADB argv value");
         array_push(argv, value);
     }
-    sec.require_trusted("execute closed-policy Android diagnostic command", "PB_ANDROID_DIAGNOSTIC_ENABLE");
-    let result = terminal.ide_cli_run("adb", argv, ".", 30000,
-        sec.clamp(try args.max_output_bytes catch 32000, 1, MAX_EDITOR_OUTPUT));
+    SECURITY.require_trusted("execute closed-policy Android diagnostic command", "PB_ANDROID_DIAGNOSTIC_ENABLE");
+    let result = TERMINAL_TOOLS.ide_cli_run("adb", argv, ".", 30000,
+        SECURITY.clamp(try args.max_output_bytes catch 32000, 1, MAX_EDITOR_OUTPUT));
     result.format = "pb_mcp.android-diagnostic.v1";
     result.device = if device == "" { nil } else { device };
     result.command = words[0]; result.command_ok = result.ok and result.command_ok;
@@ -493,8 +493,8 @@ fn jetbrains_lsp_code_action(args) {
     if action == "quickfix" { action = "inspect"; }
     if action == "source" { action = "format"; }
     if action != "inspect" and action != "format" { throw "action must be inspect/quickfix or format/source"; }
-    let line = sec.clamp(try args.line catch 1, 1, 1000000);
-    let column = sec.clamp(try args.column catch 1, 1, 1000000);
+    let line = SECURITY.clamp(try args.line catch 1, 1, 1000000);
+    let column = SECURITY.clamp(try args.column catch 1, 1, 1000000);
     let result = nil;
     if action == "format" {
         result = ide_format_document(map{ path: path, formatter: "pblang",
@@ -519,11 +519,11 @@ fn jetbrains_run_configuration(args) {
     let configuration = _bounded_text(str(try args.config_name catch try args.name catch try args.configuration catch ""), 1, 256, "configuration");
     if str_starts_with(configuration, "-") { throw "configuration cannot begin with '-'"; }
     if not (try args.confirm catch false) { throw "confirm=true is required to run an IDE configuration"; }
-    sec.require_trusted("run JetBrains configuration", "PB_IDE_RUN_CONFIGURATION_ENABLE");
+    SECURITY.require_trusted("run JetBrains configuration", "PB_IDE_RUN_CONFIGURATION_ENABLE");
     let mode = if try args.debug catch false { "debug" } else { "run" };
-    let result = terminal.ide_cli_run(ide, [mode, configuration], ".",
-        sec.clamp(try args.timeout_ms catch 30000, 1, 30000),
-        sec.clamp(try args.max_output_bytes catch 32000, 1, MAX_EDITOR_OUTPUT));
+    let result = TERMINAL_TOOLS.ide_cli_run(ide, [mode, configuration], ".",
+        SECURITY.clamp(try args.timeout_ms catch 30000, 1, 30000),
+        SECURITY.clamp(try args.max_output_bytes catch 32000, 1, MAX_EDITOR_OUTPUT));
     result.format = "pb_mcp.jetbrains-run-configuration.v1"; result.ide = ide;
     result.configuration = configuration; result.mode = mode;
     result.started = result.ok and result.command_ok;

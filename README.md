@@ -9,6 +9,10 @@ and
 This folder is the PBLang-native product and migration target for the retained
 Rust reference at `../../library/tools/rust/pb-mcp-server`.
 
+The current Linux x86-64 frozen-worker isolation slice, build and trust-anchor
+workflow, verified launch contract, tests, and limitations are documented in
+[`docs/HTTP_WORKER_ISOLATION.md`](docs/HTTP_WORKER_ISOLATION.md).
+
 The Rust server is a large systems MCP daemon with hundreds of handlers, async
 runtime integration, cross-platform process execution, P2P networking, media
 tools, security gates, and gateway binaries. A literal one-shot translation
@@ -56,6 +60,17 @@ the parts that can run safely and correctly in pblang today:
   deterministic ML/neural helper tools
 - native pblang deterministic protection/security helpers and tightly gated
   terminal/GitHub/GitLab command probes
+- fourteen bounded content-signal tools backed by the PBLang-only PB Cleanroom
+  engine: capabilities, inspection, conservative cleaning, rewrite evaluation,
+  opt-in local-model rewriting, model-free candidate selection, explicit or
+  generated-mask PNG inpainting, deterministic local PNG regeneration, and
+  verification of external regeneration candidates, privacy-reviewed offline
+  Codex handoff, and a shared-policy in-memory inspect/clean batch. They accept canonical base64, reject path-shaped
+  filenames, preserve unrelated attribution, and have no filesystem or process
+  effects. Only live rewriting can use loopback Ollama, and requires the explicit
+  `PB_MCP_CONTENT_REWRITE_ENABLE=1` capability. The batch accepts at most 32
+  items within 8 MiB total and removes source text, cleaned text, content
+  fingerprints, credentials, and paths from its reports.
 - native pblang persisted code-index and manifest tools under `.mint-mcp/`
 - native pblang context packing, dry-run debug traces, agent asking, and
   IDE/editor command-plan helpers
@@ -112,7 +127,13 @@ method/parameter shapes, request size, `Content-Type`, `Accept`,
 `MCP-Protocol-Version`, and browser `Origin`; HTTP binds remain loopback-only.
 Live HTTP startup also requires a 32-512 character `PB_MCP_HTTP_TOKEN` and a
 canonical `PB_MCP_PRINCIPAL`, and
-applies authenticated-request admission by default. The bounded defaults are
+uses the PBLang bounded native listener with strict duplicate-header/framing
+validation, a two-second absolute request deadline, eight in-flight connection
+slots, a 896 KiB body ceiling, and a 1 MiB response ceiling. Bearer or IAM
+identity preflight runs from validated headers before body admission, while the
+handler repeats authorization as defense in depth. This listener currently
+requires the supported Linux NativeTcp backend and fails closed elsewhere.
+Authenticated-request admission is enabled by default. The bounded defaults are
 120 requests per 60 seconds and can be changed only with valid values in
 `PB_MCP_RATE_LIMIT_MAX_REQUESTS` (1..10000) and
 `PB_MCP_RATE_LIMIT_WINDOW_MS` (100..3600000). Invalid values refuse startup.
@@ -316,10 +337,11 @@ POST `/call` with:
 {"tool":"read_file","args":{"path":"README.md"}}
 ```
 
-The HTTP server rejects malformed JSON, missing tool names, and request bodies
-larger than 3,000,000 Unicode characters or 10 MiB of UTF-8 before dispatch.
-The bounded size admits the complete 2 MiB gzip/Base64 tool contract while
-remaining well below an unbounded request surface. CORS defaults to
+The reusable pure handler rejects malformed JSON, missing tool names, and
+request bodies larger than 3,000,000 Unicode characters or 10 MiB of UTF-8
+before dispatch. The current live NativeTcp transport intentionally applies the
+stricter 896 KiB body ceiling described above; larger payload workflows must use
+stdio or wait for a bounded streaming-body transport. CORS defaults to
 `http://127.0.0.1`; set `PB_MCP_ALLOWED_ORIGIN` to one explicit trusted origin
 when a separate local UI needs access. The product runtime is admission policy,
 not a substitute for OS process/RSS/network isolation around untrusted tools.
@@ -491,7 +513,11 @@ The pblang-native handlers currently implemented are:
   `app_permission_policy_evaluate`, `app_plugin_capability_matrix`,
   `app_plugin_manifest_validate`, `app_plugin_route_plan`,
   `app_skill_manifest_validate`, `app_skill_route_match`,
-  `app_skill_template_generate`, `app_slash_command_expand`,
+  `app_skill_template_generate`, `app_skill_document_parse`,
+  `app_skill_compatibility_matrix`, `app_skill_security_review`,
+  `app_skill_bundle_generate`, `app_agent_extension_catalog`,
+  `app_skill_pack_catalog`, `app_skill_pack_generate`,
+  `app_slash_command_expand`,
   `app_task_queue_plan`, `app_tool_recipe`, `app_worktree_session_plan`,
   `workflow_template_generate`, `workflow_validate`, and
   `workflow_execution_plan`.
@@ -503,10 +529,19 @@ The pblang-native handlers currently implemented are:
   web starter. It is side-effect free, defaults to preview and loopback, and a
   live starter selects exactly one blocking surface so concurrent event loops
   cannot freeze the desktop.
-  The six plugin/skill helpers now enforce bounded nested manifests, reject
+  The original six plugin/skill helpers enforce bounded nested manifests, reject
   unknown fields and duplicate capabilities, provide stable relevance ranking
   and deterministic templates/routes, and remain local zero-effect operations;
   they do not load or execute third-party plugins.
+  Seven additional Agent Skills interoperability tools parse real in-memory
+  `SKILL.md` documents, report Codex/Claude Code/OpenCode compatibility and
+  lossy fields, classify effect indicators, generate portable bundles, and
+  publish supported extension surfaces plus eight original curated PBLang
+  workflow packs for review, security, MCP, release, data, CI, UI and product
+  slices. They never discover local user
+  directories, write files, expand placeholders, or execute skills. See
+  [`docs/AGENT_SKILL_INTEROP.md`](docs/AGENT_SKILL_INTEROP.md) and
+  `examples/agent_skill_interop/main.sapp`.
   Task-queue planning now rejects duplicate/unknown/self/cyclic dependencies
   and uses deterministic linear adjacency scheduling. Worktree-session plans
   reject unsafe refs and path traversal and never execute git operations.
@@ -1316,10 +1351,27 @@ DM/broadcast `agent_inbox`, deduplicated single-snapshot `agent_multi_inbox`,
 and ordered `agent_thread`. Inbox polling uses `ts_ms > since_ts_ms`, while
 thread slicing intentionally preserves the reference contract's inclusive
 `ts_ms >= since_ts_ms`. All four fail closed on incomplete bounded scans.
-Filtering prevents accidental cross-inbox results, but it is not session-bound
-multi-tenant authorization: a client authenticated to the current MCP endpoint
-can still request another agent identity until the server binds identities to
-individual authenticated sessions.
+In multi-user bearer mode, agent-bus data is now stored below a private,
+descriptor-held organization namespace derived only from the authenticated
+credential. Reads, writes, exact message lookup, waits, synchronization state,
+and history replay cannot select another organization or fall back to the
+legacy project bus. Agent labels remain caller-provided coordination metadata,
+not authenticated user identities. Direct/internal calls retain the historical
+single-operator bus for compatibility. Other stateful product stores are not
+yet organization-isolated, so this does not establish complete product tenancy.
+Generic multi-user path/file arguments are denied for `.mint-mcp` and
+`.pb-mcp-private`, closing read-tool access to stale compatibility data.
+Effectful organization dispatch writes bounded private start/finish audit
+records; history and `log_audit_query` read only that organization journal.
+Raw and projected audit readers require the distinct `audit.read` permission,
+which the IAM policy grants only to organization admins and owners. Audit
+records use one stable non-secret pseudonymous actor field for compatible
+filtering. Identity-management tools retain their operation-specific IAM checks
+and are not written to this pre-dispatch journal, preventing denied identity
+calls from rotating it.
+The raw audit reader processes the bounded 1 MiB journal and returns the newest
+complete records within its response budget rather than an old prefix; projected
+history also preserves the canonical millisecond timestamp.
 Topic, roster, compact, and coordination aggregates now derive from one
 immutable bus snapshot per request. Topics are ordered by most recent activity
 with exact first/last timestamps; roster output retains compatibility maps and
@@ -1327,8 +1379,10 @@ adds per-sender kind counts plus recent activity rows; compact responses cap
 included body text at 100,000 characters. Deterministic single-snapshot output
 avoids the inconsistent multi-read views produced by the former implementation.
 Agent-bus writes no longer use race-prone path append. On Linux they acquire a
-descriptor-bound kernel lock, load at most 1 MiB, append one validated record,
-and publish the complete log with an atomic rename. IDs use secure entropy, and
+descriptor-bound kernel lock and append one validated UTF-8 batch directly to
+the held mode-0600 file with a hard 1 MiB storage ceiling. Append work is
+proportional to the new batch rather than the existing journal. This is one
+lock-serialized append, not a crash-atomic whole-journal replacement. IDs use secure entropy, and
 `extra` fields cannot replace canonical identity, timestamp, routing, kind,
 topic, or body fields. The lock file contains no payload; its mode-verification
 state is observable because some removable/shared filesystems do not persist
@@ -1338,12 +1392,15 @@ Unix mode bits even after successful `fchmod`.
 then bounded adaptive polling between 50 and 2,000 ms. Public-profile waits are
 capped at 45 seconds and return structured ready/timeout state. Client-side
 polling remains preferable when the caller can avoid holding one MCP request.
-The sync tools implement a persisted two-phase prepare/confirm round under
-`.mint-mcp/agent-sync/`: unique explicit participants, deterministic ordering,
+The sync tools implement a persisted two-phase prepare/confirm round. Legacy
+direct calls use `.mint-mcp/agent-sync/`; multi-user calls expose only
+`organization-private:/agent-sync/...`. They enforce unique explicit participants, deterministic ordering,
 deadlines, idempotent confirmations, participant authorization, atomic state,
 kernel-lock serialization, and prepare/confirm audit records. Any failed
 prepare publication aborts the round. Snapshots are capped at 65,536 characters
-and obvious secret-bearing payloads are rejected. This is same-host durable
+and obvious secret-bearing payloads are rejected. Per organization, sync state
+is capped at 128 files and 4 MiB, with one-day bounded cleanup of expired or
+terminal rounds. This is same-host durable
 coordination, not distributed consensus, remote authentication, or a network
 message broker; mutating sync tools remain unavailable through public MCP.
 The public `convert_format` contract is text-only, strictly enumerated,
@@ -1581,6 +1638,18 @@ common image/audio/video/container formats, and decode PNG/JPEG/GIF/BMP/WEBP/
 PSD/ICO dimensions plus WAV/FLAC audio parameters where available. Unknown or
 wrong media kinds are explicit results, and no extension-based or external-tool
 fallback can turn malformed content into a successful inspection.
+
+PBLang-native media generation includes `image_generate`,
+`audio_tone_generate`, `audio_sound_effect_generate`, `music_generate`, and
+`video_generate`, with `media_generation_capabilities` providing an honest
+machine-readable boundary. Native image/music/video prompts seed deterministic
+procedural output; they are not claimed as semantic neural inference. The
+credential-free `media_generation_hook_create` and
+`media_generation_hook_accept` pair supports explicit-consent handoff to an
+operator or model agent with digest binding, canonical Base64, MIME/structure
+validation, strict byte limits, and atomic publication. See
+[`docs/MEDIA_GENERATION.md`](docs/MEDIA_GENERATION.md) and the runnable
+[`examples/media_generation/main.sapp`](examples/media_generation/main.sapp).
 
 The ten `image_*` transform and analysis tools are now complete bounded
 operations rather than command plans. PNG decode/encode, resize, crop,

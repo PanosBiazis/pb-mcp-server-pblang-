@@ -4,13 +4,39 @@ let JSON = import("stdlib:json.sapp");
 let DIRFS = import("stdlib:linux_dirfs.sapp");
 let sec = import("src/security.sapp");
 let AGENT = import("src/agent_tools.sapp");
+let RESOURCE = import("src/resource_store.sapp");
 
 let SYNC_ROOT = ".mint-mcp";
 let SYNC_DIR = "agent-sync";
 let SYNC_LOCK = "agent-sync/state.lock";
 let MAX_SYNC_STATE_BYTES = 262144;
+let MAX_SYNC_FILES = 128;
+let MAX_SYNC_TOTAL_BYTES = 4194304;
+let SYNC_RETENTION_MS = 86400000;
 let DEFAULT_KEYRING = "agent-sync-keyring.json";
 let MAX_KEYRING_BYTES = 65536;
+
+fn _sync_file_limit() {
+    if sec.bool_env("PB_PROJECT_TEST_ENABLE", false) {
+        let raw = try env_get("PB_SYNC_TEST_MAX_FILES") catch nil;
+        let parsed = try parse_number(str(raw)) catch nil;
+        if parsed != nil and parsed == num_floor(parsed) and parsed >= 1 and parsed <= MAX_SYNC_FILES {
+            return parsed;
+        }
+    }
+    return MAX_SYNC_FILES;
+}
+
+fn _sync_byte_limit() {
+    if sec.bool_env("PB_PROJECT_TEST_ENABLE", false) {
+        let raw = try env_get("PB_SYNC_TEST_MAX_BYTES") catch nil;
+        let parsed = try parse_number(str(raw)) catch nil;
+        if parsed != nil and parsed == num_floor(parsed) and parsed >= 512 and parsed <= MAX_SYNC_TOTAL_BYTES {
+            return parsed;
+        }
+    }
+    return MAX_SYNC_TOTAL_BYTES;
+}
 
 fn _now_ms() { return num_floor(try now_ms() catch clock() * 1000.0); }
 
@@ -69,6 +95,12 @@ fn _wait_result(kind, matched, started, polls, policy, messages, context) {
     };
 }
 
+fn _copy_resource_context(source, target) {
+    let context = try source._resource_context catch nil;
+    if context != nil { RESOURCE.validate(context); target._resource_context = context; }
+    return target;
+}
+
 fn agent_inbox_wait(args) {
     if args == nil { args = map{}; }
     let who = _text(try args.for_agent catch try args.agent catch nil, "for_agent", 128);
@@ -85,6 +117,7 @@ fn agent_inbox_wait(args) {
             skip_own_broadcasts: skip
         };
         if try args._bus_path catch nil != nil { query._bus_path = args._bus_path; }
+        _copy_resource_context(args, query);
         if try args.topic catch nil != nil { query.topic = args.topic; }
         if try args.kind catch nil != nil { query.kind = args.kind; }
         if try args.from_agent catch nil != nil { query.from_agent = args.from_agent; }
@@ -120,6 +153,7 @@ fn agent_topic_wait(args) {
         polls = polls + 1;
         let query = map{ topic: topic, limit: limit, since_ts_ms: since };
         if try args._bus_path catch nil != nil { query._bus_path = args._bus_path; }
+        _copy_resource_context(args, query);
         let thread = AGENT.agent_thread(query);
         let replies = [];
         for i len(thread) {
@@ -214,31 +248,42 @@ fn _keyring(args) {
         try args._identity_key_root catch nil);
 }
 
-fn _confirmation_transcript(sync_id, agent, snapshot_sha256, deadline_ms) {
+fn _confirmation_transcript(sync_id, agent, snapshot_sha256, deadline_ms,
+                            organization_id = nil, initiator = nil) {
+    if organization_id != nil or initiator != nil {
+        organization_id = _text(organization_id, "organization_id", 64);
+        initiator = _text(initiator, "initiator", 128);
+        return "pb_mcp.agent_sync.confirm.v3\n" + organization_id + "\n" + initiator + "\n" +
+            sync_id + "\n" + agent + "\n" + snapshot_sha256 + "\n" + str(deadline_ms);
+    }
     return "pb_mcp.agent_sync.confirm.v1\n" + sync_id + "\n" + agent + "\n" +
         snapshot_sha256 + "\n" + str(deadline_ms);
 }
 
-fn confirmation_mac(sync_id, agent, snapshot_sha256, deadline_ms, key) {
+fn confirmation_mac(sync_id, agent, snapshot_sha256, deadline_ms, key,
+                    organization_id = nil, initiator = nil) {
     _text(sync_id, "sync_id", 64); _text(agent, "agent", 128);
     if type(snapshot_sha256) != "string" or not regex_match(snapshot_sha256, "^[a-f0-9]{64}$") {
         throw "snapshot_sha256 must be lowercase hexadecimal";
     }
     let checked_key = _validate_keyring(map{ temporary: key }).temporary;
-    return hmac_sha256(_confirmation_transcript(sync_id, agent, snapshot_sha256, deadline_ms), checked_key);
+    return hmac_sha256(_confirmation_transcript(sync_id, agent, snapshot_sha256, deadline_ms,
+        organization_id, initiator), checked_key);
 }
 
-fn _open_sync_root() {
+fn _open_sync_root(args = nil) {
     if platform() != "linux" { throw "agent sync requires the race-resistant Linux DIRFS backend"; }
-    let root = DIRFS.open(SYNC_ROOT, true, false);
+    let context = try args._resource_context catch nil;
+    let root = if context == nil { DIRFS.open(SYNC_ROOT, true, false) }
+        else { RESOURCE.open_context(context, true) };
     if not root.ok { throw "agent sync root cannot be held safely"; }
     let made = DIRFS.mkdir(root, SYNC_DIR);
     if not made.ok { DIRFS.close(root); throw "agent sync directory cannot be created safely"; }
     return root;
 }
 
-fn _acquire_sync() {
-    let root = _open_sync_root();
+fn _acquire_sync(args = nil) {
+    let root = _open_sync_root(args);
     let lock = DIRFS.acquire_lock(root, SYNC_LOCK, 3000, 10);
     if not lock.ok { DIRFS.close(root); throw "agent sync state remained busy"; }
     return map{ root: root, lock: lock };
@@ -257,7 +302,9 @@ fn _valid_sync_id(value) {
 }
 
 fn _state_valid(state, expected_id) {
-    if type(state) != "map" or (try state.format catch "") != "pb_mcp.agent_sync.v2" or
+    let format = try state.format catch "";
+    if type(state) != "map" or
+       (format != "pb_mcp.agent_sync.v2" and format != "pb_mcp.agent_sync.v3") or
        (try state.sync_id catch "") != expected_id or type(try state.participants catch nil) != "array" or
        type(try state.confirmations catch nil) != "array" or type(try state.status catch nil) != "string" or
        type(try state.initiator catch nil) != "string" or len(state.initiator) < 1 or len(state.initiator) > 128 {
@@ -298,6 +345,15 @@ fn _state_valid(state, expected_id) {
         let commitment = state.identity_key_commitments[commitment_names[i]];
         if type(commitment) != "string" or not regex_match(commitment, "^[a-f0-9]{64}$") { return false; }
     }
+    if format == "pb_mcp.agent_sync.v3" {
+        if type(try state.organization_id catch nil) != "string" or
+           not regex_match(state.organization_id, "^[a-z][a-z0-9_-]{2,63}$") or
+           not (try state.authenticated_initiator catch false) or
+           (try state.version catch nil) != 3 or
+           not regex_match(state.initiator, "^agent-[a-f0-9]{32}$") {
+            return false;
+        }
+    }
     if state.status == "confirmed" and len(state.confirmations) != len(state.participants) { return false; }
     return state.status == "pending" or state.status == "confirmed" or
         state.status == "expired" or state.status == "aborted";
@@ -311,12 +367,64 @@ fn _read_state(root, sync_id) {
     return state;
 }
 
-fn _write_state(root, state) {
+fn _write_state(root, state, args = nil) {
     let bytes = str_to_bytes(JSON.stringify(state));
     if len(bytes) > MAX_SYNC_STATE_BYTES { throw "sync state exceeds its 256 KiB bound"; }
-    let wrote = DIRFS.write_atomic(root, _sync_path(state.sync_id), bytes, false);
+    let context = try args._resource_context catch nil;
+    let private_mode = context != nil;
+    let inventory = _sync_inventory(root, _now_ms(), false, private_mode);
+    let previous = DIRFS.file_size(root, _sync_path(state.sync_id));
+    let previous_size = if previous.ok { previous.size } else { 0 };
+    if inventory.bytes - previous_size + len(bytes) > inventory.max_bytes {
+        throw "sync state update exceeds the organization aggregate byte quota";
+    }
+    let wrote = nil;
+    if context == nil {
+        let result = DIRFS.write_atomic(root, _sync_path(state.sync_id), bytes, false);
+        wrote = result;
+    } else {
+        wrote = RESOURCE.publish(context, _sync_path(state.sync_id), bytes, MAX_SYNC_STATE_BYTES);
+    }
     if not wrote.ok { throw "sync state atomic publication failed"; }
     return wrote;
+}
+
+fn _sync_inventory(root, now, prune = false, require_private_mode = false) {
+    let file_limit = _sync_file_limit();
+    let listed = DIRFS.list(root, SYNC_DIR, file_limit + 2);
+    if not listed.ok or listed.truncated {
+        throw "sync state inventory exceeds its bounded file budget";
+    }
+    let files = 0; let bytes = 0; let removed = 0;
+    for i len(listed.entries) {
+        let name = str(listed.entries[i]);
+        if str_starts_with(name, "sync-") and str_ends_with(name, ".json") {
+            let path = SYNC_DIR + "/" + name;
+            let loaded = DIRFS.read_prefix_bytes(root, path, MAX_SYNC_STATE_BYTES);
+            if not loaded.ok or loaded.truncated or
+               (require_private_mode and bit_and(try loaded.mode catch 0, 511) != 384) {
+                throw "sync state inventory found an unsafe or oversized file";
+            }
+            let state = try JSON.parse(bytes_to_str(loaded.bytes)) catch nil;
+            let stale = false;
+            if type(state) == "map" {
+                let deadline = try state.deadline_ms catch 0;
+                let created = try state.created_ms catch 0;
+                let terminal = (try state.status catch "") != "pending";
+                stale = (type(deadline) == "number" and now > deadline + SYNC_RETENTION_MS) or
+                    (terminal and type(created) == "number" and now > created + SYNC_RETENTION_MS);
+            }
+            if prune and stale {
+                let deleted = DIRFS.remove_file(root, path);
+                if not deleted.ok { throw "expired sync state could not be removed safely"; }
+                removed = removed + 1;
+            } else {
+                files = files + 1; bytes = bytes + loaded.source_size;
+            }
+        }
+    }
+    return map{ files: files, bytes: bytes, removed: removed,
+        max_files: file_limit, max_bytes: _sync_byte_limit() };
 }
 
 fn _contains(values, wanted) {
@@ -328,7 +436,7 @@ fn _participants(args, initiator) {
     let requested = try args.participants catch nil;
     let out = [];
     if requested == nil {
-        let roster = AGENT.agent_roster(map{});
+        let roster = AGENT.agent_roster(_copy_resource_context(args, map{}));
         let rows = try roster.sender_rows catch [];
         for i len(rows) {
             let name = _text(rows[i].agent, "roster agent", 128);
@@ -349,7 +457,8 @@ fn _participants(args, initiator) {
     return array_sort(out);
 }
 
-fn _summary(state) {
+fn _summary(state, args = nil) {
+    let context = try args._resource_context catch nil;
     return map{
         ok: true, format: state.format, sync_id: state.sync_id,
         status: state.status, initiator: state.initiator,
@@ -359,17 +468,33 @@ fn _summary(state) {
         snapshot_sha256: state.snapshot_sha256,
         snapshot_chars: state.snapshot_chars,
         notifications: try state.notifications catch [],
-        state_path: ".mint-mcp/" + _sync_path(state.sync_id),
+        state_path: if context == nil { ".mint-mcp/" + _sync_path(state.sync_id) }
+            else { RESOURCE.display_path(context, _sync_path(state.sync_id)) },
         persisted: true, atomic: true, lock_serialized: true,
-        identity_authentication: "per-agent-hmac-sha256-v1",
-        caller_asserted_identity_accepted: false
+        identity_authentication: if state.format == "pb_mcp.agent_sync.v3" {
+            "authenticated-initiator-plus-per-agent-hmac-sha256-v3"
+        } else { "per-agent-hmac-sha256-v1" },
+        initiator_identity_authenticated: state.format == "pb_mcp.agent_sync.v3",
+        confirmation_identity_authenticated: true,
+        caller_asserted_identity_accepted: state.format != "pb_mcp.agent_sync.v3"
     };
 }
 
 fn agent_sync_all_tool(args) {
     if args == nil { args = map{}; }
     sec.require_trusted("agent sync all", "PB_AGENT_SYNC_ENABLE");
-    let initiator = _text(try args.from_agent catch "pblang-agent", "from_agent", 128);
+    let authenticated_agent = try args._authenticated_agent catch nil;
+    let authenticated_organization = try args._authenticated_organization catch nil;
+    let requested_initiator = try args.from_agent catch if authenticated_agent == nil { "pblang-agent" }
+        else { authenticated_agent };
+    if authenticated_agent != nil and requested_initiator != authenticated_agent {
+        throw "from_agent must match the server-owned authenticated agent identity";
+    }
+    if authenticated_agent != nil and (type(authenticated_organization) != "string" or
+       not regex_match(authenticated_organization, "^[a-z][a-z0-9_-]{2,63}$")) {
+        throw "authenticated organization is missing or malformed";
+    }
+    let initiator = _text(requested_initiator, "from_agent", 128);
     let participants = _participants(args, initiator);
     let keys = _keyring(args); let commitments = map{};
     for pi len(participants) {
@@ -382,33 +507,45 @@ fn agent_sync_all_tool(args) {
     let timeout = _integer(try args.timeout_ms catch nil, "timeout_ms", 30000, 1000, 300000);
     let created = _now_ms(); let sync_id = _sync_id();
     let state = map{
-        format: "pb_mcp.agent_sync.v2", sync_id: sync_id,
+        format: if authenticated_agent == nil { "pb_mcp.agent_sync.v2" }
+            else { "pb_mcp.agent_sync.v3" }, sync_id: sync_id,
         initiator: initiator, participants: participants, confirmations: [],
         status: "pending", created_ms: created, deadline_ms: created + timeout,
         state_snapshot: snapshot, snapshot_sha256: sha256(snapshot), snapshot_chars: len(snapshot),
-        notifications: [], identity_key_commitments: commitments, version: 2
+        notifications: [], identity_key_commitments: commitments,
+        version: if authenticated_agent == nil { 2 } else { 3 },
+        organization_private: (try args._resource_context catch nil) != nil,
+        organization_id: authenticated_organization,
+        authenticated_initiator: authenticated_agent != nil
     };
-    let held = _acquire_sync();
-    let initial_write = try _write_state(held.root, state) catch nil;
+    let held = _acquire_sync(args);
+    let inventory = try _sync_inventory(held.root, created, true,
+        (try args._resource_context catch nil) != nil) catch nil;
+    let initial_size = len(str_to_bytes(JSON.stringify(state)));
+    if inventory == nil or inventory.files >= inventory.max_files or
+       inventory.bytes + initial_size > MAX_SYNC_TOTAL_BYTES {
+        _release_sync(held); throw "organization sync quota is exhausted after bounded retention cleanup";
+    }
+    let initial_write = _write_state(held.root, state, args);
     _release_sync(held);
-    if initial_write == nil { throw "initial sync state could not be persisted"; }
+    if not initial_write.ok { throw "initial sync state could not be persisted"; }
 
     let notifications = [];
     let notification_failures = 0;
     for i len(participants) {
-        let published = try AGENT.agent_send(map{
+        let published = try AGENT.agent_send(_copy_resource_context(args, map{
             from_agent: initiator, to_agent: participants[i],
             topic: "sync:" + sync_id, kind: "sync_prepare", body: snapshot,
             extra: map{ sync_id: sync_id, snapshot_sha256: state.snapshot_sha256,
                         deadline_ms: state.deadline_ms }
-        }) catch nil;
+        })) catch nil;
         notifications[len(notifications)] = map{
             agent: participants[i], published: published != nil,
             message_id: if published == nil { nil } else { published.id }
         };
         if published == nil { notification_failures = notification_failures + 1; }
     }
-    let update = _acquire_sync();
+    let update = _acquire_sync(args);
     let current = try _read_state(update.root, sync_id) catch nil;
     if current != nil {
         current.notifications = notifications;
@@ -418,13 +555,15 @@ fn agent_sync_all_tool(args) {
             current.abort_reason = "one or more prepare notifications could not be published";
         }
     }
-    let update_write = if current == nil { nil } else { try _write_state(update.root, current) catch nil };
+    let update_write = if current == nil { nil } else { _write_state(update.root, current, args) };
     _release_sync(update);
     if current == nil or update_write == nil { throw "sync notification state could not be persisted"; }
     if notification_failures > 0 {
         throw "sync aborted because one or more prepare notifications could not be published";
     }
-    return _summary(current);
+    let out = _summary(current, args);
+    out.sync_quota = inventory;
+    return out;
 }
 
 fn agent_sync_confirm_tool(args) {
@@ -433,11 +572,20 @@ fn agent_sync_confirm_tool(args) {
     let sync_id = try args.sync_id catch nil;
     if not _valid_sync_id(sync_id) { throw "sync_id must match sync-[a-f0-9]{32}"; }
     let agent = _text(try args.agent catch try args.from_agent catch nil, "agent", 128);
+    let authenticated_agent = try args._authenticated_agent catch nil;
+    let authenticated_organization = try args._authenticated_organization catch nil;
+    if authenticated_agent != nil and agent != authenticated_agent {
+        throw "confirming agent must match the server-owned authenticated agent identity";
+    }
     let supplied_mac = str_lower(_text(try args.confirmation_mac catch nil, "confirmation_mac", 64));
     if not regex_match(supplied_mac, "^[a-f0-9]{64}$") { throw "confirmation_mac must be 64 hexadecimal characters"; }
-    let held = _acquire_sync();
+    let held = _acquire_sync(args);
     let state = try _read_state(held.root, sync_id) catch nil;
     if state == nil { _release_sync(held); throw "unknown or malformed sync_id"; }
+    if state.format == "pb_mcp.agent_sync.v3" and
+       (authenticated_organization == nil or state.organization_id != authenticated_organization) {
+        _release_sync(held); throw "sync organization does not match the authenticated organization";
+    }
     if not _contains(state.participants, agent) {
         _release_sync(held); throw "confirming agent is not a participant in this sync";
     }
@@ -449,14 +597,16 @@ fn agent_sync_confirm_tool(args) {
     if not constant_time_eq(sha256(key), state.identity_key_commitments[agent]) {
         _release_sync(held); throw "participant key does not match the sync identity commitment";
     }
-    let expected_mac = confirmation_mac(sync_id, agent, state.snapshot_sha256, state.deadline_ms, key);
+    let expected_mac = confirmation_mac(sync_id, agent, state.snapshot_sha256, state.deadline_ms, key,
+        if state.format == "pb_mcp.agent_sync.v3" { state.organization_id } else { nil },
+        if state.format == "pb_mcp.agent_sync.v3" { state.initiator } else { nil });
     if not constant_time_eq(supplied_mac, expected_mac) {
         _release_sync(held); throw "agent sync confirmation authentication failed";
     }
     let now = _now_ms();
     if state.status == "pending" and now > state.deadline_ms {
         state.status = "expired"; state.expired_ms = now;
-        let expired_write = try _write_state(held.root, state) catch nil;
+        let expired_write = _write_state(held.root, state, args);
         _release_sync(held);
         if expired_write == nil { throw "expired sync state could not be persisted"; }
         throw "sync deadline has expired";
@@ -470,19 +620,19 @@ fn agent_sync_confirm_tool(args) {
         if len(state.confirmations) == len(state.participants) {
             state.status = "confirmed"; state.confirmed_ms = now;
         }
-        let confirm_write = try _write_state(held.root, state) catch nil;
+        let confirm_write = _write_state(held.root, state, args);
         if confirm_write == nil {
             _release_sync(held); throw "sync confirmation could not be persisted";
         }
     }
     _release_sync(held);
-    let audit = try AGENT.agent_send(map{
+    let audit = try AGENT.agent_send(_copy_resource_context(args, map{
         from_agent: agent, to_agent: state.initiator,
         topic: "sync:" + sync_id, kind: "sync_confirm",
         body: "confirmed " + sync_id,
         extra: map{ sync_id: sync_id, newly_recorded: newly_recorded, status: state.status }
-    }) catch nil;
-    let out = _summary(state);
+    })) catch nil;
+    let out = _summary(state, args);
     out.newly_recorded = newly_recorded;
     out.confirming_agent = agent;
     out.audit_published = audit != nil;
@@ -497,10 +647,35 @@ fn call_agent_coordination(tool, args) {
     return nil;
 }
 
+fn call_agent_coordination_scoped(tool, args, resource_context,
+                                  authenticated_agent, authenticated_organization) {
+    RESOURCE.validate(resource_context);
+    authenticated_agent = _text(authenticated_agent, "authenticated agent", 128);
+    if not regex_match(authenticated_agent, "^agent-[a-f0-9]{32}$") or
+       type(authenticated_organization) != "string" or
+       authenticated_organization != resource_context.organization_id {
+        throw "authenticated coordination identity does not match the resource context";
+    }
+    if args == nil { args = map{}; }
+    if type(args) != "map" { throw "agent coordination arguments must be an object"; }
+    let scoped = map{}; let keys = map_keys(args);
+    for i len(keys) {
+        if str_starts_with(keys[i], "_") or keys[i] == "organization_id" or keys[i] == "tenant_id" or
+           keys[i] == "resource_root" {
+            throw "agent coordination scope is server-owned and cannot be supplied in arguments";
+        }
+        scoped[keys[i]] = args[keys[i]];
+    }
+    scoped._resource_context = resource_context;
+    scoped._authenticated_agent = authenticated_agent;
+    scoped._authenticated_organization = authenticated_organization;
+    return call_agent_coordination(tool, scoped);
+}
+
 fn implemented_tools() {
     return ["agent_inbox_wait", "agent_topic_wait", "agent_sync_all_tool", "agent_sync_confirm_tool"];
 }
 
-export implemented_tools, call_agent_coordination,
+export implemented_tools, call_agent_coordination, call_agent_coordination_scoped,
        agent_inbox_wait, agent_topic_wait, agent_sync_all_tool, agent_sync_confirm_tool,
        confirmation_mac;

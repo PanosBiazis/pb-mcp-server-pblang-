@@ -1,0 +1,243 @@
+// Build a self-contained Linux launcher and externally attestable worker index.
+
+let JSON = import("stdlib:json.sapp");
+let SECURE = import("stdlib:secure_file.sapp");
+let DIRFS = import("stdlib:linux_dirfs.sapp");
+let BUNDLE = import("stdlib:linux_memfd_bundle.sapp");
+let LIMITS = import("src/http_worker_limits.sapp");
+
+let CORE_ARTIFACT = "release/PB-MCP-http-worker-core.pbck";
+let CORE_METADATA = "release/PB-MCP-http-worker-core.json";
+let LAUNCHER_NAME = "PB-MCP-http-worker-core-linux-x86_64";
+let LAUNCHER_PATH = "release/" + LAUNCHER_NAME;
+let INDEX_PATH = "release/PB-MCP-http-workers.json";
+let MAX_RUNTIME_BYTES = LIMITS.MAX_PAYLOAD_BYTES;
+let MAX_CORE_BYTES = LIMITS.MAX_PAYLOAD_BYTES;
+let MAX_LAUNCHER_BYTES = LIMITS.MAX_LAUNCHER_BYTES;
+
+let release_fs = nil;
+let release_lock = nil;
+
+fn close_release_guard() {
+    let ok = true;
+    if release_fs != nil and release_lock != nil and
+       (try release_lock.active catch false) and
+       not DIRFS.release_lock(release_fs, release_lock) { ok = false; }
+    release_lock = nil;
+    if release_fs != nil and (try release_fs.ok catch false) and
+       not DIRFS.close(release_fs) { ok = false; }
+    release_fs = nil;
+    return ok;
+}
+
+fn fail(message) {
+    close_release_guard();
+    throw "HTTP worker bundle build failed: " + message;
+}
+fn digest(bytes) { return sha256(base64_encode_bytes(bytes)); }
+fn hex_digest(value) {
+    return type(value) == "string" and regex_match(value, "^[0-9a-f]{64}$");
+}
+
+fn warm_release(previous_anchor, runtime_digest, runtime_bytes,
+                core_digest, core_bytes, metadata, release) {
+    if previous_anchor == nil or previous_anchor == "" { return nil; }
+    if not hex_digest(previous_anchor) {
+        fail("previous worker index trust anchor must be a lowercase SHA-256 digest");
+    }
+    let existing_index = SECURE.read_bytes(INDEX_PATH, 1048576);
+    if not existing_index.ok or digest(existing_index.bytes) != previous_anchor {
+        fail("previous worker index does not match its external trust anchor");
+    }
+    let index = try JSON.parse(bytes_to_str(existing_index.bytes)) catch nil;
+    let index_format = try index.format catch "";
+    if type(index) != "map" or
+       (index_format != "pb_mcp.http-worker-index.v1" and
+        index_format != "pb_mcp.http-worker-index.v2") or
+       (try index.digest_encoding catch "") != "sha256(base64(bytes))" or
+       type(try index.shards catch nil) != "array" or len(index.shards) != 1 {
+        return nil;
+    }
+    let shard = index.shards[0];
+    if type(shard) != "map" or
+       (try shard.shard_id catch "") != metadata.shard_id or
+       (try shard.permission catch "") != metadata.permission or
+       (try shard.generation_digest catch "") != metadata.generation_digest or
+       (try shard.worker_fingerprint catch "") != metadata.worker_fingerprint or
+       (try shard.launcher catch "") != LAUNCHER_PATH or
+       (try shard.embedded_runtime_sha256 catch "") != runtime_digest or
+       (try shard.embedded_core_sha256 catch "") != core_digest or
+       type(try shard.launcher_bytes catch nil) != "number" or
+       shard.launcher_bytes != num_floor(shard.launcher_bytes) or
+       shard.launcher_bytes < 4096 or shard.launcher_bytes > MAX_LAUNCHER_BYTES or
+       (try shard.platform catch "") != "linux" or
+       (try shard.architecture catch "") != "x86_64" or
+       JSON.stringify(try shard.owned_tools catch nil) != JSON.stringify(metadata.owned_tools) {
+        return nil;
+    }
+    if index_format == "pb_mcp.http-worker-index.v2" and
+       ((try shard.embedded_runtime_offset catch -1) < 0 or
+        (try shard.embedded_runtime_bytes catch -1) != runtime_bytes or
+        (try shard.embedded_core_offset catch -1) !=
+            shard.embedded_runtime_offset + shard.embedded_runtime_bytes or
+        (try shard.embedded_core_bytes catch -1) != core_bytes or
+        shard.embedded_core_offset + shard.embedded_core_bytes != shard.launcher_bytes) {
+        return nil;
+    }
+    let launcher = DIRFS.metadata(release, LAUNCHER_NAME);
+    if not launcher.ok or launcher.kind != "file" or
+       launcher.size != (try shard.launcher_bytes catch -1) or
+       (bit_and(launcher.mode, 511) != 448 and bit_and(launcher.mode, 511) != 493) {
+        return nil;
+    }
+    return map{ ok: true, format: "pb_mcp.http-worker-release.v1",
+        launcher: LAUNCHER_PATH, launcher_sha256: shard.launcher_sha256,
+        launcher_bytes: launcher.size, index: INDEX_PATH,
+        index_sha256: previous_anchor, shard_id: metadata.shard_id,
+        generation_digest: metadata.generation_digest,
+        external_trust_anchor_required: true, reused: true,
+        source_index_format: index_format,
+        reuse_contract: "external-anchor-current-input-digests-and-nofollow-metadata",
+        launcher_digest_verification: "mandatory-at-descriptor-bound-execution" };
+}
+
+if platform() != "linux" { fail("current launcher format requires Linux"); }
+release_fs = DIRFS.open("release", true, false);
+if not release_fs.ok { fail("release directory cannot be opened securely"); }
+let release_meta = DIRFS.metadata(release_fs, "root");
+if not release_meta.ok or release_meta.kind != "directory" or
+   bit_and(release_meta.mode, 18) != 0 {
+    fail("release directory must not be group- or world-writable");
+}
+release_lock = DIRFS.acquire_lock(release_fs,
+    ".http-worker-release.lock", 300000, 10);
+if not release_lock.ok { fail("release publication lock is unavailable"); }
+let runtime_path = try env_get("PB_MCP_WORKER_RUNTIME_PATH") catch nil;
+if runtime_path == nil or runtime_path == "" {
+    runtime_path = try env_get("PBLANG_BIN") catch "";
+}
+if type(runtime_path) != "string" or not str_starts_with(runtime_path, "/") {
+    fail("PB_MCP_WORKER_RUNTIME_PATH or PBLANG_BIN must name an absolute PBLang runtime");
+}
+let runtime_reader = SECURE.open_immutable_reader(runtime_path, MAX_RUNTIME_BYTES, false);
+if not runtime_reader.ok or runtime_reader.size < 4 or runtime_reader.size > MAX_RUNTIME_BYTES {
+    fail("current runtime cannot be read within policy: " +
+        str(try runtime_reader.error catch "invalid bounded runtime snapshot"));
+}
+let core_reader = SECURE.open_immutable_reader(CORE_ARTIFACT, MAX_CORE_BYTES, false);
+let metadata = try JSON.parse(SECURE.read_text(CORE_METADATA, 1048576).text) catch nil;
+if not core_reader.ok or core_reader.size < 5 or core_reader.size > MAX_CORE_BYTES or
+   type(metadata) != "map" or
+   (try metadata.format catch "") != "pb_mcp.http-worker-shard-build.v1" {
+    SECURE.close_immutable_reader(runtime_reader);
+    if core_reader.ok { SECURE.close_immutable_reader(core_reader); }
+    fail("frozen core artifact does not match its build metadata");
+}
+let runtime_hash = SECURE.immutable_reader_base64_sha256(runtime_reader,
+    0, runtime_reader.size);
+let core_hash = SECURE.immutable_reader_base64_sha256(core_reader,
+    0, core_reader.size);
+if not runtime_hash.ok or not core_hash.ok or
+   core_hash.sha256 != (try metadata.artifact_sha256 catch "") {
+    SECURE.close_immutable_reader(runtime_reader);
+    SECURE.close_immutable_reader(core_reader);
+    fail("frozen release inputs failed streaming digest verification");
+}
+let runtime_digest = runtime_hash.sha256;
+let core_digest = core_hash.sha256;
+let previous_anchor = try env_get("PB_MCP_PREVIOUS_WORKER_INDEX_SHA256") catch nil;
+let warm = warm_release(previous_anchor, runtime_digest, runtime_reader.size,
+    core_digest, core_reader.size, metadata, release_fs);
+if warm != nil {
+    SECURE.close_immutable_reader(runtime_reader);
+    SECURE.close_immutable_reader(core_reader);
+    if not close_release_guard() { fail("release lock could not be closed cleanly"); }
+    print JSON.stringify(warm); return;
+}
+let warm_only = try env_get("PB_MCP_WORKER_WARM_ONLY") catch "";
+if warm_only != "" and warm_only != "0" and warm_only != "1" {
+    fail("PB_MCP_WORKER_WARM_ONLY must be empty, 0 or 1");
+}
+if warm_only == "1" {
+    SECURE.close_immutable_reader(runtime_reader);
+    SECURE.close_immutable_reader(core_reader);
+    fail("warm-only publication could not reuse the anchored current release");
+}
+let expected_runtime_bytes = runtime_reader.size;
+let expected_core_bytes = core_reader.size;
+SECURE.close_immutable_reader(runtime_reader);
+SECURE.close_immutable_reader(core_reader);
+let runtime = SECURE.read_bytes(runtime_path, MAX_RUNTIME_BYTES);
+let core = SECURE.read_bytes(CORE_ARTIFACT, MAX_CORE_BYTES);
+if not runtime.ok or runtime.size != expected_runtime_bytes or
+   digest(runtime.bytes) != runtime_digest or not core.ok or
+   core.size != expected_core_bytes or digest(core.bytes) != core_digest {
+    fail("cold bundle inputs changed after streaming admission");
+}
+let launcher = try BUNDLE.build(runtime.bytes, core.bytes) catch nil;
+if type(launcher) != "array" or len(launcher) < 4096 or
+   len(launcher) > MAX_LAUNCHER_BYTES {
+    fail("PBLang memfd launcher generation failed");
+}
+let published = DIRFS.write_atomic(release_fs, LAUNCHER_NAME, launcher, false);
+let protected = if published.ok { DIRFS.protect_executable(release_fs, LAUNCHER_NAME) }
+    else { map{ ok: false } };
+let permission_contract = "private-0700";
+if published.ok and not protected.ok {
+    let observed = DIRFS.metadata(release_fs, LAUNCHER_NAME);
+    if observed.ok and observed.kind == "file" and observed.size == len(launcher) and
+       bit_and(observed.mode, 511) == 493 {
+        protected = map{ ok: true };
+        permission_contract = "public-code-0755-fixed-mount-mode";
+    }
+}
+if not published.ok or not protected.ok {
+    fail("launcher publication failed: write=" +
+        str(try published.error catch "ok") + "; protect=" +
+        str(try protected.error catch "ok"));
+}
+
+let launcher_digest = digest(launcher);
+let runtime_offset = len(launcher) - len(runtime.bytes) - len(core.bytes);
+let core_offset = runtime_offset + len(runtime.bytes);
+if runtime_offset < 0 or core_offset < runtime_offset or
+   core_offset + len(core.bytes) != len(launcher) {
+    fail("generated launcher payload geometry is inconsistent");
+}
+let index = map{
+    format: "pb_mcp.http-worker-index.v2",
+    digest_encoding: "sha256(base64(bytes))",
+    direct_same_uid_invocation: "outside-worker-boundary-parent-authentication-required",
+    shards: [map{
+        shard_id: metadata.shard_id, permission: metadata.permission,
+        owned_tools: metadata.owned_tools,
+        generation_digest: metadata.generation_digest,
+        worker_fingerprint: metadata.worker_fingerprint,
+        launcher: LAUNCHER_PATH, launcher_sha256: launcher_digest,
+        launcher_bytes: len(launcher), platform: "linux", architecture: "x86_64",
+        permission_contract: permission_contract,
+        embedded_runtime_offset: runtime_offset,
+        embedded_runtime_bytes: len(runtime.bytes),
+        embedded_core_offset: core_offset,
+        embedded_core_bytes: len(core.bytes),
+        embedded_runtime_sha256: runtime_digest,
+        embedded_core_sha256: core_digest
+    }]
+};
+let index_bytes = str_to_bytes(JSON.stringify(index));
+let index_published = DIRFS.write_atomic(release_fs,
+    "PB-MCP-http-workers.json", index_bytes, false);
+if type(index_published) != "map" or not index_published.ok {
+    fail("worker index publication failed");
+}
+if not (try index_published.durability_verified catch false) {
+    fail("worker index publication failed");
+}
+let result = map{ ok: true, format: "pb_mcp.http-worker-release.v1",
+    launcher: LAUNCHER_PATH, launcher_sha256: launcher_digest,
+    launcher_bytes: len(launcher), index: INDEX_PATH,
+    index_sha256: digest(index_bytes), shard_id: metadata.shard_id,
+    generation_digest: metadata.generation_digest,
+    external_trust_anchor_required: true, reused: false };
+if not close_release_guard() { fail("release lock could not be closed cleanly"); }
+print JSON.stringify(result);

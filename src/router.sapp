@@ -51,9 +51,14 @@ let timeseries = import("src/timeseries_tools.sapp");
 let indicators = import("src/indicator_tools.sapp");
 let desktopdevice = import("src/desktop_device_tools.sapp");
 let computeruse = import("src/computer_use_tools.sapp");
+let contentsignal = import("src/content_signal_tools.sapp");
 let identity = import("src/identity_tools.sapp");
+let AGENT_IDENTITY = import("src/agent_identity.sapp");
+let RESOURCE = import("src/resource_store.sapp");
 let PRODUCT_RUNTIME = import("stdlib:product_runtime.sapp");
 let CACHE = import("stdlib:cache.sapp");
+let TOOL_IDENTITY = import("src/tool_identity.sapp");
+let functional = import("src/functional_registry.sapp");
 
 // Per-category handlers, in priority order (first that claims a tool wins — same
 // order as the original chain). Each `call_X(tool, args)` returns nil if it does
@@ -75,7 +80,7 @@ let _handlers = [
     finance.call_finance, probability.call_probability,
     inferential.call_inferential, timeseries.call_timeseries,
     indicators.call_indicators, desktopdevice.call_desktop_device,
-    computeruse.call_computer_use
+    computeruse.call_computer_use, contentsignal.call_content_signal
 ];
 
 // tool name -> index into _handlers that served it (filled on first hit), so
@@ -89,6 +94,132 @@ fn ok(tool, value) {
 
 fn err(tool, message) {
     return map{ ok: false, tool: tool, error: message };
+}
+
+fn _read_meta_tool(tool) {
+    return tool == "tools_runtime_status" or tool == "tool_status" or
+        tool == "tool_catalog" or tool == "tools_catalog" or
+        tool == "tool_search" or tool == "tools_search" or
+        tool == "implemented_catalog" or tool == "functional_registry" or
+        tool == "tool_readiness_dashboard" or tool == "server_meta_tools" or
+        tool == "server_runtime_status" or tool == "native_tool_groups";
+}
+
+// Derive one stable organization permission from the canonical catalog. An
+// unknown/native-extension tool is effectful by default; read permission must
+// be positively established rather than inferred from a friendly name.
+fn required_permission(tool) {
+    let parsed = TOOL_IDENTITY.parse(tool);
+    if not parsed.ok { return "tools.execute"; }
+    tool = parsed.name;
+    if tool == "log_audit_query" or tool == "history_tool_calls" or
+       tool == "history_search_past_calls" {
+        return "audit.read";
+    }
+    if _read_meta_tool(tool) { return "tools.read"; }
+    let meta = catalog.find_tool(tool);
+    if meta != nil and (try meta.read_only catch false) and
+       not (try meta.destructive catch false) and
+       not (try meta.open_world catch false) {
+        return "tools.read";
+    }
+    return "tools.execute";
+}
+
+fn _authorize_dispatch(tool, principal, identity_store, organization_scope) {
+    // Internal and legacy single-operator adapters have no multi-user store.
+    // Multi-user HTTP always supplies all three server-owned values below.
+    if identity_store == nil { return map{ ok: true, mode: "legacy-or-internal" }; }
+    if principal == nil or organization_scope == nil {
+        return map{ ok: false, error: "multi-user dispatch requires a server-owned principal and organization scope" };
+    }
+    let permission = required_permission(tool);
+    let checked = try identity.call_with_store("organization_authorize", map{
+        organization_id: organization_scope,
+        permission: permission,
+    }, principal, identity_store, organization_scope) catch nil;
+    if checked == nil or not (try checked.value.allowed catch false) {
+        return map{ ok: false, error: "organization policy denied " + permission + " for tool '" + tool + "'" };
+    }
+    return map{ ok: true, mode: "organization", permission: permission,
+        principal: principal, organization_id: organization_scope };
+}
+
+fn _contains_tool(names, tool) {
+    for i len(names) { if names[i] == tool { return true; } }
+    return false;
+}
+
+fn _organization_resource_tool(tool) {
+    return _contains_tool(agent.resource_tools(), tool) or
+        _contains_tool(agentcoord.implemented_tools(), tool) or
+        (tool != "history_diff_timeline" and _contains_tool(history.implemented_tools(), tool)) or
+        tool == "log_audit_query";
+}
+
+fn _path_key(key) {
+    key = str_lower(str(key));
+    return str_contains(key, "path") or str_contains(key, "file") or
+        str_contains(key, "dir") or str_contains(key, "root") or key == "cwd";
+}
+
+fn _protected_legacy_path(value) {
+    if type(value) != "string" { return false; }
+    let path = str_lower(str_replace_all(value, "\\", "/"));
+    while str_starts_with(path, "./") { path = str_slice(path, 2, len(path)); }
+    return path == ".mint-mcp" or str_starts_with(path, ".mint-mcp/") or
+        path == ".pb-mcp-private" or str_starts_with(path, ".pb-mcp-private/");
+}
+
+fn _protected_argument(value, path_context = false, depth = 0) {
+    if depth > 8 { return true; }
+    if type(value) == "string" { return _protected_legacy_path(value); }
+    if type(value) == "array" {
+        if len(value) > 512 { return true; }
+        for i len(value) { if _protected_argument(value[i], path_context, depth + 1) { return true; } }
+    } elif type(value) == "map" {
+        let keys = map_keys(value);
+        if len(keys) > 256 { return true; }
+        for i len(keys) {
+            if _protected_argument(value[keys[i]], path_context or _path_key(keys[i]), depth + 1) { return true; }
+        }
+    }
+    return false;
+}
+
+fn _call_organization_resource(tool, args, identity_store, organization_scope, principal) {
+    if identity_store == nil or not _organization_resource_tool(tool) { return nil; }
+    let resource_context = try RESOURCE.context(identity_store, organization_scope) catch nil;
+    if resource_context == nil {
+        return err(tool, "private organization resource storage is unavailable; legacy global fallback is forbidden");
+    }
+    let authenticated_agent = try AGENT_IDENTITY.derive(principal, organization_scope) catch nil;
+    if authenticated_agent == nil {
+        return err(tool, "authenticated agent attribution could not be derived");
+    }
+    let value = try agent.call_agent_scoped(tool, args, resource_context,
+        authenticated_agent, organization_scope) catch "@@resource_handler_threw@@";
+    if value == "@@resource_handler_threw@@" {
+        return err(tool, "organization-scoped agent operation was refused");
+    }
+    if value != nil { return ok(tool, value); }
+    value = try agentcoord.call_agent_coordination_scoped(tool, args, resource_context,
+        authenticated_agent, organization_scope) catch "@@resource_handler_threw@@";
+    if value == "@@resource_handler_threw@@" {
+        return err(tool, "organization-scoped coordination operation was refused");
+    }
+    if value != nil { return ok(tool, value); }
+    value = try history.call_history_scoped(tool, args, resource_context) catch "@@resource_handler_threw@@";
+    if value == "@@resource_handler_threw@@" {
+        return err(tool, "organization-scoped history operation was refused");
+    }
+    if value != nil { return ok(tool, value); }
+    value = try logtools.call_log_scoped(tool, args, resource_context) catch "@@resource_handler_threw@@";
+    if value == "@@resource_handler_threw@@" {
+        return err(tool, "organization-scoped audit operation was refused");
+    }
+    if value != nil { return ok(tool, value); }
+    return err(tool, "organization-scoped tool has no context-aware handler");
 }
 
 fn _call(tool, args = nil, principal = nil, identity_store = nil, organization_scope = nil) {
@@ -110,6 +241,16 @@ fn _call(tool, args = nil, principal = nil, identity_store = nil, organization_s
             return ok(tool, value);
         }
     }
+
+    let authorization = _authorize_dispatch(tool, principal, identity_store, organization_scope);
+    if not authorization.ok { return err(tool, authorization.error); }
+    if identity_store != nil and _protected_argument(args) {
+        return err(tool, "generic access to private or legacy server resources is forbidden in multi-user mode");
+    }
+
+    let resource_result = _call_organization_resource(tool, args, identity_store,
+        organization_scope, principal);
+    if resource_result != nil { return resource_result; }
 
     if tool == "tools_runtime_status" or tool == "tool_status" {
         return ok(tool, catalog.tools_runtime_status());
@@ -179,19 +320,98 @@ fn _call(tool, args = nil, principal = nil, identity_store = nil, organization_s
 // a native tool throws. Existing router return shapes remain unchanged.
 fn call_as(tool, args = nil, principal = nil, identity_store = nil, organization_scope = nil) {
     if args == nil { args = map{}; }
-    tool = str(tool);
-    if len(tool) < 1 { return err(tool, "tool name must not be empty"); }
-    if len(tool) > 256 { return err(tool, "tool name exceeds the 256-byte safety limit"); }
+    let parsed_tool = TOOL_IDENTITY.parse(tool);
+    if not parsed_tool.ok { return err("", parsed_tool.error); }
+    tool = parsed_tool.name;
     let encoded = try json_stringify(args) catch "";
     let token_estimate = num_floor((len(encoded) + 3) / 4);
+    let audit_context = nil; let audit_id = ""; let audit_actor = ""; let audit_started = false;
+    let identity_call = _contains_tool(identity.tool_list(), tool);
+    if identity_store != nil and organization_scope != nil and not identity_call and
+       required_permission(tool) == "tools.execute" {
+        audit_context = try RESOURCE.context(identity_store, organization_scope) catch nil;
+        audit_id = "audit-" + str_slice(sha256(str(try now_ms() catch 0) + ":" +
+            base64_encode_bytes(random_bytes(24))), 0, 32);
+        audit_actor = "principal-" +
+            str_slice(sha256("pb-mcp-principal.v2\n" + str(organization_scope) +
+                "\n" + str(principal)), 0, 24);
+        if audit_context == nil {
+            return err(tool, "private organization audit storage is unavailable");
+        }
+        let started = map{
+            format: "pb_mcp.organization-audit.v1", request_id: audit_id,
+            timestamp_ms: num_floor(try now_ms() catch 0), phase: "started",
+            agent_id: audit_actor, principal_fingerprint: audit_actor,
+            tool_name: tool, result_status: "started"
+        };
+        audit_started = try {
+            RESOURCE.append_journal(audit_context, "audit-log.jsonl", "audit-log.lock",
+                str_to_bytes(json_stringify(started) + "\n"), 1048576).ok
+        } catch false;
+        if not audit_started { return err(tool, "organization audit admission failed before execution"); }
+    }
     let guarded = PRODUCT_RUNTIME.run(_dispatch_runtime, map{
         items: 1, workers: 1, tokens: token_estimate
     }, fn() { return _call(tool, args, principal, identity_store, organization_scope); });
-    if guarded.ok { return guarded.value; }
-    return err(tool, "dispatch denied or failed: " + str(try guarded.error catch "runtime guard"));
+    let result = if guarded.ok { guarded.value }
+        else { err(tool, "dispatch denied or failed: " + str(try guarded.error catch "runtime guard")) };
+    if identity_store != nil and principal != nil and organization_scope != nil {
+        result.authenticated_agent_id = AGENT_IDENTITY.derive(principal, organization_scope);
+        result.caller_asserted_agent_identity_accepted = false;
+    }
+    if audit_started {
+        let finished = map{
+            format: "pb_mcp.organization-audit.v1", request_id: audit_id,
+            timestamp_ms: num_floor(try now_ms() catch 0), phase: "finished",
+            agent_id: audit_actor, principal_fingerprint: audit_actor,
+            tool_name: tool, result_status: if try result.ok catch false { "ok" } else { "error" }
+        };
+        let persisted = try {
+            RESOURCE.append_journal(audit_context, "audit-log.jsonl", "audit-log.lock",
+                str_to_bytes(json_stringify(finished) + "\n"), 1048576).ok
+        } catch false;
+        if not persisted {
+            let failed = err(tool, "effect may have completed, but atomic organization audit completion failed");
+            failed.effect_may_have_completed = true;
+            failed.audit_request_id = audit_id;
+            return failed;
+        }
+        result.audit_persisted = persisted;
+        result.audit_request_id = audit_id;
+    }
+    return result;
 }
 
 fn call(tool, args = nil) { return call_as(tool, args, nil); }
+
+// Pure parent-side admission for isolated workers. It intentionally performs
+// no dispatch: worker shards own execution and independently reauthorize IAM.
+fn preflight_call(tool, args = nil, principal = nil) {
+    if args == nil { args = map{}; }
+    let parsed = TOOL_IDENTITY.parse(tool);
+    if not parsed.ok { return map{ ok: false, code: -32602, error: parsed.error }; }
+    if type(args) != "map" {
+        return map{ ok: false, code: -32602, error: "tool arguments must be an object" };
+    }
+    let access = functional.classify(parsed.name, true);
+    if access.status == "missing" {
+        return map{ ok: false, code: -32602, error: access.reason };
+    }
+    if access.status == "blocked" or
+       (not (try access.public_mcp catch false) and principal == nil) {
+        return map{ ok: false, code: -32001,
+            error: "private tool requires an authenticated principal" };
+    }
+    let validation = functional.validate_arguments(parsed.name, args);
+    if not validation.ok {
+        let code = -32602;
+        if validation.status == "blocked" { code = -32001; }
+        return map{ ok: false, code: code,
+            error: validation.error };
+    }
+    return map{ ok: true, tool: parsed.name, args: args,
+        permission: required_permission(parsed.name), access: access };
+}
 
 // server_meta_tools — list the server-native meta-tools (handled directly by the
 // router, not in the generated Rust catalog), so clients can discover them.
@@ -229,7 +449,8 @@ fn _native_tool_groups() {
             map{ name: "indicators", tools: indicators.tool_list() },
             map{ name: "identity", tools: identity.tool_list() },
             map{ name: "desktop-device", tools: desktopdevice.implemented_tools() },
-            map{ name: "computer-use", tools: computeruse.implemented_tools() }
+            map{ name: "computer-use", tools: computeruse.implemented_tools() },
+            map{ name: "content-signal", tools: contentsignal.tool_list() }
         ]
     };
 }
@@ -292,4 +513,4 @@ fn _selftest() {
     };
 }
 
-export call, call_as, ok, err;
+export call, call_as, preflight_call, required_permission, ok, err;

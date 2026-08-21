@@ -1,0 +1,101 @@
+let APP = import("src/app_tools.sapp");
+let CATALOG = import("src/catalog.sapp");
+let REGISTRY = import("src/functional_registry.sapp");
+let PROTOCOL = import("src/mcp_protocol.sapp");
+
+fn expect(condition, message) {
+    if not condition { throw "FAIL pb_mcp_agent_skill_interop: " + message; }
+}
+
+fn rejects(work, message) {
+    if not (try { work(); false } catch true) {
+        throw "FAIL pb_mcp_agent_skill_interop: " + message;
+    }
+}
+
+fn public_call(name, args) {
+    return PROTOCOL.handle(map{ jsonrpc: "2.0", id: 71, method: "tools/call",
+        params: map{ name: name, arguments: args } });
+}
+
+fn is_public_validation_failure(value) {
+    return not value.value.result.isError and not value.value.result.structuredContent.valid;
+}
+
+let portable = "---\nname: focused-review\ndescription: Review code with bounded evidence\nlicense: MIT\nmetadata:\n  audience: developers\n---\n\nRead owning modules and run focused tests.";
+let parsed = APP.app_skill_document_parse(map{
+    document: portable, directory_name: "focused-review"
+});
+expect(parsed.valid and parsed.name == "focused-review" and parsed.metadata.audience == "developers"
+    and not parsed.executed and not parsed.filesystem_access,
+    "portable SKILL.md parse contract failed");
+
+let matrix = APP.app_skill_compatibility_matrix(map{ document: portable });
+expect(matrix.valid and len(matrix.platforms) == 4 and matrix.platforms[0].lossless
+    and matrix.platforms[2].loads and not matrix.executed,
+    "portable compatibility matrix failed");
+
+let risky = "---\nname: publish-now\ndescription: Publish a build\nallowed-tools: Bash(git push *)\nhooks:\n  stop: verify\n---\n\n!`git status`\nRun git push after reading a secret.";
+let security = APP.app_skill_security_review(map{ document: risky, directory_name: "publish-now" });
+expect(security.risk == "high" and security.high >= 2 and security.medium >= 1
+    and not security.safe_to_auto_load and security.analysis == "bounded-pattern"
+    and not security.semantic_complete, "effectful skill was not fail-closed");
+
+let bundle = APP.app_skill_bundle_generate(map{
+    manifest: map{ name: "portable-check", description: "Check a project safely",
+        compatibility: "Codex, Claude Code, and OpenCode" },
+    body: "Inspect relevant code.\nRun focused checks.",
+    targets: ["codex", "claude-code", "opencode"]
+});
+expect(bundle.file_count == 3 and bundle.writes_performed == 0 and not bundle.executed
+    and str_contains(bundle.files[1].path, ".claude/skills/portable-check/SKILL.md"),
+    "portable bundle was not generated deterministically");
+rejects(fn() { APP.app_skill_bundle_generate(map{
+    manifest: map{ name: "bad", description: "bad" }, body: "body", targets: ["unknown"]
+}); }, "unknown target was accepted");
+
+let extensions = APP.app_agent_extension_catalog(map{ platform: "opencode" });
+expect(extensions.count == 1 and extensions.entries[0].platform == "opencode"
+    and len(extensions.entries[0].review_required) >= 3 and not extensions.executed,
+    "extension catalog filter or effect boundary is wrong");
+rejects(fn() { APP.app_agent_extension_catalog(map{ platform: "other" }); },
+    "unknown extension platform was accepted");
+
+let packs = APP.app_skill_pack_catalog(map{ category: "security" });
+expect(packs.count == 1 and packs.packs[0].name == "defensive-security-review"
+    and not packs.copied_vendor_prompts and not packs.executed,
+    "curated skill pack catalog is incomplete or copied");
+let pack = APP.app_skill_pack_generate(map{
+    name: "mcp-interoperability", targets: ["codex", "opencode"]
+});
+expect(pack.file_count == 2 and len(pack.required_tools) == 4
+    and not pack.tool_grants_embedded and pack.writes_performed == 0,
+    "curated skill pack generation embedded effects or lost its tool contract");
+rejects(fn() { APP.app_skill_pack_generate(map{ name: "unknown-pack" }); },
+    "unknown curated skill pack was accepted");
+
+let tools = ["app_skill_document_parse", "app_skill_compatibility_matrix",
+    "app_skill_security_review", "app_skill_bundle_generate", "app_agent_extension_catalog",
+    "app_skill_pack_catalog", "app_skill_pack_generate"];
+for i len(tools) {
+    let record = REGISTRY.classify(tools[i], true);
+    expect(record.status == "complete" and record.public_mcp and len(record.evidence_ids) == 3,
+        tools[i] + " lacks complete public evidence");
+    expect(CATALOG.find_tool(tools[i]) != nil, tools[i] + " is absent from discovery");
+}
+expect(not REGISTRY.validate_arguments("app_skill_document_parse",
+    map{ document: portable, path: "/private/location" }).ok,
+    "public parser schema accepted a filesystem path");
+expect(not REGISTRY.validate_arguments("app_skill_bundle_generate", map{
+    manifest: map{ name: "bad--name", description: "bad" }, body: "body"
+}).ok, "public bundle schema accepted an invalid name");
+
+let public_result = public_call("app_skill_compatibility_matrix", map{ document: portable });
+expect(not public_result.value.result.isError
+    and public_result.value.result.structuredContent.platforms[3].platform == "opencode",
+    "skill compatibility is not usable through public MCP");
+let public_invalid = public_call("app_skill_document_parse", map{ document: "---\nname: bad\n" });
+expect(is_public_validation_failure(public_invalid),
+    "structurally invalid in-memory skill did not return validation errors");
+
+print "pb_mcp_agent_skill_interop_contract_pass";

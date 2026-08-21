@@ -1,0 +1,33 @@
+let PRIVACY = import("src/release_privacy.sapp");
+
+fn expect(value, message) {
+    if not value { throw "FAIL PB-MCP release privacy: " + message; }
+}
+
+let private = "/private/operator/build/root";
+let source = str_to_bytes("before:" + private + ":after");
+let original_length = len(source);
+let result = PRIVACY.replace_exact(source, private, "/usr/src/public", 2);
+expect(result.ok and result.replacements == 1 and result.length_preserved and
+       len(result.bytes) == original_length and
+       not str_contains(bytes_to_str(result.bytes), private),
+    "exact private build path must be replaced without changing artifact length");
+expect(not PRIVACY.replace_exact(str_to_bytes("clean"), private,
+    "/usr/src/public", 2).ok,
+    "an absent private prefix must fail closed instead of claiming sanitation");
+let failure_atomic = str_to_bytes(private + private);
+let failure_snapshot = bytes_to_str(failure_atomic);
+expect(not PRIVACY.replace_exact(failure_atomic, private,
+    "/usr/src/public", 1).ok and bytes_to_str(failure_atomic) == failure_snapshot,
+    "replacement cardinality above policy must fail closed");
+
+let unicode_private = "/private/build/δοκιμη";
+let unicode_value = str_to_bytes("left:" + unicode_private + ":right");
+let unicode_result = PRIVACY.replace_exact(unicode_value, unicode_private,
+    "/usr/src/u", 1);
+expect(unicode_result.ok and str_starts_with(bytes_to_str(unicode_result.bytes), "left:") and
+       str_ends_with(bytes_to_str(unicode_result.bytes), ":right") and
+       not str_contains(bytes_to_str(unicode_result.bytes), unicode_private),
+    "UTF-8 private prefixes must preserve exact neighboring bytes");
+
+print "pb_mcp_release_privacy_pass";

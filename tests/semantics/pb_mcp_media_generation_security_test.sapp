@@ -1,0 +1,28 @@
+let ROUTER = import("src/router.sapp");
+
+fn expect(value, message) { if not value { throw "FAIL MCP media generation security: " + message; } }
+
+let capabilities = ROUTER.call("media_generation_capabilities", map{});
+expect(capabilities.ok and not capabilities.value.semantic_native_model,
+    "read-only capability inventory remains honest without effect permissions");
+
+for request in [
+    map{ tool: "image_generate", args: map{ prompt: "x", output: "blocked.png" } },
+    map{ tool: "audio_tone_generate", args: map{ output: "blocked.wav" } },
+    map{ tool: "audio_sound_effect_generate", args: map{ output: "blocked.wav" } },
+    map{ tool: "music_generate", args: map{ prompt: "x", output: "blocked.wav" } },
+    map{ tool: "video_generate", args: map{ prompt: "x", output: "blocked.y4m" } },
+    map{ tool: "media_generation_hook_create", args: map{ kind: "image-generate",
+        prompt: "x", confirm_external_content_sharing: true } },
+    map{ tool: "media_generation_hook_accept", args: map{
+        request_json_base64: "e30=", response_json_base64: "e30=", output: "blocked.png" } }
+] {
+    expect(not ROUTER.call(request.tool, request.args).ok,
+        request.tool + " must fail closed without explicit capabilities");
+}
+
+for path in ["blocked.png", "blocked.wav", "blocked.y4m"] {
+    expect(not fs_exists(path), "default-deny generation must not publish " + path);
+}
+
+print "pb_mcp_media_generation_security_pass";

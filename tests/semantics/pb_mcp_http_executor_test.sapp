@@ -1,0 +1,91 @@
+let EXECUTOR = import("src/http_executor.sapp");
+let SECURE = import("stdlib:secure_file.sapp");
+let JSON = import("stdlib:json.sapp");
+
+fn expect(value, message) {
+    if not value { throw "FAIL PB-MCP HTTP executor: " + message; }
+}
+
+let index = SECURE.read_bytes("release/PB-MCP-http-workers.json", 1048576);
+expect(index.ok, "release index must be readable through the nofollow backend");
+let anchor = sha256(base64_encode_bytes(index.bytes));
+
+fn fallback(req) { return map{ status: 299, json: map{ fallback: true } }; }
+fn admit(call, context) {
+    return map{ ok: context.principal == "worker_test", permission: "tools.read" };
+}
+fn success(call, output) {
+    return map{ status: 200, json: map{ ok: true, tool: call.tool,
+        value: output.value, isolated: true } };
+}
+fn failure(call, reason) {
+    return map{ status: 500, json: map{ ok: false,
+        error: try reason.error catch "isolated execution failed", reason: reason } };
+}
+
+let refused_anchor = try {
+    EXECUTOR.create(map{ index_sha256: sha256("wrong index"), fallback: fallback,
+        admit: admit, format_success: success, format_failure: failure }); false
+} catch true;
+expect(refused_anchor, "wrong external index anchor must refuse executor creation");
+
+let refused_identity_root = try {
+    EXECUTOR.create(map{ index_sha256: anchor, identity_root: "relative/identity-root",
+        fallback: fallback, admit: admit,
+        format_success: success, format_failure: failure }); false
+} catch true;
+expect(refused_identity_root,
+    "malformed identity authority roots must fail before launcher acquisition");
+
+let executor = EXECUTOR.create(map{ index_sha256: anchor, fallback: fallback,
+    admit: admit, format_success: success, format_failure: failure });
+expect(executor.partial_isolation and executor.isolated_tools == 13 and
+       executor.shard_count == 1 and
+       executor.launcher_verification == "startup-held-descriptor",
+    "executor must publish honest current isolation coverage");
+
+let context = map{ format: "pb_mcp.http-context.v2",
+    request_id: str_slice(sha256(base64_encode_bytes(random_bytes(16))), 0, 24),
+    options: false, identity_mode: "legacy", principal: "worker_test",
+    organization_id: nil, credential_id: nil,
+    tools_read: true, tools_execute: false };
+let unowned = map{ method: "POST", path: "/call", headers: map{},
+    body: JSON.stringify(map{ tool: "system_exec", args: map{} }),
+    _pb_mcp_context: context };
+let fallback_job = executor.start(unowned, num_floor(now_ms() + 10000));
+expect(fallback_job.ok and executor.poll(fallback_job.job).complete and
+       executor.finish(fallback_job.job).output.status == 299,
+    "unowned tools must take only the explicit parent fallback");
+
+context.request_id = str_slice(sha256(base64_encode_bytes(random_bytes(16))), 0, 24);
+let request = map{ method: "POST", path: "/call", headers: map{},
+    body: JSON.stringify(map{ tool: "text_stats",
+        args: map{ text: "one two two" } }), _pb_mcp_context: context };
+// Match the bounded live server's request budget instead of testing only a
+// more permissive synthetic deadline.
+let launch_started = now_ms();
+let launched = executor.start(request, num_floor(now_ms() + 5000));
+let launch_elapsed = now_ms() - launch_started;
+expect(launched.ok and launched.job.kind == "worker",
+    "owned core call must launch an isolated worker: " + JSON.stringify(launched));
+expect(launch_elapsed < 1000 and launched.job.process.startup_nonblocking and
+       launched.job.process.parent_handoff_closed,
+    "request dispatch must not wait for worker readiness or retain its handoff descriptor");
+let waiter = channel(); let status = executor.poll(launched.job);
+let deadline = now_ms() + 10000;
+while status.ok and not status.complete and not status.terminated and now_ms() < deadline {
+    recv_timeout(waiter.receiver, 10);
+    status = executor.poll(launched.job);
+}
+expect(status.ok and status.complete, "worker must complete within the test deadline");
+let finished = executor.finish(launched.job);
+expect(finished.ok and finished.output.status == 200 and
+       finished.output.json.ok and finished.output.json.isolated and
+       finished.output.json.tool == "text_stats" and
+       finished.output.json.value.rough_words == 3,
+    "verified worker result must survive parent response formatting: " +
+        JSON.stringify(finished));
+expect(executor.close().ok,
+    "startup-held verified launcher descriptors must close explicitly");
+
+print "pb_mcp_http_executor_pass";

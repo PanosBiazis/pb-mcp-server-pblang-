@@ -1,0 +1,22 @@
+let ROUTER = import("src/router.sapp");
+
+fn expect(value, message) {
+    if not value { throw "FAIL PB-MCP worker preflight: " + message; }
+}
+
+let accepted = ROUTER.preflight_call("text_stats",
+    map{ text: "one two two" }, "worker_test");
+expect(accepted.ok and accepted.tool == "text_stats" and
+       accepted.permission == "tools.read",
+    "core text_stats must satisfy canonical visibility, schema and permission admission");
+
+let malformed = ROUTER.preflight_call("text_stats", map{}, "worker_test");
+expect(not malformed.ok and malformed.code == -32602,
+    "missing required text argument must fail before worker launch");
+
+let confusable = ROUTER.preflight_call("Text_Stats",
+    map{ text: "one" }, "worker_test");
+expect(not confusable.ok and confusable.code == -32602,
+    "non-canonical tool identity must fail before worker launch");
+
+print "pb_mcp_router_worker_preflight_pass";
