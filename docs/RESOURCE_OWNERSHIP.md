@@ -75,6 +75,13 @@ not multi-tenant isolation.
 Complete product-level tenancy remains false. At minimum, these categories
 still need reviewed organization adapters and negative tests:
 
+Multi-user dispatch now fails closed before the generic handler cache for every
+tool that is not positively classified as stateless or backed by an
+organization-resource handler. Such unresolved/global tools are also omitted
+from multi-user `tools/list`. Legacy direct single-operator calls remain
+available; this gate prevents global compatibility storage from becoming a
+cross-organization fallback.
+
 - workspace scratch and temporary outputs;
 - thinking/reasoning sessions;
 - consensus and coordination stores outside the migrated agent sync state;

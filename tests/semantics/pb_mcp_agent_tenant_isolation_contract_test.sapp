@@ -7,6 +7,11 @@ let DIRFS = import("stdlib:linux_dirfs.sapp");
 
 fn expect(value, message) { if not value { throw "FAIL agent tenant isolation: " + message; } }
 
+fn mcp_denied(response) {
+    return (try response.json.result.isError catch false) or
+        (try response.json.error.code catch nil) != nil;
+}
+
 fn request(token, tool, args = nil) {
     if args == nil { args = map{}; }
     return map{ method: "POST", path: "/call", headers: map{
@@ -115,6 +120,21 @@ fn main() {
     expect(stateless.status == 200 and stateless.json.ok and playbook.json.ok and gamma_root == nil,
         "stateless agent helpers remain usable without creating an organization resource directory");
 
+    let unresolved = [
+        map{ tool: "workspace_temp_list", args: map{} },
+        map{ tool: "thinking_session_read", args: map{ session_id: "shared" } },
+        map{ tool: "consensus_list", args: map{} },
+        map{ tool: "code_index_status", args: map{} },
+        map{ tool: "debug_root_cause_report", args: map{ text: "shared" } }
+    ];
+    for ui len(unresolved) {
+        let denied_http = call(gamma_token, storage, unresolved[ui].tool, unresolved[ui].args);
+        let denied_mcp = SERVER.handler_identity_authenticated(
+            mcp_request(gamma_token, unresolved[ui].tool, unresolved[ui].args), storage);
+        expect(not denied_http.json.ok and mcp_denied(denied_mcp),
+            unresolved[ui].tool + " must fail closed before global dispatch in multi-user mode");
+    }
+
     let alpha_write = call(alpha_token, storage, "agent_send", map{
         from_agent: alice_alpha_agent, to_agent: "worker", topic: "private-alpha",
         message: "alpha-only-body"
@@ -210,7 +230,9 @@ fn main() {
     });
     expect(not forged_path.json.ok and not forged_org.json.ok and not forged_history.json.ok and
            not generic_legacy.json.ok and not alias_diff.json.ok and not alias_convert.json.ok and
-           not nested_alias.json.ok and str_contains(nested_alias.json.error, "private or legacy"),
+           not nested_alias.json.ok and
+           (str_contains(nested_alias.json.error, "private or legacy") or
+            str_contains(nested_alias.json.error, "unavailable in multi-user")),
         "all nested path aliases deny generic access to legacy private resources");
 
     let alpha_context = RESOURCE.context(storage, "alpha_org");
