@@ -1,0 +1,57 @@
+let N = import("src/neural_preprocess.sapp");
+fn expect(value, message) { if not value { throw "FAIL " + message; } }
+fn rejected(work) { return try { work(); false } catch true; }
+fn near(a, b) { return num_abs(a - b) < 0.000000000001; }
+let samples = [[0, 7], [10, 7], [5, 7]];
+let fit = N.minmax_fit(map{ samples: samples });
+expect(fit.calibration.minima == [0, 7] and fit.calibration.maxima == [10, 7], "column calibration");
+expect(fit.sample_count == 3 and fit.feature_count == 2, "shape evidence");
+let transformed = N.minmax_transform(map{ samples: [[5, 7], [20, 9], [-10, 6]], calibration: fit.calibration });
+expect(transformed.samples == [[0.5, 0], [2, 2], [-1, -1]], "reuse calibration and preserve constant-column deltas");
+expect(N.minmax_transform(map{ samples: [[20, 9], [-10, 6]], calibration: fit.calibration, clip: true }).samples == [[1, 1], [0, 0]], "explicit clipping");
+expect(samples == [[0, 7], [10, 7], [5, 7]], "input unchanged");
+fit.calibration.minima[0] = -2;
+expect(samples[0][0] == 0, "calibration detached from samples");
+expect(N.minmax_fit(map{ samples: [[2, 3]] }).calibration.maxima == [2, 3], "single training sample");
+expect(N.softmax(map{ logits: [1000000000000, -1000000000000] }).probabilities == [1, 0], "extreme logits without overflow");
+expect(N.softmax(map{ logits: [1, 1] }).probabilities == [0.5, 0.5], "ties");
+expect(N.softmax(map{ logits: [-2] }).probabilities == [1], "single class");
+let p = N.softmax(map{ logits: [1, 2, 3] }).probabilities;
+let shifted = N.softmax(map{ logits: [10001, 10002, 10003] }).probabilities;
+expect(near(p[0], 0.09003057317038046) and near(p[0] + p[1] + p[2], 1), "reference and probability sum");
+for i 3 { expect(near(p[i], shifted[i]), "translation invariance"); }
+expect(near(N.softmax(map{ logits: [2, 4, 6], temperature: 2 }).probabilities[0], p[0]), "temperature");
+expect(rejected(fn() { N.minmax_fit(map{ samples: [] }); }), "empty samples");
+expect(rejected(fn() { N.minmax_fit(map{ samples: [[1], [1, 2]] }); }), "ragged samples");
+expect(rejected(fn() { N.minmax_fit(map{ samples: [[1], [true]] }); }), "late nonnumeric sample");
+expect(rejected(fn() { N.minmax_transform(map{ samples: [[1]], calibration: fit.calibration }); }), "width mismatch");
+expect(rejected(fn() { N.minmax_transform(map{ samples: [[1, 2]], calibration: fit.calibration, clip: 1 }); }), "clip type");
+let reversed = map{ format: "pb_mcp.minmax_calibration.v1", minima: [2], maxima: [1] };
+expect(rejected(fn() { N.minmax_transform(map{ samples: [[1]], calibration: reversed }); }), "reversed range");
+let tiny = map{ format: "pb_mcp.minmax_calibration.v1", minima: [0], maxima: [num_pow(10, -300)] };
+expect(rejected(fn() { N.minmax_transform(map{ samples: [[1000000000000]], calibration: tiny }); }), "unrepresentable extrapolation");
+expect(N.minmax_transform(map{ samples: [[1000000000000]], calibration: tiny, clip: true }).samples == [[1]], "clipping precedes risky division");
+expect(rejected(fn() { N.softmax(map{ logits: [true] }); }), "boolean logit");
+expect(rejected(fn() { N.softmax(map{ logits: [0], temperature: 0 }); }), "zero temperature");
+expect(rejected(fn() { N.softmax(map{ logits: [0], temperature: -1 }); }), "negative temperature");
+expect(rejected(fn() { N.softmax(map{ logits: [0], unknown: "private-value" }); }), "unknown field");
+let wrong_version = map{ format: "other", minima: [0], maxima: [1] };
+expect(rejected(fn() { N.minmax_transform(map{ samples: [[0]], calibration: wrong_version }); }), "calibration version");
+let many = []; for i 65537 { many[i] = 0; }
+expect(rejected(fn() { N.softmax(map{ logits: many }); }), "vector budget");
+array_pop(many);
+let uniform = N.softmax(map{ logits: many }).probabilities;
+expect(len(uniform) == 65536 and uniform[0] == 1 / 65536 and uniform[65535] == uniform[0], "maximum admitted vector");
+let wide = []; for i 1025 { wide[i] = 0; }
+expect(rejected(fn() { N.minmax_fit(map{ samples: [wide] }); }), "feature budget");
+let row = []; for i 1024 { row[i] = 0; }
+let matrix = []; for i 65 { matrix[i] = row; }
+expect(rejected(fn() { N.minmax_fit(map{ samples: matrix }); }), "aggregate cell budget");
+array_pop(matrix);
+expect(N.minmax_fit(map{ samples: matrix }).feature_count == 1024, "maximum admitted matrix");
+expect(rejected(fn() { N.softmax(map{ logits: [] }); }), "empty logits");
+expect(rejected(fn() { N.softmax(map{ logits: [0], temperature: nil }); }), "explicit nil is not default");
+expect(rejected(fn() { N.minmax_fit(map{ samples: [[1000000000001]] }); }), "sample magnitude");
+let finite = N.softmax(map{ logits: [0, -1000000000000], temperature: 0.000001 });
+expect(finite.probabilities == [1, 0] and not finite.effect_performed and not finite.model_loaded, "pure result metadata");
+print "pb_mcp_neural_preprocess_pass";

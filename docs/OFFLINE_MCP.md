@@ -1,5 +1,9 @@
 # Offline MCP preview
 
+Additional direct-call neural preprocessing is documented in
+[NEURAL_PREPROCESS.md](NEURAL_PREPROCESS.md). It is not part of the four-tool
+MCP deployment below.
+
 Four independently implemented PBLang tools are available in the normal server
 catalog and through `tools/offline_stdio.sapp`. The latter imports only
 `src/offline_protocol.sapp` and `src/knowledge_compute_tools.sapp`. It does not
