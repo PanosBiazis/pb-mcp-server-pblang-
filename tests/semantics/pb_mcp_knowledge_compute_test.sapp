@@ -51,14 +51,21 @@ expect(rejected(fn() { K.neural_dense_forward(map{ input: [true], weights: [[1]]
 expect(rejected(fn() { K.neural_dense_forward(map{ input: [1], weights: [[1]], bias: [0], activation: "shell" }); }), "activation whitelist");
 
 let names = K.implemented_tools();
-let inputs = [map{ query: "memory", documents: docs }, graph, map{ requests: [] }, layer];
+let calibration = map{ format: "pb_mcp.minmax_calibration.v1", minima: [0], maxima: [10] };
+let inputs = [map{ query: "memory", documents: docs }, graph, map{ requests: [] }, layer,
+    map{ samples: [[0], [10]] }, map{ samples: [[5]], calibration: calibration }, map{ logits: [0, 0] }];
 let listed = MCP.handle(map{ jsonrpc: "2.0", id: 1, method: "tools/list", params: map{} });
-expect(len(listed.result.tools) == 4 and not map_has(listed.result, "nextCursor"), "restricted discovery");
+expect(len(listed.result.tools) == 7 and not map_has(listed.result, "nextCursor"), "restricted discovery");
 for i len(names) {
     let result = MCP.handle(map{ jsonrpc: "2.0", id: 2, method: "tools/call", params: map{ name: names[i], arguments: inputs[i] } });
     expect(not result.result.isError and result.result.structuredContent.native_pblang, "protocol execution " + names[i]);
     expect(rejected(fn() { K.call_knowledge_compute(names[i], map{ unknown: "private" }); }), "strict direct call " + names[i]);
+    let bad = MCP.handle(map{ jsonrpc: "2.0", id: 10, method: "tools/call", params: map{ name: names[i], arguments: map{ private_marker: "never_echo" } } });
+    expect(bad.result.isError and not str_contains(json_stringify(bad), "never_echo") and not str_contains(json_stringify(bad), "private_marker"), "fixed errors " + names[i]);
 }
+expect(K.call_knowledge_compute("neural_minmax_fit", inputs[4]).calibration == calibration, "fit routed result");
+expect(K.call_knowledge_compute("neural_minmax_transform", inputs[5]).samples == [[0.5]], "transform routed result");
+expect(K.call_knowledge_compute("neural_softmax", inputs[6]).probabilities == [0.5, 0.5], "softmax routed result");
 for i 2 {
     let denied = MCP.handle(map{ jsonrpc: "2.0", id: 3, method: "tools/call", params: map{ name: ["text_stats", "git_push"][i], arguments: map{} } });
     expect(denied.error.code == -32601, "unlisted tool cannot bypass discovery");

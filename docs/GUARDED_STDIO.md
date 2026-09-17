@@ -1,0 +1,109 @@
+# Guarded local MCP transport
+
+The Linux Codex installation exposes seven numeric/document/graph tools from
+PBLang through `transport/stdio_guard.py`. The Python standard-library adapter
+is a temporary OS boundary: the retained PBLang `read_line()` currently takes
+no arguments and allocates a complete line before returning it. No Rust was
+added. PBLang owns the tool catalog, argument contracts, dispatch and results.
+
+The adapter reads at most 64 KiB at once and never extends a pending frame
+beyond 2 MiB **of bytes**, before UTF-8 decoding or JSON parsing. This replaces
+the direct entrypoint's post-allocation character check in the installed path.
+The direct `tools/offline_stdio.sapp` entrypoint still has its old limitation
+when invoked without the guard. These are deployment admission rules, not
+compiler/language limits or restrictions on ordinary PBLang programs.
+
+| Boundary | Behavior |
+| --- | --- |
+| Incomplete input frame | Absolute 15-second deadline from its first byte; oversized or expired input closes the connection |
+| Accepted request | One active request; concurrent distinct IDs receive a busy error; duplicate active IDs close the connection |
+| Request deadline | 30 seconds elapsed; terminate the worker and return a fixed error |
+| Cancellation | Matching `notifications/cancelled` stops the active non-initialize request and frees its process; no response/replay for a cancelled request |
+| Worker output | Read one line with a 16 MiB allocation bound; validate JSON and matching request ID before forwarding |
+| Slow output consumer | Five-second write deadline, then disconnect; a partially transmitted frame cannot be recovered |
+| Worker lifetime | Reuse after success; destroy on cancellation, deadline, malformed output or worker failure; a later distinct request can start a fresh worker |
+| Process admission | Token bucket: initial burst 16, refill 8 accepted requests/second |
+| Environment | Worker receives an empty environment and fixed argv/cwd; no shell |
+| Linux containment | 512 MiB address-space ceiling per guard/worker, 64 descriptors, core dumps disabled |
+
+The cancellation behavior follows the [MCP cancellation specification](https://modelcontextprotocol.io/specification/2025-06-18/basic/utilities/cancellation).
+Already-completed and unknown requests are ignored; cancellation cannot undo a
+completed result. No automatic retry is performed. These seven tools have no
+external effects. Reusing a worker for future stateful/effectful tools requires
+a separate review and cannot inherit this deployment's approval.
+
+There is no cumulative CPU-lifetime limit in this guarded profile; the parent
+enforces the per-request elapsed deadline, including worker pipe reads/writes.
+An idle guard blocks waiting for input/completion, without periodic polling.
+The worker retains the existing denied fs/net/http/sqlite/exec/ffi/spawn/gfx/env
+capabilities and permits imports only for its fixed package. The Python guard
+itself can access OS pipes/processes and the installed release; this is not a
+claim that its interpreter has an OS-enforced filesystem sandbox.
+
+Deployment uses an owner-only frozen release, exact relative SHA-256 inventory,
+no symlinks and no dependencies in its minimal manifest. Each startup verifies
+the expected seven release files (including the runtime and guard). This
+detects changes relative to that local manifest; it is not a publisher signature
+or protection from a compromised owning user/kernel. Python and `prlimit` are
+trusted system dependencies, not bundled or covered by that release manifest.
+
+The launcher shape is one argv command:
+
+```text
+/usr/bin/env -i --chdir=<release-root>
+  /usr/bin/prlimit --as=536870912 --nofile=64 --core=0 --
+  /usr/bin/python3 -I -B <release-root>/transport/stdio_guard.py
+```
+
+The guard then launches the fixed retained PBLang runtime with denied effects.
+The installed Codex entry changed only its PB-MCP table, with a private local
+backup; other configured tools/settings were preserved. Existing conversations
+may still require a client reload to refresh discovery.
+
+## Validation and measurements
+
+Seven selected PBLang suites passed in an isolated dependency snapshot: neural
+preprocessing, knowledge computation, normal registry integration, interop,
+computer-use contracts, security profile and protocol. Package build/portable
+lock publication passed. The public catalog and private offline path both
+accept the three new neural tools and reject invalid schemas/shapes.
+
+The guard tests cover byte boundaries, fragmented UTF-8, duplicate/nonfinite
+JSON, incomplete-frame expiry, request deadline, output limit/backpressure,
+cancellation, ignored initialize cancellation, wrong response IDs, active ID
+collisions, release tampering, clean EOF and worker reuse/replacement. Tests
+use only test-owned subprocess programs. Real PBLang calls verified discovery
+and all seven tools, including 65,536 softmax inputs. Twenty sequential ping
+calls reused the same worker with seven stable guard descriptors.
+
+Benchmark: eight sequential 256x256 sigmoid requests per process, identical
+input/results, two warmups and five samples. Includes process startup, release
+hash verification and test-driver overhead. Times in seconds; RSS in KiB:
+
+| Profile | Elapsed median / p95 | User CPU median / p95 | Largest process peak RSS median / p95 |
+| --- | --- | --- | --- |
+| Previous direct stdio | 0.39 / 0.52 | 0.38 / 0.51 | 16244 / 16452 |
+| Guard with worker reuse | 0.52 / 0.52 | 0.49 / 0.50 | 22100 / 22160 |
+
+Elapsed samples were 0.39, 0.52, 0.37, 0.39, 0.37 before and
+0.52, 0.52, 0.51, 0.52, 0.51 after. RSS is the largest individual process's
+high-water measurement, **not combined guard+worker memory**. Five samples are
+not a reliable tail-latency characterization. The guard adds about 33% median
+elapsed time and 29% user CPU on this workload; no speedup or RAM saving is
+claimed. Worker reuse improved on the initial disposable-per-request design
+(0.59-second median), while preserving cancellation by termination.
+
+## Remaining work
+
+This is a tested local Linux transport, not Windows/macOS/Android containment
+or a completed ChatGPT connection. No network listener or tunnel was opened.
+The [OpenAI tunnel setup](https://developers.openai.com/api/docs/guides/secure-mcp-tunnels)
+requires Platform sign-in, a tunnel ID and runtime credentials; the browser is
+waiting for user sign-in. Credentials must not be sent in chat or committed.
+
+Desktop/master control, browser/service adapters, broader idea migration,
+Graphify PBLang parsing and actual multi-platform verification remain separate
+implementation stages. No Specisoft server or read-only source tree was used
+for execution or modified. The primary agent performed the scoped review under
+the user's instruction to proceed; Daybreak was not called again. Neither
+these tests nor that review establish general production readiness.

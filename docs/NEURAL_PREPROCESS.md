@@ -1,8 +1,9 @@
 # Native neural preprocessing
 
 `src/neural_preprocess.sapp` provides three independent PBLang functions for
-direct application calls. These functions are **not registered MCP tools** and
-are not included in the installed four-tool offline deployment. No extra
+direct application calls. As of 2026-09-18 they are also registered as
+`neural_minmax_fit`, `neural_minmax_transform`, and `neural_softmax` in the
+normal MCP catalog and installed seven-tool offline deployment. No extra tool
 filesystem, network, process, model-loading or desktop access is enabled.
 
 | Function | Input | Output |
@@ -77,20 +78,16 @@ System CPU rounded to 0.00 seconds in each sample. Five samples are a small
 local measurement, not a reliable tail-latency characterization. There is no
 before/after comparison and no claim of speedup or zero overhead.
 
-## Remaining integration work
+## Integration status, 2026-09-18
 
-The mandatory specialist review could not run in this session: the security
-model returned an access-entitlement error. No replacement review is claimed.
-New MCP registration/deployment, transport framing changes, real desktop/master
-control and remote ChatGPT exposure were not activated. Existing local tools
-continue under their existing deployment. ChatGPT sign-in was observed, but
-PB-MCP was not connected there. Service adapters and further neural operations
-remain unfinished.
+All three functions are now reachable through the normal schema/router/MCP
+path and the seven-name offline allowlist. The new guarded stdio launcher adds
+bounded byte framing and cancellation on the tested Linux host. See
+[GUARDED_STDIO.md](GUARDED_STDIO.md) for its exact guarantees and measured cost.
 
-The existing transport still uses an allocating line reader before its frame
-check. Its prior Linux process containment does not establish bounded portable
-input or approval for remote exposure. Desktop control still requires the
-separate PBRemote session/foreground-consent bridge described in the existing
-project contracts. Restore the required security reviewer before changing those
-boundaries. No Specisoft server was used; unrelated source and configuration
-changes were preserved.
+After the user's instruction to proceed, the primary agent performed the
+integration review without calling Daybreak again. This is not an independent
+specialist review or a claim of general production readiness. Desktop/master
+control, service adapters, broader neural features, other operating systems and
+ChatGPT setup remain separate work. The OpenAI Platform setup page currently
+requires user sign-in; no tunnel was created.
