@@ -1,0 +1,58 @@
+let Protocol = import("src/desktop_protocol.sapp");
+fn check(ok, message) { if not ok { throw "desktop protocol: " + message; } }
+let counters = map{ calls: 0, stops: 0, cancel: false, fail: false, session: nil };
+let bridge = map{
+    catalog: fn() { return []; },
+    local: map{ stop: fn() { counters.stops = counters.stops + 1; return map{ ok: true }; } },
+    call: fn(name, args) {
+        counters.calls = counters.calls + 1;
+        if counters.cancel {
+            counters.session.handle(map{ jsonrpc: "2.0", method: "notifications/cancelled",
+                params: map{ requestId: "effect" } });
+        }
+        if counters.fail { throw "private provider failure"; }
+        if name == "image" {
+            return map{ ok: true, content_captured: true, data_b64: "fixture" };
+        }
+        return map{ ok: true };
+    }
+};
+fn rpc(s, id, method, params = nil) {
+    return s.handle(map{ jsonrpc: "2.0", id: id, method: method,
+        params: if params == nil { map{} } else { params } });
+}
+fn initialized(limit = 4096) {
+    let s = Protocol.new(bridge, limit); counters.session = s;
+    check(rpc(s, 1, "initialize", map{ protocolVersion: "2025-06-18" }).result.protocolVersion == "2025-06-18", "initialize");
+    check(s.handle(map{ jsonrpc: "2.0", method: "notifications/initialized" }) == nil, "initialized notification");
+    return s;
+}
+let s = Protocol.new(bridge);
+check(map_has(rpc(s, 0, "tools/call", map{ name: "input" }), "error") and counters.calls == 0, "no calls before initialization");
+s = initialized();
+check(len(rpc(s, 2, "tools/list").result.tools) == 0, "catalog");
+let args = map{ name: "input", arguments: map{} };
+check(not rpc(s, "effect", "tools/call", args).result.isError and counters.calls == 1, "tool dispatch");
+check(map_has(rpc(s, "effect", "tools/call", args), "error") and counters.calls == 1, "duplicate id never dispatches");
+check(s.handle(map{ jsonrpc: "2.0", method: "tools/call", params: args }) == nil
+    and counters.calls == 1, "notifications never dispatch");
+check(not rpc(s, "2", "tools/call", args).result.isError, "numeric and string ids are distinct");
+let frame = rpc(s, "frame", "tools/call", map{ name: "image" }).result;
+check(frame.content[1].type == "image" and frame.content[1].mimeType == "image/png"
+    and not map_has(frame, "structuredContent") and not str_contains(frame.content[0].text, "fixture"), "MCP image without duplicate payload");
+check(map_has(rpc(s, nil, "ping"), "error"), "null id rejected");
+s.disconnect(); let before = counters.calls;
+check(map_has(rpc(s, "after", "tools/call", args), "error") and counters.calls == before, "disconnect closes admission");
+s = initialized(); counters.cancel = true;
+let cancelled = rpc(s, "effect", "tools/call", args);
+check(map_has(cancelled, "error") and not map_has(cancelled, "result"), "active cancellation suppresses late success");
+check(map_has(rpc(s, "after", "ping"), "error"), "cancellation leaves session closed");
+counters.cancel = false; counters.fail = true; s = initialized();
+let failed = rpc(s, "effect", "tools/call", args);
+check(map_has(failed, "error") and not str_contains(json_stringify(failed), "private provider"), "exception closes without private output");
+counters.fail = false; s = initialized(4);
+rpc(s, 2, "ping"); rpc(s, 3, "ping"); rpc(s, 4, "ping");
+let stops = counters.stops;
+check(map_has(rpc(s, 5, "tools/call", args), "error") and counters.stops == stops + 1, "bounded identifier storage closes at capacity");
+check(try { Protocol.new(bridge, 3); false } catch true, "invalid capacity rejected");
+print "pb_mcp_desktop_protocol_pass";
