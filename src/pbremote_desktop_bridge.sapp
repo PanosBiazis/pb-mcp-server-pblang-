@@ -1,6 +1,7 @@
 // Local composition boundary. Only the trusted host supplies the PBRemote API
 // and providers. Keep .local in the operator UI; expose only .call to MCP.
 let FORMAT = "pb_mcp.pbremote_desktop.v1";
+let DesktopPNG = import("src/desktop_png.sapp");
 let NAMES = ["pbremote_desktop_status", "pbremote_desktop_capture",
     "pbremote_control_request", "pbremote_control_status",
     "pbremote_desktop_input", "pbremote_desktop_stop"];
@@ -117,10 +118,16 @@ fn new(desktop, options = nil) {
     for i len(keys) { config[keys[i]] = options[keys[i]]; }
     let service = desktop.new(config);
     let owner = base64_encode_bytes(random_bytes(32));
-    let state = map{ stopped: false, busy: false, lease_id: "", cleanup_ok: true };
+    let state = map{ stopped: false, busy: false, lease_id: "", cleanup_ok: true,
+        frame_key: "", frame: nil, frame_size: 0 };
+
+    fn clear_frame() {
+        state.frame_key = ""; state.frame = nil; state.frame_size = 0;
+    }
 
     fn stop() {
         state.stopped = true;
+        clear_frame();
         // Deny new admission before backend cleanup, including re-entrant calls.
         service.input_enabled = false;
         let capture = try desktop.set_capture_enabled(service, false) catch map{ ok: false };
@@ -179,23 +186,38 @@ fn new(desktop, options = nil) {
         }
         if name == "pbremote_desktop_capture" {
             _strict(args, []);
+            let consent_revision = service.capture_consent_revision;
             let frame = desktop.capture_preview(service, map{
                 encoding: "png", max_width: 1280, max_height: 720, max_bytes: 98304 });
             if not frame.ok { return _failure("PBRemote capture is unavailable or not locally approved"); }
             if frame.encoding != "png" or type(frame.data_b64) != "string"
                 or len(frame.data_b64) > 131072 { throw "invalid frame"; }
             _integer(frame.size, 24, 98304);
-            let bytes = base64_decode_bytes(frame.data_b64);
-            if len(bytes) != frame.size or sha256(frame.data_b64) != frame.sha256 {
+            let identity = sha256(frame.data_b64);
+            if identity != frame.sha256 {
                 throw "invalid frame identity";
             }
-            let dimensions = desktop.png_dimensions(bytes);
-            if not dimensions.ok or dimensions.width > 1280 or dimensions.height > 720 {
-                throw "invalid frame dimensions";
+            let sanitized = state.frame;
+            if state.frame_key != identity or state.frame_size != frame.size or sanitized == nil {
+                let bytes = base64_decode_bytes(frame.data_b64);
+                if len(bytes) != frame.size { throw "invalid frame size"; }
+                let checked = DesktopPNG.sanitize(bytes);
+                if not checked.ok { throw "invalid desktop PNG"; }
+                sanitized = map{ data: base64_encode_bytes(checked.bytes),
+                    width: checked.width, height: checked.height,
+                    color_profile_removed: checked.color_profile_removed };
             }
+            // Consent changes during capture/validation invalidate the result,
+            // including a revoke followed by a new approval before completion.
+            if state.stopped or not service.capture_enabled
+                or service.capture_consent_revision != consent_revision {
+                clear_frame(); throw "capture consent changed";
+            }
+            state.frame_key = identity; state.frame_size = frame.size; state.frame = sanitized;
             return map{ ok: true, format: FORMAT, content_captured: true,
-                mime_type: "image/png", data_b64: frame.data_b64,
-                width: dimensions.width, height: dimensions.height };
+                mime_type: "image/png", data_b64: sanitized.data,
+                color_profile_removed: sanitized.color_profile_removed,
+                width: sanitized.width, height: sanitized.height };
         }
         return _failure("Unknown desktop tool");
     }
@@ -225,6 +247,7 @@ fn new(desktop, options = nil) {
         return result;
     }
     fn share(enabled, context = nil) {
+        clear_frame();
         if state.stopped { return _failure("Desktop bridge is stopped"); }
         return desktop.set_capture_enabled(service, enabled, context);
     }

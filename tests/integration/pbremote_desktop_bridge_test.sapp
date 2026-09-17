@@ -4,7 +4,8 @@ let Bridge = import("src/pbremote_desktop_bridge.sapp");
 fn check(ok, message) { if not ok { throw "desktop bridge: " + message; } }
 let home = env_get("PB_MASTER_CONTROL_HOME");
 fs_write(home + "/.pb_master_control_unlock", "bridge-test-nonce\n");
-let counters = map{ captured: 0, effects: 0, fail: false, stop: false, bridge: nil };
+let counters = map{ captured: 0, effects: 0, fail: false, stop: false, bridge: nil,
+    withdraw: false, regrant: false };
 // Small complete RGBA PNG, containing only synthetic pixels.
 let png = base64_decode_bytes("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNgaPj/HwAEggJ/59habAAAAABJRU5ErkJggg==");
 fn make() {
@@ -12,6 +13,13 @@ fn make() {
         capture_provider: fn() {
             counters.captured = counters.captured + 1;
             if counters.stop { counters.bridge.local.stop(); }
+            if counters.withdraw {
+                counters.bridge.local.share(false);
+                if counters.regrant {
+                    counters.bridge.local.share(true,
+                        map{ source: "local_ui", foreground: true, at_ms: num_floor(now_ms()) });
+                }
+            }
             return png;
         },
         input_executor: fn(event) {
@@ -93,4 +101,31 @@ for invalid_args in invalid {
 }
 check(counters.effects == before, "malformed cases never actuate");
 check(try { Bridge.new(map{}); false } catch true, "incomplete API rejected");
+b = make();
+check(b.local.share(true, map{ source: "local_ui", foreground: true, at_ms: num_floor(now_ms()) }).ok, "cache fixture consent");
+let first = b.call("pbremote_desktop_capture");
+let second_frame = b.call("pbremote_desktop_capture");
+check(first.ok and second_frame.ok and first.data_b64 == second_frame.data_b64, "identical frame output");
+first.data_b64 = "mutated consumer result";
+check(b.call("pbremote_desktop_capture").data_b64 == second_frame.data_b64, "consumer cannot mutate cache");
+counters.withdraw = true;
+let withdrawn = b.call("pbremote_desktop_capture");
+check(not withdrawn.ok and not map_has(withdrawn, "data_b64") and b.local.status().stopped,
+    "withdrawn capture consent suppresses an identical cached frame");
+counters.withdraw = false;
+b = make();
+b.local.share(true, map{ source: "local_ui", foreground: true, at_ms: num_floor(now_ms()) });
+check(b.call("pbremote_desktop_capture").ok, "regrant fixture capture");
+counters.withdraw = true; counters.regrant = true;
+check(not b.call("pbremote_desktop_capture").ok and b.local.status().stopped,
+    "revoke followed by regrant cannot authorize an already-started frame");
+counters.withdraw = false; counters.regrant = false;
+b = make();
+b.local.share(true, map{ source: "local_ui", foreground: true, at_ms: num_floor(now_ms()) });
+check(b.call("pbremote_desktop_capture").ok, "cache corruption fixture");
+let original_byte = png[40]; png[40] = bit_xor(original_byte, 1);
+let corrupt = b.call("pbremote_desktop_capture");
+check(not corrupt.ok and not map_has(corrupt, "data_b64") and b.local.status().stopped,
+    "changed image is revalidated and cannot reuse an earlier cache entry");
+png[40] = original_byte;
 print "pbremote_desktop_bridge_pass";

@@ -1,0 +1,19 @@
+let PNG = import("src/desktop_png.sapp");
+let cases = json_parse(fs_read("png_cases.json"));
+let results = [];
+for c in cases {
+    let result = PNG.sanitize(base64_decode_bytes(c.data), c.options);
+    if result.ok != c.accept { throw "PNG case failed: " + c.name; }
+    if result.ok {
+        array_push(results, map{ ok: true, data: base64_encode_bytes(result.bytes),
+            color_profile_removed: result.color_profile_removed });
+    } else {
+        if map_has(result, "bytes") { throw "failed PNG contains image bytes"; }
+        array_push(results, map{ ok: false });
+    }
+}
+for invalid in [nil, "png", [], [0, -1], [1, 256]] {
+    if PNG.sanitize(invalid).ok { throw "invalid PNG input accepted"; }
+}
+fs_write("png_results.json", json_stringify(results));
+print "desktop_png_pass";
