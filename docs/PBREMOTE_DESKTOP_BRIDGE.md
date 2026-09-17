@@ -100,16 +100,20 @@ cross-platform performance results.
 - A visible local operator window, foreground lifecycle and a Stop control that
   stays responsive while an OS driver blocks.
 - A dedicated bounded transport/supervisor for stateful effects, with independently
-  delivered cancellation, deadlines, process-group cleanup and no automatic replay.
+  delivered cancellation, deadlines, process-group cleanup and no automatic replay,
+  is now implemented and tested on Linux; it still needs the visible operator and
+  verified installer. See [stateful transport](STATEFUL_DESKTOP_TRANSPORT.md).
 - PNG validation, metadata removal, bounded native file reads and consent-bound
   last-frame reuse are implemented; see [capture evidence](DESKTOP_CAPTURE_VALIDATION.md).
-  Large new images still have significant validation CPU/RAM cost. Capture and
-  converter producers still require independently enforced execution/disk bounds.
+  Large new images still have significant validation CPU/RAM cost. The stateful
+  supervisor adds operation deadlines and inherited per-file limits; aggregate
+  disk quotas and bounds for other direct callers remain open.
 - Exact lease checks do not make every permitted GUI action safe. The local
   operator must see what is being approved; pattern filtering is not a sandbox.
-- A Stop cannot undo an event already delivered. Current in-process cancellation
-  relies on serialized/reentrant delivery; cross-thread races and a stuck native
-  call have not been proven safe.
+- A Stop cannot undo an event already delivered. Direct in-process cancellation
+  relies on serialized/reentrant delivery. The separately tested Linux supervisor
+  terminates blocked workers through its independent channel; this does not prove
+  the safety of arbitrary direct or cross-thread callers.
 - Actual Codex desktop-tool activation, UI end-to-end checks, additional operating
   systems, browser/docs/service adapters, further AI/Graphify integration and the
   rest of the original PB-MCP scope remain open.
