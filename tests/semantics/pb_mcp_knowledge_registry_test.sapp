@@ -4,7 +4,8 @@ let R = import("src/router.sapp");
 let F = import("src/functional_registry.sapp");
 let P = import("src/mcp_protocol.sapp");
 fn expect(value, text) { if not value { throw text; } }
-let inputs = [map{ query: "empty", documents: [] }, map{ nodes: ["a"], edges: [], start: "a", end: "a" }, map{ requests: [] }, map{ input: [1], weights: [[2]], bias: [3] }];
+let inputs = [map{ query: "empty", documents: [] }, map{ nodes: ["a"], edges: [], start: "a", end: "a" }, map{ requests: [] }, map{ input: [1], weights: [[2]], bias: [3] },
+    map{ samples: [[0], [10]] }, map{ samples: [[5]], calibration: map{ format: "pb_mcp.minmax_calibration.v1", minima: [0], maxima: [10] } }, map{ logits: [0, 0] }];
 let names = K.implemented_tools();
 for i len(names) {
     let entry = C.find_tool(names[i]);
@@ -16,4 +17,9 @@ for i len(names) {
     let called = P.handle(map{ jsonrpc: "2.0", id: i, method: "tools/call", params: map{ name: names[i], arguments: inputs[i] } });
     expect(not called.value.result.isError, "normal MCP executes offline tool");
 }
+expect(not F.validate_arguments("neural_softmax", map{ logits: [true] }).ok, "boolean numeric schema");
+expect(not F.validate_arguments("neural_softmax", map{ logits: [1], temperature: 0 }).ok, "temperature schema");
+expect(not F.validate_arguments("neural_minmax_transform", map{ samples: [[1]], calibration: map{ format: "other", minima: [0], maxima: [1] } }).ok, "calibration format schema");
+let ragged = R.call("neural_minmax_fit", map{ samples: [[1], [1, 2]] });
+expect(not ragged.ok, "cross-row constraints enforced by implementation");
 print "pb_mcp_knowledge_registry_pass";

@@ -1,12 +1,13 @@
 # Offline MCP preview
 
-Additional direct-call neural preprocessing is documented in
-[NEURAL_PREPROCESS.md](NEURAL_PREPROCESS.md). It is not part of the four-tool
-MCP deployment below.
+The guarded local deployment and cancellation contract are documented in
+[GUARDED_STDIO.md](GUARDED_STDIO.md). Neural preprocessing is now included;
+see [NEURAL_PREPROCESS.md](NEURAL_PREPROCESS.md).
 
-Four independently implemented PBLang tools are available in the normal server
+Seven independently implemented PBLang tools are available in the normal server
 catalog and through `tools/offline_stdio.sapp`. The latter imports only
-`src/offline_protocol.sapp` and `src/knowledge_compute_tools.sapp`. It does not
+`src/offline_protocol.sapp`, `src/knowledge_compute_tools.sapp` and
+`src/neural_preprocess.sapp`. It does not
 import the normal router, provider modules, database drivers or desktop bridges.
 
 | Tool | Actual behavior | Request bounds |
@@ -14,6 +15,9 @@ import the normal router, provider modules, database drivers or desktop bridges.
 | `documentation_search` | Literal, case-insensitive term ranking; exact library/version filters; stable input-order ties; identifiers and scores only | 256 documents; 16,384 characters per body; 262,144 aggregate body/title characters; 32 distinct query terms; 50 results |
 | `knowledge_graph_path` | Iterative shortest unweighted path; directed by default; optional undirected edges; cycle-safe | 2,048 unique scalar node IDs; 8,192 edges; 128 characters per ID |
 | `browser_metrics_summary` | HTTP status counts, failed requests, transfer bytes, mean and nearest-rank p95 duration | 4,096 numeric records; no URLs, headers or bodies |
+| `neural_minmax_fit` | Fit reusable per-column numeric calibration | 4,096 rows, 1,024 features, 65,536 total cells |
+| `neural_minmax_transform` | Reuse calibration; explicit clipping | Same matrix bounds; matching calibration widths |
+| `neural_softmax` | Stable normalized weights with temperature | 65,536 finite logits |
 | `neural_dense_forward` | One dense layer, weights indexed by output neuron then input feature; linear/ReLU/stable sigmoid | 1,024 features/neurons; 65,536 multiply-adds total; finite bounded numeric inputs |
 
 These are per-request MCP admission rules, not limits on the PBLang language,
@@ -38,15 +42,16 @@ Every result marks `data_provenance:"untrusted_caller_supplied"` and
 `instructions_from_data:false`. Identifiers remain caller data. No returned
 text grants permissions or overrides client instructions.
 
-## Local Linux deployment
+## Direct stdio profile (superseded for the Codex installation)
 
-Freeze the two modules, entrypoint and exact retained runtime in an owner-only
+Freeze the three modules, entrypoint and exact retained runtime in an owner-only
 release directory. Record relative-file SHA-256 values, verify them before
 activation and use an absolute entrypoint and exact release working directory.
 The deployment needs only a minimal package manifest, with no dependencies.
 It runs PBLang source on the retained host; it is not a Rust-free runtime.
 
-The verified launch shape is:
+The earlier, directly launched profile used the following shape. The Codex
+installation now uses the guarded profile described in GUARDED_STDIO.md:
 
 ```text
 /usr/bin/env -i --chdir=<release-root>
@@ -58,7 +63,7 @@ The verified launch shape is:
 
 This is one command; placeholders are replaced by local absolute paths during
 installation. Do not use `--allow-all` or inherit legacy effect-enabling
-variables. The server-owned four-name allowlist covers discovery and calls;
+variables. The server-owned seven-name allowlist covers discovery and calls;
 client-side filtering alone is not an authorization boundary. No principal is
 read from the environment. Unknown methods/tools, malformed IDs, additional
 tool properties and unsupported shapes fail without echoing argument values
@@ -107,12 +112,13 @@ including used variables reported unused and loop-variable shadowing.
 ## Codex and ChatGPT
 
 Codex supports a local stdio command in its MCP configuration. The installed
-profile uses the frozen release, sanitized environment and limits above. A
+profile uses the frozen release and guarded launcher in GUARDED_STDIO.md. A
 client restart/reload may be required to discover changed tools; subprocess
 validation does not prove that an already-running chat refreshed its tools.
 Other enabled plugins remain separate connections with their own permissions.
 
-ChatGPT setup is not complete. The inspected browser was signed out; no tunnel,
+ChatGPT setup is not complete. The Platform tunnel settings require sign-in in
+the currently inspected browser; no tunnel,
 new key, external endpoint or public listener was created. OpenAI documents
 Secure MCP Tunnels as an option for private servers, but this preview's framing
 and containment contract must be extended and reviewed before remote exposure.
