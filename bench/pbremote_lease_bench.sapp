@@ -1,0 +1,29 @@
+// Identical synthetic input workload through the existing and strict APIs.
+// Run only with an isolated PB_MASTER_CONTROL_HOME; no OS input is generated.
+let Desktop = import("pbremote:core/desktop_service.sapp");
+let mode = env_get("PB_DESKTOP_BENCH_MODE");
+if mode != "existing" and mode != "strict" { throw "select a benchmark mode"; }
+fs_write(env_get("PB_MASTER_CONTROL_HOME") + "/.pb_master_control_unlock", "benchmark-nonce\n");
+let count = map{ value: 0 };
+let service = Desktop.new(map{ input_enabled: true,
+    input_executor: fn(event) { count.value = count.value + 1; return map{ ok: true }; } });
+let elapsed = now_ms();
+for batch 32 {
+    let request = Desktop.request_control(service,
+        map{ scopes: ["pointer"], ttl_ms: 120000, max_events: 512 }, "benchmark");
+    if not request.ok or not Desktop.approve_control(service, request.request_id, "benchmark-nonce").ok {
+        throw "benchmark lease failed";
+    }
+    for event 512 {
+        let result = if mode == "strict" {
+            Desktop.input_leased(service, "click", map{ button: 1 }, request.request_id, "benchmark")
+        } else {
+            Desktop.input(service, "click", map{ button: 1 }, nil, "benchmark")
+        };
+        if not result.ok { throw "benchmark effect rejected"; }
+    }
+}
+elapsed = now_ms() - elapsed;
+Desktop.lock_local(service);
+if count.value != 16384 { throw "benchmark effect count mismatch"; }
+print json_stringify(map{ effects: count.value, elapsed_ms: elapsed });

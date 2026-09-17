@@ -1,0 +1,96 @@
+// Run in the isolated integration workspace assembled by the validation tool.
+let Desktop = import("pbremote:core/desktop_service.sapp");
+let Bridge = import("src/pbremote_desktop_bridge.sapp");
+fn check(ok, message) { if not ok { throw "desktop bridge: " + message; } }
+let home = env_get("PB_MASTER_CONTROL_HOME");
+fs_write(home + "/.pb_master_control_unlock", "bridge-test-nonce\n");
+let counters = map{ captured: 0, effects: 0, fail: false, stop: false, bridge: nil };
+// Small complete RGBA PNG, containing only synthetic pixels.
+let png = base64_decode_bytes("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNgaPj/HwAEggJ/59habAAAAABJRU5ErkJggg==");
+fn make() {
+    let b = Bridge.new(Desktop, map{
+        capture_provider: fn() {
+            counters.captured = counters.captured + 1;
+            if counters.stop { counters.bridge.local.stop(); }
+            return png;
+        },
+        input_executor: fn(event) {
+            counters.effects = counters.effects + 1;
+            if counters.stop { counters.bridge.local.stop(); }
+            if counters.fail { throw "PRIVATE-PROVIDER-DETAIL"; }
+            return map{ ok: true };
+        }
+    });
+    counters.bridge = b; return b;
+}
+fn request(b, count = 4) {
+    return b.call("pbremote_control_request", map{ scopes: ["pointer", "keyboard"], max_events: count });
+}
+fn key(b) { return b.call("pbremote_desktop_input", map{ kind: "key", payload: map{ text: "hello" } }); }
+let b = make();
+check(len(b.catalog()) == 6, "six explicit tools");
+check(not b.call("approve_control", map{ nonce: "bridge-test-nonce" }).ok, "no remote approval method");
+check(not b.call("pbremote_desktop_capture").ok and counters.captured == 0, "capture denied by default");
+check(not key(b).ok and counters.effects == 0, "input denied before request");
+check(request(b).state == "pending_local_approval", "request is pending");
+check(not request(b).ok, "duplicate request rejected");
+check(b.local.deny().ok and b.call("pbremote_desktop_status").pending_control == 0, "deny pending");
+check(request(b).ok and b.local.approve("bridge-test-nonce").ok, "local activation");
+check(key(b).ok and counters.effects == 1, "real PBRemote executor invoked");
+check(b.local.deny().ok and b.call("pbremote_desktop_status").active_control == 0, "deny also revokes active lease");
+check(not key(b).ok and counters.effects == 1, "closed input cannot execute");
+check(not b.local.share(true, map{ source: "remote", foreground: true, at_ms: num_floor(now_ms()) }).ok, "remote screen consent rejected");
+check(b.local.share(true, map{ source: "local_ui", foreground: true, at_ms: num_floor(now_ms()) }).ok, "foreground local share");
+let frame = b.call("pbremote_desktop_capture");
+check(frame.ok and frame.width == 1 and frame.height == 1 and counters.captured == 1, "bounded capture content");
+let public = json_stringify([b.call("pbremote_desktop_status"), frame, request(b)]);
+check(not str_contains(public, home) and not str_contains(public, "nonce")
+    and not str_contains(public, "principal_ref") and not str_contains(public, "request_id"), "no private authority or host paths returned");
+check(b.local.stop().ok and b.local.stop().ok, "idempotent stop");
+check(not b.local.share(true).ok and not request(b).ok and not key(b).ok, "stop cannot restart");
+check(not b.call("pbremote_desktop_capture").ok and counters.captured == 1, "stopped capture not called");
+b = make(); check(request(b).ok and b.local.approve("bridge-test-nonce").ok, "failure fixture");
+counters.fail = true; let before = counters.effects;
+let failed = key(b);
+check(not failed.ok and counters.effects == before + 1, "uncertain effect fails");
+check(not str_contains(json_stringify(failed), "PRIVATE-PROVIDER-DETAIL"), "failure privacy");
+check(b.call("pbremote_desktop_status").stopped and not key(b).ok
+    and counters.effects == before + 1, "failure stops without replay");
+counters.fail = false;
+b = make(); check(request(b).ok and b.local.approve("bridge-test-nonce").ok, "mid-operation stop fixture");
+counters.stop = true; before = counters.effects;
+check(not b.call("pbremote_desktop_input", map{ kind: "pointer", payload: map{ x: 5, y: 5, button: 1 } }).ok
+    and counters.effects == before + 1, "Stop prevents second composite effect");
+counters.stop = false; b = make();
+check(b.local.share(true, map{ source: "local_ui", foreground: true, at_ms: num_floor(now_ms()) }).ok, "capture stop fixture");
+counters.stop = true;
+let suppressed = b.call("pbremote_desktop_capture");
+check(not suppressed.ok and not map_has(suppressed, "data_b64"), "frame discarded after Stop");
+counters.stop = false; b = make();
+check(not b.call("pbremote_control_request", map{ scopes: ["keyboard"], nonce: "injected" }).ok, "unexpected arguments denied");
+check(b.call("pbremote_desktop_status").stopped, "malformed operation closes bridge");
+b = make(); check(request(b).ok, "empty approval fixture");
+check(not b.local.approve("").ok and b.local.status().pending_control == 0,
+    "failed empty approval cannot orphan a pending request");
+check(request(b).ok and not b.local.approve("wrong-nonce").ok
+    and b.local.status().pending_control == 0 and b.local.status().active_control == 0,
+    "wrong approval never leaves authority");
+b.local.stop();
+let invalid = [
+    map{ kind: "key", payload: map{ text: "" } },
+    map{ kind: "key", payload: map{ text: "x", key: "Enter" } },
+    map{ kind: "key", payload: map{ text: "x" + strfromcharcode(0) } },
+    map{ kind: "pointer", payload: map{ x: -1, y: 0 } },
+    map{ kind: "pointer", payload: map{ x: 0.5, y: 0 } },
+    map{ kind: "pointer_relative", payload: map{ dx: 32769, dy: 0 } },
+    map{ kind: "click", payload: map{ button: 4 } },
+    map{ kind: "click", payload: map{ button: 1, nonce: "injected" } }
+];
+before = counters.effects;
+for invalid_args in invalid {
+    b = make(); check(not b.call("pbremote_desktop_input", invalid_args).ok
+        and b.local.status().stopped, "malformed input fails closed");
+}
+check(counters.effects == before, "malformed cases never actuate");
+check(try { Bridge.new(map{}); false } catch true, "incomplete API rejected");
+print "pbremote_desktop_bridge_pass";

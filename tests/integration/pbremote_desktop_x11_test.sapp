@@ -1,0 +1,40 @@
+let Desktop = import("pbremote:core/desktop_service.sapp");
+let Bridge = import("src/pbremote_desktop_bridge.sapp");
+let Protocol = import("src/desktop_protocol.sapp");
+fn check(ok, message) { if not ok { throw "desktop X11: " + message; } }
+check((try env_get("PBREMOTE_TEST_ISOLATED_X11") catch "") == "1", "isolated supervisor required");
+let display = env_get("DISPLAY");
+check(Desktop.valid_local_x11_display(display) and display != ":0"
+    and not str_starts_with(display, ":0."), "disposable display required");
+fs_write(env_get("PB_MASTER_CONTROL_HOME") + "/.pb_master_control_unlock", "x11-test-nonce\n");
+let b = Bridge.new(Desktop);
+let s = Protocol.new(b);
+fn rpc(id, method, params = nil) {
+    return s.handle(map{ jsonrpc: "2.0", id: id, method: method,
+        params: if params == nil { map{} } else { params } });
+}
+fn call(id, name, args = nil) {
+    let response = rpc(id, "tools/call", map{ name: name,
+        arguments: if args == nil { map{} } else { args } });
+    check(not map_has(response, "error"), "valid MCP response");
+    return response.result;
+}
+check(map_has(rpc(1, "initialize", map{ protocolVersion: "2025-06-18" }), "result"), "MCP initialization");
+s.handle(map{ jsonrpc: "2.0", method: "notifications/initialized" });
+check(len(rpc(2, "tools/list").result.tools) == 6, "MCP desktop catalog");
+check(call(3, "pbremote_desktop_capture").isError, "no screenshot before consent");
+check(b.local.share(true, map{ source: "local_ui", foreground: true, at_ms: num_floor(now_ms()) }).ok, "isolated local consent");
+let frame = call(4, "pbremote_desktop_capture");
+check(not frame.isError and frame.content[1].type == "image", "real MCP screenshot");
+let dimensions = Desktop.png_dimensions(base64_decode_bytes(frame.content[1].data));
+check(dimensions.ok and dimensions.width == 640 and dimensions.height == 480, "disposable screen geometry");
+check(not call(5, "pbremote_control_request", map{ scopes: ["pointer", "keyboard"], max_events: 16 }).isError, "MCP lease request");
+check(b.local.approve("x11-test-nonce").ok, "isolated local input approval");
+check(not call(6, "pbremote_desktop_input", map{ kind: "pointer", payload: map{ x: 120, y: 130, button: 1 } }).isError, "real pointer and click");
+check(not call(7, "pbremote_desktop_input", map{ kind: "key", payload: map{ text: "pbmcptest" } }).isError, "real keyboard");
+check(map_has(rpc(7, "tools/call", map{ name: "pbremote_desktop_input", arguments: map{ kind: "key", payload: map{ text: "duplicate" } } }), "error"), "no duplicate effect");
+let closed = s.disconnect();
+check(closed.ok and b.local.status().stopped and not b.local.status().capture_enabled
+    and b.local.status().active_control == 0, "disconnect revokes input and sharing");
+check(not b.call("pbremote_desktop_input", map{ kind: "click", payload: map{ button: 1 } }).ok, "no click after disconnect");
+print "pbremote_desktop_x11_pass";
