@@ -1,0 +1,32 @@
+// Synthetic providers only. Never captures or controls the inherited desktop.
+let Desktop = import("pbremote:core/desktop_service.sapp");
+let Bridge = import("src/pbremote_desktop_bridge.sapp");
+let Worker = import("src/desktop_worker.sapp");
+let mode = json_parse(fs_read("worker-fixture.json")).mode;
+let png = base64_decode_bytes("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNgaPj/HwAEggJ/59habAAAAABJRU5ErkJggg==");
+let bridge = Bridge.new(Desktop, map{
+    capture_provider: fn() {
+        if mode == "capture-hang" { fs_write("fixture-started", "capture"); sleep_ms(60000); }
+        return png;
+    },
+    input_executor: fn(event) {
+        fs_append("fixture-effects", "one\n");
+        if mode == "file-hang" {
+            let target = env_get("TMPDIR") + "/synthetic-partial";
+            fs_write(target, "synthetic"); fs_write("fixture-temp", target); sleep_ms(60000);
+        }
+        if mode == "file-quota" {
+            let result = proc_spawn_wait("/usr/bin/python3", ["-I", "-B", "-c",
+                "import os,pathlib;p=pathlib.Path(os.environ['TMPDIR'])/'quota';p.write_bytes(b'X'*(9*1024*1024))"]);
+            if result.exit_code == 0 { throw "file quota was not enforced"; }
+            fs_write("fixture-temp", env_get("TMPDIR") + "/quota");
+        }
+        if mode == "input-hang" { sleep_ms(60000); }
+        if mode == "child-hang" {
+            proc_spawn_wait("/usr/bin/python3", ["-I", "-B", "-c",
+                "import os,time,pathlib;pathlib.Path('fixture-child').write_text(str(os.getpid()));time.sleep(60)"]);
+        }
+        return map{ ok: true };
+    }
+});
+Worker.serve(bridge);

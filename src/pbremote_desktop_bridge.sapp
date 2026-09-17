@@ -119,7 +119,7 @@ fn new(desktop, options = nil) {
     let service = desktop.new(config);
     let owner = base64_encode_bytes(random_bytes(32));
     let state = map{ stopped: false, busy: false, lease_id: "", cleanup_ok: true,
-        frame_key: "", frame: nil, frame_size: 0 };
+        frame_key: "", frame: nil, frame_size: 0, review: "", requested_ttl: 0 };
 
     fn clear_frame() {
         state.frame_key = ""; state.frame = nil; state.frame_size = 0;
@@ -133,6 +133,7 @@ fn new(desktop, options = nil) {
         let capture = try desktop.set_capture_enabled(service, false) catch map{ ok: false };
         let input = try desktop.lock_local(service) catch map{ ok: false };
         state.lease_id = "";
+        state.review = "";
         state.cleanup_ok = (try capture.ok catch false) and (try input.ok catch false);
         return map{ ok: state.cleanup_ok, format: FORMAT, stopped: true,
             cleanup_confirmed: state.cleanup_ok, in_flight: state.busy,
@@ -171,6 +172,8 @@ fn new(desktop, options = nil) {
                 map{ scopes: scopes, ttl_ms: ttl, max_events: count }, owner);
             if not requested.ok { return _failure("PBRemote rejected the control request"); }
             state.lease_id = requested.request_id;
+            state.review = base64_encode_bytes(random_bytes(32));
+            state.requested_ttl = ttl;
             return lease_status();
         }
         if name == "pbremote_control_status" { _strict(args, []); return lease_status(); }
@@ -253,6 +256,7 @@ fn new(desktop, options = nil) {
     }
     fn deny() {
         if state.lease_id == "" { return _failure("No local request is available"); }
+        state.review = "";
         let id = state.lease_id; state.lease_id = "";
         let closed = try desktop.close_control(service, map{ request_id: id }, owner) catch nil;
         if closed == nil or not closed.ok { return stop(); }
@@ -268,8 +272,36 @@ fn new(desktop, options = nil) {
         }
         return lease_status();
     }
+    fn review() {
+        let view = status();
+        view.review_token = "";
+        view.control = nil;
+        if not state.stopped and state.lease_id != "" {
+            let lease = lease_status();
+            if lease.ok {
+                // The display receives a detached snapshot, never the live
+                // scopes array owned by the service's lease policy.
+                view.control = json_parse(json_stringify(lease));
+                view.control.requested_ttl_ms = state.requested_ttl;
+                if lease.state == "pending_local_approval" {
+                    view.review_token = state.review;
+                }
+            }
+        }
+        return view;
+    }
+    fn approve_review(token, nonce) {
+        if type(token) != "string" or token == "" or token != state.review {
+            return _failure("The displayed control request is no longer current");
+        }
+        let current = review();
+        if current.review_token != token { return _failure("The displayed control request expired"); }
+        state.review = "";
+        return approve(nonce);
+    }
     return map{ call: call, catalog: catalog,
-        local: map{ share: share, approve: approve, deny: deny, stop: stop, status: status } };
+        local: map{ share: share, approve: approve, approve_review: approve_review,
+            review: review, deny: deny, stop: stop, status: status } };
 }
 
 export new, catalog, FORMAT;

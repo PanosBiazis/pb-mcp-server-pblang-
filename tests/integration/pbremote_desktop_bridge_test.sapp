@@ -128,4 +128,21 @@ let corrupt = b.call("pbremote_desktop_capture");
 check(not corrupt.ok and not map_has(corrupt, "data_b64") and b.local.status().stopped,
     "changed image is revalidated and cannot reuse an earlier cache entry");
 png[40] = original_byte;
+b = make(); check(request(b).ok, "review snapshot fixture");
+let old_review = b.local.review();
+check(old_review.review_token != "" and old_review.control.requested_ttl_ms == 30000,
+    "local review shows the requested duration");
+old_review.control.scopes[0] = "mutated";
+check(b.local.review().control.scopes[0] == "pointer", "review snapshot cannot mutate live authority");
+b.local.deny(); check(request(b).ok, "replacement request");
+let new_review = b.local.review();
+check(new_review.review_token != old_review.review_token, "replacement gets a fresh local review identity");
+check(not b.local.approve_review(old_review.review_token, "bridge-test-nonce").ok
+    and b.local.status().active_control == 0 and b.local.status().pending_control == 1,
+    "stale approval cannot approve or consume the replacement request");
+check(b.local.approve_review(new_review.review_token, "bridge-test-nonce").ok,
+    "exact displayed request approves");
+check(not b.local.approve_review(new_review.review_token, "bridge-test-nonce").ok,
+    "review approval cannot replay");
+b.local.stop();
 print "pbremote_desktop_bridge_pass";

@@ -1,0 +1,69 @@
+// Only the local transport may supply channel envelopes. Never expose handle()
+// directly to an MCP connection: its local channel is the operator's authority.
+let Protocol = import("src/desktop_protocol.sapp");
+
+fn _keys(value, allowed) {
+    if type(value) != "map" { return false; }
+    for key in map_keys(value) {
+        let found = false;
+        for item in allowed { if item == key { found = true; } }
+        if not found { return false; }
+    }
+    return true;
+}
+fn new(bridge) {
+    let session = Protocol.new(bridge);
+    let state = map{ sequence: 0, closed: false };
+    fn handle(envelope) {
+        if state.closed { throw "desktop worker closed"; }
+        if not _keys(envelope, ["sequence", "channel", "message"])
+            or (try envelope.sequence catch nil) != state.sequence + 1 {
+            state.closed = true; session.disconnect(); throw "invalid private envelope";
+        }
+        state.sequence = envelope.sequence;
+        let output = map{ response: nil };
+        if envelope.channel == "mcp" {
+            output.response = session.handle(envelope.message);
+        } elif envelope.channel == "local" {
+            let command = envelope.message;
+            if not _keys(command, ["action", "review_token", "nonce", "enabled", "foreground"]) {
+                throw "invalid operator message";
+            }
+            if command.action == "review" and _keys(command, ["action"]) {
+                output.response = map{ ok: true };
+            } elif command.action == "share" and _keys(command, ["action", "enabled", "foreground"])
+                and type(command.enabled) == "bool" and type(command.foreground) == "bool" {
+                output.response = bridge.local.share(command.enabled,
+                    map{ source: "local_ui", foreground: command.foreground, at_ms: num_floor(now_ms()) });
+            } elif command.action == "approve" and _keys(command, ["action", "review_token", "nonce", "foreground"])
+                and type(try command.foreground catch nil) == "bool" and command.foreground
+                and type(try command.nonce catch nil) == "string" and len(command.nonce) <= 256 {
+                output.response = bridge.local.approve_review(command.review_token, command.nonce);
+            } elif command.action == "deny" and _keys(command, ["action"]) {
+                output.response = bridge.local.deny();
+            } else { throw "unsupported operator message"; }
+        } else { throw "invalid private channel"; }
+        return map{ sequence: state.sequence, channel: envelope.channel,
+            response: output.response, view: bridge.local.review() };
+    }
+    fn close() { state.closed = true; return session.disconnect(); }
+    return map{ handle: handle, close: close, view: bridge.local.review };
+}
+fn serve(bridge) {
+    let worker = new(bridge);
+    print json_stringify(map{ sequence: 0, channel: "ready", response: nil, view: worker.view() });
+    let running = true;
+    while running {
+        // The supervising pipe boundary has already bounded each UTF-8 frame
+        // before writing it. This is deliberately not a public stdin server.
+        let line = read_line();
+        if line == nil or line == "" { running = false; }
+        else {
+            let result = try worker.handle(json_parse(line)) catch nil;
+            if result == nil { running = false; }
+            else { print json_stringify(result); }
+        }
+    }
+    worker.close();
+}
+export new, serve;
