@@ -1,0 +1,26 @@
+// A trusted test host writes png_bench_input.json. Both modes capture the same
+// synthetic frame three times; cold forces revalidation by renewing consent.
+let Desktop = import("pbremote:core/desktop_service.sapp");
+let Bridge = import("src/pbremote_desktop_bridge.sapp");
+let input = json_parse(fs_read("png_bench_input.json"));
+let bytes = base64_decode_bytes(input.data);
+let mode = env_get("PB_PNG_BENCH_MODE");
+if mode != "cold" and mode != "warm" { throw "invalid PNG benchmark mode"; }
+let b = Bridge.new(Desktop, map{ capture_provider: fn() { return bytes; } });
+fn share() {
+    if not b.local.share(true, map{ source: "local_ui", foreground: true, at_ms: num_floor(now_ms()) }).ok {
+        throw "benchmark consent failed";
+    }
+}
+share();
+let expected = b.call("pbremote_desktop_capture");
+if not expected.ok { throw "initial PNG validation failed"; }
+let start = now_ms();
+for sample 3 {
+    if mode == "cold" { share(); }
+    let out = b.call("pbremote_desktop_capture");
+    if not out.ok or out.data_b64 != expected.data_b64 { throw "PNG benchmark parity failed"; }
+}
+let elapsed = now_ms() - start;
+b.local.stop();
+print json_stringify(map{ elapsed_ms: elapsed, captures: 3 });

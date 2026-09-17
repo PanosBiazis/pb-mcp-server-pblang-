@@ -1,6 +1,6 @@
 # Local PBRemote desktop bridge
 
-Status: implemented PBLang composition and MCP session handler; independently
+Status: implemented PBLang composition, validated PNG publication and MCP session handler; independently
 verified on an authenticated disposable Linux X11 desktop. **Not yet installed as
 desktop tools in Codex.** The existing seven-tool offline installation is unchanged
 and requires no OpenAI API key. ChatGPT tunnel setup remains inactive by choice.
@@ -101,11 +101,10 @@ cross-platform performance results.
   stays responsive while an OS driver blocks.
 - A dedicated bounded transport/supervisor for stateful effects, with independently
   delivered cancellation, deadlines, process-group cleanup and no automatic replay.
-- Capture already bounds returned base64, byte count and dimensions, and verifies
-  its declared digest. This bridge checks PNG header dimensions; it does not fully
-  decode pixels, validate every PNG chunk or remove embedded metadata. PBRemote's
-  native capture path also allocates a complete temporary file before its final
-  size check. These are remaining capture-hardening gates before installation.
+- PNG validation, metadata removal, bounded native file reads and consent-bound
+  last-frame reuse are implemented; see [capture evidence](DESKTOP_CAPTURE_VALIDATION.md).
+  Large new images still have significant validation CPU/RAM cost. Capture and
+  converter producers still require independently enforced execution/disk bounds.
 - Exact lease checks do not make every permitted GUI action safe. The local
   operator must see what is being approved; pattern filtering is not a sandbox.
 - A Stop cannot undo an event already delivered. Current in-process cancellation

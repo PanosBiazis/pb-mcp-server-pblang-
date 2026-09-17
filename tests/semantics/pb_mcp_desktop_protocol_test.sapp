@@ -11,8 +11,9 @@ let bridge = map{
                 params: map{ requestId: "effect" } });
         }
         if counters.fail { throw "private provider failure"; }
-        if name == "image" {
-            return map{ ok: true, content_captured: true, data_b64: "fixture" };
+        if name == "image" or name == "profile" {
+            return map{ ok: true, content_captured: true, data_b64: "fixture",
+                color_profile_removed: name == "profile" };
         }
         return map{ ok: true };
     }
@@ -41,6 +42,8 @@ let frame = rpc(s, "frame", "tools/call", map{ name: "image" }).result;
 check(frame.content[1].type == "image" and frame.content[1].mimeType == "image/png"
     and not map_has(frame, "structuredContent") and not str_contains(frame.content[0].text, "fixture"), "MCP image without duplicate payload");
 check(map_has(rpc(s, nil, "ping"), "error"), "null id rejected");
+check(str_contains(rpc(s, "profile", "tools/call", map{ name: "profile" }).result.content[0].text,
+    "colors may differ"), "profile removal is visible to the consumer");
 s.disconnect(); let before = counters.calls;
 check(map_has(rpc(s, "after", "tools/call", args), "error") and counters.calls == before, "disconnect closes admission");
 s = initialized(); counters.cancel = true;
