@@ -1,0 +1,19 @@
+let K = import("src/knowledge_compute_tools.sapp");
+let C = import("src/catalog.sapp");
+let R = import("src/router.sapp");
+let F = import("src/functional_registry.sapp");
+let P = import("src/mcp_protocol.sapp");
+fn expect(value, text) { if not value { throw text; } }
+let inputs = [map{ query: "empty", documents: [] }, map{ nodes: ["a"], edges: [], start: "a", end: "a" }, map{ requests: [] }, map{ input: [1], weights: [[2]], bias: [3] }];
+let names = K.implemented_tools();
+for i len(names) {
+    let entry = C.find_tool(names[i]);
+    expect(entry != nil and entry.public_mcp and entry.functional_status == "complete" and entry.read_only and not entry.open_world, "catalog contract");
+    expect(F.validate_arguments(names[i], inputs[i]).ok, "schema accepts valid input");
+    expect(not F.validate_arguments(names[i], map{ extra: true }).ok, "schema rejects unknown input");
+    let routed = R.call(names[i], inputs[i]);
+    expect(routed.ok and routed.value.native_pblang, "normal router executes offline tool");
+    let called = P.handle(map{ jsonrpc: "2.0", id: i, method: "tools/call", params: map{ name: names[i], arguments: inputs[i] } });
+    expect(not called.value.result.isError, "normal MCP executes offline tool");
+}
+print "pb_mcp_knowledge_registry_pass";

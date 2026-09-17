@@ -1,0 +1,45 @@
+# MCP idea intake, 2026-09-17
+
+This is a bounded functional-idea review, not a complete migration of external
+products. No external source was copied into product modules, installed, built
+or executed. No EnterpriseOrg or Hetzner server was used. The source software tree
+was read-only; the four selected source files were hashed before/after reading.
+
+The metadata survey examined 41,501 entries in the requested software tree and
+31,212 entries in a separate shallow external-drive survey. These overlap and
+must not be added as a unique-file count. Depth, excluded build/cache trees and
+time budgets make both surveys partial. Filename matching produced false
+positives as well as neural-network candidates. Four selected source files were
+read for structure/declarations; this is not a review of all AI implementations.
+Available Codex metadata contained 988 tools; metadata access is not access to
+their source code, trained models, hosted services or the user's account data.
+
+| Inspiration | Implemented/reused here | Still absent from this deployment |
+| --- | --- | --- |
+| [Context7](https://github.com/upstash/context7) | Independent exact-version documentation ranking over supplied records | Hosted documentation fetch, full documentation corpus, semantic retrieval |
+| [Chrome DevTools MCP](https://github.com/ChromeDevTools/chrome-devtools-mcp) | Independent numeric request summary | Browser attachment, live traces, screenshots and actions |
+| Graphify | Native iterative path search over projected graph exports | Source indexing, AST support for PBLang, automatically opening graph files |
+| Local neural projects | Independent dense forward calculation with explicit shapes and stable sigmoid | Training, LSTM migration, automatic dataset normalization, loading arbitrary weights/files |
+| [Supabase MCP](https://github.com/supabase/mcp) | Existing broader PB-MCP data/SQLite tools were identified as the local foundation | Supabase account/API/OAuth adapter; no database connected |
+| [Vercel MCP](https://vercel.com/docs/agent-resources/vercel-mcp) | Project-scoped tool groups inform the fixed deployment design | Vercel account/API adapter or any deployment |
+| [Windows-MCP](https://github.com/CursorTouch/Windows-MCP), [MacOS-MCP](https://github.com/CursorTouch/MacOS-MCP) | Existing PB-MCP computer-use validation/planning modules reviewed | Windows/macOS device actuation and OS-specific tests |
+| Retained master-control design | Human consent, short-lived authority and Stop retained as requirements | A secure effectful MCP-to-PBRemote session bridge |
+
+The macOS name is ambiguous across several projects; the two CursorTouch
+repositories above are reviewed examples, not a claim that they are the exact
+repositories intended by the user. Their platform claims are not PBLang test
+evidence.
+
+The existing `watcher_tools.sapp` exposes read-only master-control status; it
+intentionally does not expose unlock/approve/execute. String command filters
+and a local nonce file are insufficient to authorize broad MCP actions. The
+desktop follow-up needs server-owned sessions, fresh foreground consent,
+generation-based revocation, bounded capture/input and an effective Stop.
+
+Next work in dependency order: bounded portable stdin and cancellation; complete
+the ChatGPT account/tunnel setup after transport review; implement and test the
+PBRemote effect bridge; add explicit provider adapters with separately scoped
+credentials; extend independently implemented neural/data helpers; validate
+Windows/macOS/Android hosts. Existing broad PB-MCP availability must continue
+to distinguish complete, planning-only, blocked and missing functionality.
+No claim of PBLang 1.0.0 readiness or universal platform support is made.

@@ -1,0 +1,233 @@
+// Independent, offline PBLang implementations. Caller data is never executed,
+// fetched, loaded as a model, or persisted. Limits belong to MCP requests only.
+
+fn _object(value, allowed, required) {
+    if type(value) != "map" { throw "expected an object"; }
+    let keys = map_keys(value);
+    for i len(keys) {
+        let found = false;
+        for j len(allowed) { if keys[i] == allowed[j] { found = true; } }
+        if not found { throw "unsupported property"; }
+    }
+    for i len(required) { if not map_has(value, required[i]) { throw "required property missing"; } }
+}
+fn _text(value, maximum, nonempty = true) {
+    if type(value) != "string" { throw "expected text"; }
+    if len(value) > maximum or (nonempty and str_trim(value) == "") { throw "text length outside request bounds"; }
+    return value;
+}
+fn _array(value, maximum, minimum = 0) {
+    if type(value) != "array" { throw "expected an array"; }
+    if len(value) < minimum or len(value) > maximum { throw "array length outside request bounds"; }
+    return value;
+}
+fn _number(value, low, high, integer = false) {
+    if type(value) != "number" { throw "expected a number"; }
+    if not (value >= low and value <= high) { throw "number outside finite request bounds"; }
+    if integer and value != num_floor(value) { throw "expected an integer"; }
+    return value;
+}
+fn _result(kind) {
+    return map{ format: "pb_mcp." + kind + ".v1", native_pblang: true,
+        effect_performed: false, network_used: false, model_loaded: false,
+        data_provenance: "untrusted_caller_supplied", instructions_from_data: false };
+}
+
+// Exact library/version filters precede ranking. Return identifiers and scores
+// only: source text remains caller-owned data, never privileged instructions.
+fn documentation_search(args) {
+    _object(args, ["query", "documents", "library", "version", "limit"], ["query", "documents"]);
+    let query = str_lower(_text(args.query, 256));
+    let docs = _array(args.documents, 256);
+    let library = _text(try args.library catch "", 128, false);
+    let version = _text(try args.version catch "", 64, false);
+    let limit = _number(try args.limit catch 10, 1, 50, true);
+    let words = str_split(regex_replace_all(query, "[\\s]+", " "), " ");
+    let terms = []; let seen_terms = map{};
+    for i len(words) {
+        if words[i] != "" and not map_has(seen_terms, words[i]) {
+            terms[len(terms)] = words[i]; seen_terms[words[i]] = true;
+        }
+    }
+    if len(terms) == 0 or len(terms) > 32 { throw "query requires 1..32 distinct terms"; }
+    let ids = map{}; let total = 0; let matches = []; let matched = 0;
+    for i len(docs) {
+        let d = docs[i];
+        _object(d, ["id", "library", "version", "title", "text"], ["id", "library", "version", "title", "text"]);
+        _text(d.id, 128); _text(d.library, 128); _text(d.version, 64);
+        _text(d.title, 256); _text(d.text, 16384, false);
+        if map_has(ids, d.id) { throw "document identifiers must be unique"; }
+        ids[d.id] = true;
+        total = total + len(d.text) + len(d.title);
+        if total > 262144 { throw "document batch exceeds text budget"; }
+        if (library == "" or d.library == library) and (version == "" or d.version == version) {
+            let title = str_lower(d.title); let body = str_lower(d.text); let score = 0;
+            for j len(terms) {
+                if str_contains(title, terms[j]) { score = score + 3; }
+                if str_contains(body, terms[j]) { score = score + 1; }
+            }
+            if score > 0 {
+                matched = matched + 1;
+                let row = map{ id: d.id, library: d.library, version: d.version, score: score };
+                let at = len(matches);
+                while at > 0 and matches[at - 1].score < score { at = at - 1; }
+                if at < limit {
+                    let end = len(matches);
+                    if end >= limit { end = limit - 1; }
+                    while end > at { matches[end] = matches[end - 1]; end = end - 1; }
+                    matches[at] = row;
+                }
+            }
+        }
+    }
+    let out = _result("documentation_search"); out.results = matches;
+    out.matched_count = matched; out.truncated = matched > len(matches);
+    out.ranking = "literal term overlap; title weight 3; stable input order ties";
+    return out;
+}
+
+// Graphify exports can be projected to identifiers + source/target links by the
+// caller. No file paths, labels or embedded graph content are dereferenced.
+fn knowledge_graph_path(args) {
+    _object(args, ["nodes", "edges", "start", "end", "directed"], ["nodes", "edges", "start", "end"]);
+    let nodes = _array(args.nodes, 2048, 1); let edges = _array(args.edges, 8192);
+    let start = _text(args.start, 128); let end = _text(args.end, 128);
+    let directed = try args.directed catch true;
+    if type(directed) != "bool" { throw "directed must be boolean"; }
+    let adjacency = map{};
+    for i len(nodes) {
+        _text(nodes[i], 128);
+        if map_has(adjacency, nodes[i]) { throw "node identifiers must be unique"; }
+        adjacency[nodes[i]] = [];
+    }
+    if not map_has(adjacency, start) or not map_has(adjacency, end) { throw "path endpoints must exist"; }
+    for i len(edges) {
+        let e = edges[i]; _object(e, ["source", "target"], ["source", "target"]);
+        _text(e.source, 128); _text(e.target, 128);
+        if not map_has(adjacency, e.source) or not map_has(adjacency, e.target) { throw "edge endpoint must exist"; }
+        let next = adjacency[e.source]; next[len(next)] = e.target; adjacency[e.source] = next;
+        if not directed { let back = adjacency[e.target]; back[len(back)] = e.source; adjacency[e.target] = back; }
+    }
+    let queue = [start]; let head = 0; let parent = map{}; parent[start] = nil;
+    while head < len(queue) and not map_has(parent, end) {
+        let node = queue[head]; head = head + 1;
+        let next = adjacency[node];
+        for i len(next) {
+            if not map_has(parent, next[i]) {
+                parent[next[i]] = node; queue[len(queue)] = next[i];
+            }
+        }
+    }
+    let path = []; let distance = -1;
+    if map_has(parent, end) {
+        let reversed = []; let node = end;
+        while node != nil { reversed[len(reversed)] = node; node = parent[node]; }
+        let i = len(reversed) - 1;
+        while i >= 0 { path[len(path)] = reversed[i]; i = i - 1; }
+        distance = len(path) - 1;
+    }
+    let out = _result("knowledge_graph_path"); out.found = distance >= 0;
+    out.path = path; out.distance = if distance < 0 { nil } else { distance }; out.directed = directed;
+    return out;
+}
+
+// Analyze pre-extracted numeric request metrics. URLs, headers and response
+// bodies are deliberately outside the input/output contract.
+fn browser_metrics_summary(args) {
+    _object(args, ["requests"], ["requests"]);
+    let rows = _array(args.requests, 4096); let durations = [];
+    let bytes = 0; let sum = 0; let failed = 0; let classes = map{};
+    for i len(rows) {
+        let r = rows[i]; _object(r, ["status", "duration_ms", "transfer_bytes"], ["status", "duration_ms", "transfer_bytes"]);
+        _number(r.status, 0, 599, true);
+        if r.status > 0 and r.status < 100 { throw "invalid HTTP status"; }
+        _number(r.duration_ms, 0, 86400000); _number(r.transfer_bytes, 0, 1000000000000, true);
+        let bucket = if r.status == 0 { "network_error" } else { str(num_floor(r.status / 100)) + "xx" };
+        classes[bucket] = (try classes[bucket] catch 0) + 1;
+        if r.status == 0 or r.status >= 400 { failed = failed + 1; }
+        durations[len(durations)] = r.duration_ms;
+        sum = sum + r.duration_ms; bytes = bytes + r.transfer_bytes;
+    }
+    let sorted = array_sort(durations); let n = len(rows); let out = _result("browser_metrics_summary");
+    out.request_count = n; out.failed_count = failed; out.status_classes = classes;
+    out.transfer_bytes = bytes; out.sum_duration_ms = sum;
+    out.mean_duration_ms = if n == 0 { nil } else { sum / n };
+    out.p95_duration_ms = if n == 0 { nil } else { sorted[num_ceil(n * 0.95) - 1] };
+    out.duration_note = "request durations may overlap; sum is not page load time";
+    return out;
+}
+
+fn neural_dense_forward(args) {
+    _object(args, ["input", "weights", "bias", "activation"], ["input", "weights", "bias"]);
+    let input = _array(args.input, 1024, 1); let weights = _array(args.weights, 1024, 1);
+    let bias = _array(args.bias, 1024, 1);
+    let activation = try args.activation catch "linear";
+    if activation != "linear" and activation != "relu" and activation != "sigmoid" { throw "unsupported activation"; }
+    if len(weights) != len(bias) or len(weights) * len(input) > 65536 { throw "dense layer shape or operation budget mismatch"; }
+    for i len(input) { _number(input[i], -1000000, 1000000); }
+    let values = [];
+    for i len(weights) {
+        let row = _array(weights[i], 1024, 1);
+        if len(row) != len(input) { throw "dense layer width mismatch"; }
+        let value = _number(bias[i], -1000000000000, 1000000000000);
+        for j len(row) { value = value + _number(row[j], -1000000, 1000000) * input[j]; }
+        if activation == "relu" and value < 0 { value = 0; }
+        if activation == "sigmoid" {
+            if value >= 0 { value = 1 / (1 + num_exp(0 - value)); }
+            else { let e = num_exp(value); value = e / (1 + e); }
+        }
+        values[len(values)] = value;
+    }
+    let out = _result("neural_dense_forward"); out.output = values;
+    out.activation = activation; out.multiply_adds = len(input) * len(weights);
+    out.weights_layout = "output neurons by input features";
+    return out;
+}
+
+fn _s(maximum, minimum = 1) { return map{ type: "string", minLength: minimum, maxLength: maximum }; }
+fn _n(low, high, integer = false) { return map{ type: if integer { "integer" } else { "number" }, minimum: low, maximum: high }; }
+fn _a(items, maximum, minimum = 0) { return map{ type: "array", items: items, minItems: minimum, maxItems: maximum }; }
+fn _o(properties, required) { return map{ type: "object", properties: properties, required: required, additionalProperties: false }; }
+fn _schemas() {
+    return map{
+        documentation_search: _o(map{ query: _s(256), library: _s(128, 0), version: _s(64, 0), limit: _n(1, 50, true),
+            documents: _a(_o(map{ id: _s(128), library: _s(128), version: _s(64), title: _s(256), text: _s(16384, 0) },
+                ["id", "library", "version", "title", "text"]), 256) }, ["query", "documents"]),
+        knowledge_graph_path: _o(map{ nodes: _a(_s(128), 2048, 1), edges: _a(_o(map{ source: _s(128), target: _s(128) }, ["source", "target"]), 8192),
+            start: _s(128), end: _s(128), directed: map{ type: "boolean" } }, ["nodes", "edges", "start", "end"]),
+        browser_metrics_summary: _o(map{ requests: _a(_o(map{ status: _n(0, 599, true), duration_ms: _n(0, 86400000),
+            transfer_bytes: _n(0, 1000000000000, true) }, ["status", "duration_ms", "transfer_bytes"]), 4096) }, ["requests"]),
+        neural_dense_forward: _o(map{ input: _a(_n(-1000000, 1000000), 1024, 1),
+            weights: _a(_a(_n(-1000000, 1000000), 1024, 1), 1024, 1), bias: _a(_n(-1000000000000, 1000000000000), 1024, 1),
+            activation: map{ type: "string", enum: ["linear", "relu", "sigmoid"] } }, ["input", "weights", "bias"])
+    };
+}
+fn implemented_tools() { return ["documentation_search", "knowledge_graph_path", "browser_metrics_summary", "neural_dense_forward"]; }
+fn catalog_entries() {
+    let names = implemented_tools(); let schemas = _schemas(); let out = [];
+    let descriptions = [
+        "Search caller-supplied documentation with exact library/version filters and stable literal ranking; return identifiers only, without fetching or executing content.",
+        "Find a shortest unweighted path in caller-supplied graph identifiers and source/target edges, including projected Graphify exports; no files or graph commands are opened.",
+        "Summarize caller-supplied HTTP status, transfer size and duration measurements; no browser access, URLs, headers or response bodies.",
+        "Compute one dense neural layer from caller-supplied numeric weights, bias and input with linear, ReLU or stable sigmoid activation; CPU-only, without loading files or training."
+    ];
+    for i len(names) { out[len(out)] = map{ name: names[i], category: "knowledge-compute", profile: "core-code", read_only: true,
+        destructive: false, open_world: false, source: "src/knowledge_compute_tools.sapp", description: descriptions[i], input_schema: schemas[names[i]] }; }
+    return out;
+}
+fn functional_records() {
+    let names = implemented_tools(); let schemas = _schemas(); let out = [];
+    for i len(names) { out[len(out)] = map{ name: names[i], status: "complete", public_mcp: true,
+        input_schema: schemas[names[i]], reason: "offline native PBLang computation on bounded caller data",
+        evidence_ids: ["pb_mcp_knowledge_compute:positive", "pb_mcp_knowledge_compute:negative", "pb_mcp_knowledge_compute:protocol"] }; }
+    return out;
+}
+fn call_knowledge_compute(tool, args) {
+    if tool == "documentation_search" { return documentation_search(args); }
+    if tool == "knowledge_graph_path" { return knowledge_graph_path(args); }
+    if tool == "browser_metrics_summary" { return browser_metrics_summary(args); }
+    if tool == "neural_dense_forward" { return neural_dense_forward(args); }
+    return nil;
+}
+export implemented_tools, catalog_entries, functional_records, call_knowledge_compute,
+    documentation_search, knowledge_graph_path, browser_metrics_summary, neural_dense_forward;
