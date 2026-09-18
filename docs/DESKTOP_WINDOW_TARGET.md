@@ -6,6 +6,11 @@ control. In particular, a real GTK4 text entry did not consume the directed core
 X11 events. The stricter GTK acceptance gate therefore fails and activation as
 general application control is not permitted by the current evidence.
 
+A separate [selected-field AT-SPI backend](DESKTOP_TEXT_TARGET.md) now passes
+actual Unicode insertion through PBLang/MCP in GTK4. Its password-mode safety
+gate fails, so it also remains disabled. The X11 implementation and its original
+acceptance gate are retained unchanged; there is no automatic fallback between them.
+
 ## Implemented behavior
 
 `src/desktop_target.sapp` accepts a trusted-local window binding and implements

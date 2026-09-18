@@ -1,0 +1,64 @@
+let Target=import("src/desktop_text_target.sapp");
+fn check(ok,note) { if not ok { throw "text target: "+note; } }
+fn fake() {
+ let s=map{refs:[],released:[],closes:0,calls:[],flags:31,role:61,pid:42,count:2,offset:3,result:true,fail:false,duplicate:false,child:4};
+ fn acquire(p) { array_push(s.refs,p);return p; }
+ let t=Target.new(map{
+  root:fn() { return acquire(1); },count:fn(p) { if p==1 { return s.count; }return 1; },
+  child:fn(p,i) { if s.fail { throw "fixture query failed"; }if p==1 { return acquire(i+2); }return acquire(s.child); },
+  pid:fn(p) { if p==3 and not s.duplicate { return 90; }return s.pid; },
+  role:fn(p) { return s.role; },flags:fn(p) { return s.flags; },caret:fn(p) { return s.offset; },
+  insert:fn(p,text) { array_push(s.calls,[p,text]);if s.fail { throw "fixture insertion uncertain"; }return s.result; },
+  release:fn(p) { array_push(s.released,p); },close:fn() { s.closes=s.closes+1; }
+ });return map{state:s,target:t};
+}
+fn action(text) { return map{format:"pblang.input.event.v1",kind:"type",text:text}; }
+fn cleaned(f) {
+ check(f.state.closes==1 and len(f.state.refs)==len(f.state.released) and f.target.status().cleanup_confirmed,"all references and backend closed");
+ for p in f.state.refs {
+  let acquired=0;let released=0;
+  for v in f.state.refs { if v==p { acquired=acquired+1; } }
+  for v in f.state.released { if v==p { released=released+1; } }
+  check(acquired==released,"reference acquisition/release multiplicity matches");
+ }
+}
+check((try Target.open() catch nil)==nil,"backend disabled by default before loading native code");
+for address in ["unix:path=/tmp/fixture/bus", "unix:path=/tmp/bus,guid=0123456789abcdef0123456789abcdef"] { check(Target.valid_bus_address(address),"explicit Unix bus accepted"); }
+for address in [nil,0,"", "unix:path=/", "unix:path=/tmp/a;unix:path=/tmp/b", "tcp:host=localhost", "unix:abstract=bus", "unix:path=/tmp/a,guid=x", "unix:path=/tmp/a,other=x", "unix:path=/tmp/%61", "unix:path=/tmp/a\n", "unix:path=/tmp/a,guid=0123456789abcdef0123456789abcdef,other=x"] { check(not Target.valid_bus_address(address),"ambiguous or nonlocal address refused"); }
+let f=fake();check(not f.target.execute(action("unbound")).ok,"no unbound input");cleaned(f);
+check(len(f.state.calls)==0 and len(f.state.refs)==0,"no unbound native work");
+f=fake();check(f.target.bind(42,[0]),"explicit PID and child path");
+check(not f.target.bind(90,[0]),"no silent retargeting");
+check(f.target.execute(action("α42")).ok,"Unicode insertion");
+check(f.state.calls==[[4,"α42"]],"Unicode text reaches exact bound field");
+check(f.target.status().bound and not f.target.status().pointer_supported,"accurate text-only scope");
+f.target.close();f.target.close();cleaned(f);
+check(not f.target.execute(action("again")).ok and len(f.state.calls)==1,"closed backend cannot replay");
+for flags in [0,30,29,27,23,15,63,95,159,287,-1,512,nil] {
+ f=fake();f.state.flags=flags;check(not f.target.bind(42,[0]),"all live editable states required");cleaned(f);
+}
+for role in [40,0,-1,nil] { f=fake();f.state.role=role;check(not f.target.bind(42,[0]),"password and non-text roles refused");cleaned(f); }
+for path in [[],[-1],[256],[0.5],["0"],nil] { f=fake();check(not f.target.bind(42,path),"malformed path refused");cleaned(f); }
+for pid in [0,-1,1.5,"42",2147483648,nil,90] { f=fake();check(not f.target.bind(pid,[0]),"invalid or nonmatching target refused");cleaned(f); }
+f=fake();f.state.duplicate=true;check(not f.target.bind(42,[0]),"ambiguous application refused");cleaned(f);
+for count in [-1,65,nil] { f=fake();f.state.count=count;check(not f.target.bind(42,[0]),"invalid or excessive root count refused");cleaned(f); }
+f=fake();f.state.fail=true;check(not f.target.bind(42,[0]),"query exception refused");cleaned(f);
+for bad in [nil,map{},map{format:"pblang.input.event.v1",kind:"key",key:"Enter"},
+ map{format:"pblang.input.event.v1",kind:"type",text:"safe",extra:true},action(""),action("\u0000"),action("\u001b")] {
+ f=fake();check(f.target.bind(42,[0]),"negative fixture bound");check(not f.target.execute(bad).ok,"unsupported input refused");
+ check(len(f.state.calls)==0,"no input on rejection");cleaned(f);
+}
+let long="";for i 2049 { long=long+"α"; }
+f=fake();f.target.bind(42,[0]);check(not f.target.execute(action(long)).ok and len(f.state.calls)==0,"byte bound before native insertion");cleaned(f);
+f=fake();f.target.bind(42,[0]);f.state.flags=15;check(f.target.status().closed,"focus loss closes");cleaned(f);
+f=fake();f.target.bind(42,[0]);f.state.pid=43;check(not f.target.execute(action("wrong peer")).ok and len(f.state.calls)==0,"peer change refuses input");cleaned(f);
+f=fake();f.target.bind(42,[0]);f.state.child=5;check(not f.target.execute(action("replacement")).ok and len(f.state.calls)==0,"same index cannot select replacement object");cleaned(f);
+for mode in [false,1,"true"] { f=fake();f.target.bind(42,[0]);f.state.result=mode;
+ check(not f.target.execute(action("uncertain")).ok,"native success must be boolean");cleaned(f);
+ check(not f.target.execute(action("retry")).ok and len(f.state.calls)==1,"no retry after refusal");
+}
+f=fake();f.target.bind(42,[0]);f.state.fail=true;check(not f.target.execute(action("uncertain")).ok,"insertion exception closes");cleaned(f);
+for offset in [-1,0.5,2147483648,nil] { f=fake();f.target.bind(42,[0]);f.state.offset=offset;check(not f.target.execute(action("x")).ok and len(f.state.calls)==0,"invalid caret refused");cleaned(f); }
+let failed_close=Target.new(map{close:fn() { throw "fixture close failed"; }});
+check(not failed_close.close().ok and failed_close.status().closed and not failed_close.status().cleanup_confirmed,"cleanup failure is not reported as success");
+print "desktop_text_target_pass";

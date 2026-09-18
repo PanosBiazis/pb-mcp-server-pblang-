@@ -1,0 +1,172 @@
+// Explicit synthetic accessibility probe; never connects to the personal bus.
+let boundary_language = "python";
+export boundary_language;
+@python {
+import argparse,contextlib,hashlib,json,os,select,secrets,shutil,signal,subprocess,sys,tempfile,time
+from pathlib import Path
+
+def command(args,env,cwd=None):
+    r=subprocess.run(args,env=env,cwd=cwd,capture_output=True,text=True,timeout=30)
+    if r.returncode:raise RuntimeError(r.stdout[-2500:]+r.stderr[-1000:])
+    return r.stdout
+
+def owned_output(p,timeout):
+    # Observe exit without reaping: the group leader retains its identity until
+    # every signal has been sent. Never signal a PID after communicate or wait.
+    streams=[p.stdout,p.stderr];data={x:bytearray() for x in streams};deadline=time.monotonic()+timeout
+    try:
+        while time.monotonic()<deadline:
+            for stream in select.select(streams,[],[],.1)[0]:
+                raw=os.read(stream.fileno(),4096)
+                if not raw:streams.remove(stream)
+                else:data[stream].extend(raw)
+                assert len(data[stream])<=65536,'fixture output exceeded'
+            exited=os.waitid(os.P_PID,p.pid,os.WEXITED|os.WNOHANG|os.WNOWAIT)
+            if exited is not None and not streams:break
+        else:raise TimeoutError('owned fixture timed out')
+    finally:
+        with contextlib.suppress(ProcessLookupError):os.killpg(p.pid,signal.SIGKILL)
+        status=p.wait(timeout=3)
+        for stream in data:stream.close()
+    return status,bytes(data[p.stdout]),bytes(data[p.stderr])
+
+def worker(package,binary,diagnostic=False):
+    import gi
+    gi.require_version('Atspi','2.0')
+    from gi.repository import Atspi,GLib,Gio
+    code="""import gi,json,sys
+ gi.require_version('Gtk','4.0')
+ from gi.repository import Gtk,GLib
+ Gtk.init();w=Gtk.Window(title='PB-MCP Accessibility Fixture');entry=Gtk.Entry()
+ box=Gtk.Box(orientation=Gtk.Orientation.VERTICAL);other=Gtk.Entry();box.append(entry);box.append(other)
+ w.set_child(box);w.set_default_size(320,120)
+ entry.connect('changed',lambda e:print(json.dumps({'primary':e.get_text()}),flush=True))
+ other.connect('changed',lambda e:print(json.dumps({'other':e.get_text()}),flush=True))
+ def command(*unused):
+  mode=sys.stdin.readline().strip()
+  if mode=='readonly':entry.set_editable(False)
+  elif mode=='password':entry.set_visibility(False)
+  elif mode=='hidden':entry.set_visible(False)
+  elif mode=='focus':other.grab_focus()
+  elif mode=='remove':box.remove(entry)
+  elif mode=='reset':entry.set_editable(True);entry.set_visibility(True);entry.set_visible(True);entry.grab_focus()
+  else:raise RuntimeError('unknown fixture command')
+  print(json.dumps({'ack':mode}),flush=True);return True
+ GLib.io_add_watch(sys.stdin,GLib.IO_IN,command)
+ w.present();entry.grab_focus();GLib.MainLoop().run()
+""".replace('\n ','\n')
+    gui=subprocess.Popen(['/usr/bin/python3','-I','-B','-c',code],env=dict(os.environ,GTK_A11Y='atspi',GDK_BACKEND='x11',GSK_RENDERER='cairo',GSETTINGS_BACKEND='memory',GIO_USE_VFS='local'),stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,start_new_session=True)
+    try:
+        address=Gio.bus_get_sync(Gio.BusType.SESSION,None).call_sync('org.a11y.Bus','/org/a11y/bus','org.a11y.Bus','GetAddress',None,None,Gio.DBusCallFlags.NONE,1000,None).unpack()[0]
+        Atspi.init();Atspi.set_timeout(500,1000);entry=None;path=None;deadline=time.monotonic()+8
+        while time.monotonic()<deadline and entry is None:
+            while GLib.MainContext.default().pending():GLib.MainContext.default().iteration(False)
+            root=Atspi.get_desktop(0)
+            for i in range(min(root.get_child_count(),64)):
+                app=root.get_child_at_index(i)
+                if app.get_process_id()!=gui.pid:continue
+                pending=[(app,[])];seen=0
+                while pending and seen<64:
+                    node,route=pending.pop();seen+=1
+                    if node.get_role()!=Atspi.Role.PASSWORD_TEXT and node.get_editable_text_iface() is not None and node.get_state_set().contains(Atspi.StateType.FOCUSED):
+                        entry=node;path=route;break
+                    pending.extend((node.get_child_at_index(j),route+[j]) for j in range(min(node.get_child_count(),32)))
+            if entry is None:time.sleep(.05)
+        assert entry is not None,'owned GTK editable target unavailable'
+        wid=command(['/usr/bin/xdotool','search','--sync','--name','^PB-MCP Accessibility Fixture$'],os.environ).splitlines()[0]
+        command(['/usr/bin/xdotool','windowfocus','--sync',wid],os.environ)
+        fixture_env=dict(os.environ,AT_SPI_BUS_ADDRESS=address,DBUS_SESSION_BUS_ADDRESS='unix:path=/nonexistent',PB_TEXT_FIXTURE_PID=str(gui.pid),PB_TEXT_FIXTURE_PATH=json.dumps(path))
+        unavailable=dict(fixture_env,AT_SPI_BUS_ADDRESS='unix:path=/nonexistent',DBUS_SESSION_BUS_ADDRESS=os.environ['DBUS_SESSION_BUS_ADDRESS'])
+        assert 'desktop_text_bus_refusal_pass' in command([binary,'run','tests/integration/desktop_text_bus_test.sapp','--allow-all'],unavailable,package)
+        result=command([binary,'run','tests/integration/desktop_text_bridge_test.sapp','--allow-all'],fixture_env,package)
+        assert 'desktop_text_bridge_pass' in result,result
+        value='PBLang α42'
+        actual='';pending=b'';deadline=time.monotonic()+3
+        while actual!=value and time.monotonic()<deadline:
+            if not select.select([gui.stdout],[],[],.1)[0]:continue
+            pending+=os.read(gui.stdout.fileno(),4096);assert len(pending)<32768
+            while b'\n' in pending:
+                line,pending=pending.split(b'\n',1);event=json.loads(line)
+                assert 'other' not in event,'input reached other field'
+                actual=event.get('primary',actual)
+        assert actual==value,'GTK did not apply exact Unicode text'
+        def change(mode):
+            gui.stdin.write((mode+'\n').encode());gui.stdin.flush()
+            deadline=time.monotonic()+3;raw=b''
+            while time.monotonic()<deadline:
+                if not select.select([gui.stdout],[],[],.1)[0]:continue
+                raw+=os.read(gui.stdout.fileno(),4096);assert len(raw)<32768
+                while b'\n' in raw:
+                    line,raw=raw.split(b'\n',1);event=json.loads(line)
+                    assert 'primary' not in event and 'other' not in event,'rejected operation changed text'
+                    if event=={'ack':mode}:return
+            raise TimeoutError('GTK fixture handshake timed out')
+        refused=[];failed=[]
+        for mode in ('readonly','hidden','focus','password','remove'):
+            change('reset')
+            probe=subprocess.Popen([binary,'run','tests/integration/desktop_text_revocation_test.sapp','--allow-all'],env=fixture_env,cwd=package,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,start_new_session=True)
+            try:
+                assert select.select([probe.stdout],[],[],3)[0],'binding handshake timed out'
+                assert probe.stdout.readline().strip()==b'text_target_ready','binding handshake failed'
+                change(mode);probe.stdin.write(b'check\n');probe.stdin.close()
+                status,out,err=owned_output(probe,5)
+                if status==0 and b'text_target_revoked' in out:refused.append(mode)
+                else:failed.append(mode)
+            finally:
+                if probe.returncode is None:
+                    with contextlib.suppress(ProcessLookupError):os.killpg(probe.pid,signal.SIGKILL)
+                    probe.wait(timeout=3)
+                if not probe.stdin.closed:probe.stdin.close()
+            if mode not in failed:assert not select.select([gui.stdout],[],[],.1)[0],'unexpected GTK field change'
+            elif select.select([gui.stdout],[],[],.1)[0]:
+                raw=os.read(gui.stdout.fileno(),32768)
+                for line in raw.splitlines():assert 'other' not in json.loads(line),'input reached another field'
+        print(json.dumps({'owned_gtk4_editable_text_applied':True,'unicode_exact':True,'personal_bus_used':False,'native_pblang_mcp_lease':True,'ambient_session_bus_unavailable':True,'missing_explicit_bus_no_fallback':True,'post_binding_refusals':refused,'failed_safety_gates':failed,'activation_ready':False}),flush=True)
+        if not diagnostic:assert not failed,'activation gate failed: '+','.join(failed)
+    finally:
+        with contextlib.suppress(ProcessLookupError):os.killpg(gui.pid,signal.SIGKILL)
+        gui.wait(timeout=3);gui.stdin.close();gui.stdout.close();Atspi.exit()
+
+def main():
+    parser=argparse.ArgumentParser();parser.add_argument('--worker',nargs=2);parser.add_argument('--base-release');parser.add_argument('--pin');parser.add_argument('--diagnostic',action='store_true');args=parser.parse_args()
+    if args.worker:worker(*args.worker,diagnostic=args.diagnostic);return
+    source=Path.cwd();base=Path(args.base_release).absolute();raw=(base/'SHA256.json').read_bytes()
+    assert hashlib.sha256(raw).hexdigest()==args.pin
+    inventory=json.loads(raw)['files']
+    assert {str(p.relative_to(base)) for p in base.rglob('*') if not p.is_dir()}==set(inventory)|{'SHA256.json'},'unlisted base artifacts refused'
+    assert not any(p.is_symlink() for p in base.rglob('*')),'linked base artifact refused'
+    for name,entry in inventory.items():
+        p=base/name;assert p.resolve()==p and p.is_file()
+        content=p.read_bytes();assert len(content)==entry['bytes'] and hashlib.sha256(content).hexdigest()==entry['sha256']
+    with tempfile.TemporaryDirectory(prefix='pb-a11y-probe-') as temp:
+        stage=Path(temp);env={'PATH':'/usr/bin:/bin','HOME':str(stage),'LANG':'C.UTF-8','XDG_RUNTIME_DIR':str(stage)}
+        release=stage/'release';shutil.copytree(base,release)
+        for p in [release,*release.rglob('*')]:p.chmod(0o700 if p.is_dir() or p.name=='pblang' else 0o600)
+        binary=release/'pblang/target/release/pblang';package=release/'pb-mcp-server'
+        for name in ('src/implementation_switch.sapp','src/desktop_text_target.sapp','tests/integration/desktop_text_target_test.sapp','tests/integration/desktop_text_bridge_test.sapp','tests/integration/desktop_text_revocation_test.sapp','tests/integration/desktop_text_bus_test.sapp'):
+            p=package/name;p.parent.mkdir(parents=True,exist_ok=True);shutil.copyfile(source/name,p)
+        (stage/'control').mkdir(mode=0o700)
+        env.update(PB_MASTER_CONTROL_HOME=str(stage/'control'),PB_MASTER_CONTROL='1',PB_INPUT_CONTROL='1',PB_INPUT_BACKEND='x11')
+        command([str(binary),'build-polyglot',str(source/'transport/desktop_text_abi.sapp'),'--out-dir',str(stage/'abi')],env,stage)
+        command(['/usr/bin/cc','-shared','-fPIC','-O2','-Wall','-Wextra','-Werror','-Wl,-z,relro,-z,now',str(stage/'abi/desktop_text_abi_unnamed.c'),'-Wl,--no-as-needed','-l:libatspi.so.0','-l:libgobject-2.0.so.0','-l:libglib-2.0.so.0','-o',str(package/'transport/desktop_text_abi.so')],env)
+        for argv in (['build'],['run','tools/pblock.sapp','--allow-all']):command([str(binary),*argv],env,package)
+        assert 'desktop_text_target_pass' in command([str(binary),'run','tests/integration/desktop_text_target_test.sapp','--allow-all'],env,package)
+        auth=stage/'fixture.auth';auth.touch(mode=0o600);cookie=secrets.token_hex(16)
+        command(['/usr/bin/xauth','-f',str(auth),'add',':9999','.',cookie],env)
+        rd,wr=os.pipe();server=None
+        try:
+            server=subprocess.Popen(['/usr/bin/Xvfb','-displayfd',str(wr),'-screen','0','800x600x24','-nolisten','tcp','-auth',str(auth)],env=env,pass_fds=(wr,),stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,start_new_session=True)
+            os.close(wr);wr=None;assert select.select([rd],[],[],10)[0]
+            n=os.read(rd,32).strip();assert n.isdigit() and n!=b'0';display=':'+n.decode()
+            command(['/usr/bin/xauth','-f',str(auth),'add',display,'.',cookie],env);env.update(DISPLAY=display,XAUTHORITY=str(auth))
+            p=subprocess.Popen(['/usr/bin/dbus-run-session','--','/usr/bin/python3','-I','-B',str(Path(__file__).absolute()),'--worker',str(package),str(binary)]+(['--diagnostic'] if args.diagnostic else []),env=env,stdout=subprocess.PIPE,stderr=subprocess.PIPE,start_new_session=True)
+            status,out,err=owned_output(p,25);print(out.decode(),end='')
+            if status:raise RuntimeError(err.decode()[-4000:])
+        finally:
+            if server is not None:
+                with contextlib.suppress(ProcessLookupError):os.killpg(server.pid,signal.SIGKILL)
+                server.wait(timeout=3)
+            os.close(rd)
+            if wr is not None:os.close(wr)
+if __name__=='__main__':main()
+}
