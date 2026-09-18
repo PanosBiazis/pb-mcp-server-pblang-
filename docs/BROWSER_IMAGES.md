@@ -117,8 +117,9 @@ worker retirement. RSS was sampled every 10 ms from the worker, not summed acros
 the guard/browser/system services. Five samples cannot establish reliable tail
 latency, and GPU/NPU behavior and other operating systems remain unmeasured.
 
-Live-page navigation, browser actions, desktop enrollment, provider-account
-adapters, the remaining foreign-source migration and broader platform validation
+Ordered input now runs before optional capture; see [BROWSER_ACTIONS.md](BROWSER_ACTIONS.md).
+Live-page navigation, persistent interaction, desktop enrollment, provider-account
+adapters and broader platform validation
 remain open. This work does not complete PB-MCP or PBLang 1.0.0.
 
 ## Protocol references

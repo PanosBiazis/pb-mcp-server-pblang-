@@ -26,6 +26,41 @@ class BrowserPolicyTests(unittest.TestCase):
         self.assertEqual(S.arguments({"html": "x"})["javascript"], False)
         self.assertEqual(S.arguments({"html": "x", "width": 640.0})["width"], 640)
 
+    def test_action_validation_and_exact_plan(self):
+        value = [{"type": "click", "x": 20, "y": 21}, {"type": "text", "text": "α"}, {"type": "key", "key": "Tab"}]
+        plan = S.arguments({"html": "x", "actions": value})["actions"]
+        self.assertEqual([p["method"] for p in plan], ["Input.dispatchMouseEvent"] * 2 + ["Input.insertText"] + ["Input.dispatchKeyEvent"] * 2)
+        self.assertEqual(plan[0]["params"]["buttons"], 1)
+        self.assertEqual(plan[1]["params"]["buttons"], 0)
+        self.assertEqual(plan[2]["params"], {"text": "α"})
+        enter = S.actions([{"type": "key", "key": "Enter"}], 100, 100)
+        self.assertEqual(enter[0]["params"]["text"], "\r")
+        self.assertNotIn("text", enter[1]["params"])
+        bad = [None, {}, [None], [{"type": "click", "x": True, "y": 0}],
+               [{"type": "click", "x": 1024, "y": 0}], [{"type": "click", "x": .5, "y": 0}],
+               [{"type": "text", "text": ""}], [{"type": "text", "text": "β" * 2049}],
+               [{"type": "key", "key": "F12"}], [{"type": "key", "key": "Tab", "modifiers": 2}],
+               [{"type": "text", "text": "x", "sessionId": "foreign"}],
+               [{"type": "key", "key": "Tab"}] * 65, [{"type": "text", "text": "a" * 4096}] * 5]
+        for actions in bad:
+            with self.subTest(actions=str(actions)[:70]), self.assertRaises(ValueError):
+                S.arguments({"html": "x", "actions": actions})
+
+    def test_actions_cannot_be_injected_reordered_or_retargeted(self):
+        scope = self.fake(); scope.step = 8; scope.session = "session"; scope.target = "owned"
+        action = {"method": "Input.insertText", "params": {"text": "permitted"}, "sessionId": "session"}
+        with self.assertRaises(ValueError): scope.exchange(action, 9)
+        scope.args["actions"] = S.actions([{"type": "text", "text": "permitted"}, {"type": "key", "key": "Tab"}], 1024, 768)
+        scope.methods = S.METHODS[:8] + [p["method"] for p in scope.args["actions"]] + S.METHODS[8:]
+        for altered in (dict(action, sessionId="foreign"), dict(action, params={"text": "changed"}),
+                        {"method": "Accessibility.getFullAXTree", "params": {}, "sessionId": "session"}):
+            with self.assertRaises(ValueError): scope.exchange(altered, 9)
+        self.assertEqual(scope.started, 0)
+        scope.exchange(action, 9)
+        with self.assertRaises(ValueError): scope.exchange(action, 10)
+        scope.exchange({"method": "Target.closeTarget", "params": {"targetId": "owned"}}, 10)
+        self.assertTrue(scope.closed)
+
     def test_equality_rejects_boolean_numeric_coercion(self):
         self.assertTrue(S.same_json({"width": 640.0}, {"width": 640}))
         self.assertFalse(S.same_json({"deviceScaleFactor": True}, {"deviceScaleFactor": 1}))

@@ -5,13 +5,13 @@ For generated Python commands below, first [prepare the PBLang maintenance helpe
 The `browser_inspect_html` tool now renders caller-provided HTML in a fresh
 Chrome Headless Shell instance and returns the real accessibility tree and
 selected performance metrics. The PBLang core validates requests, drives the
-fixed CDP sequence and normalizes results. Optional screenshots and the current
+request-bound CDP sequence and normalizes results. Optional screenshots and the current
 polyglot source layout are documented in [BROWSER_IMAGES.md](BROWSER_IMAGES.md). `browser_protocol.sapp` exposes it
 through MCP; Python remains the temporary OS/process and framing boundary.
 
 This profile is installed locally as `pb-mcp-browser` in Codex. It uses stdio
 and needs no OpenAI API key, public listener or tunnel. The offline,
-documentation and disabled desktop profiles retain their settings. The current
+documentation and desktop profiles retain their settings. The current
 conversation's tool inventory may need a Codex reload to expose the new tool;
 registration and direct calls through the exact configured command were tested.
 ChatGPT connection is not part of this local installation.
@@ -35,6 +35,8 @@ fields. Accessible names remain untrusted page content, not instructions. A
 page can place sensitive text into its own labels: field omission does not
 provide universal secret redaction. Callers should supply only intended HTML.
 See [BROWSER_INSPECTION.md](BROWSER_INSPECTION.md) for the core result contract.
+
+Optional ordered input actions are documented in [BROWSER_ACTIONS.md](BROWSER_ACTIONS.md).
 
 ## Containment and lifetime
 
@@ -67,7 +69,7 @@ handlers. No automatic effectful retry occurs.
 
 The guard bounds incoming frames before JSON parsing to 2 MiB, CDP frames to
 4 MiB, cumulative CDP reads to 32 MiB and events to 1,024. It independently checks
-the exact eleven-command sequence (twelve with explicit screenshot capture) and binds target, frame, session, HTML,
+the exact inspection sequence (eleven commands, or twelve with a screenshot), plus the admitted input commands and binds target, frame, session, HTML,
 viewport and script policy to the original request. HTML is at most 262,144
 UTF-8 bytes and the output has separate tree/text/depth bounds. These are
 capability-specific inspection budgets, not general PBLang compiler/application
@@ -141,7 +143,7 @@ benchmark. Five samples do not establish a reliable tail-latency distribution;
 aggregate CPU/RAM and other machines remain unmeasured.
 
 The browser remains a third-party native engine. PBLang-native runtime/FFI
-migration, live navigation with network authority, browser actions, actual
+migration, live navigation with network authority, persistent browser interaction, actual
 Windows/macOS/other platform acceptance, desktop enrollment and provider-account
 adapters are still open. This is not full PB-MCP or PBLang 1.0.0 completion.
 

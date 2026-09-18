@@ -55,4 +55,30 @@ expect(rejected(fn() { B._tree(map{ nodes: wide }); }), "aggregate tree text bou
 let oversized = [];
 for i 2049 { array_push(oversized, map{ nodeId: str(i), ignored: false }); }
 expect(rejected(fn() { B._tree(map{ nodes: oversized }); }), "node count bound");
+let action_start = len(calls);
+let acted = B.inspect(map{ html: "<input><button>Go</button>", actions: [
+    map{ type: "click", x: 20, y: 21 }, map{ type: "text", text: "TEST_INPUT_α" }, map{ type: "key", key: "Tab" }
+] }, transport);
+expect(len(calls) - action_start == 16 and acted.actions_dispatched == 3 and not acted.action_outcome_verified, "actions dispatched before inspection");
+expect(calls[action_start + 8].method == "Input.dispatchMouseEvent" and calls[action_start + 8].params.buttons == 1, "mouse down");
+expect(calls[action_start + 9].params.buttons == 0 and calls[action_start + 10].params.text == "TEST_INPUT_α", "release before text");
+expect(calls[action_start + 11].params.key == "Tab" and calls[action_start + 12].params.type == "keyUp", "key pair");
+expect(calls[action_start + 13].method == "Accessibility.getFullAXTree" and not str_contains(json_stringify(acted), "TEST_INPUT_α"), "inspect after actions without echo");
+let invalid_actions = [nil, map{}, [nil], [map{ type: "evaluate", text: "arbitrary" }],
+    [map{ type: "click", x: true, y: 0 }], [map{ type: "click", x: 1024, y: 0 }],
+    [map{ type: "click", x: 1.5, y: 0 }], [map{ type: "text", text: "" }],
+    [map{ type: "text", text: str_repeat("β", 2049) }], [map{ type: "key", key: "F12" }],
+    [map{ type: "key", key: "Tab", modifiers: 2 }], [map{ type: "text", text: "x", sessionId: "foreign" }]];
+let many = []; for i 65 { array_push(many, map{ type: "key", key: "Tab" }); } array_push(invalid_actions, many);
+let large = []; for i 5 { array_push(large, map{ type: "text", text: str_repeat("a", 4096) }); } array_push(invalid_actions, large);
+let no_effects = len(calls);
+for bad in invalid_actions { expect(rejected(fn() { B.inspect(map{ html: "x", actions: bad }, transport); }), "invalid action rejected before effects"); }
+expect(len(calls) == no_effects, "full list validated before first command");
+let failed = [];
+expect(rejected(fn() { B.inspect(map{ html: "x", actions: [map{ type: "click", x: 0, y: 0 }, map{ type: "text", text: "NEVER_REACHED" }] }, fn(command) {
+    array_push(failed, command.method);
+    if command.method == "Input.dispatchMouseEvent" { throw "fixture input failure"; }
+    return transport(command);
+}); }), "action failure cannot become success");
+expect(len(failed) == 10 and failed[9] == "Target.closeTarget", "no replay or later actions after failure");
 print "pb_mcp_browser_inspection_pass";

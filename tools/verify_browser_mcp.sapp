@@ -116,6 +116,51 @@ class BrowserMCPTests(unittest.TestCase):
             self.assertNotIn('screenshot', result)
             self.assertEqual([c['type'] for c in response['content']], ['text'])
 
+    def test_ordered_click_text_and_keys(self):
+        p = self.launch()
+        html = """<style>input,button{position:absolute;left:10px;width:180px;height:35px}input{top:10px}button{top:60px}</style>
+<input aria-label="Entry" id="entry"><button id="button" onclick="this.textContent='Saved '+document.getElementById('entry').value">Save</button>"""
+        self.send(p, {'jsonrpc': '2.0', 'id': 2, 'method': 'tools/call', 'params': {'name': 'browser_inspect_html',
+            'arguments': {'html': html, 'javascript': True, 'actions': [
+                {'type': 'click', 'x': 30, 'y': 25}, {'type': 'text', 'text': 'Δοκιμή'},
+                {'type': 'key', 'key': 'Backspace'}, {'type': 'key', 'key': 'Tab'}, {'type': 'key', 'key': 'Enter'}]}}})
+        result = self.read(p)['result']; self.assertFalse(result['isError'])
+        data = result['structuredContent']
+        self.assertEqual([n['name'] for n in data['nodes'] if n['role'] == 'button'], ['Saved Δοκιμ'])
+        self.assertEqual(data['actions_dispatched'], 5)
+        self.assertFalse(data['action_outcome_verified']); self.assertTrue(data['target_closed'])
+        # Plain controls remain usable with scripts disabled.
+        self.send(p, {'jsonrpc': '2.0', 'id': 3, 'method': 'tools/call', 'params': {'name': 'browser_inspect_html',
+            'arguments': {'html': '<input type="checkbox" aria-label="Toggle" style="width:40px;height:40px;margin:0">',
+                          'actions': [{'type': 'click', 'x': 20, 'y': 20}], 'screenshot': True, 'width': 100, 'height': 100}}})
+        result = self.read(p)['result']; self.assertFalse(result['isError'])
+        self.assertEqual(result['structuredContent']['actions_dispatched'], 1)
+        self.assertEqual([c['type'] for c in result['content']], ['text', 'image'])
+
+    def test_maximum_action_sequence_with_screenshot(self):
+        p = self.launch()
+        self.send(p, {'jsonrpc': '2.0', 'id': 2, 'method': 'tools/call', 'params': {'name': 'browser_inspect_html',
+            'arguments': {'html': '<button>Ready</button>', 'width': 100, 'height': 100, 'screenshot': True,
+                          'actions': [{'type': 'key', 'key': 'Home'}] * 64}}})
+        reply = self.read(p)
+        self.assertIn('result', reply)
+        self.assertFalse(reply['result']['isError'])
+        self.assertEqual(reply['result']['structuredContent']['actions_dispatched'], 64)
+        self.assertTrue(reply['result']['structuredContent']['target_closed'])
+
+    def test_cancel_during_action_and_next_request(self):
+        p = self.launch()
+        html = '<button style="width:150px;height:60px" onclick="while(true){}">Loop</button>'
+        self.send(p, {'jsonrpc': '2.0', 'id': 2, 'method': 'tools/call', 'params': {'name': 'browser_inspect_html',
+            'arguments': {'html': html, 'javascript': True, 'actions': [{'type': 'click', 'x': 30, 'y': 30}]}}})
+        scope, pids = self.scope(p)
+        # The fixture blocks only in its event handler; allow dispatch to reach it.
+        time.sleep(.4)
+        self.assertFalse(select.select([p.stdout], [], [], 0)[0])
+        self.send(p, {'jsonrpc': '2.0', 'method': 'notifications/cancelled', 'params': {'requestId': 2}})
+        self.empty(scope, pids)
+        self.call(p, 3); self.assertFalse(self.read(p)['result']['isError'])
+
     def workers(self, p):
         children = set()
         for task in Path(f'/proc/{p.pid}/task').glob('*/children'):
