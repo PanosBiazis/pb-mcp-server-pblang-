@@ -1,0 +1,20 @@
+// Effect-denied worker. Private CDP frames are consumed only by its owner guard.
+let P = import("src/browser_protocol.sapp");
+loop {
+    let line = read_line();
+    if line == nil { break; }
+    if len(line) > 2097152 { throw "browser request frame bound"; }
+    let message = try json_parse(line) catch nil;
+    let seq = 0;
+    let response = P.handle(message, fn(command) {
+        seq = seq + 1;
+        if seq > 11 { throw "browser command count bound"; }
+        print json_stringify(map{ kind: "pb_mcp.browser_cdp.v1", request_id: message.id, seq: seq, command: command });
+        let reply = read_line();
+        if reply == nil or len(reply) > 4194304 { throw "browser reply frame bound"; }
+        let decoded = json_parse(reply);
+        if decoded.seq != seq or (try decoded.ok catch false) != true { throw "browser protocol failed"; }
+        return decoded.result;
+    });
+    if response != nil { print json_stringify(response); }
+}

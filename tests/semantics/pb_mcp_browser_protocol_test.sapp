@@ -1,0 +1,33 @@
+let P = import("src/browser_protocol.sapp");
+fn expect(value, message) { if not value { throw message; } }
+let calls = 0;
+fn transport(command) {
+    calls = calls + 1;
+    if command.method == "Browser.getVersion" { return map{ protocolVersion: "1.3", product: "HeadlessChrome/fixture" }; }
+    if command.method == "Target.createTarget" { return map{ targetId: "target" }; }
+    if command.method == "Target.attachToTarget" { return map{ sessionId: "session" }; }
+    if command.method == "Page.getFrameTree" { return map{ frameTree: map{ frame: map{ id: "frame" } } }; }
+    if command.method == "Accessibility.getFullAXTree" { return map{ nodes: [map{ nodeId: "root", ignored: false, role: map{ value: "RootWebArea" }, name: map{ value: "Fixture" } }] }; }
+    if command.method == "Performance.getMetrics" { return map{ metrics: [] }; }
+    if command.method == "Target.closeTarget" { return map{ success: true }; }
+    return map{};
+}
+fn request(method, params) { return P.handle(map{ jsonrpc: "2.0", id: 1, method: method, params: params }, transport); }
+let initialized = request("initialize", map{ protocolVersion: "2025-06-18" });
+expect(initialized.result.serverInfo.name == "pb-mcp-browser-pblang", "fixed server identity");
+let tools = request("tools/list", map{}).result.tools;
+expect(len(tools) == 1 and tools[0].name == "browser_inspect_html", "one allowed tool");
+expect(not tools[0].annotations.openWorldHint and tools[0].annotations.readOnlyHint, "closed rendering catalog");
+expect(request("tools/list", map{ cursor: "other" }).error.code == -32602, "cursor rejected");
+expect(request("tools/call", map{ name: "Runtime.evaluate", arguments: map{} }).error.code == -32601, "unknown capability rejected");
+for bad in [nil, [], map{}, map{ html: "x", url: "https://localhost" }, map{ html: "x", javascript: 1 }] {
+    expect(request("tools/call", map{ name: "browser_inspect_html", arguments: bad }).result.isError, "malformed arguments rejected");
+}
+expect(P.handle(map{ jsonrpc: "2.0", method: "tools/call", params: map{ name: "browser_inspect_html", arguments: map{ html: "x" } } }, transport) == nil, "notifications never execute");
+expect(calls == 0, "no browser effects on rejected input or notifications");
+let inspected = request("tools/call", map{ name: "browser_inspect_html", arguments: map{ html: "<h1>Fixture</h1>" } });
+expect(not inspected.result.isError and inspected.result.structuredContent.target_closed, "normalized successful result");
+expect(calls == 11, "bounded command sequence");
+expect(P.handle(map{ jsonrpc: "2.0", id: true, method: "ping" }, transport).error.code == -32600, "boolean request ID rejected");
+expect(request("unknown", map{}).error.code == -32601, "unknown method rejected");
+print "pb_mcp_browser_protocol_pass";
