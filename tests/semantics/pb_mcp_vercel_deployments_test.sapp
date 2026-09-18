@@ -1,0 +1,47 @@
+let S=import("src/services_core.sapp");
+let P=import("src/services_protocol.sapp");
+let A=import("src/service_accounts.sapp");
+fn check(value,note) { if not value { throw "deployment contract: "+note; } }
+let observed=map{calls:0};
+let page=map{ok:true,provider:"vercel",operation:"vercel_deployments",tls_verified:true,dns_pinned:true,redirects_followed:false,
+    pagination_supported:true,next_cursor:"100",items:[map{id:"dpl_fixture",name:"Example α",project_id:"prj_fixture",state:"READY",created_ms:"101",env:"PRIVATE_MARKER"}]};
+let exchange=fn(spec) {
+    observed.calls=observed.calls+1;
+    check(spec.project_id=="prj_fixture" and spec.operation=="vercel_deployments","fixed project and operation");
+    return page;
+};
+let result=S.read("vercel_deployments",map{project_id:"prj_fixture",cursor:"200"},exchange);
+check(result.project_id=="prj_fixture" and result.next_cursor=="100" and result.items[0].created_ms=="101","bound deployment page");
+check(not str_contains(json_stringify(result),"PRIVATE_MARKER"),"unselected fields omitted");
+for args in [map{},nil,map{project_id:""},map{project_id:"x&teamId=other"},map{project_id:"α"},
+    map{project_id:"prj_fixture",cursor:true},map{project_id:"prj_fixture",cursor:"ABC"},map{project_id:"prj_fixture",cursor:"01"},
+    map{project_id:"prj_fixture",cursor:"9007199254740992"},map{project_id:"prj_fixture",team_id:"team_other"}] {
+    check((try S.read("vercel_deployments",args,exchange) catch nil)==nil,"bad input refused before transport");
+}
+check(observed.calls==1,"no effects on invalid inputs");
+for next in ["200","201","9007199254740991"] {
+    page.next_cursor=next;
+    check((try S.read("vercel_deployments",map{project_id:"prj_fixture",cursor:"200"},exchange) catch nil)==nil,"continuation must move backwards");
+}
+page.next_cursor=nil;
+page.items[0].project_id="prj_other";
+check((try S.read("vercel_deployments",map{project_id:"prj_fixture"},exchange) catch nil)==nil,"wrong returned project");
+page.items[0].project_id="prj_fixture";
+for invalid in ["01","9007199254740992","NaN","-1",""] {
+    page.items[0].created_ms=invalid;
+    check((try S.read("vercel_deployments",map{project_id:"prj_fixture"},exchange) catch nil)==nil,"invalid creation timestamp");
+}
+page.items[0].created_ms="9007199254740991";
+check(S.read("vercel_deployments",map{project_id:"prj_fixture"},exchange).pagination_exhausted,"exact largest safe timestamp");
+page.items[0].state="UNKNOWN";
+check((try S.read("vercel_deployments",map{project_id:"prj_fixture"},exchange) catch nil)==nil,"unknown state refused");
+page.items=[];page.pagination_supported=false;
+check((try S.read("vercel_deployments",map{project_id:"prj_fixture"},exchange) catch nil)==nil,"missing pagination is not completeness");
+page.pagination_supported=true;
+let reply=P.handle(map{jsonrpc:"2.0",id:1,method:"tools/call",params:map{name:"vercel_deployments",arguments:map{project_id:"prj_fixture"}}},exchange);
+check(not reply.result.isError and reply.result.structuredContent.count==0,"deployment MCP dispatch");
+let grants=A.plan(map{action:"set",provider:"vercel",document:nil,account:map{token:"fixture_not_a_real_token",operations:["vercel_projects","vercel_deployments"]}});
+check(len(grants.document.accounts.vercel.operations)==2,"separate optional read grants");
+let old=A.plan(map{action:"set",provider:"vercel",document:nil,account:map{token:"fixture_not_a_real_token",operations:["vercel_projects"]}});
+check(len(old.document.accounts.vercel.operations)==1,"existing grant never widens implicitly");
+print "pb_mcp_vercel_deployments_pass";

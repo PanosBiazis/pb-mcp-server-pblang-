@@ -58,7 +58,7 @@ class DocumentationGuardTests(unittest.TestCase):
     def launch(self, mode="normal", delay=0, deadline=3):
         bind = (f"import importlib.util; s=importlib.util.spec_from_file_location('child',{str(CHILD)!r});"
                 "c=importlib.util.module_from_spec(s);s.loader.exec_module(c);c.bind_parent(sys.argv[-1]);")
-        helper_bind = bind if self.tool != "vercel_projects" else bind.replace("sys.argv[-1]", "sys.argv[-2]")
+        helper_bind = bind.replace("sys.argv[-1]", "sys.argv[-3]") if self.tool=="vercel_deployments" else (bind if self.tool != "vercel_projects" else bind.replace("sys.argv[-1]", "sys.argv[-2]"))
         helper = ("import os,sys,time,json\nfrom pathlib import Path\n" + helper_bind + "\n"
                   "Path('helper.pid').write_text(str(os.getpid()))\n"
                   "Path('helper.args').write_text(json.dumps(sys.argv[1:]))\n"
@@ -71,7 +71,9 @@ class DocumentationGuardTests(unittest.TestCase):
                   " m=json.loads(line)\n"
                   " if m.get('method')=='tools/call':\n"
                   f"  frame={{'kind':'pb_mcp.{self.profile}_request.v1','id':m['id'],{self.frame_key!r}:{self.frame_value!r}}}\n"
-                  + ("  frame['cursor']=m.get('params',{}).get('arguments',{}).get('cursor','')\n" if self.tool == "vercel_projects" else "")
+                  + ("  frame['cursor']=m.get('params',{}).get('arguments',{}).get('cursor','')\n" if self.tool in ("vercel_projects","vercel_deployments") else "")
+                  + ("  frame['project_id']=m.get('params',{}).get('arguments',{}).get('project_id','')\n" if self.tool=="vercel_deployments" else "")
+                  + ("  frame['project_id']='prj_other'\n" if mode=="project_mismatch" else "")
                   + ("  frame['cursor']='OTHER'\n" if mode == "cursor_mismatch" else "")
                   + (f"  frame[{self.frame_key!r}]={self.mismatch_value!r}\n" if mode == "mismatch" else "")
                   + ("  frame['id']=True\n" if mode == "bool_id" else "")
@@ -113,6 +115,7 @@ class DocumentationGuardTests(unittest.TestCase):
     def call(self, p, identifier=1, name=None):
         name = self.tool if name is None else name
         args = {"source_id": self.frame_value} if self.profile == "documentation" else {}
+        if self.tool=="vercel_deployments":args={"project_id":"prj_fixture"}
         self.send(p, {"jsonrpc": "2.0", "id": identifier, "method": "tools/call",
                       "params": {"name": name, "arguments": args}})
 
@@ -266,6 +269,34 @@ class VercelGuardTests(unittest.TestCase):
 
     def test_deadline_stops_page_request(self):
         DocumentationGuardTests.test_deadline_stops_both(self)
+
+
+class VercelDeploymentGuardTests(unittest.TestCase):
+    source=generated_transport()/"services_guard.py"
+    profile="services";frame_key="operation";frame_value="vercel_deployments"
+    mismatch_value="vercel_projects";tool="vercel_deployments";helper_name="services_https.py"
+    factory="functools.partial(d.ServicesJob, credential='/unused-fixture-credential')"
+    setUp=DocumentationGuardTests.setUp;wait_for=DocumentationGuardTests.wait_for
+    launch=DocumentationGuardTests.launch;cleanup=DocumentationGuardTests.cleanup
+    send=DocumentationGuardTests.send;call=DocumentationGuardTests.call
+    response=DocumentationGuardTests.response;children=DocumentationGuardTests.children
+
+    def test_project_and_cursor_are_bound_before_helper(self):
+        p=self.launch()
+        self.send(p,{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":self.tool,"arguments":{"project_id":"prj_fixture","cursor":"123"}}})
+        self.assertIn("result",self.response(p))
+        args=json.loads((self.root/"helper.args").read_text());self.assertEqual(args[-2:],["123","prj_fixture"])
+        self.cleanup(p);(self.root/"helper.pid").unlink()
+        for mode,args in [("project_mismatch",{"project_id":"prj_fixture"}),("cursor_mismatch",{"project_id":"prj_fixture"}),
+                          ("normal",{}),("normal",{"project_id":"x&teamId=other"}),("normal",{"project_id":"prj_fixture","cursor":"ABC"}),
+                          ("normal",{"project_id":"prj_fixture","team_id":"team_other"})]:
+            p=self.launch(mode=mode)
+            self.send(p,{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":self.tool,"arguments":args}})
+            self.assertIn("error",self.response(p));self.assertFalse((self.root/"helper.pid").exists());self.cleanup(p)
+
+    def test_cancel_stops_deployment_children(self):return DocumentationGuardTests.test_cancel_stops_both_and_next_request_works(self)
+    def test_deployment_deadline_stops_children(self):return DocumentationGuardTests.test_deadline_stops_both(self)
+    def test_deployment_disconnect_and_parent_death(self):return DocumentationGuardTests.test_disconnect_and_signals_stop_both(self)
 
 
 if __name__ == "__main__":

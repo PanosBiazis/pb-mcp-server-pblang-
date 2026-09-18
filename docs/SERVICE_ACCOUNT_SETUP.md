@@ -31,7 +31,9 @@ or Ctrl-C. The original terminal settings are restored on ordinary completion,
 handled errors and handled termination; uncatchable termination is outside this
 guarantee. Each terminal prompt has a ten-minute deadline and bounded input.
 
-For Supabase, choose projects, organizations or both. For Vercel, a blank team
+For Supabase, choose projects, organizations or both. For Vercel, explicitly
+choose projects, deployments or both; existing project-only grants do not widen
+automatically. A blank team
 answer **preserves the existing team** during token replacement. A new team ID
 changes the restriction; `-` explicitly removes it. Local read grants do not
 reduce the token's authority in other software. Use appropriately restricted
@@ -126,3 +128,8 @@ This is an absolute cost measurement of the new operator command, not a
 before/after performance improvement or measurement of interactive token entry.
 Account setup adds no per-request MCP call; its three package members add
 startup inventory-verification I/O. No zero-overhead claim is made.
+
+The [deployment-read extension](VERCEL_DEPLOYMENTS.md) adds a fourth service tool
+and separate optional Vercel grant. Its latest evidence supersedes the historical
+three-tool inventory above; the services profile remains disabled pending local
+account configuration and activation.

@@ -221,12 +221,12 @@ class ServiceSetupTests(unittest.TestCase):
 
     def test_real_cli_hidden_save_cancel_and_rotation(self):
         token = b"fixture_cli_not_a_real_token"
-        def run(provider, confirmation, new_token=token):
+        def run(provider, confirmation, new_token=token, choice=b"1"):
             pid, fd = os.forkpty()
             if pid == 0:
                 os.execv(sys.executable, [sys.executable, "-I", "-B", str(self.root / "transport/services_setup.py"),
                     self.report["manifest_sha256"], str(self.path), "set", provider])
-            steps = ([(b"3=both: ", b"1\n")] if provider == "supabase" else [])
+            steps = [(b"3=both: ", choice+b"\n")]
             steps += [(b"Provider token (hidden): ", new_token + b"\n")]
             if provider == "vercel": steps += [(b"removes restriction): ", b"team_fixture\n")]
             steps += [(b"else to cancel: ", confirmation + b"\n")]
@@ -263,6 +263,12 @@ class ServiceSetupTests(unittest.TestCase):
         self.assertIn(b'"saved": true', run("vercel", b"save"))
         self.assertEqual(self.https.read_credential(self.path, "supabase_projects"), rotated.decode())
         self.assertEqual(self.https.read_account(self.path, "vercel_projects")["team_id"], "team_fixture")
+        self.assertIn(b'"saved": true',run("vercel",b"save",choice=b"3"))
+        self.assertEqual(self.https.read_account(self.path,"vercel_deployments")["operations"],["vercel_projects","vercel_deployments"])
+        self.assertIn(b'"saved": true',run("vercel",b"save",choice=b"2"))
+        self.assertEqual(self.https.read_account(self.path,"vercel_deployments")["operations"],["vercel_deployments"])
+        with self.assertRaises(ValueError):self.https.read_account(self.path,"vercel_projects")
+
 
     def test_bounded_hidden_terminal_and_restoration(self):
         for supplied, expected in [(b"fixture-token\n", "ok"), (b"x" * 17, "refused"), (b"\x03", "refused"), (None, "refused")]:

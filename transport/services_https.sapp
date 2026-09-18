@@ -29,15 +29,17 @@ DNS = load("documentation_https")
 JSON = load("stdio_guard")
 OPERATIONS = {"supabase_projects": ("api.supabase.com", "/v1/projects"),
               "supabase_organizations": ("api.supabase.com", "/v1/organizations"),
-              "vercel_projects": ("api.vercel.com", "/v10/projects")}
+              "vercel_projects": ("api.vercel.com", "/v10/projects"),
+              "vercel_deployments": ("api.vercel.com", "/v7/deployments")}
 FIELDS = {"supabase_projects": ("id", "name", "organization_id", "region", "created_at", "status"),
-          "supabase_organizations": ("id", "name"), "vercel_projects": ("id", "name")}
+          "supabase_organizations": ("id", "name"), "vercel_projects": ("id", "name"),
+          "vercel_deployments": ("id", "name", "project_id", "state", "created_ms")}
 MAX_BYTES = 2097152
 
 
 def provider(operation):
     if type(operation) is not str or operation not in OPERATIONS: raise ValueError("unknown service operation")
-    return "vercel" if operation == "vercel_projects" else "supabase"
+    return "vercel" if operation in ("vercel_projects","vercel_deployments") else "supabase"
 
 
 def cursor_value(value):
@@ -46,14 +48,32 @@ def cursor_value(value):
     return value
 
 
-def request_cursor(operation, args):
+def deployment_cursor(value):
+    if type(value) is not str or not re.fullmatch(r"(?:0|[1-9][0-9]{0,15})?",value):raise ValueError("invalid deployment cursor")
+    if value and int(value)>9007199254740991:raise ValueError("deployment timestamp bound")
+    return value
+
+
+def project_value(value):
+    if type(value) is not str or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}",value):raise ValueError("invalid service project")
+    return value
+
+
+def request_options(operation, args):
     provider(operation)
     if type(args) is not dict: raise ValueError("invalid service arguments")
+    if operation=="vercel_deployments":
+        if set(args)-{"cursor","project_id"} or "project_id" not in args:raise ValueError("deployment project required")
+        return {"cursor":deployment_cursor(args.get("cursor","")),"project_id":project_value(args["project_id"])}
     if operation != "vercel_projects":
         if args: raise ValueError("unsupported service arguments")
-        return ""
+        return {"cursor":""}
     if set(args) - {"cursor"}: raise ValueError("unsupported service arguments")
-    return cursor_value(args.get("cursor", ""))
+    return {"cursor":cursor_value(args.get("cursor", ""))}
+
+
+def request_cursor(operation,args):
+    return request_options(operation,args)["cursor"]
 
 
 def read_account(path, operation):
@@ -132,15 +152,21 @@ def normalize(operation, raw):
     if depth != 0 or quoted: raise ValueError("incomplete provider structure")
     rows = JSON.decode(raw)
     pagination = None
-    if operation == "vercel_projects" and type(rows) is dict:
+    if operation in ("vercel_projects","vercel_deployments") and type(rows) is dict:
         pagination = rows.get("pagination")
         if type(pagination) is not dict or "count" not in pagination or "next" not in pagination:
             raise ValueError("missing provider pagination")
-        rows = rows.get("projects")
+        rows = rows.get("deployments" if operation=="vercel_deployments" else "projects")
+    if operation=="vercel_deployments" and pagination is None:raise ValueError("deployment pagination required")
     if type(rows) is not list or len(rows) > 500: raise ValueError("provider list bound")
     out = []; ids = set(); text_bytes = 0
     for row in rows:
         if type(row) is not dict: raise ValueError("invalid provider row")
+        if operation=="vercel_deployments":
+            created=row.get("created")
+            if type(created) is not int or not 0<=created<=9007199254740991:raise ValueError("invalid deployment creation time")
+            if row.get("readyState") not in ("BLOCKED","BUILDING","CANCELED","DELETED","ERROR","INITIALIZING","QUEUED","READY"):raise ValueError("invalid deployment state")
+            row={"id":row.get("uid"),"name":row.get("name"),"project_id":project_value(row.get("projectId")),"state":row["readyState"],"created_ms":str(created)}
         item = {}
         for name in FIELDS[operation]:
             text = row.get(name)
@@ -153,13 +179,14 @@ def normalize(operation, raw):
         ids.add(item["id"]); out.append(item)
     result = {"ok": True, "provider": provider(operation), "operation": operation, "items": out,
               "tls_verified": True, "dns_pinned": True, "redirects_followed": False}
-    if operation == "vercel_projects":
+    if operation in ("vercel_projects","vercel_deployments"):
         if len(rows) > 100: raise ValueError("provider page bound")
         next_cursor = None
         if pagination is not None:
             count = pagination["count"]
             if type(count) is not int or count != len(rows): raise ValueError("invalid provider page count")
             next_cursor = pagination["next"]
+            if operation=="vercel_deployments" and next_cursor is not None and type(next_cursor) is not int:raise ValueError("invalid deployment continuation")
             if type(next_cursor) is int:
                 if not 0 <= next_cursor <= 9007199254740991: raise ValueError("invalid provider timestamp")
                 next_cursor = str(next_cursor)
@@ -169,10 +196,12 @@ def normalize(operation, raw):
     return result
 
 
-def fetch(operation, credential, cursor=""):
+def fetch(operation, credential, cursor="", project_id=""):
     if type(operation) is not str or operation not in OPERATIONS:
         raise ValueError("unknown service operation")
-    cursor = request_cursor(operation, {"cursor": cursor} if operation == "vercel_projects" else ({} if cursor == "" else {"cursor": cursor}))
+    args={"cursor":cursor,"project_id":project_id} if operation=="vercel_deployments" else ({"cursor":cursor} if operation=="vercel_projects" or cursor!="" else {})
+    if operation!="vercel_deployments" and project_id!="":raise ValueError("unexpected service project")
+    options=request_options(operation,args);cursor=options["cursor"]
     account = read_account(credential, operation)
     token = account["token"]
     host, path = OPERATIONS[operation]
@@ -181,6 +210,10 @@ def fetch(operation, credential, cursor=""):
         path += "?limit=100"
         if cursor: path += "&from=" + cursor
         if "team_id" in account: path += "&teamId=" + account["team_id"]
+    if operation=="vercel_deployments":
+        path += "?limit=100&projectId="+options["project_id"]
+        if cursor:path += "&until="+cursor
+        if "team_id" in account:path += "&teamId="+account["team_id"]
     deadline = time.monotonic() + 15
     family, address = DNS.public_addresses(host)[0]
     context = ssl.create_default_context()
@@ -239,6 +272,9 @@ def fetch(operation, credential, cursor=""):
         result = normalize(operation, bytes(body))
         if operation == "vercel_projects" and result["next_cursor"] is not None and result["next_cursor"] == cursor:
             raise ValueError("provider continuation did not advance")
+        if operation=="vercel_deployments":
+            if any(item["project_id"]!=options["project_id"] for item in result["items"]):raise ValueError("deployment project mismatch")
+            if cursor and result["next_cursor"] is not None and int(result["next_cursor"])>=int(cursor):raise ValueError("deployment continuation did not advance")
         if token in json.dumps(result, ensure_ascii=True):
             raise ValueError("credential reflected in provider metadata")
         return result
@@ -259,9 +295,9 @@ def main():
     def expired(signum, frame): raise TimeoutError("service request deadline")
     signal.signal(signal.SIGALRM, expired); signal.alarm(20)
     try:
-        if len(sys.argv) not in (3, 4, 5): raise ValueError("operation and operator credential required")
+        if len(sys.argv) not in (3, 4, 5, 6): raise ValueError("operation and operator credential required")
         if len(sys.argv) >= 4: load("documentation_child").bind_parent(sys.argv[3])
-        result = fetch(sys.argv[1], sys.argv[2], sys.argv[4] if len(sys.argv) == 5 else "")
+        result = fetch(sys.argv[1], sys.argv[2], sys.argv[4] if len(sys.argv) >= 5 else "", sys.argv[5] if len(sys.argv)==6 else "")
     except (OSError, ValueError, TypeError, RecursionError, TimeoutError, http.client.HTTPException):
         result = {"ok": False, "error": "service request unavailable or refused"}
     finally:
