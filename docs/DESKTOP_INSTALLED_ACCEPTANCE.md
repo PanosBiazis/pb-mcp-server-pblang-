@@ -112,3 +112,21 @@ semantic coverage is still not provided by that analyzer. No EnterpriseOrg serve
 real provider account, personal screenshot or personal credential was used in
 these acceptance tests. Full desktop/platform and original PB-MCP scope remain
 unfinished.
+
+## Subsequent local enrollment and configured-launcher check
+
+On 2026-09-18 the operator completed the reopened local enrollment window.
+Completion was checked by exit status and credential-file existence only;
+the operator's code was not read into the test transcript or source tree.
+
+The exact currently configured Codex desktop command then completed MCP
+initialization, listed six tools and successfully answered
+`pbremote_desktop_status`. No capture or input request was sent. Client EOF
+produced exit zero with no trailing output or diagnostics. The user service
+was subsequently absent with `MainPID=0`.
+
+This removes the missing-enrollment blocker. It is a direct test of the
+configured launcher, not a tool invocation by the Codex model. Actual-client
+capture/input acceptance and the operator's separate local consent remain
+unverified. Creating the local PB-MCP code does not grant root privileges or
+approve desktop control.

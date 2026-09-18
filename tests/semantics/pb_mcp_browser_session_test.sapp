@@ -1,0 +1,112 @@
+let S = import("src/browser_session.sapp");
+fn expect(value, message) { if not value { throw message; } }
+fn rejected(work) { return try { work(); false } catch true; }
+let calls = []; let clicks = 0; let admissions = 0; let fail = ""; let fail_end = false;
+let generation = 0;
+fn exchange(command) {
+    array_push(calls, command.method);
+    if command.method == fail { throw "PRIVATE_MARKER"; }
+    if command.method == "PB.session.open" {
+        admissions = admissions + 1; generation = generation + 1;
+        return map{ session_id: str_repeat("a", 31) + str(generation) };
+    }
+    if command.method == "PB.session.resume" { return map{ ready: true }; }
+    if command.method == "PB.session.commit" { return map{ kept: true }; }
+    if command.method == "PB.session.close" { return map{ closing: true }; }
+    if command.method == "PB.session.abort" { return map{ closed: true }; }
+    if command.method == "PB.session.end" { return map{ closed: not fail_end }; }
+    if command.method == "Browser.getVersion" { return map{ protocolVersion: "1.3", product: "fixture" }; }
+    if command.method == "Target.createTarget" { return map{ targetId: "target" }; }
+    if command.method == "Target.attachToTarget" { return map{ sessionId: "private-session" }; }
+    if command.method == "Page.getFrameTree" { return map{ frameTree: map{ frame: map{ id: "frame" } } }; }
+    if command.method == "Input.dispatchMouseEvent" and command.params.type == "mouseReleased" { clicks = clicks + 1; }
+    if command.method == "Accessibility.getFullAXTree" {
+        return map{ nodes: [map{ nodeId: "root", ignored: false, role: map{ value: "RootWebArea" }, name: map{ value: "Clicks " + str(clicks) } }] };
+    }
+    if command.method == "Performance.getMetrics" { return map{ metrics: [] }; }
+    if command.method == "Target.closeTarget" { return map{ success: true }; }
+    return map{};
+}
+let session = S.new(exchange);
+let result = session.open(map{ html: "<button>Click</button>" });
+let id = result.session_id;
+expect(result.revision == 0 and session.active() and not result.target_closed, "session retained after open");
+expect(not str_contains(json_stringify(result), "private-session"), "raw browser session omitted");
+let before = len(calls);
+expect(rejected(fn() { session.open(map{ html: "replacement" }); }), "active page cannot be implicitly replaced");
+for bad in [nil, map{}, map{ session_id: id, revision: true }, map{ session_id: id, revision: -1 },
+    map{ session_id: id, revision: 1 }, map{ session_id: str_repeat("b", 32), revision: 0 },
+    map{ session_id: id, revision: 0, url: "https://localhost" }, map{ session_id: id, revision: 0, javascript: true },
+    map{ session_id: id, revision: 0, actions: [map{ type: "click", x: 1024, y: 0 }] }] {
+    expect(rejected(fn() { session.step(bad); }), "malformed/stale operation rejected before effects");
+}
+expect(len(calls) == before and session.active(), "invalid request leaves admitted page intact");
+let action = map{ session_id: id, revision: 0, actions: [map{ type: "click", x: 10, y: 10 }] };
+result = session.step(action);
+expect(result.revision == 1 and clicks == 1 and result.nodes[0].name == "Clicks 1", "first persistent action");
+before = len(calls);
+expect(rejected(fn() { session.step(action); }), "same revision cannot replay an action");
+expect(len(calls) == before and clicks == 1, "stale action has no effects");
+action.revision = 1; result = session.step(action);
+expect(clicks == 2 and result.revision == 2 and admissions == 1, "second step uses same admitted page");
+let closed = session.close(map{ session_id: id });
+expect(closed.session_closed and not session.active(), "explicit close ends session");
+before = len(calls); closed = session.close(map{ session_id: id });
+expect(closed.already_closed and len(calls) == before, "confirmed close is idempotent");
+expect(rejected(fn() { session.step(map{ session_id: id, revision: 2 }); }), "closed session cannot act");
+result = session.open(map{ html: "second" }); let second = result.session_id;
+expect(second != id and result.revision == 0, "new session has independent identity");
+before = len(calls);
+expect(rejected(fn() { session.close(map{ session_id: id }); }), "stale close cannot affect new page");
+expect(len(calls) == before and session.active(), "new page unaffected by stale close");
+fail = "Performance.getMetrics";
+expect(rejected(fn() { session.step(map{ session_id: second, revision: 0, actions: [map{ type: "click", x: 10, y: 10 }] }); }), "failure after effect closes session");
+expect(not session.active() and clicks == 3 and calls[len(calls) - 1] == "PB.session.end", "owner cleanup reached after partial effect");
+fail = ""; result = session.open(map{ html: "third" }); let third = result.session_id;
+fail = "Target.closeTarget"; fail_end = true;
+expect(rejected(fn() { session.close(map{ session_id: third }); }), "unconfirmed cleanup reported as failure");
+expect(calls[len(calls) - 1] == "PB.session.end", "owner cleanup attempted despite CDP close failure");
+expect(rejected(fn() { session.close(map{ session_id: third }); }), "unconfirmed cleanup never reported as already closed");
+fail = ""; fail_end = false;
+before = len(calls);
+expect(rejected(fn() { session.open(map{ html: "must not replace a possibly live browser" }); }), "unconfirmed cleanup poisons connection");
+expect(not session.abort(), "abort without tracked target must not claim successful cleanup");
+expect(len(calls) == before, "poisoned controller cannot acquire another browser");
+let malformed = S.new(fn(command) { return map{ session_id: "bad" }; });
+expect(rejected(fn() { malformed.open(map{ html: "x" }); }) and not malformed.active(), "invalid owner lease refused");
+let bad_open_calls = 0;
+let unopened = S.new(fn(command) { bad_open_calls = bad_open_calls + 1; return map{}; });
+expect(rejected(fn() { unopened.open(map{ html: "x", actions: [map{ type: "text", text: "" }] }); }), "invalid open rejected");
+expect(bad_open_calls == 0, "invalid opening cannot request a lease");
+// Exercise failed acknowledgements separately from malformed caller arguments.
+let broken = S.new(exchange);
+fail = "PB.session.commit"; fail_end = true;
+expect(rejected(fn() { broken.open(map{ html: "commit failed" }); }), "opening commit failure rejected");
+fail = ""; fail_end = false; before = len(calls);
+expect(rejected(fn() { broken.open(map{ html: "x" }); }), "failed opening cleanup prevents later admission");
+expect(len(calls) == before, "failed opening remains blocked even after owner recovers");
+let retained = S.new(exchange);
+result = retained.open(map{ html: "commit can fail after click" });
+fail = "PB.session.commit"; fail_end = true;
+let prior_clicks = clicks;
+expect(rejected(fn() { retained.step(map{ session_id: result.session_id, revision: 0,
+    actions: [map{ type: "click", x: 10, y: 10 }] }); }), "late commit failure rejected");
+expect(clicks == prior_clicks + 1 and not retained.active(), "late commit failure never replays effects");
+fail = ""; fail_end = false;
+let admission_calls = [];
+let refused = S.new(fn(command) {
+    array_push(admission_calls, command.method);
+    throw "PRIVATE_MARKER";
+});
+expect(rejected(fn() { refused.open(map{ html: "x" }); }), "failed admission handled");
+expect(len(admission_calls) == 2 and admission_calls[1] == "PB.session.abort", "failed admission always attempts independent abort");
+expect(rejected(fn() { refused.open(map{ html: "x" }); }) and len(admission_calls) == 2, "unknown admission state cannot retry");
+let recovered_calls = [];
+let recovered = S.new(fn(command) {
+    array_push(recovered_calls, command.method);
+    if command.method == "PB.session.abort" { return map{ closed: true }; }
+    return map{ session_id: "malformed" };
+});
+expect(rejected(fn() { recovered.open(map{ html: "x" }); }), "malformed lease cleaned up");
+expect(rejected(fn() { recovered.open(map{ html: "x" }); }) and len(recovered_calls) == 4, "confirmed cleanup permits explicit later admission");
+print "pb_mcp_browser_session_pass";

@@ -103,3 +103,7 @@ Five samples cannot establish tail latency, total RAM use, CPU/GPU/NPU efficienc
 or zero overhead. Actions necessarily add CDP round trips and page processing.
 The unchanged no-action path still uses eleven commands (twelve with capture).
 Platform-wide performance and PB-MCP completion remain unverified.
+
+The next internal implementation supports the same page across multiple steps;
+see [retained-session contracts and acceptance](BROWSER_SESSIONS.md). This has
+not yet changed the installed MCP catalog or this tool's fresh-page behavior.

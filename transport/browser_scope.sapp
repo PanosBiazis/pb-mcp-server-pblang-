@@ -90,16 +90,38 @@ def same_json(actual, expected):
 
 
 class BrowserScope:
-    def __init__(self, root, engine, version, args, deadline):
+    def __init__(self, root, engine, version, args, deadline, *, retain=False):
+        if type(retain) is not bool:
+            raise ValueError("invalid internal browser retention option")
         self.root = Path(root); self.engine = Path(engine); self.version = version
         self.args = arguments(args); self.deadline = deadline
-        self.methods = METHODS[:8] + [item["method"] for item in self.args["actions"]] + METHODS[8:-1] + (["Page.captureScreenshot"] if self.args["screenshot"] else []) + METHODS[-1:]
+        self.retain = retain; self.action_offset = 8; self.wire_base = 0
+        self.methods = METHODS[:8] + [item["method"] for item in self.args["actions"]] + METHODS[8:-1] + (["Page.captureScreenshot"] if self.args["screenshot"] else []) + ([] if retain else METHODS[-1:])
         self.unit = "pb-mcp-browser-" + uuid.uuid4().hex
         self.env = {"PATH": "/usr/bin:/bin", "XDG_RUNTIME_DIR": "/run/user/" + str(os.getuid())}
         self.process = None; self.cancelled = False; self.lock = threading.Lock()
         self.stop_lock = threading.Lock(); self.stopped = False; self.cgroup = None
         self.pending = bytearray(); self.received = 0; self.events = 0
         self.step = 0; self.target = None; self.session = None; self.frame = None; self.closed = False
+
+    def inspection_complete(self):
+        return self.step == len(self.methods) and not self.closed and not self.cancelled
+
+    def begin_step(self, value):
+        # Internal owner API only: no MCP route exists until lease/revision
+        # admission and connection teardown are implemented by the guard.
+        # Keep the original absolute deadline; activity never extends it.
+        if not self.retain or not self.inspection_complete() or self.session is None or time.monotonic() >= self.deadline:
+            raise ValueError("browser is not ready for a retained step")
+        if type(value) is not dict or not set(value) <= {"actions", "screenshot"}:
+            raise ValueError("invalid retained browser step")
+        screenshot = value.get("screenshot", False)
+        if type(screenshot) is not bool:
+            raise ValueError("invalid browser screenshot option")
+        plan = actions(value.get("actions", []), self.args["width"], self.args["height"])
+        self.args = dict(self.args, actions=plan, screenshot=screenshot)
+        self.wire_base += self.step; self.step = 0; self.action_offset = 0
+        self.methods = [item["method"] for item in plan] + METHODS[8:-1] + (["Page.captureScreenshot"] if screenshot else [])
 
     def start(self):
         with self.lock:
@@ -242,14 +264,14 @@ class BrowserScope:
             raise ValueError("isolated browser not observed")
 
     def exchange(self, command, seq):
-        if type(command) is not dict or type(seq) not in (int, float) or seq != self.step + 1 or self.closed:
+        if type(command) is not dict or type(seq) not in (int, float) or seq != self.step + 1 or self.closed or self.cancelled:
             raise ValueError("invalid browser command sequence")
         method = command.get("method")
         closing = method == "Target.closeTarget" and self.target is not None
-        if self.step >= len(self.methods) or (method != self.methods[self.step] and not closing):
+        if not closing and (self.step >= len(self.methods) or method != self.methods[self.step]):
             raise ValueError("browser command order mismatch")
-        if not closing and 8 <= self.step < 8 + len(self.args["actions"]):
-            params = self.args["actions"][self.step - 8]["params"]
+        if not closing and self.action_offset <= self.step < self.action_offset + len(self.args["actions"]):
+            params = self.args["actions"][self.step - self.action_offset]["params"]
         else:
             params = {"Browser.getVersion": {}, "Target.createTarget": {"url": "about:blank"},
             "Target.attachToTarget": {"targetId": self.target, "flatten": True},
@@ -266,13 +288,14 @@ class BrowserScope:
         if not same_json(command, expected):
             raise ValueError("browser command arguments mismatch")
         self.start(); self.step += 1
-        sent = dict(command, id=self.step); self.send(sent)
+        wire_id = self.wire_base + self.step
+        sent = dict(command, id=wire_id); self.send(sent)
         while True:
             response = self.receive()
             if type(response) is not dict:
                 raise ValueError("invalid browser response")
             if "id" in response:
-                if type(response["id"]) is not int or response["id"] != self.step or "error" in response or type(response.get("result")) is not dict:
+                if type(response["id"]) is not int or response["id"] != wire_id or "error" in response or type(response.get("result")) is not dict:
                     raise ValueError("browser response mismatch")
                 if response.get("sessionId") != expected.get("sessionId"):
                     raise ValueError("browser response session mismatch")
