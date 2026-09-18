@@ -93,7 +93,7 @@ def disconnects(argv, release, env, runtime, Client, owned_children, command, lo
 def run(release, pin, stage, env, Client, owned_children, command):
     state = properties()
     if state.get("LoadState") != "not-found": raise RuntimeError("desktop unit already exists; test refused")
-    env = dict(env, XDG_RUNTIME_DIR="/run/user/" + str(os.getuid()))
+    env = dict(env, XDG_RUNTIME_DIR="/run/user/" + str(os.getuid()), PB_DESKTOP_PROFILE="contained-fixture")
     control = stage / "control"
     argv = ["/usr/bin/python3", "-I", "-B", str(release / "transport/desktop_service.py"), pin, str(control)]
     process = None; owned = False
@@ -170,6 +170,12 @@ p=pathlib.Path(sys.argv[1])/'.synthetic-write-probe'
 try:
  fd=os.open(p,os.O_CREAT|os.O_EXCL|os.O_WRONLY,0o600);os.close(fd);p.unlink();result['control_read_only']=False
 except OSError as e:result['control_read_only']=e.errno==errno.EROFS
+q=pathlib.Path(sys.argv[1])/'profiles'/'contained-fixture'/'.synthetic-write-probe'
+q.write_text('fixture');q.unlink();result['own_profile_writable']=True
+q=pathlib.Path(sys.argv[1])/'profiles'/'.synthetic-write-probe'
+try:
+ q.write_text('fixture');q.unlink();result['profiles_parent_read_only']=False
+except OSError as e:result['profiles_parent_read_only']=e.errno==errno.EROFS
 result['cgroup_read_only']=bool(os.statvfs('/sys/fs/cgroup').f_flag & os.ST_RDONLY)
 result['root_read_only']=bool(os.statvfs('/').f_flag & os.ST_RDONLY)
 result['user_bus_hidden']=not pathlib.Path('/run/user',str(os.getuid()),'bus').exists()
@@ -185,9 +191,9 @@ print(json.dumps(result))'''
             args = args[:index+3] + ["-c", probe, str(control), str(os.getpid())]
             checked = subprocess.run(args, env=probe_environment, capture_output=True, text=True, timeout=15)
             assert checked.returncode == 0, checked.stderr
-            result = json.loads(checked.stdout); assert len(result) == 9 and all(result.values()), result
+            result = json.loads(checked.stdout); assert len(result) == 11 and all(result.values()), result
             assert not runtime.exists()
-            print("PASS effective service restrictions: denied IP sockets/control writes, read-only root/cgroups, hidden user bus, bounded temporary mounts and removable writable runtime", flush=True)
+            print("PASS effective service restrictions: only own profile writable; denied IP sockets/control and profile-parent writes, read-only root/cgroups, hidden user bus, bounded temporary mounts and removable writable runtime", flush=True)
             disconnects(argv, release, env, runtime, Client, owned_children, command, log)
         except BaseException:
             log.flush(); print((stage / "service-diagnostics").read_text()[-2000:], flush=True); raise

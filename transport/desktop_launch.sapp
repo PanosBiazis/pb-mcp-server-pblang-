@@ -35,6 +35,10 @@ REQUIRED = {
     "pb-mcp-server/src/desktop_operator_gtk.sapp",
     "pb-mcp-server/transport/operator_gtk_abi.so",
     "pb-mcp-server/transport/desktop_context_abi.so",
+    "pb-mcp-server/transport/desktop_overlay_abi.so",
+    "pb-mcp-server/transport/desktop_trust_abi.so",
+    "pb-mcp-server/src/desktop_overlay.sapp",
+    "pb-mcp-server/src/desktop_trust.sapp",
     "pb-mcp-server/pblang.toml", "pb-mcp-server/pblang.lock",
     "pbremote/pblang.toml", "pbremote/pblang.lock",
     "pblang/stdlib/master_control.sapp",
@@ -207,6 +211,14 @@ def run(root, expected, control, environment, incoming=0, outgoing=1, viewer=Fal
                "PB_MASTER_CONTROL_HOME": str(session_control), "PB_MASTER_CONTROL": "1",
                "PB_MASTER_CONTROL_AUDIT": "events", "PB_INPUT_CONTROL": "1", "PB_INPUT_BACKEND": "x11"}
         ui_env = ui_environment(private, display, environment)
+        profile = environment.get("PB_DESKTOP_PROFILE", "")
+        if profile:
+            if not re.fullmatch(r"[a-z][a-z0-9-]{0,31}", profile): raise LaunchError("invalid local profile")
+            profile_dir = control / "profiles" / profile
+            if profile_dir != profile_dir.resolve(): raise LaunchError("invalid local profile path")
+            _directory(profile_dir.parent,0o700); _directory(profile_dir,0o700)
+            ui_env.update(PB_DESKTOP_PROFILE=profile, PB_DESKTOP_PROFILE_DIR=str(profile_dir),
+                PB_LOCAL_CONTROL_FILE=str(session_control / ".pb_master_control_unlock"))
         binary = str(root / "pblang/target/release/pblang"); package = root / "pb-mcp-server"
         left, right = socket.socketpair()
         try:

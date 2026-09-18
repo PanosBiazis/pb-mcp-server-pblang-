@@ -2,6 +2,8 @@
 // fd 0 must be the dedicated inherited operator socket, never MCP stdin.
 let Operator = import("src/desktop_operator.sapp");
 let GTK = import("src/desktop_gtk.sapp");
+let Overlay = import("src/desktop_overlay.sapp");
+let Trust = import("src/desktop_trust.sapp");
 fn run() {
     let native = GTK.open(); let g = native.g; let c = native.c;
     fn send(message) {
@@ -11,10 +13,12 @@ fn run() {
         }
     }
     let model = Operator.new(send);
-    let resources = map{ window: 0, buffer: 0 };
+    let resources = map{ window: 0, buffer: 0, overlay: nil, trust: nil, dialog: nil };
     let phase = "initialize";
     fn render() {
         if not g("gtk_init_check", "->bool", []) { throw "display unavailable"; }
+        resources.overlay = Overlay.open();
+        resources.trust = Trust.open();
         phase = "window";
         let window = g("gtk_window_new", "->ptr", []); resources.window = window;
         g("gtk_window_set_title", "ptr,string->void", [window, "PB-MCP Local Control"]);
@@ -51,6 +55,61 @@ fn run() {
         }
         let identity = label(model.snapshot().identity);
         let context = label(model.snapshot().context);
+        let remember = 0; let ask_connection = 0; let forget = 0;
+        let saved = nil; let admitted = false; let preferences = map{ pending_save: nil };
+        let policy_checked_at = 0;
+        if resources.trust != nil {
+            label("Local connection profile: " + resources.trust.profile + " (not verified AI identity)");
+            remember = g("gtk_check_button_new_with_label", "string->ptr", ["Remember input approval for this AI connection"]);
+            ask_connection = g("gtk_check_button_new_with_label", "string->ptr", ["Confirm each new connection without asking for the code"]);
+            g("gtk_check_button_set_active", "ptr,bool->void", [ask_connection, true]);
+            forget = g("gtk_toggle_button_new_with_label", "string->ptr", ["Forget saved approval and STOP"]);
+            for widget in [remember, ask_connection, forget] { g("gtk_box_append", "ptr,ptr->void", [box, widget]); }
+            saved = resources.trust.policy();
+            if saved != nil {
+                g("gtk_check_button_set_active", "ptr,bool->void", [remember, true]);
+                g("gtk_check_button_set_active", "ptr,bool->void", [ask_connection, saved.mode == "each_connection"]);
+            }
+        }
+        fn dismiss() {
+            if resources.dialog != nil {
+                resources.dialog.secret = "";
+                g("gtk_window_destroy", "ptr->void", [resources.dialog.window]);
+                resources.dialog = nil;
+            }
+        }
+        fn confirm_dialog(policy, secret, token, is_saved) {
+            phase = "confirmation dialog";
+            if resources.dialog != nil { return; }
+            let dialog = g("gtk_window_new", "->ptr", []);
+            g("gtk_window_set_title", "ptr,string->void", [dialog, "Confirm remembered AI input access"]);
+            g("gtk_window_set_transient_for", "ptr,ptr->void", [dialog, window]);
+            g("gtk_window_set_modal", "ptr,bool->void", [dialog, true]);
+            g("gtk_window_set_hide_on_close", "ptr,bool->void", [dialog, true]);
+            g("gtk_window_set_default_size", "ptr,i32,i32->void", [dialog, 510, 290]);
+            let body = g("gtk_box_new", "i32,i32->ptr", [1, 14]);
+            for side in ["top", "bottom", "start", "end"] { g("gtk_widget_set_margin_" + side, "ptr,i32->void", [body, 18]); }
+            phase = "confirmation text";
+            let explanation = "Profile: " + resources.trust.profile + "\nPermissions: " + str_join(policy.scopes, ", ")
+                + "\nThis controls the whole X11 desktop. Any program using this local connection profile receives these permissions. AI names are not authentication.\n";
+            explanation = explanation + if policy.mode == "until_revoked" {
+                "Future connections will be approved without another prompt until you forget this approval."
+            } else { "Each new connection requires confirmation, without re-entering the code." };
+            explanation = explanation + "\nSTOP ends this connection. Forget removes future approval. Screen sharing still requires its separate switch.";
+            phase = "confirmation widgets";
+            let notice = g("gtk_label_new", "string->ptr", [explanation]);
+            g("gtk_label_set_wrap", "ptr,bool->void", [notice, true]);
+            g("gtk_box_append", "ptr,ptr->void", [body, notice]);
+            let cancel = g("gtk_toggle_button_new_with_label", "string->ptr", ["Cancel"]);
+            let accept = g("gtk_toggle_button_new_with_label", "string->ptr", ["Confirm this choice"]);
+            let emergency = g("gtk_toggle_button_new_with_label", "string->ptr", ["STOP — disconnect immediately"]);
+            for widget in [cancel, accept, emergency] { g("gtk_box_append", "ptr,ptr->void", [body, widget]); }
+            g("gtk_window_set_child", "ptr,ptr->void", [dialog, body]);
+            phase = "confirmation present";
+            resources.dialog = map{ window: dialog, cancel: cancel, accept: accept,
+                emergency: emergency, policy: policy, secret: secret, token: token, is_saved: is_saved };
+            g("gtk_window_present", "ptr->void", [dialog]);
+        }
         g("gtk_window_set_child", "ptr,ptr->void", [window, box]);
         g("gtk_window_present", "ptr->void", [window]);
         phase = "channel";
@@ -90,6 +149,8 @@ fn run() {
                 }
             }
             let view = model.snapshot();
+            phase = "overlay";
+            resources.overlay.update(view.overlay, now_ms());
             phase = "update";
             if view.review_token != previous_token {
                 g("gtk_editable_set_text", "ptr,string->void", [nonce, ""]);
@@ -120,9 +181,66 @@ fn run() {
                     let secret = "";
                     if a.name == "approve" { secret = g("gtk_editable_get_text", "ptr->string", [nonce]); }
                     if a.name == "approve" { g("gtk_editable_set_text", "ptr,string->void", [nonce, ""]); }
-                    if enabled { model.action(a.name, secret, foreground); }
+                    if enabled {
+                        if a.name == "approve" and remember != 0
+                            and g("gtk_check_button_get_active", "ptr->bool", [remember])
+                            and resources.trust.matches(secret) {
+                            let ask_each = g("gtk_check_button_get_active", "ptr->bool", [ask_connection]);
+                            let mode = "until_revoked";
+                            if ask_each { mode = "each_connection"; }
+                            confirm_dialog(map{ mode: mode, scopes: view.scopes }, secret, view.review_token, false);
+                        } else { model.action(a.name, secret, foreground); }
+                    }
                 }
                 g("gtk_widget_set_sensitive", "ptr,bool->void", [a.widget, enabled]);
+            }
+            if resources.trust != nil and not model.snapshot().stopped {
+                if g("gtk_toggle_button_get_active", "ptr->bool", [forget]) {
+                    let forgotten = resources.trust.forget(); model.stop();
+                    if not forgotten { throw "saved approval could not be removed"; }
+                    break; // Revocation must win over any pending preference save.
+                }
+                if preferences.pending_save != nil and view.remembered_input {
+                    let write_ok = resources.trust.save(preferences.pending_save.mode, preferences.pending_save.scopes, false, preferences.pending_save.secret);
+                    preferences.pending_save.secret = ""; preferences.pending_save = nil;
+                    if not write_ok { throw "saved approval unavailable"; }
+                    saved = resources.trust.policy(); admitted = true;
+                }
+                if saved != nil and not admitted and view.connected {
+                    admitted = true;
+                    if saved.mode == "until_revoked" {
+                        let current = resources.trust.policy();
+                        if current != nil and json_stringify(current) == json_stringify(saved) {
+                            model.authorize_session(current.scopes, resources.trust.local_secret());
+                        }
+                    } else { confirm_dialog(saved, "", "", true); }
+                }
+                if resources.dialog != nil {
+                    let dialog = resources.dialog;
+                    if g("gtk_toggle_button_get_active", "ptr->bool", [dialog.emergency]) { model.stop(); dismiss(); }
+                    elif not g("gtk_widget_get_visible", "ptr->bool", [dialog.window])
+                        or g("gtk_toggle_button_get_active", "ptr->bool", [dialog.cancel]) { dismiss(); }
+                    elif g("gtk_toggle_button_get_active", "ptr->bool", [dialog.accept]) {
+                        g("gtk_toggle_button_set_active", "ptr,bool->void", [dialog.accept, false]);
+                        if g("gtk_window_is_active", "ptr->bool", [dialog.window]) {
+                            if dialog.is_saved {
+                                let current = resources.trust.policy();
+                                if current != nil and json_stringify(current) == json_stringify(saved) {
+                                    model.authorize_session(current.scopes, resources.trust.local_secret());
+                                }
+                            } elif view.can_approve and view.review_token == dialog.token {
+                                preferences.pending_save = map{ mode: dialog.policy.mode, scopes: dialog.policy.scopes, secret: dialog.secret };
+                                model.authorize_session(dialog.policy.scopes, dialog.secret);
+                            }
+                            dismiss();
+                        }
+                    }
+                }
+                let checked_now = now_ms();
+                if view.remembered_input and saved != nil and (checked_now < policy_checked_at or checked_now - policy_checked_at >= 1000) {
+                    let current = resources.trust.policy(); policy_checked_at = checked_now;
+                    if current == nil or json_stringify(current) != json_stringify(saved) { model.stop(); }
+                }
             }
             if shown and not model.snapshot().stopped {
                 let now = now_ms();
@@ -135,6 +253,9 @@ fn run() {
     }
     let ok = try render() catch false;
     model.stop();
+    if resources.dialog != nil { try g("gtk_window_destroy", "ptr->void", [resources.dialog.window]) catch nil; }
+    if resources.trust != nil { try resources.trust.close() catch nil; }
+    if resources.overlay != nil { try resources.overlay.close() catch nil; }
     if resources.window != 0 { try g("gtk_window_destroy", "ptr->void", [resources.window]) catch nil; }
     if resources.buffer != 0 { try c("free", "ptr->void", [resources.buffer]) catch nil; }
     native.close();

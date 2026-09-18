@@ -74,6 +74,15 @@ def command(root, pin, control, environment, launch, viewer=False):
     x_socket = Path("/tmp/.X11-unix") / ("X" + str(int(number)))
     import stat
     if not stat.S_ISSOCK(x_socket.lstat().st_mode): raise ValueError("local display socket required")
+    profile = environment.get("PB_DESKTOP_PROFILE", "")
+    profile_dir = None
+    if profile:
+        if not re.fullmatch(r"[a-z][a-z0-9-]{0,31}", profile): raise ValueError("invalid local connection profile")
+        profiles = control / "profiles"
+        profiles.mkdir(mode=0o700, exist_ok=True); launch._directory(profiles,0o700)
+        profile_dir = profiles / profile
+        profile_dir.mkdir(mode=0o700, exist_ok=True); launch._directory(profile_dir,0o700)
+        if profile_dir != profile_dir.resolve(): raise ValueError("invalid local profile path")
     properties = [
         "ExitType=main", "KillMode=control-group", "SendSIGKILL=yes", "TimeoutStopSec=2s",
         "Restart=no", "RuntimeDirectory=" + RUNTIME, "RuntimeDirectoryMode=0700",
@@ -85,6 +94,7 @@ def command(root, pin, control, environment, launch, viewer=False):
         "LimitCORE=0", "LimitFSIZE=8M", "UMask=0077",
         "BindReadOnlyPaths=" + " ".join(quoted_path(p) for p in (root, control, display["XAUTHORITY"], x_socket)),
     ]
+    if profile_dir is not None: properties.append("BindPaths=" + quoted_path(profile_dir))
     args = ["/usr/bin/systemd-run", "--user", "--quiet", "--wait", "--collect", "--pipe",
             "--service-type=exec", "--unit=" + UNIT, "--expand-environment=no"]
     args += ["--property=" + value for value in properties]
@@ -93,6 +103,7 @@ def command(root, pin, control, environment, launch, viewer=False):
     args += ["--", "/usr/bin/env", "-i", "PATH=/usr/bin:/bin", "LANG=C.UTF-8",
              "HOME=" + str(runtime / RUNTIME), "TMPDIR=" + str(runtime / RUNTIME),
              "DISPLAY=" + display["DISPLAY"], "XAUTHORITY=" + display["XAUTHORITY"],
+             *(["PB_DESKTOP_PROFILE=" + profile] if profile else []),
              "/usr/bin/python3", "-I", "-B", str(root / "transport/desktop_launch.py"), pin, str(control)]
     if viewer: args.append("--viewer")
     manager_env = {"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8", "XDG_RUNTIME_DIR": str(runtime),

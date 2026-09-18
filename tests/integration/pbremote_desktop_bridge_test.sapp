@@ -178,4 +178,37 @@ counters.context_revoke = false; context_bridge.local.stop();
 context_bridge = make(); context_bridge.local.share(true, map{ source: "local_ui", foreground: true, at_ms: num_floor(now_ms()) });
 counters.context_stop = true;
 check(not context_bridge.call("pbremote_desktop_context").ok and context_bridge.local.review().desktop_context == nil, "Stop suppresses context and clears cache");
+counters.context_stop = false;
+let remembered = make();
+check(not remembered.call("authorize_session", map{ scopes: ["keyboard"], nonce: "bridge-test-nonce" }).ok, "remembered permission is not an MCP method");
+check(remembered.local.authorize_session(["keyboard"], "bridge-test-nonce").ok, "local remembered admission");
+let initial_effects = counters.effects;
+for iteration 514 { check(key(remembered).ok, "renew before execution without replay"); }
+check(counters.effects == initial_effects + 514, "exactly one effect per call across event renewal");
+check(remembered.call("pbremote_desktop_status").remembered_input, "remembered state visible without secret");
+check(not remembered.call("pbremote_control_request", map{ scopes: ["pointer"] }).ok, "remembered scope cannot expand");
+check(not remembered.call("pbremote_desktop_input", map{ kind: "click", payload: map{ button: 1 } }).ok, "unapproved pointer rejected");
+check(remembered.local.deny().ok and not key(remembered).ok, "Deny terminates renewal");
+check(not remembered.call("pbremote_desktop_status").remembered_input, "deny clears remembered current session");
+check(remembered.local.authorize_session(["keyboard"], "bridge-test-nonce").ok, "explicit new local session admission");
+counters.fail = true; initial_effects = counters.effects;
+check(not key(remembered).ok and counters.effects == initial_effects + 1, "remembered failure not retried");
+check(not key(remembered).ok and not remembered.call("pbremote_desktop_status").remembered_input, "failure latches Stop and erases renewal authority");
+counters.fail = false;
+let wrong = make();
+check(not wrong.local.authorize_session(["keyboard"], "incorrect-local-code").ok and wrong.call("pbremote_desktop_status").stopped, "wrong local credential stops remembered admission");
+let continuity = make();
+check(continuity.local.authorize_session(["keyboard"], "bridge-test-nonce").ok, "continuity fixture");
+for iteration 511 { check(continuity.call("pbremote_desktop_input", map{ kind: "key", payload: map{ key: "Escape" } }).ok, "consume fixture event"); }
+check(continuity.call("pbremote_desktop_input", map{ kind: "key", payload: map{ text: "rm -" } }).ok, "partial text before renewal");
+initial_effects = counters.effects;
+check(not continuity.call("pbremote_desktop_input", map{ kind: "key", payload: map{ text: "rf /" } }).ok, "rolling text policy survives automatic renewal");
+check(counters.effects == initial_effects and continuity.call("pbremote_desktop_status").stopped, "renewal does not bypass policy or repeat input");
+let composite = make();
+check(composite.local.authorize_session(["pointer"], "bridge-test-nonce").ok, "composite fixture");
+for iteration 511 { check(composite.call("pbremote_desktop_input", map{ kind: "pointer_relative", payload: map{ dx: 0, dy: 0 } }).ok, "consume pointer quota"); }
+initial_effects = counters.effects;
+check(composite.call("pbremote_desktop_input", map{ kind: "pointer", payload: map{ x: 1, y: 1, button: 1 } }).ok, "renew before two-effect action needs more than one remaining event");
+check(counters.effects == initial_effects + 2, "composite executes move and click exactly once");
+composite.local.stop();
 print "pbremote_desktop_bridge_pass";

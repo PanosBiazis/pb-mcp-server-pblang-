@@ -1,0 +1,86 @@
+// Fixed owner-private local preference I/O. Authorization policy is PBLang.
+let boundary_language = "c";
+export boundary_language;
+@c {
+#define _GNU_SOURCE
+#include <sys/stat.h>
+#include <sys/random.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <stdlib.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include <errno.h>
+static int dir=-1;
+static char secret[258],record[2049];
+static int checked(int fd,mode_t mode,size_t maximum) {
+    struct stat s;
+    return fd>=0 && !fstat(fd,&s) && S_ISREG(s.st_mode) && s.st_uid==getuid()
+        && (s.st_mode&0777)==mode && s.st_nlink==1 && s.st_size>=0 && (uint64_t)s.st_size<=maximum;
+}
+static int read_file(int fd,char *out,size_t maximum) {
+    size_t used=0;
+    while(used<=maximum) {
+        ssize_t n=read(fd,out+used,maximum+1-used);
+        if(n<0) { if(errno==EINTR) continue; return 0; }
+        if(!n) { out[used]=0; return used<=maximum && !memchr(out,0,used); }
+        used+=(size_t)n;
+        if(used>maximum) return 0;
+    }
+    return 0;
+}
+int64_t pbt_close(void) {
+    if(dir>=0) close(dir);
+    dir=-1; explicit_bzero(secret,sizeof(secret)); explicit_bzero(record,sizeof(record)); return 1;
+}
+int64_t pbt_open(void) {
+    pbt_close();
+    const char *path=getenv("PB_DESKTOP_PROFILE_DIR"),*key=getenv("PB_LOCAL_CONTROL_FILE");
+    if(!path || !key || path[0]!='/' || key[0]!='/') return 0;
+    dir=open(path,O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
+    struct stat s;
+    if(dir<0 || fstat(dir,&s) || s.st_uid!=getuid() || (s.st_mode&0777)!=0700) { pbt_close(); return 0; }
+    int fd=open(key,O_RDONLY|O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC);
+    int ok=checked(fd,0600,257) && read_file(fd,secret,256);
+    if(fd>=0) close(fd);
+    if(!ok || strlen(secret)<8) { pbt_close(); return 0; }
+    // Enrollment stores no surrounding whitespace. Reject unsupported legacy
+    // formatting instead of changing the local authentication value silently.
+    for(size_t i=0;i<strlen(secret);i++) if((unsigned char)secret[i]<32 || secret[i]==127) { pbt_close(); return 0; }
+    return 1;
+}
+const char *pbt_key(void) { return secret; }
+const char *pbt_read(void) {
+    record[0]=0;
+    if(dir<0) return record;
+    int fd=openat(dir,"approval.json",O_RDONLY|O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC);
+    if(fd<0) return record;
+    int ok=checked(fd,0600,2047) && read_file(fd,record,2047);
+    close(fd); if(!ok) record[0]=0; return record;
+}
+int64_t pbt_write(const char *text) {
+    if(dir<0 || !text) return 0;
+    size_t n=strnlen(text,2049); if(n>2047) return 0;
+    unsigned char random[16];
+    if(getrandom(random,sizeof(random),0)!=(ssize_t)sizeof(random)) return 0;
+    char name[48]=".approval-";
+    for(size_t i=0;i<sizeof(random);i++) snprintf(name+10+i*2,3,"%02x",random[i]);
+    int fd=openat(dir,name,O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW|O_CLOEXEC,0600);
+    if(fd<0) return 0;
+    size_t used=0; int ok=1;
+    while(used<n) { ssize_t count=write(fd,text+used,n-used); if(count<0 && errno==EINTR) continue;
+        if(count<=0) { ok=0; break; } used+=(size_t)count; }
+    if(fsync(fd)) ok=0;
+    if(close(fd)) ok=0;
+    if(ok && renameat(dir,name,dir,"approval.json")) ok=0;
+    if(!ok) unlinkat(dir,name,0);
+    if(ok && fsync(dir)) ok=0;
+    return ok;
+}
+int64_t pbt_forget(void) {
+    if(dir<0) return 0;
+    if(unlinkat(dir,"approval.json",0) && errno!=ENOENT) return 0;
+    return fsync(dir)==0;
+}
+}
