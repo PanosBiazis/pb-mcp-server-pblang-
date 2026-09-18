@@ -11,18 +11,20 @@ import subprocess
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
-SOURCES = ("src/browser_inspection.sapp", "src/browser_protocol.sapp", "src/browser_image.sapp", "src/desktop_png.sapp", "tools/browser_stdio.sapp",
-    "transport/stdio_guard.py", "transport/documentation_child.py")
+SOURCES = ("src/browser_inspection.sapp", "src/browser_protocol.sapp", "src/browser_image.sapp", "src/desktop_png.sapp", "tools/browser_stdio.sapp")
 
 
-BOUNDARIES = ("browser_guard", "browser_scope", "browser_frontend", "browser_bootstrap", "browser_worker", "browser_engine")
+PROFILES = {'browser': ('browser_guard', 'browser_scope', 'browser_frontend', 'browser_bootstrap', 'browser_worker', 'browser_engine', 'stdio_guard', 'documentation_child'), 'documentation': ('stdio_guard', 'documentation_guard', 'documentation_https', 'documentation_child'), 'offline': ('stdio_guard',), 'desktop': ('desktop_launch', 'desktop_guard', 'desktop_enroll', 'desktop_service')}
+PROFILES["desktop_abi"] = ("operator_gtk_abi",)
+BOUNDARIES = PROFILES["browser"]
 
-
-def extract_boundaries(products=None):
+def extract_boundaries(products=None, profile="browser"):
     """Use PBLang's polyglot extractor, without executing the foreign blocks."""
     products = Path(products) if products is not None else ROOT.parent
+    if profile not in PROFILES: raise ValueError("unknown transport profile")
+    selected = PROFILES[profile]
     sources = {}
-    for name in BOUNDARIES:
+    for name in selected:
         path = products / "pb-mcp-server/transport" / (name + ".sapp")
         if path.is_symlink() or not path.is_file() or path.stat().st_size > 262144:
             raise ValueError("invalid polyglot boundary source")
@@ -41,20 +43,20 @@ def extract_boundaries(products=None):
                 if not entry.startswith(("stdlib:", "stdlib/")): raise ValueError("unsupported extraction dependency")
                 copy(entry[7:])
         copy("polyglot_build.sapp"); copy("portable_lock.sapp")
-        shutil.copy2(products / "pb-mcp-server/src/browser_polyglot.sapp", stage / "extract.sapp")
+        shutil.copy2(products / "pb-mcp-server/src/transport_polyglot.sapp", stage / "extract.sapp")
         shutil.copy2(products / "pblang/tools/pblock.sapp", stage / "pblock.sapp")
         (stage / "pblang.toml").write_text('[package]\nname="browser-polyglot-extraction"\nversion="0.1.0"\nentry="main.sapp"\n[dependencies]\nstdlib={path="./stdlib"}\n')
-        (stage / "main.sapp").write_text('let E=import("extract.sapp"); print json_stringify(E.extract(json_parse(read_line())));\n')
+        (stage / "main.sapp").write_text('let E=import("extract.sapp"); let request=json_parse(read_line()); print json_stringify(E.extract(request.sources, request.profile));\n')
         binary = products / "pblang/target/release/pblang"
         subprocess.run([str(binary), "build"], cwd=stage, env={}, check=True, capture_output=True, timeout=30)
         subprocess.run([str(binary), "run", "pblock.sapp", "--allow-all"], cwd=stage, env={}, check=True, capture_output=True, timeout=30)
         denials = ["--deny-" + item for item in ("exec", "ffi", "net", "fs", "http", "sqlite", "spawn", "gfx", "env")]
         result = subprocess.run([str(binary), "run", "main.sapp", *denials, "--allow-import"], cwd=stage, env={},
-                                input=json.dumps(sources).encode() + b"\n", capture_output=True, timeout=30, check=True)
+                                input=json.dumps({"sources": sources, "profile": profile}).encode() + b"\n", capture_output=True, timeout=30, check=True)
         if len(result.stdout) > 2097152:
             raise ValueError("polyglot extraction output bound")
         decoded = json.loads(result.stdout)
-        if type(decoded) is not dict or set(decoded) != set(BOUNDARIES) or any(type(v) is not str for v in decoded.values()):
+        if type(decoded) is not dict or set(decoded) != set(selected) or any(type(v) is not str for v in decoded.values()):
             raise ValueError("invalid polyglot extraction result")
         return decoded
 
@@ -70,6 +72,7 @@ def build(destination, products=None):
         for name in SOURCES:
             target = release / name; target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(products / "pb-mcp-server" / name, target)
+        (release / "transport").mkdir()
         for name, source in boundaries.items():
             (release / "transport" / (name + ".py")).write_text(source)
         (release / "stdlib").mkdir()

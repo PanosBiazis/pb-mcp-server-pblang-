@@ -14,12 +14,14 @@ import subprocess
 import tempfile
 import threading
 import time
+import types
 
 
 ROOT = Path(__file__).resolve().parents[1]
-spec = importlib.util.spec_from_file_location("desktop_guard", ROOT / "transport/desktop_guard.py")
-guard = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(guard)
+spec = importlib.util.spec_from_file_location("transport_polyglot_builder", ROOT / "tools/build_browser_release.py")
+POLY = importlib.util.module_from_spec(spec); spec.loader.exec_module(POLY)
+guard = types.ModuleType("desktop_guard"); guard.__file__ = str(ROOT / "transport/desktop_guard.py")
+exec(compile(POLY.extract_boundaries(profile="desktop")["desktop_guard"], guard.__file__, "exec"), guard.__dict__)
 
 
 class Harness:

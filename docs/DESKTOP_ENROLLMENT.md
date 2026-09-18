@@ -15,7 +15,7 @@ hide/minimize and unexpected messages terminate setup. Lost foreground disables
 Save. These are local window observations, not proof of human presence against
 other software controlling the same account.
 
-`transport/desktop_enroll.py` is the temporary file/process boundary. It verifies
+`transport/desktop_enroll.sapp` is the temporary file/process boundary. It verifies
 the frozen release against the external local pin and launches only the fixed
 PBLang enrollment entry on a private inherited Unix socket. The code is never
 an argv/environment value, MCP message or printed diagnostic. The host validates

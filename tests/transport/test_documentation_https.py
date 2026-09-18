@@ -1,6 +1,7 @@
 """Fixed-target DNS policy and real test-owned TLS/HTTP behavior."""
 import http.client
 import importlib.util
+from test_browser_polyglot import generated_transport
 import json
 from pathlib import Path
 import socket
@@ -13,7 +14,7 @@ import unittest
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[2]
-spec = importlib.util.spec_from_file_location("documentation_https", ROOT / "transport/documentation_https.py")
+spec = importlib.util.spec_from_file_location("documentation_https", generated_transport() / "documentation_https.py")
 https = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(https)
 
@@ -40,7 +41,7 @@ class PolicyTests(unittest.TestCase):
                 with self.assertRaises(ValueError): https.public_addresses("fixture.invalid")
 
     def test_cli_unknown_id_fixed_failure(self):
-        ran = subprocess.run(["/usr/bin/python3", "-I", "-B", str(ROOT / "transport/documentation_https.py"), "PRIVATE_MARKER"],
+        ran = subprocess.run(["/usr/bin/python3", "-I", "-B", str(generated_transport() / "documentation_https.py"), "PRIVATE_MARKER"],
                              env={}, capture_output=True, timeout=5)
         self.assertEqual(ran.returncode, 1)
         self.assertFalse(json.loads(ran.stdout)["ok"])

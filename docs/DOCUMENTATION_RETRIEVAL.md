@@ -69,7 +69,7 @@ documented single-operator mode; they are not multi-tenant authentication proof.
 
 The existing general network adapter currently refuses operation because
 `linux_dirfs.available().ok` cannot verify the retained runtime's complete FFI
-symbol contract. That gate was not relaxed. `transport/documentation_https.py`
+symbol contract. That gate was not relaxed. `transport/documentation_https.sapp`
 is a temporary narrow OS boundary while the PBLang native boundary is incomplete.
 PBLang runs the fixed system Python path with isolated imports, an empty
 environment and an independent 20-second timeout (one-second kill grace).

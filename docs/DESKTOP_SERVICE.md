@@ -1,7 +1,7 @@
 # Contained local desktop service
 
 The Linux x86_64 desktop profile has a fixed local user-service entry,
-`transport/desktop_service.py`. Product tools, approval and UI remain PBLang;
+`transport/desktop_service.sapp`. Product tools, approval and UI remain PBLang;
 Python/systemd provide the temporary OS boundary. No listener, API key, remote
 manager, tunnel or EnterpriseOrg deployment is involved.
 

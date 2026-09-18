@@ -3,6 +3,7 @@
 
 import hashlib
 import importlib.util
+from test_browser_polyglot import generated_transport
 import json
 import select
 import subprocess
@@ -11,7 +12,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-SOURCE = Path(__file__).resolve().parents[2] / "transport/stdio_guard.py"
+SOURCE = generated_transport() / "stdio_guard.py"
 spec = importlib.util.spec_from_file_location("stdio_guard", SOURCE)
 guard = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(guard)
