@@ -4,15 +4,59 @@ import hashlib
 import importlib.util
 import json
 import os
+import re
 from pathlib import Path
 import shutil
 import subprocess
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
-SOURCES = ("src/browser_inspection.sapp", "src/browser_protocol.sapp", "tools/browser_stdio.sapp",
-    "transport/stdio_guard.py", "transport/browser_guard.py", "transport/browser_scope.py", "transport/browser_engine.py",
-    "transport/browser_frontend.py", "transport/browser_bootstrap.py", "transport/browser_worker.py", "transport/documentation_child.py")
+SOURCES = ("src/browser_inspection.sapp", "src/browser_protocol.sapp", "src/browser_image.sapp", "src/desktop_png.sapp", "tools/browser_stdio.sapp",
+    "transport/stdio_guard.py", "transport/documentation_child.py")
+
+
+BOUNDARIES = ("browser_guard", "browser_scope", "browser_frontend", "browser_bootstrap", "browser_worker", "browser_engine")
+
+
+def extract_boundaries(products=None):
+    """Use PBLang's polyglot extractor, without executing the foreign blocks."""
+    products = Path(products) if products is not None else ROOT.parent
+    sources = {}
+    for name in BOUNDARIES:
+        path = products / "pb-mcp-server/transport" / (name + ".sapp")
+        if path.is_symlink() or not path.is_file() or path.stat().st_size > 262144:
+            raise ValueError("invalid polyglot boundary source")
+        sources[name] = path.read_text()
+    with tempfile.TemporaryDirectory(prefix="pb-browser-polyglot-") as temporary:
+        stage = Path(temporary); copied = set()
+        def copy(name):
+            if name in copied: return
+            relative = Path(name)
+            if relative.is_absolute() or ".." in relative.parts or relative.suffix != ".sapp":
+                raise ValueError("invalid extraction dependency")
+            source = (products / "pblang/stdlib" / relative).read_text()
+            target = stage / "stdlib" / relative; target.parent.mkdir(parents=True, exist_ok=True); target.write_text(source)
+            copied.add(name)
+            for entry in re.findall(r'\bimport\s*\(\s*"([^"\n]+)"\s*\)', source):
+                if not entry.startswith(("stdlib:", "stdlib/")): raise ValueError("unsupported extraction dependency")
+                copy(entry[7:])
+        copy("polyglot_build.sapp"); copy("portable_lock.sapp")
+        shutil.copy2(products / "pb-mcp-server/src/browser_polyglot.sapp", stage / "extract.sapp")
+        shutil.copy2(products / "pblang/tools/pblock.sapp", stage / "pblock.sapp")
+        (stage / "pblang.toml").write_text('[package]\nname="browser-polyglot-extraction"\nversion="0.1.0"\nentry="main.sapp"\n[dependencies]\nstdlib={path="./stdlib"}\n')
+        (stage / "main.sapp").write_text('let E=import("extract.sapp"); print json_stringify(E.extract(json_parse(read_line())));\n')
+        binary = products / "pblang/target/release/pblang"
+        subprocess.run([str(binary), "build"], cwd=stage, env={}, check=True, capture_output=True, timeout=30)
+        subprocess.run([str(binary), "run", "pblock.sapp", "--allow-all"], cwd=stage, env={}, check=True, capture_output=True, timeout=30)
+        denials = ["--deny-" + item for item in ("exec", "ffi", "net", "fs", "http", "sqlite", "spawn", "gfx", "env")]
+        result = subprocess.run([str(binary), "run", "main.sapp", *denials, "--allow-import"], cwd=stage, env={},
+                                input=json.dumps(sources).encode() + b"\n", capture_output=True, timeout=30, check=True)
+        if len(result.stdout) > 2097152:
+            raise ValueError("polyglot extraction output bound")
+        decoded = json.loads(result.stdout)
+        if type(decoded) is not dict or set(decoded) != set(BOUNDARIES) or any(type(v) is not str for v in decoded.values()):
+            raise ValueError("invalid polyglot extraction result")
+        return decoded
 
 
 def build(destination, products=None):
@@ -20,17 +64,39 @@ def build(destination, products=None):
     destination = Path(destination).absolute()
     if destination.exists() or destination.is_symlink():
         raise ValueError("new browser release directory required")
+    boundaries = extract_boundaries(products)
     with tempfile.TemporaryDirectory(prefix="pb-browser-build-", dir=destination.parent) as temporary:
         release = Path(temporary) / "release"; release.mkdir(mode=0o700)
         for name in SOURCES:
             target = release / name; target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(products / "pb-mcp-server" / name, target)
+        for name, source in boundaries.items():
+            (release / "transport" / (name + ".py")).write_text(source)
+        (release / "stdlib").mkdir()
+        shutil.copy2(products / "pblang/stdlib/flate.sapp", release / "stdlib/flate.sapp")
         binary = release / "pblang"; shutil.copy2(products / "pblang/target/release/pblang", binary); binary.chmod(0o700)
-        (release / "pblang.toml").write_text('[package]\nname="pb-mcp-browser-pblang"\nversion="0.1.0"\nentry="tools/browser_stdio.sapp"\n')
+        (release / "pblang.toml").write_text('[package]\nname="pb-mcp-browser-pblang"\nversion="0.1.0"\nentry="tools/browser_stdio.sapp"\n[dependencies]\nstdlib={path="./stdlib"}\n')
         subprocess.run([str(binary), "build"], cwd=release, env={}, check=True,
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30)
-        # This closure has no dependencies: no local dependency paths exist to
-        # publish. Refuse any machine root if retained lock behavior changes.
+        env = {"PATH": "/usr/bin:/bin", "HOME": str(temporary), "LANG": "C.UTF-8"}
+        publisher = Path(temporary) / "publisher"; publisher.mkdir()
+        copied = set()
+        def publish_dependency(name):
+            if name in copied: return
+            path = Path(name)
+            if path.is_absolute() or ".." in path.parts or path.suffix != ".sapp": raise ValueError("invalid publisher dependency")
+            text = (products / "pblang/stdlib" / path).read_text()
+            target = publisher / "stdlib" / path; target.parent.mkdir(parents=True, exist_ok=True); target.write_text(text)
+            copied.add(name)
+            for entry in re.findall(r'\bimport\s*\(\s*"([^"\n]+)"\s*\)', text):
+                if not entry.startswith(("stdlib:", "stdlib/")): raise ValueError("unsupported publisher dependency")
+                publish_dependency(entry[7:])
+        publish_dependency("portable_lock.sapp")
+        (publisher / "pblang.toml").write_text('[package]\nname="browser-lock-publisher"\nversion="0.1.0"\nentry="main.sapp"\n[dependencies]\nstdlib={path="./stdlib"}\n')
+        (publisher / "main.sapp").write_text('let L=import("stdlib:portable_lock.sapp"); L.publish("."); L.publish(env_get("PB_BROWSER_BUILD"));\n')
+        subprocess.run([str(binary), "build"], cwd=publisher, env=env, check=True, stdout=subprocess.DEVNULL, timeout=60)
+        subprocess.run([str(binary), "run", "main.sapp", "--allow-all"], cwd=publisher,
+                       env=dict(env, PB_BROWSER_BUILD=str(release)), check=True, stdout=subprocess.DEVNULL, timeout=30)
         lock = (release / "pblang.lock").read_text()
         if str(temporary) in lock or "/home/" in lock or "/media/" in lock:
             raise ValueError("nonportable browser fixture lock")

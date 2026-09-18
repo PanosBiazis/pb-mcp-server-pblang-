@@ -18,12 +18,15 @@ import ssl
 import stat
 import tempfile
 import time
+import types
 import urllib.request
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
-spec = importlib.util.spec_from_file_location("browser_engine", ROOT / "transport/browser_engine.py")
-ENGINE = importlib.util.module_from_spec(spec); spec.loader.exec_module(ENGINE)
+spec = importlib.util.spec_from_file_location("browser_polyglot_builder", ROOT / "tools/build_browser_release.py")
+BUILDER = importlib.util.module_from_spec(spec); spec.loader.exec_module(BUILDER)
+ENGINE = types.ModuleType("browser_engine"); ENGINE.__file__ = str(ROOT / "transport/browser_engine.py")
+exec(compile(BUILDER.extract_boundaries()["browser_engine"], ENGINE.__file__, "exec"), ENGINE.__dict__)
 METADATA = "https://googlechromelabs.github.io/chrome-for-testing/last-known-good-versions-with-downloads.json"
 MAX_ARCHIVE = 268435456
 PREFIX = "chrome-headless-shell-linux64/"

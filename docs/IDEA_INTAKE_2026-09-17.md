@@ -115,3 +115,15 @@ provider accounts remain distinct unfinished work. See
 No additional disk scan, marketplace inventory or third-party source migration
 is claimed in this slice. The downloaded browser is a third-party runtime,
 not a claim of a PBLang-native browser engine.
+
+
+## Browser images and polyglot migration
+
+The screenshot idea now returns a real MCP image, using the existing PBLang PNG
+validator and explicit viewport capture. Image workers retire automatically to
+release validation memory. Six browser OS modules moved from standalone Python
+source into PBLang polyglot blocks, with byte-identical generated runtime
+artifacts. This reuses our own functionality rather than copying foreign project
+code. The broader foreign-source conversion and live navigation/actions remain
+open. See [BROWSER_IMAGES.md](BROWSER_IMAGES.md). No additional disk inventory or
+marketplace scan was performed in this slice.

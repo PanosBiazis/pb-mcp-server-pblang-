@@ -111,7 +111,7 @@ claimed.
 
 The separate profile now supplies pinned engine admission, bounded IPC, request
 cancellation, descendant cleanup and MCP registration. Remaining work includes
-snapshots/actions and live-page navigation with separately verified network/target
+browser actions and live-page navigation with separately verified network/target
 authority, then actual Windows/macOS and other platform checks.
 This slice does not connect provider accounts or complete PB-MCP/PBLang 1.0.0.
 
@@ -124,3 +124,5 @@ protocol behavior rather than copied external project source:
 - [Chrome DevTools Protocol](https://chromedevtools.github.io/devtools-protocol/)
 - [Accessibility domain](https://chromedevtools.github.io/devtools-protocol/tot/Accessibility/)
 - [Bubblewrap upstream](https://github.com/containers/bubblewrap)
+
+Viewport screenshots now use the shared PBLang PNG validator; see [BROWSER_IMAGES.md](BROWSER_IMAGES.md).

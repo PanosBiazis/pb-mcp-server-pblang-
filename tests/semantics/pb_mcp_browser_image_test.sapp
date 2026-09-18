@@ -1,0 +1,18 @@
+let I = import("src/browser_image.sapp");
+fn expect(value, message) { if not value { throw message; } }
+fn rejected(work) { return try { work(); false } catch true; }
+let clean = "iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAIAAAD8GO2jAAAAKElEQVR4nO3NsQ0AAAzCMP5/un0CNkuZ41wybXsHAAAAAAAAAAAAxR4yw/wuPL6QkAAAAABJRU5ErkJggg==";
+let with_metadata = "iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAIAAAD8GO2jAAAAGHRFWHRDb21tZW50AFBSSVZBVEVfTUVUQURBVEFH9S2fAAAAKElEQVR4nO3NsQ0AAAzCMP5/un0CNkuZ41wybXsHAAAAAAAAAAAAxR4yw/wuPL6QkAAAAABJRU5ErkJggg==";
+let image = I.validate(map{ data: with_metadata }, 32, 32);
+expect(image.data == clean and image.metadata.width == 32 and image.metadata.height == 32, "sanitized compressed pixels preserved");
+expect(image.metadata.metadata_removed and image.metadata.contains_visible_page_content, "image disclosure and sanitization metadata");
+for value in [nil, "", str_repeat("A", 1398108), str_slice(clean, 0, len(clean) - 1), clean + "\n", "!" + str_slice(clean, 1, len(clean))] {
+    expect(rejected(fn() { I.validate(map{ data: value }, 32, 32); }), "invalid encoding rejected");
+}
+expect(rejected(fn() { I.validate(map{ data: "iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAIAAAD8GO2jAAAAKElEQVR4nO3NsQ0AAAzCMP5/un0CNkuZ41wybXsHAAAAAAAAAAAAxR4yw/wuPL6QkAAAAABJRU5FrkJggg==" }, 32, 32); }), "crc rejected");
+expect(rejected(fn() { I.validate(map{ data: "iVBORw0KGgoAAAANSUhEUgAAACEAAAAgCAIAAAAT2oadAAAAKElEQVR4nO3NMQkAAAwDsPo3vanoUQjkTy5pqwcOh8PhcDgcDodj4njh3RwdtRFApQAAAABJRU5ErkJggg==" }, 32, 32); }), "wrong_size rejected");
+expect(rejected(fn() { I.validate(map{ data: "iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAIAAAD8GO2jAAAAKElEQVR4nO3NsQ0AAAzCMP5/un0CNkuZ41wybXsHAAAAAAAAAAAAxR4yw/wuPL6QkAAAAABJRU5ErkJggmp1bms=" }, 32, 32); }), "trailing rejected");
+expect(rejected(fn() { I.validate(map{ data: "iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAIAAAD8GO2jAAAAC0lEQVR4nGNgAAMAAAcAAbKGrPQAAAAASUVORK5CYII=" }, 32, 32); }), "short_stream rejected");
+expect(rejected(fn() { I.validate(map{ data: "iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAIAAAD8GO2jAAAAeElEQVR4nO3BMQEAAADCoPVPbQ0PoAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAIBXA4avAAHErhCqAAAAAElFTkSuQmCC" }, 32, 32); }), "long_stream rejected");
+expect(rejected(fn() { I.validate(map{ data: "iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAIAAAD8GO2jAAAAKElEQVR4nO3NsQkAAAgDsC79/2S9wkEIZE8nOVWBQCAQCAQCgUDwJVgbT/zODezJIgAAAABJRU5ErkJggg==" }, 32, 32); }), "invalid_filter rejected");
+print "pb_mcp_browser_image_pass";
