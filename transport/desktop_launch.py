@@ -21,7 +21,7 @@ import tempfile
 
 
 REQUIRED = {
-    "transport/desktop_launch.py", "transport/desktop_guard.py",
+    "transport/desktop_launch.py", "transport/desktop_guard.py", "transport/desktop_service.py",
     "pblang/target/release/pblang",
     "pb-mcp-server/tools/desktop_worker.sapp",
     "pb-mcp-server/tools/desktop_operator.sapp",

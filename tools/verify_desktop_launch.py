@@ -119,6 +119,8 @@ def run():
                     launcher.stdin.close();launcher.stdout.close();launcher=None
                     assert not owned_children(release) and all(not Path(p).exists() for p in homes)
                     print(f"PASS launcher {termination.name} cleans both process groups and private session",flush=True)
+                import verify_desktop_service
+                verify_desktop_service.run(release,report["manifest_sha256"],stage,env,Client,owned_children,command)
                 spec=importlib.util.spec_from_file_location("release_verify",release/"transport/desktop_launch.py")
                 module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module)
                 module.verify(release,report["manifest_sha256"])
