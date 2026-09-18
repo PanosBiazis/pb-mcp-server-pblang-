@@ -98,10 +98,12 @@ cross-platform performance results.
 ## Remaining installation gates and limitations
 
 - A visible local operator window, foreground lifecycle and a Stop control that
-  stays responsive while an OS driver blocks.
+  stays responsive while an OS driver blocks now pass isolated Linux tests;
+  see [operator evidence](DESKTOP_OPERATOR.md). The verified launcher and
+  installation remain incomplete.
 - A dedicated bounded transport/supervisor for stateful effects, with independently
   delivered cancellation, deadlines, process-group cleanup and no automatic replay,
-  is now implemented and tested on Linux; it still needs the visible operator and
+  is now implemented and tested on Linux; it still needs the
   verified installer. See [stateful transport](STATEFUL_DESKTOP_TRANSPORT.md).
 - PNG validation, metadata removal, bounded native file reads and consent-bound
   last-frame reuse are implemented; see [capture evidence](DESKTOP_CAPTURE_VALIDATION.md).
@@ -114,7 +116,7 @@ cross-platform performance results.
   relies on serialized/reentrant delivery. The separately tested Linux supervisor
   terminates blocked workers through its independent channel; this does not prove
   the safety of arbitrary direct or cross-thread callers.
-- Actual Codex desktop-tool activation, UI end-to-end checks, additional operating
+- Actual Codex desktop-tool activation, additional operating
   systems, browser/docs/service adapters, further AI/Graphify integration and the
   rest of the original PB-MCP scope remain open.
 
