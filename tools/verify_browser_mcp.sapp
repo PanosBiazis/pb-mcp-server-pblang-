@@ -4,6 +4,8 @@ export boundary_language;
 @python {
 """Real local lifecycle acceptance for a pinned isolated-browser MCP package."""
 import argparse
+import gzip
+import zlib
 import contextlib
 import hashlib
 import importlib.util
@@ -477,6 +479,15 @@ class LiveBrowserTests(unittest.TestCase):
                 elif path=='/blocked':status='302 Found';headers='Location: https://unapproved.example/private\r\n';body=b''
                 elif path=='/style.css':status='200 OK';headers='Content-Type: text/css\r\n';body=b'p { color: green; }'
                 elif path=='/script.js':status='200 OK';headers='Content-Type: application/javascript\r\n';body=b"document.getElementById('result').textContent='loaded via HTTPS script';"
+                elif path=='/compressed':
+                    status='200 OK';headers='Content-Type: text/html\r\nContent-Encoding: gzip\r\n'
+                    body=gzip.compress(b"<!doctype html><p id='result'>before compression</p><script src='/compressed.js'></script>"+b' '*8192,mtime=0)
+                elif path=='/compressed.js':
+                    status='200 OK';headers='Content-Type: application/javascript\r\nContent-Encoding: deflate\r\n'
+                    body=zlib.compress(b"document.getElementById('result').textContent='decoded HTTPS script';"+b' '*8192)
+                elif path=='/compressed-bad':
+                    status='200 OK';headers='Content-Type: text/html\r\nContent-Encoding: gzip\r\n'
+                    body=gzip.compress(b'<h1>Must not appear</h1>',mtime=0)[:-1]
                 elif path=='/retained':
                     status='200 OK';headers='Content-Type: text/html\r\n'
                     body=b'''<!doctype html><button style='position:absolute;left:0;top:0;width:150px;height:80px' onclick="self.n=(self.n||0)+1;this.textContent='Clicks '+self.n">Clicks 0</button><p id='tick'>waiting</p><script>setTimeout(()=>fetch('/tick').then(r=>r.text()).then(t=>document.getElementById('tick').textContent=t),800)</script>'''
@@ -655,6 +666,22 @@ raise SystemExit(g.main())
             again=visit(6,{'url':'https://fixture.example/redirect'})
             self.assertFalse(again['result']['isError'],repr(again))
             self.assertTrue(any(n['name']=='before script' for n in again['result']['structuredContent']['nodes']))
+
+    def test_live_mcp_compressed_html_script_and_invalid_stream(self):
+        with self.live_mcp() as (process,call):
+            def tool(number,name,args):
+                return call({'jsonrpc':'2.0','id':number,'method':'tools/call','params':{'name':name,'arguments':args}})
+            opened=tool(1,'browser_session_open_url',{'url':'https://fixture.example/compressed','javascript':True})
+            self.assertFalse(opened['result']['isError'],repr(opened))
+            data=opened['result']['structuredContent']
+            self.assertTrue(any(n['name']=='decoded HTTPS script' for n in data['nodes']))
+            self.assertGreater(data['network']['body_bytes'],16384)
+            self.assertLess(data['network']['transfer_bytes'],data['network']['body_bytes'])
+            closed=tool(2,'browser_session_close',{'session_id':data['session_id']})
+            self.assertFalse(closed['result']['isError'])
+            invalid=tool(3,'browser_visit_url',{'url':'https://fixture.example/compressed-bad'})
+            self.assertTrue(invalid.get('result',{}).get('isError') is True or 'error' in invalid)
+            self.assertNotIn('Must not appear',json.dumps(invalid))
 
     def test_retained_live_background_steps_revisions_and_close(self):
         with self.live_mcp() as (process,call):

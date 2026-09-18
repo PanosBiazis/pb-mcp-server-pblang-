@@ -1,0 +1,72 @@
+// Maintainer-only comparison on fixture TLS. Not an MCP tool or production entry.
+let boundary_language = "python";
+export boundary_language;
+@python {
+"""Compare reviewed browser releases using identical decoded fixture bytes.
+
+Inputs are trusted maintainer release/helper directories, not remote tool data.
+Prepare maintenance helpers with --tests before invoking this extracted script.
+"""
+import argparse
+import base64
+import gzip
+import hashlib
+import json
+import os
+from pathlib import Path
+import statistics
+import subprocess
+import sys
+
+CHILD = """import importlib.util,sys,ssl,socket,time,resource,json,hashlib,base64
+spec=importlib.util.spec_from_file_location('boundary',sys.argv[1])
+b=importlib.util.module_from_spec(spec);spec.loader.exec_module(b)
+context=ssl.create_default_context(cafile=sys.argv[2]);b.ssl.create_default_context=lambda:context
+b.public_addresses=lambda host:[(socket.AF_INET,('127.0.0.1',int(sys.argv[3])))]
+start=time.process_time();wall=time.perf_counter()
+for i in range(20):
+    result=b.fetch('https://fixture.example/resource','GET',['https://fixture.example'])
+    assert hashlib.sha256(base64.b64decode(result['body_base64'])).hexdigest()==sys.argv[4]
+print(json.dumps({'cpu':time.process_time()-start,'wall':time.perf_counter()-wall,'rss_kib':resource.getrusage(resource.RUSAGE_SELF).ru_maxrss}))
+"""
+
+
+def main():
+    parser=argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('baseline');parser.add_argument('candidate');parser.add_argument('helpers')
+    args=parser.parse_args()
+    helpers=Path(args.helpers).resolve()
+    os.environ['PB_MCP_MAINTENANCE_DIR']=str(helpers)
+    sys.path.insert(0,str(helpers/'tests'))
+    from test_documentation_https import BrowserResourceTLSTests as Fixture
+    old=Path(args.baseline).resolve()/'transport/browser_https.py'
+    new=Path(args.candidate).resolve()/'transport/browser_https.py'
+    body=b'<p>Measured fixture content</p>\n'*2048
+    records={name:[] for name in ['old_identity','new_identity','new_gzip']}
+    Fixture.setUpClass()
+    try:
+        for iteration in range(9):
+            order=list(records)
+            if iteration%2:order.reverse()
+            for name in order:
+                encoded=gzip.compress(body,mtime=0) if name=='new_gzip' else body
+                headers=b'Content-Encoding: gzip\r\n' if name=='new_gzip' else b''
+                Fixture.payload=b'HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n'+headers+b'Content-Length: '+str(len(encoded)).encode()+b'\r\nConnection: close\r\n\r\n'+encoded
+                result=subprocess.run(['/usr/bin/python3','-I','-B','-c',CHILD,str(old if name=='old_identity' else new),str(Fixture.cert),str(Fixture.server.server_address[1]),hashlib.sha256(body).hexdigest()],env={},capture_output=True,check=True,timeout=15)
+                if iteration>=2:records[name].append(json.loads(result.stdout))
+    finally:Fixture.tearDownClass()
+    def summary(values):
+        result={}
+        for key in ['cpu','wall','rss_kib']:
+            seq=sorted(v[key] for v in values)
+            result[key]={'median':statistics.median(seq),'p95_nearest_rank':seq[-1]}
+        return result
+    print(json.dumps({'resource_bytes':len(body),'gzip_bytes':len(gzip.compress(body,mtime=0)),
+        'warmups':2,'samples':7,'requests_per_sample':20,
+        'baseline_source_sha256':hashlib.sha256(old.read_bytes()).hexdigest(),
+        'candidate_source_sha256':hashlib.sha256(new.read_bytes()).hexdigest(),
+        'results':{name:summary(values) for name,values in records.items()},'samples_raw':records}))
+
+
+if __name__=='__main__':main()
+}

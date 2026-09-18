@@ -36,7 +36,7 @@ class LiveScope(B.BrowserScope):
         self.resources=H.ResourceOwner(approved_origins)
         self.methods=B.METHODS[:7]+['Page.enable','Page.setLifecycleEventsEnabled','Fetch.enable','Page.navigate']+B.METHODS[8:-1]+(['Page.captureScreenshot'] if self.args['screenshot'] else [])+['PB.network.summary']+([] if retain else ['Target.closeTarget'])
         self.acks=set();self.request_ids=set();self.loads=set()
-        self.summary={'requests':0,'fulfilled':0,'refused':0,'body_bytes':0}
+        self.summary={'requests':0,'fulfilled':0,'refused':0,'body_bytes':0,'transfer_bytes':0}
         self.charged_bytes=0
         self.next_internal=1000000;self.navigation_loaded=False
 
@@ -78,8 +78,12 @@ class LiveScope(B.BrowserScope):
             body=base64.b64decode(resource['body_base64'],validate=True)
             if type(resource['body_bytes']) is not int or len(body)!=resource['body_bytes'] or len(body)>min(H.MAX_BYTES,PAGE_BYTES-self.summary['body_bytes']):
                 raise ValueError('invalid browser resource body')
-            if len(body)>allowance:raise ValueError('resource exceeded its reserved budget')
-            self.charged_bytes-=reserved-len(body)
+            encoded=resource.get('encoded_body_bytes')
+            if type(encoded) is not int or not 0<=encoded<=allowance or len(body)>allowance:raise ValueError('resource exceeded its reserved budget')
+            # Charge the larger representation: neither wire nor decoded totals
+            # can exceed the shared allowance, including incompressible bodies.
+            self.charged_bytes-=reserved-max(len(body),encoded)
+            self.summary['transfer_bytes']+=encoded
             self.summary['body_bytes']+=len(body);self.summary['fulfilled']+=1
             method='Fetch.fulfillRequest';reply={'requestId':identifier,'responseCode':resource['status'],
                 'responseHeaders':resource['headers'],'body':resource['body_base64']}

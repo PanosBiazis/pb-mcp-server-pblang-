@@ -58,7 +58,8 @@ negative, normalization and privacy cases. Its direct `fetch` function:
 - returns binary resources as base64, with a limited response-header allowlist;
 - preserves policy headers such as CSP and discards Set-Cookie and authentication
   headers; it never follows a redirect or retries an effect automatically;
-- rejects malformed headers, ambiguous framing, unsupported compression,
+- decodes gzip/x-gzip and zlib-wrapped HTTP deflate incrementally;
+- rejects malformed headers, ambiguous framing, unsupported or corrupt compression,
   incomplete sized bodies and excessive body or protocol metadata.
 
 Ordinary global IPv6 unicast is supported, conservatively excluding special
@@ -66,12 +67,44 @@ Ordinary global IPv6 unicast is supported, conservatively excluding special
 some legitimate special-purpose destinations. The implementation deliberately
 does not depend solely on the host Python version's `is_global` classification.
 
-Bodies are bounded to 2 MiB, individual metadata lines to 8 KiB and cumulative
+Encoded and decoded bodies are each bounded to 2 MiB, individual metadata
+lines to 8 KiB and cumulative
 line metadata (including chunk framing/trailers) to 64 KiB. HEAD/304
 Content-Length metadata does not imply downloading a body and may exceed the
-body budget. Redirects return data only: the future browser broker must approve
+body budget. Redirects return data only: the browser broker must approve
 each redirected URL before fetching it. TLS verification does not make page
 content trusted instructions.
+
+## Streaming content decoding
+
+The fixed request advertises `gzip, deflate, identity`. The PBLang polyglot
+HTTPS boundary uses the host zlib streaming API as its temporary compression
+boundary. It does not launch an external decompression command. Decoding happens
+inside the existing owned, resource-limited HTTPS child, before base64 data is
+returned to the browser owner. Cancellation and the child wall/CPU/address-space
+limits continue to apply.
+
+Every input chunk is checked against the encoded allowance. Every decoder call
+has an explicit remaining-output allowance plus one overflow-detection byte.
+It never requests an unlimited decompression or flush. Checksums and stream end
+must validate. gzip can contain multiple complete members; truncated additional
+members and unrelated trailing bytes fail. HTTP `deflate` means a zlib-wrapped
+stream; raw-DEFLATE guessing is not enabled. Unsupported codings such as Brotli,
+Zstandard, stacked codings or multiple Content-Encoding fields fail explicitly.
+These restrictions apply to this profile, not to PBLang libraries generally.
+
+Content-Length validates the encoded body, independently of decoded size.
+Content-Encoding, Content-Length and transfer framing are not forwarded with
+the decoded bytes, preventing a browser from trying to decode them twice.
+Allowed content-type and page-policy headers are preserved. HEAD/204/304
+responses have no representation body to decode; compression metadata does not
+require an empty compressed stream. Unknown codings remain unsupported.
+
+The implementation follows the coding definitions in
+[RFC 9110](https://www.rfc-editor.org/rfc/rfc9110.html#section-8.4) and uses bounded
+[`zlib.decompressobj`](https://docs.python.org/3/library/zlib.html#zlib.decompressobj)
+operations with explicit end-of-stream checks. System zlib remains a trusted
+native dependency; this is not a complete native-runtime migration to PBLang.
 
 ## Process ownership and cancellation
 
@@ -122,10 +155,14 @@ Each visit admits up to 64 resource events, within the existing 20-second
 request/25-second browser-scope deadlines. The cumulative body allowance is
 8 MiB with at most one extra byte used to detect overflow. Before fetching,
 the owner reserves the whole per-resource allowance and probe byte. A verified
-success refunds the unused portion; a failed child retains the conservative
-charge because it may have already read bytes. Repeated failed downloads cannot
+success charges the larger of encoded and decoded body sizes and refunds only
+the unused portion; a failed child retains the conservative charge because it
+may have already read or decoded bytes. Repeated failed downloads cannot
 reset the budget. Header/TLS traffic has separate bounds and is not included
-in the returned `body_bytes`, which counts successfully fulfilled bodies.
+in the returned `body_bytes`, which counts successfully fulfilled decoded bodies.
+`transfer_bytes` counts the corresponding encoded body bytes, excluding HTTP
+metadata/TLS overhead and failed resources. Neither counter claims total socket
+traffic. Both successful-body totals are bounded by the shared allowance.
 
 Cancellation first revokes the HTTPS owner, then terminates the contained
 browser. The resource child retains its parent-death binding, and the browser
@@ -187,3 +224,77 @@ broader PB-MCP migration. Fresh visits do not silently upgrade existing HTML
 sessions to network-enabled sessions. No performance improvement or
 zero-overhead claim is made. The CDP integration follows the upstream
 [Fetch and Page protocol definitions](https://github.com/ChromeDevTools/devtools-protocol/blob/master/json/browser_protocol.json).
+
+## Compression delivery and measurements, 2026-09-18
+
+The final artifact has 24 files and 33,629,137 bytes, 3,041 bytes above the
+preceding retained-session package. The profile keeps six tools, existing
+operator origin grants and all other MCP settings. The previous release stays
+available for rollback; additional installed packages consume local disk space.
+
+The final transport/packaging suite passed 205 tests. Coverage includes streaming
+round trips with one-byte fragments, concatenated gzip members, empty members,
+CRC corruption, every truncated prefix of fixture streams, trailing data,
+raw-DEFLATE refusal, exact output allowance, oversized encoded/decoded bodies,
+TLS length/chunked/EOF framing, bodyless responses and encoded/decoded cumulative
+budget admission. Error text does not expose fixture markers.
+
+Thirty-one real Chromium cases passed before the uncompressed fast-path change.
+All ten live cases then passed against the final package, including compressed
+HTML plus compressed JavaScript through MCP, retained state and explicit closure.
+A truncated compressed main page failed rather than exposing its partial body.
+The existing live cancellation, EOF and expiry cases passed as well.
+
+### Reproducible resource comparison
+
+`tests/integration/benchmark_browser_resource.sapp` is a maintainer-only PBLang
+polyglot measurement. Use reviewed baseline/candidate release directories and
+prepared maintenance helpers with test exports. It uses only a generated local
+TLS fixture, substitutes its DNS/trust anchor, and verifies identical decoded
+body hashes. Run from the repository:
+
+```sh
+pblang build-polyglot tests/integration/benchmark_browser_resource.sapp --out-dir "$PB_BENCH_OUTPUT"
+python3 -I -B "$PB_BENCH_OUTPUT/benchmark_browser_resource_unnamed.py" "$PB_BASELINE_RELEASE" "$PB_CANDIDATE_RELEASE" "$PB_MCP_MAINTENANCE_DIR"
+```
+
+Each variant gets two warmup batches and seven measured fresh processes, each
+performing twenty direct HTTPS fetches. Variant order alternates between batches.
+CPU/wall time covers the fetch-and-body-hash loop, excluding process/module/TLS
+context startup; peak RSS is for that client process. The fixture server,
+Chromium, PBLang worker and complete MCP request are not included. Timing uses
+Python 3.12.3/system zlib 1.3 on the current Linux host. The p95 is nearest-rank,
+thus the largest of seven measured samples; it is a limited tail observation.
+
+| Variant | CPU median / p95 (ms) | Wall median / p95 (ms) | Peak RSS median / p95 (KiB) |
+| --- | --- | --- | --- |
+| Previous identity | 38.65 / 40.62 | 57.61 / 60.60 | 28,944 / 28,944 |
+| Current identity | 38.27 / 40.95 | 57.50 / 59.84 | 28,944 / 28,944 |
+| Current gzip | 41.00 / 63.23 | 59.56 / 115.09 | 28,944 / 28,944 |
+
+The 65,536-byte repeated-text fixture has a 231-byte gzip body. This intentionally
+compressible fixture does not represent typical websites or total network traffic.
+Identity timing is similar, not evidence of a general speedup. gzip used about
+7% more median client CPU than current identity in this comparison, with a larger
+tail variation. Peak client RSS was equal; no general RAM saving is established.
+The preliminary generic-decoder identity path showed a small CPU penalty, so the
+final implementation retains a direct read loop for uncompressed bodies.
+
+Baseline package pin: `0fdc79d8cf7469059328312c9beb579862642dec8a6094eedc57441961468e72`.
+Final package pin: `96067855665d2a98dfdf15ef01f65580956db24469692efc28ee8a119cd61fbe`.
+The measurement emits source hashes and raw samples, with no personal paths.
+Authenticated browsing, other content codings/protocols, actual model-issued
+Codex tools, desktop client acceptance, provider accounts and other platforms
+remain unfinished. Compression support is not a security/readiness guarantee
+for those requirements.
+
+The exact newly configured Codex launcher discovered six tools, opened the
+public `example.org` page with system TLS/DNS, stepped the retained session and
+closed it with clean EOF shutdown. That observation reported 388 encoded body
+bytes and 559 decoded bytes. Current model tool discovery still did not expose
+PB-MCP, so this is launcher acceptance rather than a model-issued call.
+Fresh official Stable metadata still matched the installed browser engine.
+Seven changed source/test wrappers passed lint; the targeted privacy scan and
+unrelated-file hash checks passed. Graphify refreshed its AST graph without
+semantic `.sapp` support. Test-owned processes and temporary packages were
+removed. No Specisoft server, real account credential or `sw` source was used.

@@ -144,7 +144,10 @@ at most 15 seconds and each MCP operation at most 20 seconds. No personal
 browser, cookies, authentication, POST, uploads or raw CDP authority is added.
 These are limits of this isolated MCP profile, not language/compiler limits.
 
-The network summary is cumulative. `load_observed` refers to the initial URL
+The network summary is cumulative. `body_bytes` counts decoded successful
+bodies and `transfer_bytes` counts their encoded body bytes; metadata and failed
+transfers are excluded. The shared allowance charges the larger representation
+for each resource. `load_observed` refers to the initial URL
 load; a later click can navigate, and observations do not assert that its
 resulting application has settled. Actions are not retried after uncertain
 results. A graceful close may wait for an already active resource operation;
