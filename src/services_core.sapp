@@ -1,0 +1,51 @@
+// PBLang service metadata contract. The callback is an internal HTTPS broker,
+// never a caller-supplied function or a source of authorization.
+fn _fields(operation) {
+    if operation == "supabase_projects" { return ["id", "name", "organization_id", "region", "created_at", "status"]; }
+    if operation == "supabase_organizations" { return ["id", "name"]; }
+    throw "unsupported service operation";
+}
+fn _normalize(operation, response) {
+    let fields = _fields(operation);
+    if type(response) != "map" or (try response.ok catch false) != true or
+        (try response.provider catch nil) != "supabase" or (try response.operation catch nil) != operation or
+        (try response.tls_verified catch false) != true or (try response.dns_pinned catch false) != true or
+        (try response.redirects_followed catch true) != false { throw "service response unavailable or refused"; }
+    let rows = try response.items catch nil;
+    if type(rows) != "array" or len(rows) > 500 { throw "service response list bound"; }
+    let out = []; let ids = map{}; let text_bytes = 0;
+    for row in rows {
+        if type(row) != "map" { throw "invalid service metadata row"; }
+        let item = map{};
+        for field in fields {
+            let value = try row[field] catch nil;
+            if type(value) != "string" or len(value) < 1 or len(str_to_bytes(value)) > 512 {
+                throw "invalid service metadata field";
+            }
+            text_bytes = text_bytes + len(str_to_bytes(value));
+            if text_bytes > 262144 { throw "service metadata text bound"; }
+            item[field] = value;
+        }
+        if map_has(ids, item.id) { throw "duplicate service identity"; }
+        ids[item.id] = true;
+        array_push(out, item);
+    }
+    return map{ format: "pb_mcp.service_metadata.v1", provider: "supabase", operation: operation,
+        items: out, count: len(out), source: "untrusted_provider_metadata", instructions_from_data: false,
+        credentials_returned: false, database_configuration_returned: false };
+}
+fn read(operation, args, exchange) {
+    _fields(operation);
+    if type(args) != "map" or len(map_keys(args)) != 0 { throw "service read accepts no caller account or URL"; }
+    return _normalize(operation, exchange(map{ operation: operation }));
+}
+fn catalog_entries() {
+    let entries = [];
+    for name in ["supabase_projects", "supabase_organizations"] {
+        array_push(entries, map{ name: name, description: "Read selected Supabase metadata using the locally configured account and operation grant. No SQL, secrets, deployment or mutation access.",
+            input_schema: map{ type: "object", properties: map{}, additionalProperties: false },
+            read_only: true, open_world: true });
+    }
+    return entries;
+}
+export read, _normalize, catalog_entries;

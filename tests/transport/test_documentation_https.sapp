@@ -7,6 +7,7 @@ import http.client
 import importlib.util
 from test_browser_polyglot import generated_transport
 import json
+import os
 from pathlib import Path
 import socket
 import socketserver
@@ -145,6 +146,120 @@ class LocalTLSTests(unittest.TestCase):
     def test_valid_chunked_response(self):
         result = self.run_fetch(b"HTTP/1.1 200 OK\r\nContent-Type: text/markdown\r\nTransfer-Encoding: chunked\r\n\r\n4\r\ndocs\r\n0\r\n\r\n")
         self.assertEqual(result["body_text"], "docs")
+
+
+spec = importlib.util.spec_from_file_location("services_https", generated_transport() / "services_https.py")
+services = importlib.util.module_from_spec(spec); spec.loader.exec_module(services)
+FAKE_TOKEN = "fixture_token_not_a_real_credential"
+
+
+def credential(path, operations=None, token=FAKE_TOKEN):
+    path.write_text(json.dumps({"format": "pb_mcp.supabase-account.v1", "token": token,
+        "operations": operations if operations is not None else ["supabase_projects", "supabase_organizations"]}))
+    path.chmod(0o600)
+
+
+class ServiceCredentialTests(unittest.TestCase):
+    def test_private_file_and_explicit_operation_grant(self):
+        with tempfile.TemporaryDirectory(prefix="pb-service-credential-") as temporary:
+            path = Path(temporary) / "account.json"; credential(path, ["supabase_projects"])
+            self.assertEqual(services.read_credential(path, "supabase_projects"), FAKE_TOKEN)
+            with patch.object(services.DNS, "public_addresses", side_effect=AssertionError("DNS forbidden")):
+                with self.assertRaises(ValueError): services.fetch("supabase_organizations", path)
+                with self.assertRaises(ValueError): services.fetch("delete_project", path)
+            for operations, token in [([], FAKE_TOKEN), (["supabase_projects"] * 2, FAKE_TOKEN),
+                                      (["supabase_projects"], "invalid\r\nheader"), (["supabase_projects"], 1)]:
+                credential(path, operations, token)
+                with self.assertRaises(ValueError): services.read_credential(path, "supabase_projects")
+
+    def test_symlinks_links_modes_special_files_and_bounds(self):
+        with tempfile.TemporaryDirectory(prefix="pb-service-credential-") as temporary:
+            root = Path(temporary); path = root / "account.json"; credential(path)
+            path.chmod(0o644)
+            with self.assertRaises(ValueError): services.read_credential(path, "supabase_projects")
+            path.chmod(0o600); link = root / "link"; link.symlink_to(path)
+            with self.assertRaises(OSError): services.read_credential(link, "supabase_projects")
+            link.unlink(); os.link(path, link)
+            with self.assertRaises(ValueError): services.read_credential(path, "supabase_projects")
+            link.unlink(); os.mkfifo(root / "pipe", 0o600)
+            with self.assertRaises(ValueError): services.read_credential(root / "pipe", "supabase_projects")
+            path.write_bytes(b"x" * 8193)
+            with self.assertRaises(ValueError): services.read_credential(path, "supabase_projects")
+            credential(path); root.chmod(0o755)
+            with self.assertRaises(ValueError): services.read_credential(path, "supabase_projects")
+            root.chmod(0o700)
+            alias = root / "alias"; alias.symlink_to(root, target_is_directory=True)
+            with self.assertRaises(OSError): services.read_credential(alias / path.name, "supabase_projects")
+            with self.assertRaises(ValueError): services.read_credential("relative.json", "supabase_projects")
+
+    def test_metadata_whitelist_and_hostile_structure(self):
+        raw = json.dumps([{"id": "org", "name": "Example α", "secret": "PRIVATE_MARKER"}]).encode()
+        result = services.normalize("supabase_organizations", raw)
+        self.assertEqual(result["items"], [{"id": "org", "name": "Example α"}])
+        self.assertNotIn("PRIVATE_MARKER", json.dumps(result))
+        invalid = [b'{}', b'null', b'[null]', b'[{"id":"x","id":"y","name":"Example"}]',
+                   b'[{"id":"x","name":1}]', b'[{"id":"x","name":""}]',
+                   b'[' * 33 + b'0' + b']' * 33, b'[' + b'0,' * 1048576 + b'0]',
+                   json.dumps([{"id": "x", "name": "Example"}] * 2).encode(),
+                   json.dumps([{"id": str(i), "name": "Example"} for i in range(501)]).encode(),
+                   json.dumps([{"id": "x", "name": "β" * 257}]).encode(),
+                   json.dumps([{"id": str(i) + "i" * 500, "name": "n" * 512} for i in range(300)]).encode()]
+        for raw in invalid:
+            with self.subTest(size=len(raw)), self.assertRaises((ValueError, RecursionError)):
+                services.normalize("supabase_organizations", raw)
+
+    def test_cli_failure_never_echoes_paths_or_credentials(self):
+        result = subprocess.run(['/usr/bin/python3', '-I', '-B', str(generated_transport() / 'services_https.py'),
+            'PRIVATE_OPERATION_MARKER', '/PRIVATE_PATH_MARKER'], env={}, capture_output=True, timeout=5)
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(json.loads(result.stdout), {'ok': False, 'error': 'service request unavailable or refused'})
+        self.assertNotIn(b'PRIVATE_', result.stdout + result.stderr)
+
+
+class ServiceTLSTests(unittest.TestCase):
+    setUpClass = classmethod(LocalTLSTests.setUpClass.__func__)
+    tearDownClass = classmethod(LocalTLSTests.tearDownClass.__func__)
+
+    def run_fetch(self, body=None, wire=None, trusted=True, host="localhost"):
+        root = Path(self.temporary.name); path = root / "account.json"; credential(path)
+        if wire is None:
+            body = json.dumps(body).encode()
+            wire = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " + str(len(body)).encode() + b"\r\nConnection: close\r\n\r\n" + body
+        type(self).payload = wire
+        context = ssl.create_default_context(cafile=str(self.cert) if trusted else None)
+        with patch.dict(services.OPERATIONS, {"supabase_organizations": (host, "/v1/organizations")}),             patch.object(services.DNS, "public_addresses", return_value=[(socket.AF_INET, self.server.server_address)]),             patch.object(services.ssl, "create_default_context", return_value=context):
+            return services.fetch("supabase_organizations", path)
+
+    def test_authenticated_tls_metadata_and_no_secret_output(self):
+        result = self.run_fetch([{"id": "org", "name": "Example", "secret": "PRIVATE_MARKER"}])
+        self.assertEqual(result["items"], [{"id": "org", "name": "Example"}])
+        wire = self.requests[-1]
+        self.assertTrue(wire.startswith(b"GET /v1/organizations HTTP/1.1\r\n"))
+        self.assertIn(("Authorization: Bearer " + FAKE_TOKEN + "\r\n").encode(), wire)
+        self.assertNotIn(b"Cookie:", wire)
+        self.assertNotIn(FAKE_TOKEN, json.dumps(result)); self.assertNotIn("PRIVATE_MARKER", json.dumps(result))
+        with self.assertRaises(ValueError): self.run_fetch([{"id": "org", "name": FAKE_TOKEN}])
+
+    def test_tls_authentication_and_fixed_destination(self):
+        for options in [{"trusted": False}, {"host": "wrong.invalid"}]:
+            with self.assertRaises(ssl.SSLCertVerificationError): self.run_fetch([], **options)
+
+    def test_redirect_failure_compression_and_framing_refused(self):
+        wires = [b"HTTP/1.1 302 Found\r\nLocation: https://127.0.0.1/private\r\nContent-Length: 0\r\n\r\n",
+                 *[b"HTTP/1.1 " + str(code).encode() + b" Error\r\nContent-Length: 0\r\n\r\n" for code in [401, 403, 429, 500]],
+                 b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\n\r\n[]",
+                 b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Encoding: gzip\r\nContent-Length: 0\r\n\r\n",
+                 b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\nx",
+                 b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2097153\r\n\r\n",
+                 b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 5\r\n\r\n[]"]
+        for wire in wires:
+            before = len(self.requests)
+            with self.assertRaises((ValueError, OSError, http.client.HTTPException)): self.run_fetch(wire=wire)
+            self.assertEqual(len(self.requests), before + 1, "no redirect or retry")
+
+    def test_chunked_json_metadata(self):
+        result = self.run_fetch(wire=b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n[]\r\n0\r\n\r\n")
+        self.assertEqual(result["items"], [])
 
 
 if __name__ == "__main__": unittest.main()

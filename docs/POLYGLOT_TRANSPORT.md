@@ -93,3 +93,6 @@ and actual-client acceptance, broader native/platform testing and other PB-MCP
 roadmap items also remain open. ChatGPT connectivity is deferred in favor of
 the local Codex setup. No Specisoft server or protected reference project was
 used or changed by this migration.
+
+The separate [service metadata profile](SERVICE_METADATA.md) adds reviewed
+`services_https`, `services_guard` and `services_child` polyglot boundaries.
