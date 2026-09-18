@@ -14,7 +14,9 @@ and `browser_session_close` for retaining a page across requests. See
 [BROWSER_SESSIONS.md](BROWSER_SESSIONS.md) for revision handling and expiry.
 
 When the local launcher has explicit `--origin=https://example.org` grants,
-it also exposes `browser_visit_url` for a fresh HTTPS page. The browser remains
+it also exposes `browser_visit_url` for a fresh HTTPS page and
+`browser_session_open_url` for a retained page using the existing step/close
+tools. The granted catalog has six tools. The browser remains
 network-isolated; the separate [HTTPS mediator](BROWSER_NETWORK.md) fetches only
 granted resources. With no origin flags, the catalog remains four tools and
 HTML rendering gains no external network access.

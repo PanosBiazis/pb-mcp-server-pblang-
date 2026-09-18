@@ -19,7 +19,7 @@ fn validate(args, origins) {
     input.url = request.navigation_url;
     return input;
 }
-fn _visit(input, exchange, product, target) {
+fn _open_target(input, exchange, product, target) {
     let session = _id(try I._call(exchange, "Target.attachToTarget", map{ targetId: target, flatten: true }).sessionId catch nil);
     I._call(exchange, "Emulation.setDeviceMetricsOverride", map{ width: input.width, height: input.height,
         deviceScaleFactor: 1, mobile: false }, session);
@@ -32,6 +32,9 @@ fn _visit(input, exchange, product, target) {
     I._call(exchange, "Fetch.enable", map{ patterns: [map{ urlPattern: "*", requestStage: "Request" }] }, session);
     let navigated = I._call(exchange, "Page.navigate", map{ url: input.url, frameId: frame }, session);
     if (try navigated.load_observed catch false) != true { throw "browser page load was not observed"; }
+    return map{ session: session };
+}
+fn _observe(input, exchange, product, session) {
     let result = I._observe(input, exchange, product, session);
     let summary = I._call(exchange, "PB.network.summary", map{});
     for key in ["requests", "fulfilled", "refused", "body_bytes"] {
@@ -47,6 +50,10 @@ fn _visit(input, exchange, product, target) {
         refused: summary.refused, body_bytes: summary.body_bytes, load_observed: true,
         application_settled: false, credentials_forwarded: false };
     return result;
+}
+fn _visit(input, exchange, product, target) {
+    let opened = _open_target(input, exchange, product, target);
+    return _observe(input, exchange, product, opened.session);
 }
 fn visit(args, approved_origins, exchange) {
     let input = validate(args, approved_origins);
@@ -71,4 +78,4 @@ fn catalog_entries() {
             javascript: map{ type: "boolean", default: false }, screenshot: map{ type: "boolean", default: false }
         } } }];
 }
-export validate, visit, catalog_entries;
+export validate, visit, catalog_entries, _open_target, _observe;

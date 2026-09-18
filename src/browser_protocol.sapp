@@ -24,10 +24,11 @@ fn _allowed(name, session, visitor) {
     if type(name) != "string" or len(name) > 128 { return false; }
     // Exact names: caller arguments, environment and broad catalog metadata
     // cannot grant a new capability to this deployment.
-    return name == "browser_inspect_html" or (visitor != nil and name == "browser_visit_url") or (session != nil and
+    return name == "browser_inspect_html" or (visitor != nil and (name == "browser_visit_url" or (session != nil and name == "browser_session_open_url"))) or (session != nil and
         (name == "browser_session_open" or name == "browser_session_step" or name == "browser_session_close"));
 }
 fn _call(name, args, request, session, visitor) {
+    if name == "browser_session_open_url" { return session.open_url(args); }
     if name == "browser_session_open" { return session.open(args); }
     if name == "browser_session_step" { return session.step(args); }
     if name == "browser_session_close" { return session.close(args); }
@@ -70,6 +71,15 @@ fn handle(message, request, session = nil, visitor = nil) {
         if visitor != nil {
             let V = import("src/browser_visit.sapp");
             for entry in V.catalog_entries() { array_push(entries, entry); }
+            if session != nil {
+                let opening = V.catalog_entries()[0];
+                opening.name = "browser_session_open_url";
+                opening.description = "Open an operator-approved HTTPS page retained across browser_session_step calls. Background requests use the same origin policy and cumulative quotas. Expires after 30 seconds idle or 5 minutes total. No personal profile or credentials; never retry uncertain actions automatically.";
+                array_push(entries, opening);
+                for entry in entries {
+                    if entry.name == "browser_session_step" or entry.name == "browser_session_close" { entry.open_world = true; }
+                }
+            }
         }
         for i len(entries) {
             let e = entries[i];

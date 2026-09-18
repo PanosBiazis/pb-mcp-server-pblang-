@@ -4,6 +4,7 @@ export boundary_language;
 @python {
 """Real local lifecycle acceptance for a pinned isolated-browser MCP package."""
 import argparse
+import contextlib
 import hashlib
 import importlib.util
 import json
@@ -476,6 +477,17 @@ class LiveBrowserTests(unittest.TestCase):
                 elif path=='/blocked':status='302 Found';headers='Location: https://unapproved.example/private\r\n';body=b''
                 elif path=='/style.css':status='200 OK';headers='Content-Type: text/css\r\n';body=b'p { color: green; }'
                 elif path=='/script.js':status='200 OK';headers='Content-Type: application/javascript\r\n';body=b"document.getElementById('result').textContent='loaded via HTTPS script';"
+                elif path=='/retained':
+                    status='200 OK';headers='Content-Type: text/html\r\n'
+                    body=b'''<!doctype html><button style='position:absolute;left:0;top:0;width:150px;height:80px' onclick="self.n=(self.n||0)+1;this.textContent='Clicks '+self.n">Clicks 0</button><p id='tick'>waiting</p><script>setTimeout(()=>fetch('/tick').then(r=>r.text()).then(t=>document.getElementById('tick').textContent=t),800)</script>'''
+                elif path=='/retained-slow':
+                    status='200 OK';headers='Content-Type: text/html\r\n'
+                    body=b"<!doctype html><h1>Waiting</h1><script>setTimeout(()=>fetch('/slow'),800)</script>"
+                elif path=='/retained-loop':
+                    status='200 OK';headers='Content-Type: text/html\r\n'
+                    body=b'''<!doctype html><button style="width:150px;height:80px" onclick="while(true){}">Loop</button>'''
+                elif path=='/tick':
+                    status='200 OK';headers='Content-Type: text/plain\r\n';body=b'background complete'
                 elif path=='/slow':
                     time.sleep(2);status='200 OK';headers='Content-Type: text/html\r\n';body=b'<p>late</p>'
                 else:
@@ -581,7 +593,8 @@ raise SystemExit(h.main())
         result,errors=self.visit('/slow',cancel=True)
         self.assertIsNone(result);self.assertTrue(errors)
 
-    def test_live_mcp_catalog_visit_refusal_and_recovery(self):
+    @contextlib.contextmanager
+    def live_mcp(self, idle=30, lifetime=300):
         root,pin,engine,epin=CONFIG
         resource_code="""import importlib.util,sys,socket,ssl
 spec=importlib.util.spec_from_file_location('fetch_boundary',sys.argv[1])
@@ -603,22 +616,31 @@ def launch(command,**kwargs):
     if '--owned-fetch' in command:command=['/usr/bin/python3','-I','-B','-c',code,str(g.L.H.__file__),cert,port,command[-1]]
     return original(command,**kwargs)
 g.L.H.subprocess.Popen=launch
+g.IDLE_SECONDS,g.SESSION_SECONDS=json.loads(sys.argv[6])
 sys.argv=args
 raise SystemExit(g.main())
 """
         args=[str(root/'transport/browser_guard.py'),'--enable-isolated-browser',pin,str(engine),epin,'--origin=https://fixture.example']
-        process=subprocess.Popen(['/usr/bin/python3','-I','-B','-c',guard_code,args[0],resource_code,str(self.cert),str(self.server.server_address[1]),json.dumps(args)],cwd=root,env={},stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE)
+        process=subprocess.Popen(['/usr/bin/python3','-I','-B','-c',guard_code,args[0],resource_code,str(self.cert),str(self.server.server_address[1]),json.dumps(args),json.dumps([idle,lifetime])],cwd=root,env={},stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE)
         def call(message):
             process.stdin.write(json.dumps(message).encode()+b'\n');process.stdin.flush()
             self.assertTrue(select.select([process.stdout],[],[],22)[0],'live MCP deadline')
             raw=process.stdout.readline(4194305);self.assertTrue(raw.endswith(b'\n') and len(raw)<=4194304)
             value=json.loads(raw);self.assertNotIn('kind',value);return value
-        def visit(identifier,arguments):
-            return call({'jsonrpc':'2.0','id':identifier,'method':'tools/call','params':{'name':'browser_visit_url','arguments':arguments}})
-        try:
+        try:yield process,call
+        finally:
+            if process.stdin is not None:process.stdin.close();process.stdin=None
+            try:out,err=process.communicate(timeout=8)
+            except subprocess.TimeoutExpired:process.kill();out,err=process.communicate(timeout=3)
+        self.assertEqual((process.returncode,out,err),(0,b'',b''))
+
+    def test_live_mcp_catalog_visit_refusal_and_recovery(self):
+        with self.live_mcp() as (process,call):
+            def visit(identifier,arguments):
+                return call({'jsonrpc':'2.0','id':identifier,'method':'tools/call','params':{'name':'browser_visit_url','arguments':arguments}})
             call({'jsonrpc':'2.0','id':1,'method':'initialize','params':{'protocolVersion':'2025-06-18'}})
             catalog=call({'jsonrpc':'2.0','id':2,'method':'tools/list'})['result']['tools']
-            self.assertEqual(len(catalog),5);self.assertEqual(catalog[-1]['name'],'browser_visit_url')
+            self.assertEqual(len(catalog),6);self.assertEqual(catalog[-1]['name'],'browser_session_open_url')
             good=visit(3,{'url':'https://fixture.example/page','javascript':True,'width':320,'height':180,'screenshot':True})
             self.assertFalse(good['result']['isError'],repr(good))
             data=good['result']['structuredContent']
@@ -633,11 +655,77 @@ raise SystemExit(g.main())
             again=visit(6,{'url':'https://fixture.example/redirect'})
             self.assertFalse(again['result']['isError'],repr(again))
             self.assertTrue(any(n['name']=='before script' for n in again['result']['structuredContent']['nodes']))
-        finally:
-            process.stdin.close();process.stdin=None
-            try:out,err=process.communicate(timeout=8)
-            except subprocess.TimeoutExpired:process.kill();out,err=process.communicate(timeout=3)
-        self.assertEqual((process.returncode,out,err),(0,b'',b''))
+
+    def test_retained_live_background_steps_revisions_and_close(self):
+        with self.live_mcp() as (process,call):
+            def tool(number,name,args):
+                return call({'jsonrpc':'2.0','id':number,'method':'tools/call','params':{'name':name,'arguments':args}})
+            opened=tool(1,'browser_session_open_url',{'url':'https://fixture.example/retained','javascript':True,'width':320,'height':180})
+            self.assertFalse(opened['result']['isError'],repr(opened))
+            data=opened['result']['structuredContent'];identity=data['session_id']
+            self.assertTrue(data['session_active']);self.assertFalse(data['target_closed'])
+            before=len(self.requests);until=time.monotonic()+5
+            while not any(b'GET /tick ' in raw for raw in self.requests[before:]) and time.monotonic()<until:time.sleep(.025)
+            self.assertTrue(any(b'GET /tick ' in raw for raw in self.requests[before:]),'background HTTPS must run without another MCP request')
+            time.sleep(.1)
+            for revision in range(2):
+                result=tool(2+revision,'browser_session_step',{'session_id':identity,'revision':revision,'actions':[{'type':'click','x':40,'y':40}]})
+                self.assertFalse(result['result']['isError'],repr(result))
+                data=result['result']['structuredContent'];self.assertEqual(data['revision'],revision+1)
+                names=[n['name'] for n in data['nodes']]
+                self.assertIn('Clicks '+str(revision+1),names);self.assertIn('background complete',names)
+                self.assertGreaterEqual(data['network']['fulfilled'],2)
+            stale=tool(4,'browser_session_step',{'session_id':identity,'revision':0,'actions':[{'type':'click','x':40,'y':40}]})
+            self.assertTrue('error' in stale or stale.get('result',{}).get('isError') is True)
+            closed=tool(5,'browser_session_close',{'session_id':identity})
+            self.assertFalse(closed['result']['isError'],repr(closed));self.assertTrue(closed['result']['structuredContent']['session_closed'])
+            repeated=tool(6,'browser_session_close',{'session_id':identity})
+            self.assertTrue(repeated['result']['structuredContent']['already_closed'])
+
+    def test_retained_live_disconnect_during_background_fetch(self):
+        with self.live_mcp() as (process,call):
+            before=len(self.requests)
+            opened=call({'jsonrpc':'2.0','id':1,'method':'tools/call','params':{'name':'browser_session_open_url','arguments':{'url':'https://fixture.example/retained-slow','javascript':True}}})
+            self.assertFalse(opened['result']['isError'],repr(opened))
+            group,pids=BrowserMCPTests.scope(self,process)
+            until=time.monotonic()+5
+            while not any(b'GET /slow ' in raw for raw in self.requests[before:]) and time.monotonic()<until:time.sleep(.01)
+            self.assertTrue(any(b'GET /slow ' in raw for raw in self.requests[before:]))
+            children=set()
+            for task in Path('/proc',str(process.pid),'task').glob('*/children'):
+                try:children.update(map(int,task.read_text().split()))
+                except FileNotFoundError:pass
+            process.stdin.close();process.stdin=None;process.wait(timeout=8)
+            BrowserMCPTests.empty(self,group,pids)
+            self.assertFalse(any(active(pid) for pid in children),'resource/frontend/worker cleanup after client EOF')
+
+    def test_retained_live_idle_and_absolute_expiry(self):
+        for idle,lifetime in [(1,300),(30,2)]:
+            with self.subTest(idle=idle,lifetime=lifetime),self.live_mcp(idle,lifetime) as (process,call):
+                opened=call({'jsonrpc':'2.0','id':1,'method':'tools/call','params':{'name':'browser_session_open_url','arguments':{'url':'https://fixture.example/retained-slow','javascript':True}}})
+                self.assertFalse(opened['result']['isError'],repr(opened))
+                group,pids=BrowserMCPTests.scope(self,process)
+                BrowserMCPTests.empty(self,group,pids)
+                identity=opened['result']['structuredContent']['session_id']
+                stale=call({'jsonrpc':'2.0','id':2,'method':'tools/call','params':{'name':'browser_session_step','arguments':{'session_id':identity,'revision':0}}})
+                self.assertTrue('error' in stale or stale.get('result',{}).get('isError') is True)
+                fresh=call({'jsonrpc':'2.0','id':3,'method':'tools/call','params':{'name':'browser_session_open_url','arguments':{'url':'https://fixture.example/retained'}}})
+                self.assertFalse(fresh['result']['isError'],repr(fresh))
+                self.assertNotEqual(fresh['result']['structuredContent']['session_id'],identity)
+
+    def test_retained_live_cancel_pending_action(self):
+        with self.live_mcp() as (process,call):
+            opened=call({'jsonrpc':'2.0','id':1,'method':'tools/call','params':{'name':'browser_session_open_url','arguments':{'url':'https://fixture.example/retained-loop','javascript':True}}})
+            self.assertFalse(opened['result']['isError'],repr(opened))
+            group,pids=BrowserMCPTests.scope(self,process);identity=opened['result']['structuredContent']['session_id']
+            command={'jsonrpc':'2.0','id':2,'method':'tools/call','params':{'name':'browser_session_step','arguments':{'session_id':identity,'revision':0,'actions':[{'type':'click','x':30,'y':30}]}}}
+            process.stdin.write(json.dumps(command).encode()+b'\n');process.stdin.flush();time.sleep(.3)
+            self.assertFalse(select.select([process.stdout],[],[],0)[0])
+            process.stdin.write(json.dumps({'jsonrpc':'2.0','method':'notifications/cancelled','params':{'requestId':2}}).encode()+b'\n');process.stdin.flush()
+            BrowserMCPTests.empty(self,group,pids)
+            answer=call({'jsonrpc':'2.0','id':3,'method':'ping'})
+            self.assertEqual(answer.get('id'),3);self.assertIn('result',answer)
+
 
 
 if __name__ == '__main__':

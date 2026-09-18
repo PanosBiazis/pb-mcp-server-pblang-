@@ -1,0 +1,150 @@
+// One trusted coordinator owns CDP reads during commands and between requests.
+let boundary_language = "python";
+export boundary_language;
+@python {
+"""Retained live-browser coordinator. Internal API, not a public tool entry."""
+import copy
+import importlib.util
+import os
+from pathlib import Path
+import queue
+import select
+import threading
+import time
+
+spec=importlib.util.spec_from_file_location('retained_live_scope',Path(__file__).absolute().with_name('browser_live.py'))
+L=importlib.util.module_from_spec(spec);spec.loader.exec_module(L)
+
+
+class LiveSessionScope:
+    def __init__(self,root,engine,version,args,deadline,*,approved_origins,absolute_deadline):
+        now=time.monotonic()
+        if type(deadline) not in (int,float) or type(absolute_deadline) not in (int,float) or not now<deadline<=absolute_deadline<=now+300:
+            raise ValueError('bounded live session lifetime required')
+        self.inner=L.LiveScope(root,engine,version,args,deadline,approved_origins=approved_origins,retain=True)
+        self.expires=absolute_deadline;self._deadline=deadline
+        self.lock=threading.Lock();self.stop_lock=threading.Lock();self.request_gate=threading.Lock()
+        self.tasks=queue.Queue(maxsize=1);self.closing=threading.Event()
+        self._step=0;self._complete=False;self.pending_plan=None
+        self.failed=False;self.stopped=False
+        self.wake_read,self.wake_write=os.pipe2(os.O_NONBLOCK|os.O_CLOEXEC)
+        self.thread=threading.Thread(target=self._run,daemon=True)
+        try:self.thread.start()
+        except BaseException:
+            os.close(self.wake_read);os.close(self.wake_write);self.inner.dispose();raise
+
+    @property
+    def args(self):return self.inner.args
+    @property
+    def step(self):
+        with self.lock:return self._step
+    @property
+    def closed(self):return self.inner.closed
+    @property
+    def deadline(self):
+        with self.lock:return self._deadline
+    @deadline.setter
+    def deadline(self,value):
+        if type(value) not in (int,float) or not time.monotonic()<value<=self.expires:
+            raise ValueError('live session request deadline required')
+        with self.lock:self._deadline=value
+
+    def inspection_complete(self):
+        with self.lock:return self._complete and not self.failed and not self.closing.is_set()
+
+    def begin_step(self,value):
+        # Validation and admission must stay nonblocking: Sessions.control holds
+        # the lease lock here. The coordinator applies the plan before the first
+        # subsequent command, after any already-active background fetch.
+        if type(value) is not dict or not set(value)<={'actions','screenshot'}:raise ValueError('invalid retained live step')
+        actions=value.get('actions',[]);screenshot=value.get('screenshot',False)
+        L.B.actions(actions,self.inner.args['width'],self.inner.args['height'])
+        if type(screenshot) is not bool:raise ValueError('invalid live screenshot flag')
+        with self.lock:
+            if not self._complete or self.pending_plan is not None or self.failed or self.closing.is_set() or time.monotonic()>=self._deadline:
+                raise ValueError('live session is not ready for a step')
+            self.pending_plan={'actions':copy.deepcopy(actions),'screenshot':screenshot}
+            self._step=0;self._complete=False
+
+    def _wake(self):
+        try:os.write(self.wake_write,b'x')
+        except (BlockingIOError,OSError):pass
+
+    def exchange(self,command,seq):
+        if not self.request_gate.acquire(blocking=False):raise ValueError('live session command already active')
+        try:
+            with self.lock:
+                if self.failed or self.closing.is_set():raise ValueError('live session owner unavailable')
+                task={'command':copy.deepcopy(command),'seq':seq,'deadline':self._deadline,'done':threading.Event(),'result':None,'error':False}
+                self.tasks.put_nowait(task)
+            self._wake()
+            remaining=task['deadline']-time.monotonic()
+            if remaining<=0 or not task['done'].wait(remaining):
+                self.stop();raise TimeoutError('live session command deadline')
+            if task['error']:raise ValueError('live session operation failed')
+            return task['result']
+        finally:self.request_gate.release()
+
+    def _command(self,task):
+        try:
+            with self.lock:
+                plan=self.pending_plan;self.pending_plan=None
+            self.inner.deadline=min(task['deadline'],self.expires)
+            if plan is not None:self.inner.begin_step(plan)
+            task['result']=self.inner.exchange(task['command'],task['seq'])
+        except Exception:
+            task['error']=True
+            # A failed command may have affected a page. No background work or
+            # later command may proceed on the failed session.
+            self.failed=True;self.closing.set()
+        finally:
+            with self.lock:
+                self._step=self.inner.step;self._complete=self.inner.inspection_complete()
+            task['done'].set()
+
+    def _run(self):
+        try:
+            while not self.closing.is_set():
+                if time.monotonic()>=self.expires:raise TimeoutError('live session lifetime exceeded')
+                try:task=self.tasks.get_nowait()
+                except queue.Empty:task=None
+                if task is not None:
+                    self._command(task);continue
+                process=None if self.inner.closed else self.inner.process
+                sources=[self.wake_read]+([process.stdout] if process is not None else [])
+                ready=select.select(sources,[],[],max(0,self.expires-time.monotonic()))[0] if process is None or not self.inner.pending else sources[1:]
+                if self.wake_read in ready:
+                    try:os.read(self.wake_read,4096)
+                    except BlockingIOError:pass
+                    continue
+                if process is not None and process.stdout in ready:
+                    self.inner.deadline=min(self.expires,time.monotonic()+15)
+                    event=self.inner.receive()
+                    if 'id' in event or type(event.get('method')) is not str:raise ValueError('unexpected idle browser response')
+                    self.inner.events+=1
+                    if self.inner.events>1024:raise ValueError('live session event bound')
+        except Exception:
+            if not self.closing.is_set():self.failed=True
+            self.closing.set()
+        finally:
+            try:self.inner.dispose()
+            except Exception:self.failed=True
+            while True:
+                try:task=self.tasks.get_nowait()
+                except queue.Empty:break
+                task['error']=True;task['done'].set()
+
+    def stop(self):
+        with self.stop_lock:
+            if self.stopped:return
+            self.closing.set();self._wake()
+            try:self.inner.stop()
+            finally:
+                self.thread.join(timeout=5)
+                if self.thread.is_alive():raise ValueError('live coordinator cleanup unconfirmed')
+            self.inner.dispose()
+            os.close(self.wake_read);os.close(self.wake_write)
+            self.stopped=True
+
+    def dispose(self):self.stop()
+}
