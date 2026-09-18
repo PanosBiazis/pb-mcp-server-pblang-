@@ -103,5 +103,12 @@ The switch itself passed a capability-denied PBLang suite: disabled factories
 never run, only the chosen constructor runs, retained source remains usable,
 malformed policies are rejected, and failure does not invoke fallback/retry.
 This proves the local selection contract, not completion of the migration or a
-language-wide compiler feature. Integration into the standard library/compiler,
-build exclusion controls and replacements for the rows above remain open.
+language-wide compiler feature. PBLang now also provides
+`stdlib:implementation_switch.sapp`, with `open` and an additional `bind` API
+that captures a selected callable without invoking it. Its standard-library
+documentation is `docs/IMPLEMENTATION_SELECTION.md` in the PBLang repository.
+The current self-hosted frontend exposes callable values as maps and is rejected
+by this typed selector; active self-hosted selection remains unsupported.
+The PB-MCP local implementation and installed release manifests remain unchanged
+until their own compatibility and package gates are run. Compiler/build exclusion
+controls and replacements for the rows above remain open.
