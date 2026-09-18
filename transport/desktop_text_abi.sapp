@@ -1,0 +1,123 @@
+// Temporary AT-SPI ABI only. PBLang owns target selection and input admission.
+let boundary_language = "c";
+export boundary_language;
+@c {
+#include <string.h>
+#include <stdlib.h>
+#include <stddef.h>
+#include <stdint.h>
+/* Public opaque libatspi/GObject ABI. No personal session-bus discovery. */
+extern int atspi_init(void), atspi_exit(void), atspi_is_initialized(void);
+extern void atspi_set_timeout(int,int);
+extern void *atspi_get_desktop(int);
+extern int atspi_accessible_get_child_count(void *,void **);
+extern void *atspi_accessible_get_child_at_index(void *,int,void **);
+extern unsigned int atspi_accessible_get_process_id(void *,void **);
+extern int atspi_accessible_get_role(void *,void **);
+extern void atspi_accessible_set_cache_mask(void *,int);
+extern void atspi_accessible_clear_cache(void *);
+extern void *atspi_accessible_get_state_set(void *);
+extern int atspi_state_set_contains(void *,int);
+extern void *atspi_accessible_get_text_iface(void *);
+extern void *atspi_accessible_get_editable_text_iface(void *);
+extern int atspi_text_get_caret_offset(void *,void **);
+extern int atspi_editable_text_insert_text(void *,int,const char *,int,void **);
+extern void g_object_unref(void *), g_error_free(void *);
+extern int g_utf8_validate(const char *,long,const char **);
+static int active_owner, serial_owner;
+static int64_t checked(int value,void *error) {
+    if (error) { g_error_free(error);return -1; }return value;
+}
+static int local_address(const char *address) {
+    if (!address || strnlen(address,4097)>4096 || strncmp(address,"unix:path=/",11)) return 0;
+    const char *p=address+11;
+    if (!*p || *p==',') return 0;
+    for (;*p && *p!=',';p++) {
+        unsigned char c=(unsigned char)*p;
+        if (!((c>='A' && c<='Z') || (c>='a' && c<='z') || (c>='0' && c<='9') || c=='/' || c=='_' || c=='-' || c=='.')) return 0;
+    }
+    if (!*p) return 1;
+    if (strncmp(p,",guid=",6) || strlen(p)!=38) return 0;
+    for (p+=6;*p;p++) if (!((*p>='0' && *p<='9') || (*p>='a' && *p<='f'))) return 0;
+    return 1;
+}
+int64_t pbtext_open(void) {
+    const char *address=getenv("AT_SPI_BUS_ADDRESS");
+    /* Require one explicitly supplied local Unix bus. Never discover a bus
+     * through the desktop session or activate one by using ambient defaults. */
+    if (active_owner || atspi_is_initialized() || serial_owner>=2147483646 || !local_address(address)) return 0;
+    atspi_set_timeout(500,1000);
+    int result=atspi_init();
+    if (result!=0) { if (result!=1) atspi_exit();return 0; }
+    active_owner=++serial_owner;return active_owner;
+}
+int64_t pbtext_close(int64_t owner) {
+    if (!owner || owner!=active_owner) return 0;
+    active_owner=0;return atspi_exit()==0;
+}
+int64_t pbtext_unref(int64_t object) { if (object) g_object_unref((void *)(uintptr_t)object);return 1; }
+int64_t pbtext_root(void) {
+    if (!active_owner) return 0;
+    return (int64_t)(uintptr_t)atspi_get_desktop(0);
+}
+int64_t pbtext_count(int64_t handle) {
+    void *p=(void *)(uintptr_t)handle;
+    if (!active_owner || !p) return -1;
+    void *error=NULL;int n=atspi_accessible_get_child_count(p,&error);return checked(n,error);
+}
+int64_t pbtext_child(int64_t handle,int64_t index) {
+    void *p=(void *)(uintptr_t)handle;
+    if (!active_owner || !p || index<0 || index>255) return 0;
+    void *error=NULL,*child=atspi_accessible_get_child_at_index(p,index,&error);
+    if (error) { g_error_free(error);if (child) g_object_unref(child);return 0; }
+    if (child) {
+        void *role_error=NULL;int role=atspi_accessible_get_role(child,&role_error);
+        if (role_error) { g_error_free(role_error);g_object_unref(child);return 0; }
+        if (role==75) atspi_accessible_set_cache_mask(child,0);
+    }
+    return (int64_t)(uintptr_t)child;
+}
+int64_t pbtext_pid(int64_t handle) {
+    void *p=(void *)(uintptr_t)handle;
+    if (!active_owner || !p) return -1;
+    void *error=NULL;unsigned int pid=atspi_accessible_get_process_id(p,&error);
+    return checked(pid>2147483647U?-1:(int)pid,error);
+}
+int64_t pbtext_role(int64_t handle) {
+    void *p=(void *)(uintptr_t)handle;
+    if (!active_owner || !p) return -1;
+    atspi_accessible_clear_cache(p);
+    void *error=NULL;int role=atspi_accessible_get_role(p,&error);return checked(role,error);
+}
+int64_t pbtext_flags(int64_t handle) {
+    void *p=(void *)(uintptr_t)handle;
+    if (!active_owner || !p) return -1;
+    atspi_accessible_clear_cache(p);void *s=atspi_accessible_get_state_set(p);if (!s) return -1;
+    /* Stable AtspiStateType values: EDITABLE, VISIBLE, SENSITIVE, SHOWING,
+     * FOCUSED, DEFUNCT, READ_ONLY, BUSY, STALE. These are observations, not a permission grant. */
+    const int types[]={7,30,24,25,12,6,43,3,27};int flags=0;
+    for (int i=0;i<9;i++) if (atspi_state_set_contains(s,types[i])) flags|=1<<i;
+    g_object_unref(s);return flags;
+}
+int64_t pbtext_caret(int64_t handle) {
+    void *p=(void *)(uintptr_t)handle;
+    if (!active_owner || !p) return -1;
+    void *text=atspi_accessible_get_text_iface(p);if (!text) return -1;
+    void *error=NULL;int offset=atspi_text_get_caret_offset(text,&error);
+    g_object_unref(text);return checked(offset,error);
+}
+int64_t pbtext_insert(int64_t handle,const char *text) {
+    void *p=(void *)(uintptr_t)handle;
+    if (!active_owner || !p || !text) return 0;
+    size_t length=strnlen(text,4097);
+    if (length<1 || length>4096 || !g_utf8_validate(text,(long)length,NULL)) return 0;
+    /* The retained FFI supports i64,string -> i64. Obtain the current caret
+     * here to adapt the library call without mixed four-argument dispatch,
+     * mutable staged arguments, text copies, or a global keyboard fallback. */
+    int64_t offset=pbtext_caret(handle);
+    if (offset<0 || offset>2147483647) return 0;
+    void *editable=atspi_accessible_get_editable_text_iface(p);if (!editable) return 0;
+    void *error=NULL;int ok=atspi_editable_text_insert_text(editable,(int)offset,text,(int)length,&error);
+    g_object_unref(editable);return checked(ok,error)==1;
+}
+}

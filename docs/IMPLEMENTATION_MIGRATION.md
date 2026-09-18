@@ -37,14 +37,15 @@ switch for every raw FFI/polyglot entrypoint. Existing runtime capabilities and
 verified release admission remain necessary. It selects new instances; disabling
 an already active session still requires that session's explicit Stop/cleanup.
 
-The experimental window target uses this seam and defaults to disabled. Its C
+The experimental window and [selected-text target](DESKTOP_TEXT_TARGET.md) use
+this seam and default to disabled. Their C
 source remains intact and the installed release excludes the experimental ABI.
 The pure PBLang target policy already lives outside the temporary OS boundary.
 The other existing foreign blocks have **not** yet been connected to this switch.
 
 ## Bounded dependency inventory
 
-[Machine-readable inventory](POLYGLOT_DEPENDENCY_INVENTORY.json) records 62
+[Machine-readable inventory](POLYGLOT_DEPENDENCY_INVENTORY.json) records 64
 explicit Python/C blocks under this repository's `transport`, `tools`,
 `maintenance` and `tests`, with source SHA-256, Python AST imports, parsable
 embedded-source imports and C include names. Extraction used the retained
@@ -66,6 +67,7 @@ or protected reference tree was scanned for this particular inventory.
 | Compression and image conversion | zlib/Pillow in selected tools; GTK image loader | Reuse PBLang PNG validation and add independently tested codecs. Check malformed streams, dimensions, checksums and exact pixel output. Preserve bounded decode before using a replacement renderer. |
 | UI and rendering | GTK4, GLib, GObject and libc shim | Stable PBLang widget/event interfaces, responsive Stop, accessible labels, bounded queues and explicit texture ownership. A PBLang wrapper alone is not a GTK replacement. |
 | Window identity/input | Xlib/Xrandr and the experimental X11 ABI | PBLang lifetime/selection policy plus reviewed platform bindings; reject stale/reused targets and unsupported delivery. GTK4 currently fails core-event text acceptance. Do not silently switch to global input. |
+| Selected-field Unicode insertion | libatspi, GObject, GLib and local accessibility IPC | PBLang selection, path revalidation and lifecycle are implemented. Native GTK insertion works, but password-mode detection fails. Keep disabled until a reliable field contract, lifetime tracking, consent UI and containment pass. Retain both experimental implementations. |
 | Processes and containment | Python subprocess/resource/signal, Linux service manager | PBLang lifecycle/orchestration with inherited descriptors, owned process groups, disconnect cleanup and the same OS restrictions. Replacing orchestration must not remove containment. |
 | HTTPS, authentication and streaming | Python ssl/socket/http/urllib, crypto and OS trust store | Implement PBLang protocol logic with audited TLS/crypto primitives, certificate/hostname validation, destination policy and bounded retries. Do not invent ad-hoc cryptography or label wrappers as a new TLS implementation. |
 | Browser integration | Browser engine and process/protocol adapters | PBLang protocol/client state with real browser acceptance and origin/permission checks. Replacing the adapter is distinct from replacing a full browser engine. |
