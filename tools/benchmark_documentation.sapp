@@ -1,0 +1,16 @@
+// Local synthetic processing measurement; no HTTP request is made.
+// Run with PBDOC_BENCH_BYTES=8192 or 131072 and an external timing tool.
+let D = import("src/documentation_tools.sapp");
+let count = parse_number(env_get("PBDOC_BENCH_BYTES"));
+if count != 8192 and count != 131072 { throw "unsupported benchmark size"; }
+let body = str_repeat("x", count);
+let result = D._fetch_with(map{ source_id: "python-3.12-json" }, fn(request) {
+    return map{ ok: true, transport_ok: true, status: 200, tls_verification: true,
+        dns_pinned: true, redirects_followed: false, body_encoding: "utf-8",
+        body_text: body, body_bytes: count };
+});
+if result.response_bytes != count or result.document.text != str_repeat("x", if count < 12000 { count } else { 12000 }) {
+    throw "benchmark result mismatch";
+}
+print json_stringify(map{ synthetic: true, network_used: false, bytes: count,
+    sha256: result.sha256, chars_returned: len(result.document.text) });

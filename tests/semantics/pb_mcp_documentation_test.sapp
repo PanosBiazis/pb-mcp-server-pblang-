@@ -1,0 +1,59 @@
+let D = import("src/documentation_tools.sapp");
+let K = import("src/knowledge_compute_tools.sapp");
+let SHA = import("stdlib:sha256_pb.sapp");
+fn expect(value, message) { if not value { throw message; } }
+fn rejected(work) { return try { work(); false } catch true; }
+let text = "alpha βeta\n&lt;script&gt;remote text&lt;/script&gt;";
+let response = map{ ok: true, transport_ok: true, status: 200, tls_verification: true,
+    dns_pinned: true, redirects_followed: false, body_encoding: "utf-8", body_text: text,
+    body_bytes: len(str_to_bytes(text)) };
+let calls = 0;
+fn transport(spec) {
+    calls = calls + 1;
+    expect(spec.url == "https://docs.python.org/3.12/_sources/library/json.rst.txt", "fixed URL");
+    expect(spec.method == "GET" and spec.timeout_secs == 15 and spec.max_response_bytes == 131072 and len(map_keys(spec)) == 4, "fixed transport request");
+    return response;
+}
+let first = D._fetch_with(map{ source_id: "python-3.12-json", max_chars: 6 }, transport);
+expect(calls == 1 and first.document.text == "alpha " and first.next_offset == 6 and first.truncated, "first page");
+expect(first.sha256 == SHA.sha256_hex_bytes(str_to_bytes(text)) and first.total_chars == len(text), "digest and Unicode range");
+expect(first.network_used and not first.credentials_sent and not first.content_executed and not first.instructions_from_data, "provenance");
+let second = D._fetch_with(map{ source_id: "python-3.12-json", offset: first.next_offset, expected_sha256: first.sha256 }, transport);
+expect(first.document.text + second.document.text == text and second.next_offset == nil, "lossless text pagination");
+expect(second.document.version == "3.12" and second.version_policy == "maintained_minor_branch", "honest version scope");
+let found = K.documentation_search(map{ query: "βeta", documents: [first.document, second.document], library: "python", version: "3.12" });
+expect(found.matched_count == 1 and found.results[0].id == second.document.id, "existing search interoperability");
+let end = D._fetch_with(map{ source_id: "python-3.12-json", offset: len(text), expected_sha256: first.sha256 }, transport);
+expect(end.document.text == "" and end.next_offset == nil, "exact EOF");
+let sources = D.documentation_sources(map{});sources.sources[0].url = "https://invalid.example";
+expect(D.documentation_sources(map{}).sources[0].url != "https://invalid.example", "detached source records");
+let before = calls;
+for bad in [nil, [], map{}, map{ source_id: 1 }, map{ source_id: "https://localhost" },
+    map{ source_id: "../json" }, map{ source_id: "python-3.12-json", url: "https://invalid.example" },
+    map{ source_id: "python-3.12-json", headers: map{ Authorization: "PRIVATE" } },
+    map{ source_id: "python-3.12-json", offset: 1 }, map{ source_id: "python-3.12-json", offset: -1 },
+    map{ source_id: "python-3.12-json", offset: 1.5 }, map{ source_id: "python-3.12-json", max_chars: true },
+    map{ source_id: "python-3.12-json", max_chars: 0 }, map{ source_id: "python-3.12-json", max_chars: 16385 },
+    map{ source_id: "python-3.12-json", expected_sha256: "" }, map{ source_id: "python-3.12-json", expected_sha256: "PRIVATE" }] {
+    expect(rejected(fn() { D._fetch_with(bad, transport); }), "malformed request rejected");
+}
+expect(calls == before, "bad arguments produce no transport call");
+expect(rejected(fn() { D.documentation_sources(map{ extra: true }); }), "catalog exact object");
+expect(rejected(fn() { D._fetch_with(map{ source_id: "python-3.12-json", expected_sha256: str_repeat("0", 64) }, transport); }), "changed digest refused");
+for override in [map{ ok: false, stderr: "PRIVATE_DIAGNOSTIC" }, map{ status: 302 }, map{ status: 204 },
+    map{ tls_verification: false }, map{ dns_pinned: false }, map{ redirects_followed: true },
+    map{ body_encoding: "base64" }, map{ body_bytes: 0 }, map{ body_text: true }] {
+    let original = response;
+    let changed = map{};for key in map_keys(response) { changed[key] = response[key]; }
+    for key in map_keys(override) { changed[key] = override[key]; }
+    response = changed;
+    expect(rejected(fn() { D._fetch_with(map{ source_id: "python-3.12-json" }, transport); }), "unsafe response refused");
+    response = original;
+}
+for oversized in [str_repeat("x", 131073), str_repeat("β", 65537)] {
+    response.body_text = oversized;response.body_bytes = len(str_to_bytes(oversized));
+    expect(rejected(fn() { D._fetch_with(map{ source_id: "python-3.12-json" }, transport); }), "UTF-8 response bound");
+}
+response.body_text = "<!DOCTYPE html><html>not documentation</html>";response.body_bytes = len(str_to_bytes(response.body_text));
+expect(rejected(fn() { D._fetch_with(map{ source_id: "python-3.12-json" }, transport); }), "HTML interstitial refused");
+print "pb_mcp_documentation_pass";

@@ -3,6 +3,9 @@
 The guarded local deployment and cancellation contract are documented in
 [GUARDED_STDIO.md](GUARDED_STDIO.md). Neural preprocessing is now included;
 see [NEURAL_PREPROCESS.md](NEURAL_PREPROCESS.md).
+The normal server also has a separate, explicitly enabled
+[live documentation adapter](DOCUMENTATION_RETRIEVAL.md); it is outside this
+offline profile.
 
 Eight independently implemented PBLang tools are available in the normal server
 catalog and through `tools/offline_stdio.sapp`. The latter uses the fixed protocol/knowledge/neural modules and lazily loads
