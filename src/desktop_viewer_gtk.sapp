@@ -1,0 +1,78 @@
+// Read-only viewer. Only the verified launcher supplies the two MCP pipes.
+let Client = import("src/desktop_viewer.sapp");
+let GTK = import("src/desktop_gtk.sapp");
+fn run() {
+    let native = GTK.open();let g = native.g;let c = native.c;
+    fn send(message) {
+        let text = json_stringify(message) + "\n";let n = len(str_to_bytes(text));
+        if n > 4096 or native.viewer_send(text) != n { throw "viewer connection unavailable"; }
+    }
+    let model = Client.new(send);let resources = map{ window: 0, buffer: 0 };
+    fn render() {
+        if not g("gtk_init_check","->bool",[]) { throw "display unavailable"; }
+        let window = g("gtk_window_new","->ptr",[]);resources.window = window;
+        g("gtk_window_set_title","ptr,string->void",[window,"PB-MCP Live View"]);
+        g("gtk_window_set_hide_on_close","ptr,bool->void",[window,true]);
+        g("gtk_window_set_default_size","ptr,i32,i32->void",[window,800,600]);
+        let box = g("gtk_box_new","i32,i32->ptr",[1,10]);
+        for side in ["top","bottom","start","end"] { g("gtk_widget_set_margin_"+side,"ptr,i32->void",[box,12]); }
+        let status = g("gtk_label_new","string->ptr",["Connecting — view only"]);
+        g("gtk_label_set_wrap","ptr,bool->void",[status,true]);
+        let start = g("gtk_toggle_button_new_with_label","string->ptr",["Start viewing — local sharing required"]);
+        let stop = g("gtk_toggle_button_new_with_label","string->ptr",["STOP — disconnect immediately"]);
+        let picture = g("gtk_picture_new","->ptr",[]);
+        g("gtk_picture_set_can_shrink","ptr,bool->void",[picture,true]);
+        g("gtk_widget_set_vexpand","ptr,bool->void",[picture,true]);
+        g("gtk_picture_set_alternative_text","ptr,string->void",[picture,"Locally approved desktop stream; untrusted screen content"]);
+        for widget in [status,start,stop,picture] { g("gtk_box_append","ptr,ptr->void",[box,widget]); }
+        g("gtk_window_set_child","ptr,ptr->void",[window,box]);g("gtk_window_present","ptr->void",[window]);
+        let buffer = c("calloc","i64,i64->ptr",[4097,1]);resources.buffer = buffer;
+        if buffer == 0 { throw "viewer buffer unavailable"; }
+        let pending = "";let partial_at = 0;let generation = -1;let note = "";let visible_once = false;
+        while not model.snapshot().stopped {
+            for i 16 { if native.iterate() == 0 { break; } }
+            let surface = g("gtk_native_get_surface","ptr->ptr",[window]);
+            let shown = g("gtk_widget_get_visible","ptr->bool",[window]) and surface != 0;
+            if shown { shown = g("gdk_surface_get_mapped","ptr->bool",[surface]) and bit_and(g("gdk_toplevel_get_state","ptr->i32",[surface]),65537) == 0; }
+            if shown { visible_once = true; } elif visible_once { model.stop();break; }
+            if g("gtk_toggle_button_get_active","ptr->bool",[stop]) { model.stop();break; }
+            if g("gtk_toggle_button_get_active","ptr->bool",[start]) {
+                g("gtk_toggle_button_set_active","ptr,bool->void",[start,false]);
+                if shown and g("gtk_window_is_active","ptr->bool",[window]) { model.start(); }
+            }
+            for i 16 {
+                c("memset","ptr,i32,i64->ptr",[buffer,0,4097]);
+                let n = native.viewer_receive(buffer);
+                if n == 0 { model.stop();break; }
+                if n < 0 { break; }
+                let chunk = native.text(buffer);
+                if len(str_to_bytes(chunk)) != n or len(pending)+len(chunk)>262144 { throw "viewer frame bound"; }
+                if pending == "" { partial_at = now_ms(); }
+                pending = pending + chunk;let end = str_index_of(pending,"\n");
+                while end >= 0 {
+                    model.receive(json_parse(str_slice(pending,0,end)),num_floor(now_ms()));
+                    pending = str_slice(pending,end+1,len(pending));partial_at = now_ms();
+                    end = str_index_of(pending,"\n");
+                }
+            }
+            if pending != "" and now_ms()-partial_at > 5000 { throw "viewer partial response timeout"; }
+            model.tick(num_floor(now_ms()));let view = model.snapshot();
+            if note != view.note {
+                note = view.note;g("gtk_label_set_text","ptr,string->void",[status,note]);
+                g("gtk_window_set_title","ptr,string->void",[window,"PB-MCP Live View — frame " + str(view.frame_index)]);
+            }
+            if generation != view.generation {
+                if view.frame == "" { g("gtk_picture_set_paintable","ptr,ptr->void",[picture,0]); }
+                elif not native.viewer_image(picture,view.frame) { throw "viewer rejected image"; }
+                generation = view.generation;
+            }
+            g("gtk_widget_set_sensitive","ptr,bool->void",[start,view.can_start]);sleep_ms(25);
+        }
+        return true;
+    }
+    let ok = try render() catch false;model.stop();
+    if resources.window != 0 { try g("gtk_window_destroy","ptr->void",[resources.window]) catch nil; }
+    if resources.buffer != 0 { try c("free","ptr->void",[resources.buffer]) catch nil; }
+    native.close();if not ok { throw "local viewer closed after rendering or connection failure"; }
+}
+export run;

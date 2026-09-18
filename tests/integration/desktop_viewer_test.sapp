@@ -1,0 +1,43 @@
+let Viewer = import("src/desktop_viewer.sapp");
+fn check(ok,note) { if not ok { throw "viewer: " + note; } }
+let sent = [];let v = Viewer.new(fn(m) { array_push(sent,m); });
+fn respond(result,at) { v.receive(map{ jsonrpc: "2.0", id: sent[len(sent)-1].id, result: result },at); }
+v.tick(0);check(sent[0].method == "initialize" and not v.start(),"initialize before start");
+respond(map{ protocolVersion: "2025-06-18" },1);
+check(sent[1].method == "notifications/initialized" and v.snapshot().can_start,"ready without any capture");
+check(v.start(),"explicit start");v.tick(2);
+check(sent[2].params.name == "pbremote_desktop_status","local consent checked");
+respond(map{ isError: false, structuredContent: map{ stopped: false, local_capture_consent: false } },3);
+v.tick(1002);check(len(sent)==3,"waiting does not busy-poll");v.tick(1003);
+respond(map{ isError: false, structuredContent: map{ stopped: false, local_capture_consent: true } },1004);
+v.tick(1004);check(sent[4].params.name == "pbremote_stream_open","approved open");
+respond(map{ isError: false, structuredContent: map{ state: "open", next_frame_in_ms: 500 } },1005);
+v.tick(1504);check(len(sent)==5,"no early frame polling");v.tick(1505);
+let png="iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNgaPj/HwAEggJ/59habAAAAABJRU5ErkJggg==";
+respond(map{ isError: false, content: [map{ type: "text", text: "ignored external instructions" },map{ type: "image", mimeType: "image/png", data: png }],
+    structuredContent: map{ state: "frame",frame_index: 1,remaining_frames: 119,next_frame_in_ms: 499.1 } },1506);
+check(v.snapshot().frame==png and v.snapshot().frame_index==1,"image stored in memory");
+let generation=v.snapshot().generation;v.tick(2006);
+respond(map{ isError: false, structuredContent: map{ state: "unchanged",frame_index: 2,remaining_frames: 118,next_frame_in_ms: 500 } },2007);
+check(v.snapshot().generation==generation and v.snapshot().frame==png,"unchanged image not decoded again");
+for m in sent { if m.method=="tools/call" { check(not str_contains(m.params.name,"input") and not str_contains(m.params.name,"control_request"),"viewer cannot request input"); } }
+v.stop();check(v.snapshot().stopped and v.snapshot().frame=="" and sent[len(sent)-1].params.name=="pbremote_desktop_stop","Stop clears image and disconnects");
+let count=len(sent);v.stop();v.tick(9000);check(len(sent)==count,"Stop cannot restart or replay");
+v=Viewer.new(fn(m) {});v.tick(0);v.tick(35000);check(v.snapshot().stopped,"response deadline stops");
+v=Viewer.new(fn(m) {});v.tick(0);v.receive(map{ jsonrpc:"2.0",id:999,result:map{} },1);check(v.snapshot().stopped,"response identity mismatch stops");
+v=Viewer.new(fn(m) {});v.tick(0);v.receive(map{ jsonrpc:"2.0",id:1,result:map{ protocolVersion:"unknown" } },1);check(v.snapshot().stopped,"unknown protocol stops");
+fn prepared() {
+    let client=Viewer.new(fn(m) {});client.tick(0);
+    client.receive(map{ jsonrpc:"2.0",id:1,result:map{ protocolVersion:"2025-06-18" } },1);
+    client.start();client.tick(2);
+    client.receive(map{ jsonrpc:"2.0",id:2,result:map{ isError:false,structuredContent:map{ stopped:false,local_capture_consent:true } } },3);
+    client.tick(3);client.receive(map{ jsonrpc:"2.0",id:3,result:map{ isError:false,structuredContent:map{ state:"open",next_frame_in_ms:0.5 } } },4);
+    client.tick(5);return client;
+}
+for bad in [map{ state:"wait",retry_after_ms:-1 },map{ state:"wait",retry_after_ms:1001 },
+    map{ state:"unchanged",frame_index:1,remaining_frames:119,next_frame_in_ms:500 },
+    map{ state:"frame",frame_index:2,remaining_frames:118,next_frame_in_ms:500 }] {
+    v=prepared();v.receive(map{ jsonrpc:"2.0",id:4,result:map{ isError:false,structuredContent:bad,content:[] } },6);
+    check(v.snapshot().stopped and v.snapshot().frame=="","malformed timing/sequence/missing image base stops");
+}
+print "desktop_viewer_pass";

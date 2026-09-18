@@ -102,7 +102,7 @@ class Lines:
 
 
 def serve(command, root, environment, operator_fd, incoming=0, outgoing=1,
-          request_seconds=30.0, heartbeat_seconds=5.0):
+          request_seconds=30.0, heartbeat_seconds=5.0, parent_fd=None):
     """Embedding API. All launch arguments and descriptors are trusted-local.
 
     One request in flight, no deferred approval queue. UI heartbeats and Stop
@@ -116,6 +116,10 @@ def serve(command, root, environment, operator_fd, incoming=0, outgoing=1,
         raise ValueError("a separate inherited operator socket is required")
     if not all(stat.S_ISFIFO(os.fstat(fd).st_mode) for fd in (incoming, outgoing)):
         raise ValueError("MCP requires dedicated input/output pipes")
+    if parent_fd is not None:
+        info=os.fstat(parent_fd)
+        if not stat.S_ISFIFO(info.st_mode) or (info.st_dev,info.st_ino) in identities:
+            raise ValueError("separate parent-lifetime pipe required")
     # A socket is inherited from the local host, never accepted from the network.
     with socket.socket(fileno=os.dup(operator_fd)) as check:
         if check.family != socket.AF_UNIX or check.type != socket.SOCK_STREAM:
@@ -133,7 +137,7 @@ def serve(command, root, environment, operator_fd, incoming=0, outgoing=1,
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
             start_new_session=True, close_fds=True)
         try:
-            reason = _session(process, operator_fd, incoming, outgoing, request_seconds, heartbeat_seconds)
+            reason = _session(process, operator_fd, incoming, outgoing, request_seconds, heartbeat_seconds, parent_fd)
         finally:
             # Keep the leader unreaped until its group is killed: this prevents
             # the process-group identifier from being reused for an unrelated job.
@@ -147,7 +151,7 @@ def serve(command, root, environment, operator_fd, incoming=0, outgoing=1,
     return reason
 
 
-def _session(process, operator_fd, incoming, outgoing, request_seconds, heartbeat_seconds):
+def _session(process, operator_fd, incoming, outgoing, request_seconds, heartbeat_seconds, parent_fd=None):
     worker_in, worker_out = process.stdin.fileno(), process.stdout.fileno()
     readers = {incoming: Lines(32768), operator_fd: Lines(4096), worker_out: Lines(262144)}
     queues = {outgoing: bytearray(), operator_fd: bytearray(), worker_in: bytearray()}
@@ -197,7 +201,9 @@ def _session(process, operator_fd, incoming, outgoing, request_seconds, heartbea
                 reason = "frame_timeout"; break
             wait = min(.25, heartbeat_seconds - (now - heartbeat))
             if active is not None: wait = min(wait, deadline - now)
-            ready, writable, _ = select.select(list(readers), [fd for fd, q in queues.items() if q], [], max(0, wait))
+            ready, writable, _ = select.select(list(readers)+([] if parent_fd is None else [parent_fd]), [fd for fd, q in queues.items() if q], [], max(0, wait))
+            if parent_fd is not None and parent_fd in ready:
+                reason = "parent_disconnected"; break
             # Read operator/remote cancellation before publishing worker output.
             for fd in (operator_fd, incoming, worker_out):
                 if fd not in ready:

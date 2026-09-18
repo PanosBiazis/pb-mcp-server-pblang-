@@ -20,6 +20,8 @@ Its [context capability](DESKTOP_CONTEXT.md) adds sampled display/application
 information, with local-only display and consent-gated public access.
 Its [frame stream](DESKTOP_STREAMING.md) reuses PBRemote scheduling, adaptive
 quality and frame reuse, with eleven tools in the current desktop catalog.
+The optional [local viewer](DESKTOP_VIEWER.md) runs in the same contained group;
+ordinary Codex mode retains its existing external MCP connection.
 
 The desktop guard canonicalizes only MCP envelope IDs/error codes for strict
 integer clients. The installed profile passed [Codex client catalog discovery](CODEX_MCP_INTEROPERABILITY.md).

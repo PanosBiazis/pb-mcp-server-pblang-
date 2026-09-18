@@ -97,7 +97,7 @@ and contain no GTK library.
 
 This observes a changing environment; it does not restrict input or capture to
 a chosen monitor/application. Actual target selection and per-action enforcement,
-continuous viewer integration, verified model identity, personal-desktop/model-issued tool
-acceptance and non-Linux implementations remain separate unfinished work. The
+integrated Codex video playback, verified model identity, personal-desktop/model-issued tool
+acceptance and non-Linux implementations remain separate unfinished work. A separate [local viewer](DESKTOP_VIEWER.md) displays approved MCP frames. The
 context tool never grants itself input or changes focus. The broader final
 PB-MCP security review remains open until all remaining functionality is done.

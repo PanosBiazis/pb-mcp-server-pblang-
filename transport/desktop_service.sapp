@@ -56,7 +56,8 @@ def quoted_path(path):
     return '"' + text.replace("\\", "\\\\").replace('"', '\\"').replace("%", "%%") + '"'
 
 
-def command(root, pin, control, environment, launch):
+def command(root, pin, control, environment, launch, viewer=False):
+    if type(viewer) is not bool: raise ValueError("invalid viewer mode")
     root = launch.verify(root, pin)
     display = launch._display(environment)
     control = Path(control).absolute()
@@ -93,6 +94,7 @@ def command(root, pin, control, environment, launch):
              "HOME=" + str(runtime / RUNTIME), "TMPDIR=" + str(runtime / RUNTIME),
              "DISPLAY=" + display["DISPLAY"], "XAUTHORITY=" + display["XAUTHORITY"],
              "/usr/bin/python3", "-I", "-B", str(root / "transport/desktop_launch.py"), pin, str(control)]
+    if viewer: args.append("--viewer")
     manager_env = {"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8", "XDG_RUNTIME_DIR": str(runtime),
                    "DBUS_SESSION_BUS_ADDRESS": "unix:path=" + str(runtime / "bus")}
     return args, manager_env
@@ -172,12 +174,19 @@ def relay(args, environment, incoming=0, outgoing=1):
 def main():
     launch = launch_module()
     try:
-        if len(sys.argv) != 3: raise ValueError("release pin and control directory required")
+        if len(sys.argv) not in (3,4) or (len(sys.argv)==4 and sys.argv[3]!="--viewer"): raise ValueError("release pin and control directory required")
         launch.configure_process()
-        args, env = command(Path(__file__).absolute().parent.parent, sys.argv[1], sys.argv[2], os.environ, launch)
+        args, env = command(Path(__file__).absolute().parent.parent, sys.argv[1], sys.argv[2], os.environ, launch, viewer=len(sys.argv)==4)
         # The fixed transient unit name atomically admits one session per user.
         # A competing start fails; it cannot replace or stop the existing unit.
-        result = relay(args, env)
+        if len(sys.argv)==4:
+            # The viewer owns MCP internally. Keep one lifetime writer open;
+            # wrapper death still closes the parent pipe of the contained launcher.
+            lifetime_r,lifetime_w=os.pipe();sink_r,sink_w=os.pipe()
+            try: result=relay(args,env,lifetime_r,sink_w)
+            finally:
+                for fd in (lifetime_r,lifetime_w,sink_r,sink_w): os.close(fd)
+        else: result = relay(args, env)
         if result != 0: raise ValueError("service closed with failure")
     except EnrollmentRequired:
         print("PB-MCP desktop setup required: create a local code in the enrollment window before starting this profile. Do not send the code in chat.", file=sys.stderr)

@@ -8,6 +8,10 @@ import json
 from test_browser_polyglot import generated_transport
 from pathlib import Path
 import unittest
+import os
+import socket
+import tempfile
+from unittest.mock import patch
 
 spec = importlib.util.spec_from_file_location("desktop_guard", generated_transport() / "desktop_guard.py")
 guard = importlib.util.module_from_spec(spec)
@@ -15,6 +19,18 @@ spec.loader.exec_module(guard)
 
 
 class BoundaryTests(unittest.TestCase):
+    def test_parent_lifetime_is_a_distinct_pipe_before_spawn(self):
+        a,b=socket.socketpair();rd,wr=os.pipe();out_rd,out_wr=os.pipe()
+        try:
+            with tempfile.TemporaryFile() as regular:
+                for fd in (rd,out_wr,a.fileno(),regular.fileno()):
+                    with patch.object(guard.subprocess,"Popen") as spawn,self.assertRaises(ValueError):
+                        guard.serve([],Path.cwd(),{},a.fileno(),rd,out_wr,parent_fd=fd)
+                    spawn.assert_not_called()
+        finally:
+            a.close();b.close()
+            for fd in (rd,wr,out_rd,out_wr):os.close(fd)
+
     def test_mcp_envelope_integer_tokens_preserve_payload(self):
         for identifier in [0.0, -7.0, 9007199254740991.0, -9007199254740991.0, "0", "", "α"]:
             value = json.loads(guard.encode_mcp({"id": identifier, "result": {"id": 2.0, "value": .25}}))
