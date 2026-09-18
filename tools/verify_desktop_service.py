@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import signal
+import statistics
 import subprocess
 import time
 
@@ -14,8 +15,66 @@ UNIT = "pb-mcp-desktop-session.service"
 
 def properties():
     result = subprocess.run(["/usr/bin/systemctl", "--user", "show", UNIT,
-        "--property=MainPID,ControlGroup,ActiveState,LoadState"], capture_output=True, text=True, timeout=5)
+        "--property=MainPID,ControlGroup,ActiveState,LoadState,InvocationID"], capture_output=True, text=True, timeout=5)
     return dict(line.split("=", 1) for line in result.stdout.splitlines() if "=" in line)
+
+
+def disconnects(argv, release, env, runtime, Client, owned_children, command, log):
+    for event in ("SIGKILL", "SIGTERM", "input_eof", "output_closed"):
+        process = None; invocation = None
+        try:
+            assert properties().get("LoadState") == "not-found"
+            process = subprocess.Popen(argv, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                       stderr=log, start_new_session=True)
+            client = Client(process)
+            assert client.rpc(1, "initialize", {"protocolVersion": "2025-06-18"})["result"]
+            state = properties(); main = int(state["MainPID"])
+            assert os.fsencode(release / "transport/desktop_launch.py") in Path("/proc", str(main), "cmdline").read_bytes().split(b"\0")
+            invocation = state["InvocationID"]
+            children = owned_children(release); assert len(children) == 2
+            if event == "SIGKILL":
+                client.send({"jsonrpc": "2.0", "method": "notifications/initialized"})
+                assert not client.call(2, "pbremote_control_request", {"scopes": ["keyboard"], "max_events": 1})["isError"]
+                window = command(["/usr/bin/xdotool", "search", "--sync", "--name", "^PB-MCP Local Control$"], env).splitlines()[0]
+                command(["/usr/bin/xdotool", "windowfocus", "--sync", window], env); time.sleep(.3)
+                command(["/usr/bin/xdotool", "mousemove", "--window", window, "250", "166", "click", "1", "type", "--clearmodifiers", "launcher-synthetic-nonce"], env)
+                command(["/usr/bin/xdotool", "mousemove", "--window", window, "250", "258", "click", "1"], env); time.sleep(.4)
+                assert client.call(3, "pbremote_control_status")["structuredContent"]["state"] == "active"
+                def ticks():
+                    fields=Path("/proc",str(process.pid),"stat").read_text().split(") ",1)[1].split()
+                    return int(fields[11])+int(fields[12])
+                samples=[]
+                for index in range(7):
+                    before=ticks();time.sleep(.2);delta=(ticks()-before)*1000/os.sysconf("SC_CLK_TCK")
+                    if index>=2:samples.append(delta)
+                memory=dict(line.split(":",1) for line in Path("/proc",str(process.pid),"status").read_text().splitlines() if ":" in line)
+                print(json.dumps({"relay_idle_cpu_ms_per_200ms":samples,"median_ms":statistics.median(samples),
+                    "p95_ms":max(samples),"clock_resolution_ms":1000/os.sysconf("SC_CLK_TCK"),
+                    "relay_rss_kib":int(memory["VmRSS"].split()[0]),"relay_peak_kib":int(memory["VmHWM"].split()[0]),
+                    "scope":"wrapper only; excludes systemd client, UI and worker; no zero-cost or speedup claim"}),flush=True)
+            start = time.monotonic()
+            if event == "SIGKILL": process.kill()
+            elif event == "SIGTERM": process.terminate()
+            elif event == "input_eof": process.stdin.close()
+            else:
+                process.stdout.close()
+                client.send({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
+            deadline = time.monotonic() + 8
+            while (owned_children(release) or runtime.exists()) and time.monotonic() < deadline: time.sleep(.05)
+            assert not owned_children(release) and not runtime.exists(), event + " left a desktop session alive"
+            process.wait(timeout=5)
+            # SIGKILL/SIGTERM deliberately leave the outer client stdin open
+            # until here. The service must not rely on that client closing it.
+            print(f"PASS service client {event}: native children and runtime removed ({(time.monotonic()-start)*1000:.1f} ms)", flush=True)
+        finally:
+            if invocation is not None and properties().get("InvocationID") == invocation:
+                subprocess.run(["/usr/bin/systemctl", "--user", "stop", UNIT], stdout=subprocess.DEVNULL,
+                               stderr=subprocess.DEVNULL, timeout=8)
+            if process is not None:
+                process.stdin.close(); process.stdout.close()
+                with contextlib.suppress(ProcessLookupError): process.terminate()
+                try: process.wait(timeout=5)
+                except subprocess.TimeoutExpired: process.kill(); process.wait(timeout=3)
 
 
 def run(release, pin, stage, env, Client, owned_children, command):
@@ -113,6 +172,7 @@ print(json.dumps(result))'''
             result = json.loads(checked.stdout); assert len(result) == 9 and all(result.values()), result
             assert not runtime.exists()
             print("PASS effective service restrictions: denied IP sockets/control writes, read-only root/cgroups, hidden user bus, bounded temporary mounts and removable writable runtime", flush=True)
+            disconnects(argv, release, env, runtime, Client, owned_children, command, log)
         except BaseException:
             log.flush(); print((stage / "service-diagnostics").read_text()[-2000:], flush=True); raise
         finally:
