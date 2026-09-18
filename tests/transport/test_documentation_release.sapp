@@ -4,12 +4,19 @@ export boundary_language;
 @python {
 """Real fixed-closure builds: portable locks, repeatability and no replacement."""
 import importlib.util
+import contextlib
 import json
 import os
 from pathlib import Path
+import select
+import signal
+import sys
+import termios
 import tempfile
+import time
 import tomllib
 import unittest
+from unittest.mock import patch
 
 from test_browser_polyglot import helper_path
 
@@ -60,9 +67,236 @@ class DocumentationReleaseTests(unittest.TestCase):
 
 class ServicesReleaseTests(DocumentationReleaseTests):
     profile = "services"
-    files = 13
+    files = 16
     def test_portable_repeatable_closure_and_existing_destination(self):
         return super().test_portable_repeatable_closure_and_existing_destination()
+
+
+class ServiceSetupTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.stage = tempfile.TemporaryDirectory(prefix="pb-account-setup-tests-")
+        cls.root = Path(cls.stage.name) / "release"
+        cls.report = builder.build(cls.root, profile="services")
+        spec = importlib.util.spec_from_file_location("account_setup", cls.root / "transport/services_setup.py")
+        cls.setup = importlib.util.module_from_spec(spec); spec.loader.exec_module(cls.setup)
+        cls.codec = cls.setup.load("stdio_guard")
+        cls.https = cls.setup.load("services_https")
+
+    @classmethod
+    def tearDownClass(cls):
+        for base, dirs, files in os.walk(cls.stage.name): Path(base).chmod(0o700)
+        cls.stage.cleanup()
+
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory(prefix="pb-private-account-")
+        self.addCleanup(self.temporary.cleanup)
+        self.path = Path(self.temporary.name) / "account.json"
+
+    def policy(self, request):
+        return self.setup.policy(self.root, request, self.codec)
+
+    @staticmethod
+    def account(provider="supabase", token="fixture_not_a_real_provider_token", team=None):
+        value = {"token": token, "operations": [provider + "_projects"]}
+        if team is not None: value["team_id"] = team
+        return value
+
+    def test_pblang_legacy_rotation_preserves_other_provider_and_team(self):
+        legacy = {"format": "pb_mcp.supabase-account.v1", **self.account()}
+        first = self.policy({"action": "set", "provider": "vercel", "document": legacy,
+                             "account": self.account("vercel", team="team_fixture")})
+        second = self.policy({"action": "set", "provider": "vercel", "document": first["document"],
+                              "account": self.account("vercel", "fixture_rotated_provider_token")})
+        accounts = second["document"]["accounts"]
+        self.assertEqual(accounts["supabase"], self.account())
+        self.assertEqual(accounts["vercel"]["team_id"], "team_fixture")
+        self.assertEqual(accounts["vercel"]["token"], "fixture_rotated_provider_token")
+        third = self.policy({"action": "set", "provider": "vercel", "document": second["document"],
+                             "account": self.account("vercel"), "clear_team": True})
+        self.assertNotIn("team_id", third["document"]["accounts"]["vercel"])
+        self.assertNotIn("fixture", json.dumps(second["status"]))
+
+    def test_pblang_removal_and_readonly_status(self):
+        empty = self.policy({"action": "status", "document": None})
+        self.assertEqual(empty, {"ok": True, "status": {"configured": False, "providers": []}})
+        doc = {"format": "pb_mcp.supabase-account.v1", **self.account()}
+        status = self.policy({"action": "status", "document": doc})
+        self.assertNotIn("token", json.dumps(status)); self.assertNotIn("fixture", json.dumps(status))
+        removed = self.policy({"action": "remove", "provider": "supabase", "document": doc})
+        self.assertIsNone(removed["document"]); self.assertFalse(removed["status"]["configured"])
+        with self.assertRaises(ValueError): self.policy({"action": "remove", "provider": "supabase", "document": None})
+
+    def test_pblang_bad_tokens_grants_and_contracts_refused(self):
+        bad = [None, {}, {"token": "short", "operations": ["supabase_projects"]},
+               {"token": "a" * 4097, "operations": ["supabase_projects"]},
+               {"token": "fixture_invalid\nheader", "operations": ["supabase_projects"]},
+               {"token": "fixture_invalid_β_token", "operations": ["supabase_projects"]},
+               {"token": "fixture_valid_test_token", "operations": ["vercel_projects"]},
+               {"token": "fixture_valid_test_token", "operations": ["supabase_projects"] * 2},
+               {"token": "fixture_valid_test_token", "operations": []},
+               {**self.account(), "extra": True}]
+        for value in bad:
+            with self.subTest(account_type=type(value).__name__), self.assertRaises(ValueError):
+                self.policy({"action": "set", "provider": "supabase", "document": None, "account": value})
+        for request in [{"action": "status", "document": None, "account": self.account()},
+                        {"action": "set", "provider": "vercel", "document": None, "account": self.account("vercel", team="team_invalid!" )},
+                        {"action": "set", "provider": "vercel", "document": None, "account": self.account("vercel", team="team_ok"), "clear_team": True},
+                        {"action": "set", "provider": "supabase", "document": None, "account": self.account(), "clear_team": True}]:
+            with self.assertRaises(ValueError): self.policy(request)
+
+    def test_real_reader_accepts_both_providers_and_atomic_removal(self):
+        store = self.setup.Store(self.path, True); self.addCleanup(store.close)
+        first = self.policy({"action": "set", "provider": "supabase", "document": None, "account": self.account()})
+        store.publish(None, first["document"], self.setup.validate_candidate)
+        self.assertEqual(self.path.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(self.path.stat().st_nlink, 1)
+        self.assertEqual(self.https.read_account(self.path, "supabase_projects"), self.account())
+        raw = store.read()
+        second = self.policy({"action": "set", "provider": "vercel", "document": self.codec.decode(raw), "account": self.account("vercel")})
+        store.publish(raw, second["document"], self.setup.validate_candidate)
+        self.assertEqual(self.https.read_account(self.path, "vercel_projects"), self.account("vercel"))
+        for provider in ["supabase", "vercel"]:
+            raw = store.read(); next_value = self.policy({"action": "remove", "provider": provider, "document": self.codec.decode(raw)})
+            store.publish(raw, next_value["document"], self.setup.validate_candidate)
+        self.assertFalse(self.path.exists())
+        self.assertEqual([p.name for p in self.path.parent.iterdir()], [".account-management.lock"])
+
+    def test_private_paths_links_modes_and_concurrent_operator_refused(self):
+        store = self.setup.Store(self.path, True); self.addCleanup(store.close)
+        with self.assertRaises(BlockingIOError): self.setup.Store(self.path, True)
+        self.path.write_bytes(b"{}"); self.path.chmod(0o644)
+        with self.assertRaises(ValueError): store.read()
+        self.path.chmod(0o600); alias = self.path.parent / "alias"; os.link(self.path, alias)
+        with self.assertRaises(ValueError): store.read()
+        alias.unlink(); self.path.unlink(); self.path.symlink_to(alias)
+        with self.assertRaises(OSError): store.read()
+        self.path.unlink(); os.mkfifo(self.path, 0o600)
+        with self.assertRaises(ValueError): store.read()
+        self.path.unlink(); self.path.write_bytes(b"x" * 8193); self.path.chmod(0o600)
+        with self.assertRaises(ValueError): store.read()
+        alias.symlink_to(self.path.parent, target_is_directory=True)
+        with self.assertRaises(OSError): self.setup.Store(alias / "account.json")
+
+    def test_validation_write_and_concurrent_change_preserve_existing_data(self):
+        store = self.setup.Store(self.path, True); self.addCleanup(store.close)
+        doc = {"format": "pb_mcp.service-accounts.v2", "accounts": {"supabase": self.account()}}
+        store.publish(None, doc, self.setup.validate_candidate); original = store.read()
+        replacement = {"format": "pb_mcp.service-accounts.v2", "accounts": {"vercel": self.account("vercel")}}
+        def refuse(path, document): raise ValueError("synthetic validation failure")
+        with self.assertRaises(ValueError): store.publish(original, replacement, refuse)
+        self.assertEqual(store.read(), original)
+        with patch.object(self.setup.os, "write", side_effect=OSError("synthetic write failure")):
+            with self.assertRaises(OSError): store.publish(original, replacement, self.setup.validate_candidate)
+        self.assertEqual(store.read(), original)
+        changed = b'{"format":"new-external-content"}'
+        def external_change(path, document): self.path.write_bytes(changed)
+        with self.assertRaises(ValueError): store.publish(original, replacement, external_change)
+        self.assertEqual(store.read(), changed)
+        self.assertFalse(list(self.path.parent.glob(".account-save-*")))
+
+    def test_status_does_not_create_a_lock_or_account(self):
+        result = self.setup.main(self.root, self.report["manifest_sha256"], self.path, "status", None)
+        self.assertEqual(result, {"ok": True, "status": {"configured": False, "providers": []}})
+        self.assertEqual(list(self.path.parent.iterdir()), [])
+
+    def test_empty_candidate_and_post_publication_sync_failure(self):
+        store = self.setup.Store(self.path, True); self.addCleanup(store.close)
+        for accounts in [{}, {"supabase": {"token": "fixture_not_real_token", "operations": []}}]:
+            with self.assertRaises(ValueError):
+                store.publish(None, {"format": "pb_mcp.service-accounts.v2", "accounts": accounts}, self.setup.validate_candidate)
+            self.assertFalse(self.path.exists())
+        doc = {"format": "pb_mcp.service-accounts.v2", "accounts": {"supabase": self.account()}}
+        sync = os.fsync; calls = []
+        def fail_directory(fd):
+            calls.append(fd)
+            if len(calls) == 2: raise OSError("synthetic directory sync failure")
+            sync(fd)
+        with patch.object(self.setup.os, "fsync", side_effect=fail_directory):
+            with self.assertRaises(OSError): store.publish(None, doc, self.setup.validate_candidate)
+        # Publication already happened: report uncertainty rather than claiming
+        # a rollback or replaying a credential mutation automatically.
+        self.assertEqual(self.https.read_account(self.path, "supabase_projects"), self.account())
+        self.assertFalse(list(self.path.parent.glob(".account-save-*")))
+
+    def test_real_cli_hidden_save_cancel_and_rotation(self):
+        token = b"fixture_cli_not_a_real_token"
+        def run(provider, confirmation, new_token=token):
+            pid, fd = os.forkpty()
+            if pid == 0:
+                os.execv(sys.executable, [sys.executable, "-I", "-B", str(self.root / "transport/services_setup.py"),
+                    self.report["manifest_sha256"], str(self.path), "set", provider])
+            steps = ([(b"3=both: ", b"1\n")] if provider == "supabase" else [])
+            steps += [(b"Provider token (hidden): ", new_token + b"\n")]
+            if provider == "vercel": steps += [(b"removes restriction): ", b"team_fixture\n")]
+            steps += [(b"else to cancel: ", confirmation + b"\n")]
+            data = bytearray(); index = 0; reaped = False; status = None; deadline = time.monotonic() + 10
+            try:
+                while time.monotonic() < deadline:
+                    if select.select([fd], [], [], .1)[0]:
+                        try: chunk = os.read(fd, 4096)
+                        except OSError: break
+                        if not chunk: break
+                        data.extend(chunk)
+                        if index < len(steps) and steps[index][0] in data:
+                            os.write(fd, steps[index][1]); index += 1
+                    waited, status = os.waitpid(pid, os.WNOHANG)
+                    if waited: reaped = True; break
+                if not reaped:
+                    waited, status = os.waitpid(pid, os.WNOHANG); reaped = bool(waited)
+                self.assertEqual(index, len(steps), "CLI did not reach its confirmation")
+                self.assertNotIn(new_token, data)
+                self.assertNotIn(b"team_fixture", data)
+                self.assertIn(b'"ok": true', data)
+                return bytes(data)
+            finally:
+                if not reaped:
+                    with contextlib.suppress(ProcessLookupError): os.kill(pid, signal.SIGKILL)
+                    os.waitpid(pid, 0)
+                os.close(fd)
+        self.assertIn(b'"saved": false', run("supabase", b"cancel")); self.assertFalse(self.path.exists())
+        self.assertIn(b'"saved": true', run("supabase", b"save"))
+        self.assertEqual(self.https.read_credential(self.path, "supabase_projects"), token.decode())
+        rotated = b"fixture_cli_rotated_test_token"
+        self.assertIn(b'"saved": true', run("supabase", b"save", rotated))
+        self.assertEqual(self.https.read_credential(self.path, "supabase_projects"), rotated.decode())
+        self.assertIn(b'"saved": true', run("vercel", b"save"))
+        self.assertEqual(self.https.read_credential(self.path, "supabase_projects"), rotated.decode())
+        self.assertEqual(self.https.read_account(self.path, "vercel_projects")["team_id"], "team_fixture")
+
+    def test_bounded_hidden_terminal_and_restoration(self):
+        for supplied, expected in [(b"fixture-token\n", "ok"), (b"x" * 17, "refused"), (b"\x03", "refused"), (None, "refused")]:
+            with self.subTest(expected=expected, input_bytes=None if supplied is None else len(supplied)):
+                pid, fd = os.forkpty()
+                if pid == 0:
+                    before = termios.tcgetattr(0)
+                    try:
+                        value = self.setup.terminal_line(0, "TEST_PROMPT: ", maximum=16, seconds=.4)
+                        outcome = "ok"
+                    except BaseException: outcome = "refused"
+                    restored = termios.tcgetattr(0) == before
+                    os.write(1, ("RESULT " + outcome + " " + str(restored) + "\n").encode())
+                    os._exit(0)
+                data = bytearray(); sent = False; reaped = False; deadline = time.monotonic() + 3
+                try:
+                    while time.monotonic() < deadline:
+                        if select.select([fd], [], [], .1)[0]:
+                            try: chunk = os.read(fd, 4096)
+                            except OSError: break
+                            if not chunk: break
+                            data.extend(chunk)
+                            if b"TEST_PROMPT: " in data and not sent:
+                                sent = True
+                                if supplied is not None: os.write(fd, supplied)
+                        if os.waitpid(pid, os.WNOHANG)[0]: reaped = True; break
+                    self.assertIn(("RESULT " + expected + " True").encode(), data)
+                    self.assertNotIn(b"fixture-token", data)
+                    self.assertNotIn(b"xxxxxxxx", data)
+                finally:
+                    if not reaped:
+                        with contextlib.suppress(ProcessLookupError): os.kill(pid, signal.SIGKILL)
+                        os.waitpid(pid, 0)
+                    os.close(fd)
 
 
 if __name__ == "__main__": unittest.main()
