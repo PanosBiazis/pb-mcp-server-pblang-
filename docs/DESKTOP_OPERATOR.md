@@ -1,8 +1,8 @@
 # Local desktop operator
 
 Status: PBLang presentation, approval logic and native GTK4 renderer pass tests on
-a private Linux x86_64 Xvfb display with a synthetic worker. This is not yet an
-installed desktop plugin. The existing seven offline Codex tools are unchanged.
+a private Linux x86_64 Xvfb display with a synthetic worker. A local desktop
+registration is installed but disabled. The seven offline Codex tools are unchanged.
 No OpenAI API key, network listener or tunnel is needed for this local transport.
 
 ## Behavior and authority
@@ -106,7 +106,7 @@ refresh, but does not establish semantic PBLang coverage.
 The [verified release launcher](DESKTOP_LAUNCHER.md) now passes whole-process
 tests with real X11 input/capture. [Local credential enrollment](DESKTOP_ENROLLMENT.md)
 also passes integrated tests. Remaining: actual Codex desktop activation;
-stronger OS isolation and aggregate disk quotas;
+actual-client checks of the [contained service](DESKTOP_SERVICE.md);
 Windows/macOS/Android equivalents; production/runtime compatibility and resource
 optimization. Other original PB-MCP browser/docs/service, AI and Graphify scope
 also remains unfinished. No complete-implementation or absolute-security claim

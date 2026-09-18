@@ -67,7 +67,9 @@ ceiling so the fixed GTK child can select its profile. The worker keeps its
 768 MiB profile. Core dumps are disabled. These are session admission settings,
 not PBLang compiler or general program limits. SIGKILL of the supervisor,
 deliberately escaping descendants, aggregate disk quotas and stronger OS
-containment remain open; this is not a complete system sandbox.
+containment are not provided by this direct entry. The new
+[contained service entry](DESKTOP_SERVICE.md) adds cgroup lifetime, private
+namespaces and bounded temporary mounts; consult its tested scope and limits.
 
 ## Reproduce
 
@@ -127,7 +129,7 @@ samples were 26.70, 27.05, 26.46, 26.63, 27.75 ms. Five samples do not establish
 reliable tail latency, cold-disk performance or behavior on other hardware.
 
 An inactive local Codex registration is now installed. Remaining before activation:
-completed user enrollment, stronger containment, current-host checks and
+completed user enrollment, current-host/client checks of the contained service and
 end-to-end discovery from Codex. Other operating systems,
 browser/docs/service integrations, further AI and Graphify features remain part
 of the original unfinished scope. No complete-implementation claim is made.

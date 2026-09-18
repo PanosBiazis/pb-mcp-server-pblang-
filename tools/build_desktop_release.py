@@ -76,7 +76,7 @@ def build(destination, products=None):
             "-Wl,-z,relro,-z,now", str(products / "pb-mcp-server/transport/operator_gtk_abi.c"),
             "-Wl,--no-as-needed", "-l:libgtk-4.so.1", "-o", str(native)], env=env, check=True, timeout=30)
         (stage / "transport").mkdir()
-        for name in ("desktop_launch.py", "desktop_guard.py", "desktop_enroll.py"):
+        for name in ("desktop_launch.py", "desktop_guard.py", "desktop_enroll.py", "desktop_service.py"):
             shutil.copy2(products / "pb-mcp-server/transport" / name, stage / "transport" / name)
         # Build outputs other than the retained runtime are not launch inputs.
         for name in ("pbremote", "pb-mcp-server"):
