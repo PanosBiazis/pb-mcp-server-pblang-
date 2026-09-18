@@ -45,6 +45,10 @@ next request starts a fresh worker without replaying the previous operation.
 Non-image calls continue to reuse their worker. A real cancellation test observes
 the worker's PNG allocation before cancelling and verifies subsequent requests.
 
+The separate [retained-session tools](BROWSER_SESSIONS.md) keep their worker
+across images to preserve page state. Its allocator can retain RAM until idle
+expiry, disconnect or cancellation; the virtual-address ceiling is unchanged.
+
 ## Polyglot source ownership
 
 Six former Python source modules now live as `@python` blocks in PBLang files:

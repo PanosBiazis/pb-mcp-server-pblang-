@@ -1,21 +1,25 @@
 // Effect-denied worker. Private CDP frames are consumed only by its owner guard.
 let P = import("src/browser_protocol.sapp");
+let S = import("src/browser_session.sapp");
+let context = map{ message: nil, seq: 0 };
+fn exchange(command) {
+    context.seq = context.seq + 1;
+    // Includes owner admission/commit/cleanup and the maximum CDP plan.
+    if context.seq > 144 { throw "browser command count bound"; }
+    print json_stringify(map{ kind: "pb_mcp.browser_cdp.v1", request_id: context.message.id, seq: context.seq, command: command });
+    let reply = read_line();
+    if reply == nil or len(reply) > 4194304 { throw "browser reply frame bound"; }
+    let decoded = json_parse(reply);
+    if decoded.seq != context.seq or (try decoded.ok catch false) != true { throw "browser protocol failed"; }
+    return decoded.result;
+}
+let session = S.new(exchange);
 loop {
     let line = read_line();
     if line == nil { break; }
     if len(line) > 2097152 { throw "browser request frame bound"; }
     let message = try json_parse(line) catch nil;
-    let seq = 0;
-    let response = P.handle(message, fn(command) {
-        seq = seq + 1;
-        // Twelve inspection commands plus at most two commands per admitted action.
-        if seq > 140 { throw "browser command count bound"; }
-        print json_stringify(map{ kind: "pb_mcp.browser_cdp.v1", request_id: message.id, seq: seq, command: command });
-        let reply = read_line();
-        if reply == nil or len(reply) > 4194304 { throw "browser reply frame bound"; }
-        let decoded = json_parse(reply);
-        if decoded.seq != seq or (try decoded.ok catch false) != true { throw "browser protocol failed"; }
-        return decoded.result;
-    });
+    context.message = message; context.seq = 0;
+    let response = P.handle(message, exchange, session);
     if response != nil { print json_stringify(response); }
 }

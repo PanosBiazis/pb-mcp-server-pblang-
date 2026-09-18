@@ -9,6 +9,10 @@ request-bound CDP sequence and normalizes results. Optional screenshots and the 
 polyglot source layout are documented in [BROWSER_IMAGES.md](BROWSER_IMAGES.md). `browser_protocol.sapp` exposes it
 through MCP; Python remains the temporary OS/process and framing boundary.
 
+The same profile also exposes `browser_session_open`, `browser_session_step`
+and `browser_session_close` for retaining a page across requests. See
+[BROWSER_SESSIONS.md](BROWSER_SESSIONS.md) for revision handling and expiry.
+
 This profile is installed locally as `pb-mcp-browser` in Codex. It uses stdio
 and needs no OpenAI API key, public listener or tunnel. The offline,
 documentation and desktop profiles retain their settings. The current
@@ -25,7 +29,7 @@ Example MCP tool arguments:
 ```
 
 JavaScript defaults to disabled. Explicit `javascript: true` runs page code only
-inside the isolated browser. Each call owns a new blank target and temporary
+inside the isolated browser. Each `browser_inspect_html` call owns a new blank target and temporary
 profile. There is no caller URL, arbitrary CDP method, existing browser profile,
 account credential or desktop-control argument. Rendering does not wait for
 arbitrary timers or asynchronous page activity to settle.
@@ -59,9 +63,11 @@ zero swap, 256-task limit and one-CPU quota. The private profile uses a 128 MiB
 temporary filesystem. Core dumps are disabled throughout.
 
 There is one active request per connection, a 20-second request deadline and a
-25-second browser-scope fallback lifetime. Cancellation, disconnect, SIGTERM
+25-second stateless browser-scope fallback lifetime. Retained sessions instead
+have 30-second idle expiry and a 300-second absolute/scope lifetime. Cancellation, disconnect, SIGTERM
 and parent death terminate the owned worker/browser. Stop is serialized and
-idempotent. Successful replies wait for cleanup; an inactive systemd status
+idempotent. Stateless success and explicit session close wait for cleanup;
+retained open/step success confirms that the page is kept. An inactive systemd status
 alone is insufficient when the observed cgroup remains populated. Tests also
 check that observed descendant PIDs disappear. SIGKILL cleanup relies on parent
 binding, bubblewrap lifetime and the scope deadline rather than Python finally
@@ -143,9 +149,9 @@ benchmark. Five samples do not establish a reliable tail-latency distribution;
 aggregate CPU/RAM and other machines remain unmeasured.
 
 The browser remains a third-party native engine. PBLang-native runtime/FFI
-migration, live navigation with network authority, persistent browser interaction, actual
-Windows/macOS/other platform acceptance, desktop enrollment and provider-account
-adapters are still open. This is not full PB-MCP or PBLang 1.0.0 completion.
+migration, live navigation with network authority, actual Windows/macOS/other
+platform acceptance, desktop actions from Codex and real provider-account
+acceptance remain open. This is not full PB-MCP or PBLang 1.0.0 completion.
 
 ## Sources
 
