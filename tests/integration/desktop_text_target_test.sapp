@@ -8,7 +8,7 @@ fn fake() {
   child:fn(p,i) { if s.fail { throw "fixture query failed"; }if p==1 { return acquire(i+2); }return acquire(s.child); },
   pid:fn(p) { if p==3 and not s.duplicate { return 90; }return s.pid; },
   role:fn(p) { return s.role; },flags:fn(p) { return s.flags; },caret:fn(p) { return s.offset; },
-  events:fn() { let events=s.events;s.events=[];return map{format:"pb_mcp.target-events.v1",overflow:s.overflow,events:events}; },
+  events:fn() { let events=s.events;s.events=[];return map{format:"pb_mcp.target-events.v2",overflow:s.overflow,events:events}; },
   insert:fn(p,text) { array_push(s.calls,[p,text]);if s.fail { throw "fixture insertion uncertain"; }return s.result; },
   release:fn(p) { array_push(s.released,p); },close:fn() { s.closes=s.closes+1; }
  });return map{state:s,target:t};
@@ -67,4 +67,12 @@ check(f.target.status().closed,"lifetime event closes unchanged snapshot");clean
 check(not f.target.execute(action("restored")).ok and len(f.state.calls)==0,"draining event cannot reactivate target");
 f=fake();f.target.bind(42,[0]);f.state.overflow=true;
 check(not f.target.execute(action("lost history")).ok and len(f.state.calls)==0,"lost event history refuses input");cleaned(f);
+for kind in [7,8,9,10,11,12] {
+ f=fake();check(f.target.bind(42,[0]),"state-history fixture bound");
+ let adverse=if kind<10 { 0 } else { 1 };
+ f.state.events=[[4,kind,adverse],[4,kind,1-adverse]];
+ check(not f.target.execute(action("restored state")).ok and len(f.state.calls)==0,"state transition cannot restore admission");
+ cleaned(f);
+ check(not f.target.execute(action("drained history")).ok,"drain does not restore authority");
+}
 print "desktop_text_target_pass";

@@ -95,7 +95,7 @@ Observed native results:
 | Unsupported named key | Bridge and target closed; no fallback |
 | Invalid explicit bus with working ambient session | No fallback/binding |
 | Field becomes read-only, hidden, unfocused or removed after binding | Input rejected and target closed |
-| Focus/visibility loss followed by restoration of the same object | Old binding remains revoked |
+| Focus/visibility/editability loss followed by restoration of the same object | Old binding remains revoked |
 | Remove/reinsert with a changed object path | Old binding remains revoked |
 | Native event history overflows | Overflow stays latched; no partial history accepted |
 | Field becomes password input after binding | **Failed: GTK reports TEXT and insertion is accepted** |
@@ -148,3 +148,9 @@ new before/after performance measurement or overhead-free claim for this slice.
 
 The subsequent lifetime-history changes and their current measurements, tests
 and remaining limits are documented in [DESKTOP_TARGET_LIFETIME.md](DESKTOP_TARGET_LIFETIME.md).
+
+The [v2 state-history extension](DESKTOP_TARGET_LIFETIME.md#state-transition-extension-2026-09-18)
+also rejects editability loss/restoration. Policy and ABI must be rebuilt as a
+matched pair; a v1 observer is refused rather than assumed to observe all newly
+required events. This does not resolve password classification or activate the
+experimental backend.
