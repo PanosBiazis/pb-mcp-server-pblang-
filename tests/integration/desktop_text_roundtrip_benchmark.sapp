@@ -1,0 +1,20 @@
+// Shared workload for old/new target implementations; private fixture only.
+// Reopen-refusal regressions belong to the separate current acceptance test.
+let Desktop=import("pbremote:core/desktop_service.sapp");
+let Bridge=import("src/pbremote_desktop_bridge.sapp");
+let Protocol=import("src/desktop_protocol.sapp");
+let Target=import("src/desktop_text_target.sapp");
+fn check(ok) { if not ok { throw "native roundtrip comparison failed"; } }
+let target=Target.open(true);
+check(target.bind(json_parse(env_get("PB_TEXT_FIXTURE_PID")),json_parse(env_get("PB_TEXT_FIXTURE_PATH"))));
+fs_write(env_get("PB_MASTER_CONTROL_HOME")+"/.pb_master_control_unlock","text-fixture-only-nonce\n");
+let b=Bridge.new(Desktop,map{input_executor:target.execute,input_cleanup:fn() { return target.close().ok; }});
+let session=Protocol.new(b);
+session.handle(map{jsonrpc:"2.0",id:1,method:"initialize",params:map{protocolVersion:"2025-06-18"}});
+session.handle(map{jsonrpc:"2.0",method:"notifications/initialized"});
+fn call(id,name,args) { return session.handle(map{jsonrpc:"2.0",id:id,method:"tools/call",params:map{name:name,arguments:args}}).result; }
+check(not call(2,"pbremote_control_request",map{scopes:["keyboard"],max_events:1}).isError);
+check(b.local.approve("text-fixture-only-nonce").ok);
+check(not call(3,"pbremote_desktop_input",map{kind:"key",payload:map{text:"PBLang α42"}}).isError);
+session.disconnect();check(target.status().closed and target.status().cleanup_confirmed);
+print "desktop_text_roundtrip_pass";

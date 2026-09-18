@@ -113,7 +113,11 @@ fn _input(args) {
 fn new(desktop, options = nil) {
     // These are local constructor values, never deserialized MCP arguments.
     if options == nil { options = map{}; }
-    _strict(options, ["capture_provider", "input_executor", "context_provider"]);
+    _strict(options, ["capture_provider", "input_executor", "input_cleanup", "context_provider"]);
+    let input_cleanup = try options.input_cleanup catch nil;
+    if input_cleanup != nil and type(input_cleanup) != "closure" and type(input_cleanup) != "function" and type(input_cleanup) != "builtin" {
+        throw "Input cleanup must be a local function";
+    }
     // Module exports use member access; modules are not dynamically keyed maps.
     let required = try [desktop.new, desktop.status, desktop.request_control,
         desktop.control_status, desktop.input_leased, desktop.capture_preview,
@@ -132,12 +136,13 @@ fn new(desktop, options = nil) {
         max_pending_leases: 1, max_pending_input: 1,
         max_streams: 1, max_frame_bytes: 4194304 };
     let keys = map_keys(options);
-    for i len(keys) { if keys[i] != "context_provider" { config[keys[i]] = options[keys[i]]; } }
+    for i len(keys) { if keys[i] != "context_provider" and keys[i] != "input_cleanup" { config[keys[i]] = options[keys[i]]; } }
     let context_provider = try options.context_provider catch Context.read;
     let service = desktop.new(config);
     let owner = base64_encode_bytes(random_bytes(32));
     let stream = Streams.new(desktop, service, owner);
     let state = map{ stopped: false, busy: false, lease_id: "", cleanup_ok: true,
+        cleanup_base_ok: false, cleanup_attempted: false,
         frame_key: "", frame: nil, frame_size: 0, review: "", requested_ttl: 0,
         context: nil, context_attempt_ms: -1000 };
 
@@ -159,8 +164,26 @@ fn new(desktop, options = nil) {
         state.frame_key = ""; state.frame = nil; state.frame_size = 0;
     }
 
+    fn finish_cleanup() {
+        // Never free an executor's resources while its synchronous call is on
+        // the stack. A blocked call is terminated by the independent guard.
+        if not state.stopped or state.busy or state.cleanup_attempted { return; }
+        state.cleanup_attempted = true;
+        let backend_ok = true;
+        if input_cleanup != nil { backend_ok = (try input_cleanup() catch false) == true; }
+        state.cleanup_ok = state.cleanup_base_ok and backend_ok;
+    }
+    fn stopped_result() {
+        return map{ ok: state.cleanup_ok, format: FORMAT, stopped: true,
+            cleanup_confirmed: state.cleanup_ok, in_flight: state.busy,
+            restart_requires_new_bridge: true };
+    }
     fn stop() {
+        if state.stopped { return stopped_result(); }
+        // Latch before any callback: nested Stop cannot re-enter cleanup or
+        // report it complete while it is still running. Never retry cleanup.
         state.stopped = true;
+        state.cleanup_ok = false;
         state.context = nil;
         stream.reset();
         clear_frame();
@@ -170,10 +193,9 @@ fn new(desktop, options = nil) {
         let input = try desktop.lock_local(service) catch map{ ok: false };
         state.lease_id = "";
         state.review = "";
-        state.cleanup_ok = (try capture.ok catch false) and (try input.ok catch false);
-        return map{ ok: state.cleanup_ok, format: FORMAT, stopped: true,
-            cleanup_confirmed: state.cleanup_ok, in_flight: state.busy,
-            restart_requires_new_bridge: true };
+        state.cleanup_base_ok = (try capture.ok catch false) == true and (try input.ok catch false) == true;
+        finish_cleanup();
+        return stopped_result();
     }
     fn status() {
         let s = desktop.status(service);
@@ -318,7 +340,7 @@ fn new(desktop, options = nil) {
         }
         state.busy = false;
         // Never publish a frame or successful action result after local Stop.
-        if state.stopped { return _failure("Desktop bridge stopped during operation"); }
+        if state.stopped { finish_cleanup();return _failure("Desktop bridge stopped during operation"); }
         return result;
     }
     fn share(enabled, context = nil) {

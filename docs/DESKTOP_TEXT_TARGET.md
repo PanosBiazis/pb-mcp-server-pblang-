@@ -52,7 +52,10 @@ operation, not a PBLang program, compiler or library allocation.
   The changed path now closes the target instead of writing to the hidden field
   or the different field occupying its index.
 - No target switching, automatic retry or global input fallback after failure.
-  A second constructor cannot close the active backend. Already initialized
+  A second constructor cannot close the active backend. Only one native open
+  attempt is permitted per worker; its ABI mapping remains loaded until worker
+  exit because GObject type registrations outlive ordinary library unloading.
+  Already initialized
   libatspi state is not taken over. Reference releases precede native shutdown.
   Cleanup failures are reported separately from stopped admission; the native
   test also checks libatspi's shutdown result for reported reference leaks.
@@ -154,3 +157,9 @@ also rejects editability loss/restoration. Policy and ABI must be rebuilt as a
 matched pair; a v1 observer is refused rather than assumed to observe all newly
 required events. This does not resolve password classification or activate the
 experimental backend.
+
+[Backend ownership and shutdown](DESKTOP_BACKEND_CLEANUP.md) now connect protocol
+disconnect to native target closure in the isolated fixture. The bridge has an
+optional PBLang cleanup function, with one attempt and explicit failure status.
+Independent guard tests also terminate native-blocked execution and cleanup.
+Production selected-target containment and consent integration are still open.
