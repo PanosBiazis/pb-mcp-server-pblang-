@@ -3,7 +3,8 @@
 Status: implemented and tested with the real PBLang worker in a disposable Linux
 workspace. This is an embedding component, **not an installed desktop plugin**.
 The visible operator window now passes isolated end-to-end tests; see
-[operator evidence](DESKTOP_OPERATOR.md). A verified launcher/installer remains required. The existing
+[operator evidence](DESKTOP_OPERATOR.md). The [verified launcher](DESKTOP_LAUNCHER.md)
+also passes whole-process tests; local enrollment and installation remain required. The existing
 seven offline Codex tools are unchanged; no OpenAI API key or tunnel is needed.
 
 ## Components
@@ -121,7 +122,7 @@ has ended. Window close/visibility loss must revoke authority independently of t
 worker, and the launcher must verify its fixed release before granting capabilities.
 
 The Linux GUI-to-supervisor end-to-end test now passes on a disposable display.
-Actual Codex desktop installation, the verified launcher and real
+Actual Codex desktop installation, local enrollment and real
 Windows/macOS/Android equivalents remain incomplete. Browser/documentation/service
 adapters, additional AI/Graphify integration and other original PB-MCP requirements
 are separate unfinished work. No complete-implementation or absolute-safety claim

@@ -99,12 +99,12 @@ cross-platform performance results.
 
 - A visible local operator window, foreground lifecycle and a Stop control that
   stays responsive while an OS driver blocks now pass isolated Linux tests;
-  see [operator evidence](DESKTOP_OPERATOR.md). The verified launcher and
-  installation remain incomplete.
+  see [operator evidence](DESKTOP_OPERATOR.md). The [verified launcher](DESKTOP_LAUNCHER.md)
+  also passes whole-process tests; local enrollment and installation remain incomplete.
 - A dedicated bounded transport/supervisor for stateful effects, with independently
   delivered cancellation, deadlines, process-group cleanup and no automatic replay,
-  is now implemented and tested on Linux; it still needs the
-  verified installer. See [stateful transport](STATEFUL_DESKTOP_TRANSPORT.md).
+  is now implemented and tested on Linux; it still needs local enrollment and
+  client installation. See [stateful transport](STATEFUL_DESKTOP_TRANSPORT.md).
 - PNG validation, metadata removal, bounded native file reads and consent-bound
   last-frame reuse are implemented; see [capture evidence](DESKTOP_CAPTURE_VALIDATION.md).
   Large new images still have significant validation CPU/RAM cost. The stateful
