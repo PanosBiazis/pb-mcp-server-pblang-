@@ -1,0 +1,40 @@
+let T = import("src/neural_training.sapp");
+let K = import("src/knowledge_compute_tools.sapp");
+fn expect(value, message) { if not value { throw message; } }
+fn close(a, b) { return num_abs(a - b) < 0.0000000001; }
+fn rejected(work) { return try { work(); false } catch true; }
+let args = map{ samples: [[1], [2]], targets: [[2], [4]], weights: [[0]], bias: [0], learning_rate: 0.1 };
+let snapshot = json_stringify(args);
+let result = T.dense_train_step(args);
+expect(close(result.weights[0][0], 0.5) and close(result.bias[0], 0.3), "batch mean gradient");
+expect(close(result.loss_before, 5) and close(result.loss_after, 2.1825), "half mean squared loss");
+expect(json_stringify(args) == snapshot, "caller parameters remain unchanged");
+result.weights[0][0] = 99; result.bias[0] = 99;
+expect(json_stringify(args) == snapshot, "returned parameters are detached");
+let reversed = T.dense_train_step(map{ samples: [[2], [1]], targets: [[4], [2]], weights: [[0]], bias: [0], learning_rate: 0.1 });
+expect(close(reversed.weights[0][0], 0.5), "single update after full batch");
+let large_rate = T.dense_train_step(map{ samples: [[1]], targets: [[1]], weights: [[0]], bias: [0], learning_rate: 3 });
+expect(large_rate.loss_after > large_rate.loss_before, "report increased loss without silent retry");
+let zero = T.dense_train_step(map{ samples: [[1]], targets: [[1]], weights: [[0]], bias: [0], learning_rate: 1, activation: "relu" });
+expect(zero.weights == [[0]] and zero.bias == [0], "ReLU derivative at zero is zero");
+let saturation = T.dense_train_step(map{ samples: [[1000000]], targets: [[0]], weights: [[1000000]], bias: [0], learning_rate: 1, activation: "sigmoid" });
+expect(saturation.weights == [[1000000]] and saturation.loss_before == 0.5, "stable saturated sigmoid");
+let bad = json_parse(snapshot); bad.samples = [[true], [2]];
+expect(rejected(fn() { T.dense_train_step(bad); }), "booleans are not samples");
+bad = json_parse(snapshot); bad.targets = [[2, 3], [4]];
+expect(rejected(fn() { T.dense_train_step(bad); }), "target shape rejected");
+bad = json_parse(snapshot); bad.learning_rate = 0;
+expect(rejected(fn() { T.dense_train_step(bad); }), "zero learning rate rejected");
+bad = json_parse(snapshot); bad.weights = [[num_pow(10, 309)]];
+expect(rejected(fn() { T.dense_train_step(bad); }), "nonfinite weights rejected");
+bad = json_parse(snapshot); bad.extra_private_marker = "private_value";
+expect(rejected(fn() { T.dense_train_step(bad); }), "unexpected properties rejected");
+expect(rejected(fn() { T.dense_train_step(map{ samples: [[1000000]], targets: [[0]], weights: [[1000000]], bias: [0], learning_rate: 1 }); }), "unsafe updated parameter range refused");
+let row = []; for i 257 { row[i] = 0; }
+let wide = []; for i 256 { wide[i] = row; }
+let bias = []; for i 256 { bias[i] = 0; }
+expect(rejected(fn() { T.dense_train_step(map{ samples: [row], targets: [bias], weights: wide, bias: bias, learning_rate: 0.1 }); }), "aggregate work budget rejected");
+let routed = K.call_knowledge_compute("neural_dense_train_step", args);
+expect(routed.steps == 1 and not routed.effect_performed and not routed.network_used and not routed.model_loaded, "pure explicit training step");
+expect(not map_has(routed, "samples") and not map_has(routed, "targets"), "no dataset reflection");
+print "pb_mcp_neural_training_pass";

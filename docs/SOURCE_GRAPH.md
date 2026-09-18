@@ -70,15 +70,15 @@ partial graph is returned as success.
 ## Build and validation
 
 `python3 -B "$PB_MCP_MAINTENANCE_DIR/build_offline_release.py" <new-release-directory>` constructs
-an owner-only eleven-file closure plus a SHA-256 manifest. It contains the
-retained runtime, four tool/protocol modules, entrypoint, guard, manifest,
+an owner-only twelve-file closure plus a SHA-256 manifest. It contains the
+retained runtime, five tool/protocol modules, entrypoint, guard, manifest,
 portable dependency lock and two fixed compiler modules. Build-only lock
 publisher dependencies are excluded from the release. This changes no client
 configuration and opens no listener. The runtime is still retained native
 bootstrap code, not a completely PBLang-native OS runtime.
 
-`python3 -B "$PB_MCP_MAINTENANCE_DIR/verify_source_graph.py"` checks the frozen closure, three
-PBLang suites, 25 independently generated source cases, actual eight-tool MCP
+`python3 -B "$PB_MCP_MAINTENANCE_DIR/verify_source_graph.py"` checks the frozen closure, four
+PBLang suites, 25 independently generated source cases, actual nine-tool MCP
 discovery, graph/path interoperability, fixed failure messages, source inertness,
 parser reuse after failure and Graphify query interoperability. An actual
 filesystem-write positive control is denied under the worker capabilities.

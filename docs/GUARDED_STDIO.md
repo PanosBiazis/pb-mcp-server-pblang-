@@ -2,7 +2,7 @@
 
 For generated Python commands below, first [prepare the PBLang maintenance helpers](POLYGLOT_MAINTENANCE.md). Run them from the source checkout.
 
-The Linux Codex installation exposes eight numeric/document/graph tools from
+The Linux Codex installation exposes nine numeric/document/graph tools from
 PBLang through the `@python` boundary in `transport/stdio_guard.sapp`. The Python standard-library adapter
 is a temporary OS boundary: the retained PBLang `read_line()` currently takes
 no arguments and allocates a complete line before returning it. No Rust was
@@ -30,7 +30,7 @@ compiler/language limits or restrictions on ordinary PBLang programs.
 
 The cancellation behavior follows the [MCP cancellation specification](https://modelcontextprotocol.io/specification/2025-06-18/basic/utilities/cancellation).
 Already-completed and unknown requests are ignored; cancellation cannot undo a
-completed result. No automatic retry is performed. These eight tools have no
+completed result. No automatic retry is performed. These nine tools have no
 external effects. Reusing a worker for future stateful/effectful tools requires
 a separate review and cannot inherit this deployment's approval.
 
@@ -44,10 +44,10 @@ claim that its interpreter has an OS-enforced filesystem sandbox.
 
 Deployment uses an owner-only frozen release, exact relative SHA-256 inventory,
 no symlinks and one fixed compiler dependency in its minimal manifest. Each
-startup verifies eleven release files (including runtime, guard, portable lock
+startup verifies twelve release files (including runtime, guard, portable lock
 and two self-hosted compiler modules). `tools/build_offline_release.sapp` constructs
 this closure; build-only lock-publisher modules are not deployed. The source
-graph parser loads lazily. See [SOURCE_GRAPH.md](SOURCE_GRAPH.md). This
+graph parser and explicit training module load lazily. See [SOURCE_GRAPH.md](SOURCE_GRAPH.md). This
 detects changes relative to that local manifest; it is not a publisher signature
 or protection from a compromised owning user/kernel. Python and `prlimit` are
 trusted system dependencies, not bundled or covered by that release manifest.
