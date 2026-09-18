@@ -132,7 +132,7 @@ def snapshot_installed(source, pin, destination, verifier):
 
 
 
-def viewer_checks(release,pin,stage,env):
+def viewer_checks(release,pin,stage,env,test_service=True):
     """Viewer operates only the owned authenticated Xvfb display."""
     def window(pattern):
         return command(["/usr/bin/xdotool","search","--sync","--name",pattern],env,timeout=15).splitlines()[0]
@@ -145,7 +145,9 @@ def viewer_checks(release,pin,stage,env):
         end=time.monotonic()+3
         while owned_children(release) and time.monotonic()<end:time.sleep(.05)
         assert not owned_children(release),"viewer left native children"
-    for action in ("stop","parent-eof","parent-data","wrapper-kill","menu-stop"):
+    actions=("stop","parent-eof","parent-data")
+    if test_service: actions+=("wrapper-kill","menu-stop")
+    for action in actions:
         use_service=action in ("wrapper-kill","menu-stop")
         entry="desktop_service.py" if use_service else "desktop_launch.py"
         child_env=dict(env)
@@ -184,7 +186,9 @@ def viewer_checks(release,pin,stage,env):
                     assert observed>=2,"viewer did not display consecutive frames"
                     if action=="stop":
                         command(["/usr/bin/xdotool","windowunmap",view,"windowunmap",operator],env)
-                        time.sleep(6)
+                        # Cross multiple UI collection boundaries while both
+                        # windows are minimized; live native handles must survive.
+                        time.sleep(14)
                         assert p.poll() is None and len(owned_children(release))==3, "background session unexpectedly terminated"
                         command(["/usr/bin/xdotool","windowmap",view,"windowmap",operator],env)
                         time.sleep(.3)
@@ -223,7 +227,7 @@ def viewer_checks(release,pin,stage,env):
                     if p.returncode is None:kill(p)
 
 
-def run(installed_release=None, manifest_pin=None, viewer_only=False):
+def run(installed_release=None, manifest_pin=None, viewer_only=False,test_service=True):
     if (installed_release is None) != (manifest_pin is None):
         raise ValueError("installed release and external pin are required together")
     verifier = reviewed_verifier() if installed_release is not None else None
@@ -249,7 +253,7 @@ def run(installed_release=None, manifest_pin=None, viewer_only=False):
                 target_window=command(["/usr/bin/xdotool","search","--sync","--name","^PB-MCP Synthetic Target$"],env).splitlines()[0]
                 fixture_class(env,target_window,b'fixture\0PBFixture\0')
                 if viewer_only:
-                    viewer_checks(release,report["manifest_sha256"],stage,env)
+                    viewer_checks(release,report["manifest_sha256"],stage,env,test_service)
                     return
                 argv=["/usr/bin/python3","-I","-B",str(release/"transport/desktop_launch.py"),report["manifest_sha256"],str(control)]
                 launcher=subprocess.Popen(argv,env=env,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=log,start_new_session=True)
@@ -346,9 +350,12 @@ def run(installed_release=None, manifest_pin=None, viewer_only=False):
                     launcher.stdin.close();launcher.stdout.close();launcher=None
                     assert not owned_children(release) and all(not Path(p).exists() for p in homes)
                     print(f"PASS launcher {termination.name} cleans both process groups and private session",flush=True)
-                import verify_desktop_service
-                verify_desktop_service.run(release,report["manifest_sha256"],stage,env,Client,owned_children,command)
-                viewer_checks(release,report["manifest_sha256"],stage,env)
+                if test_service:
+                    import verify_desktop_service
+                    verify_desktop_service.run(release,report["manifest_sha256"],stage,env,Client,owned_children,command)
+                else:
+                    print("SKIP fixed user service tests: preserve existing personal desktop session",flush=True)
+                viewer_checks(release,report["manifest_sha256"],stage,env,test_service)
                 spec=importlib.util.spec_from_file_location("release_verify",release/"transport/desktop_launch.py")
                 module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module)
                 module.verify(release,report["manifest_sha256"])
@@ -389,8 +396,9 @@ if __name__ == "__main__":
     parser.add_argument("--viewer-only",action="store_true")
     parser.add_argument("--installed-release", type=Path)
     parser.add_argument("--manifest-pin")
+    parser.add_argument("--no-user-service",action="store_true",help="test owned direct launches only; preserve the personal user service")
     options = parser.parse_args()
     if (options.installed_release is None) != (options.manifest_pin is None):
         parser.error("--installed-release and --manifest-pin must be supplied together")
-    run(options.installed_release, options.manifest_pin, options.viewer_only)
+    run(options.installed_release, options.manifest_pin, options.viewer_only,not options.no_user_service)
 }

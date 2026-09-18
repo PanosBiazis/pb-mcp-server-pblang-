@@ -1,0 +1,19 @@
+// Synthetic operator workload: identical snapshots, optional session upkeep.
+// Run in the frozen desktop package. No screen, input, credentials or network.
+let Operator = import("src/desktop_operator.sapp");
+let Memory = import("src/desktop_memory.sapp");
+let mode = env_get("PB_MEMORY_BENCH_MODE");
+let count = json_parse(env_get("PB_MEMORY_BENCH_ITERATIONS"));
+if (mode != "before" and mode != "after") or type(count) != "number" or count < 1 or count > 1000000
+    or count != num_floor(count) { throw "invalid synthetic benchmark options"; }
+let ui = Operator.new(fn(message) {}); let maintenance = Memory.new();
+ui.receive(map{ event: "view", view: map{ stopped: false, busy: false,
+    capture_enabled: true, input_enabled: true, active_control: 0, pending_control: 0,
+    review_token: "", control: nil,
+    connection_identity: map{ client: "Synthetic", model: "Fixture", verified: false } } });
+for i count {
+    let view = ui.snapshot();
+    if view.stopped or not view.sharing { throw "live state lost"; }
+    if mode == "after" { maintenance.step(); }
+}
+print "completed " + str(count) + " snapshots";

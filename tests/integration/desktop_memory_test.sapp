@@ -1,0 +1,31 @@
+let Memory = import("src/desktop_memory.sapp");
+let Operator = import("src/desktop_operator.sapp");
+fn check(ok, message) { if not ok { throw "desktop memory: " + message; } }
+let maintenance = Memory.new(); let other = Memory.new();
+let sent = [];
+let ui = Operator.new(fn(message) { array_push(sent, message); });
+let view = map{ stopped: false, busy: false, capture_enabled: true, input_enabled: true,
+    active_control: 0, pending_control: 0, review_token: "", control: nil,
+    connection_identity: map{ client: "Synthetic", model: "Fixture", verified: false } };
+ui.receive(map{ event: "view", view: view });
+let shared = map{ values: [7, 11] }; let alias = shared.values;
+fn read_live() { return shared.values[1]; }
+let collections = 0;
+for i 65536 {
+    let presentation = ui.snapshot();
+    let collected = maintenance.step();
+    check(collected == (i % 256 == 255), "bounded maintenance cadence");
+    if collected {
+        collections = collections + 1;
+        check(not presentation.stopped and presentation.sharing, "active snapshot survives collection");
+        check(read_live() == 11 and alias[0] == 7, "closure and shared values survive collection");
+        check(len(sent) == 0, "maintenance sends no grants or input");
+    }
+}
+check(collections == 256 and not other.step(), "each process loop owns its own counter");
+check(str_contains(ui.snapshot().identity, "Fixture"), "model state survives all collections");
+ui.stop();
+for i 256 { maintenance.step(); }
+check(ui.is_stopped() and len(sent) == 1 and sent[0].action == "stop", "collection neither reconnects nor replays Stop");
+check(not ui.action("share", "", true), "stopped connection stays stopped");
+print "PASS desktop memory maintenance and live roots";
