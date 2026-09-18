@@ -1,0 +1,17 @@
+// Test-owned page only. This fixture is not an installed MCP entry point.
+let B = import("src/browser_inspection.sapp");
+let mode = read_line();
+if mode != "scripts-enabled" and mode != "scripts-disabled" and mode != "scripts-infinite" { throw "unknown fixture mode"; }
+let html = "<title>PB fixture</title><h1>Greek α</h1><button id='state'>Before script</button><input type='password' value='PRIVATE_FORM_VALUE'><script>document.getElementById('state').textContent='After script';</script>";
+if mode == "scripts-infinite" { html = "<title>Owned timeout fixture</title><script>while(true) {}</script>"; }
+let id = 0;
+let result = B.inspect(map{ html: html, javascript: mode != "scripts-disabled" }, fn(command) {
+    id = id + 1;
+    print json_stringify(map{ kind: "cdp", id: id, command: command });
+    let line = read_line();
+    if line == nil or len(line) > 4194304 { throw "fixture transport response failed"; }
+    let response = json_parse(line);
+    if response.id != id or not response.ok { throw "fixture CDP failure"; }
+    return response.result;
+});
+print json_stringify(map{ kind: "result", result: result });

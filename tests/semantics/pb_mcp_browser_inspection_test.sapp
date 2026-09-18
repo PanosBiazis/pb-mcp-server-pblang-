@@ -1,0 +1,58 @@
+let B = import("src/browser_inspection.sapp");
+fn expect(value, message) { if not value { throw message; } }
+fn rejected(work) { return try { work(); false } catch true; }
+let calls = []; let nodes = [map{ nodeId: "root", ignored: false, role: map{ value: "RootWebArea" }, name: map{ value: "Fixture" } },
+    map{ nodeId: "button", parentId: "root", ignored: false, role: map{ value: "button" }, name: map{ value: "Go α" }, value: map{ value: "PRIVATE_FORM_VALUE" } }];
+fn transport(command) {
+    array_push(calls, command);
+    if command.method == "Browser.getVersion" { return map{ protocolVersion: "1.3", product: "HeadlessChrome/fixture" }; }
+    if command.method == "Target.createTarget" { expect(command.params.url == "about:blank", "owned blank target"); return map{ targetId: "target" }; }
+    if command.method == "Target.attachToTarget" { return map{ sessionId: "session" }; }
+    if command.method == "Page.getFrameTree" { return map{ frameTree: map{ frame: map{ id: "frame" } } }; }
+    if command.method == "Accessibility.getFullAXTree" { return map{ nodes: nodes }; }
+    if command.method == "Performance.getMetrics" { return map{ metrics: [map{ name: "Nodes", value: 2 }, map{ name: "FutureMetric", value: "ignored" }] }; }
+    if command.method == "Target.closeTarget" { return map{ success: true }; }
+    return map{};
+}
+let result = B.inspect(map{ html: "<button>Go α</button>" }, transport);
+expect(len(calls) == 11 and calls[4].params.value and calls[7].params.frameId == "frame", "ordered commands with scripts disabled by default");
+expect(result.nodes[1].parent == 0 and result.nodes[1].name == "Go α" and result.metrics.Nodes == 2, "normalized tree and metrics");
+expect(not str_contains(json_stringify(result), "PRIVATE_FORM_VALUE") and not map_has(result.nodes[1], "nodeId"), "minimal output excludes form values and raw IDs");
+let before = len(calls);
+for bad in [nil, map{}, map{ html: "x", url: "https://localhost" }, map{ html: "x", width: true },
+    map{ html: "x", width: 1 }, map{ html: "x", height: 1081 }, map{ html: "x", javascript: 1 },
+    map{ html: str_repeat("β", 131073) }] {
+    expect(rejected(fn() { B.inspect(bad, transport); }), "invalid input refused");
+}
+expect(len(calls) == before, "invalid request has no transport calls");
+for bad in [[], [nodes[0],nodes[0]], [nodes[1]],
+    [map{ nodeId: "a", parentId: "a", ignored: false }],
+    [map{ nodeId: "a", parentId: "b", ignored: false },map{ nodeId: "b", parentId: "a", ignored: false }],
+    [map{ nodeId: "a", ignored: false },map{ nodeId: "b", ignored: false }]] {
+    expect(rejected(fn() { B._tree(map{ nodes: bad }); }), "broken tree refused");
+}
+expect(rejected(fn() { B._metrics(map{ metrics: [map{ name: "Nodes", value: -1 }] }); }), "negative metric refused");
+expect(rejected(fn() { B._metrics(map{ metrics: [map{ name: "Nodes", value: 1 },map{ name: "Nodes", value: 2 }] }); }), "duplicate metric refused");
+let original_nodes = nodes;
+nodes = [];
+expect(rejected(fn() { B.inspect(map{ html: "owned fixture" }, transport); }), "normalization failure reported");
+expect(calls[len(calls) - 1].method == "Target.closeTarget", "owned target closes after normalization failure");
+nodes = original_nodes;
+expect(rejected(fn() { B.inspect(map{ html: "owned fixture" }, fn(command) {
+    if command.method == "Target.closeTarget" { return map{ success: false }; }
+    return transport(command);
+}); }), "cleanup failure cannot become success");
+let deep = [];
+for i 129 {
+    let node = map{ nodeId: str(i), ignored: false };
+    if i > 0 { node.parentId = str(i - 1); }
+    array_push(deep, node);
+}
+expect(rejected(fn() { B._tree(map{ nodes: deep }); }), "deep tree fails closed");
+let wide = [map{ nodeId: "root", ignored: false }];
+for i 33 { array_push(wide, map{ nodeId: "n" + str(i), parentId: "root", ignored: false, name: map{ value: str_repeat("x", 4096) } }); }
+expect(rejected(fn() { B._tree(map{ nodes: wide }); }), "aggregate tree text bound");
+let oversized = [];
+for i 2049 { array_push(oversized, map{ nodeId: str(i), ignored: false }); }
+expect(rejected(fn() { B._tree(map{ nodes: oversized }); }), "node count bound");
+print "pb_mcp_browser_inspection_pass";

@@ -90,3 +90,14 @@ original implementation derived from the existing process-lifecycle contracts,
 not copied provider/MCP code. See DOCUMENTATION_PROFILE.md for verified scope.
 No additional disk scan, external project execution or plugin installation is
 claimed for this slice. Browser/account adapters and broader migration remain.
+
+## Real-browser core acceptance
+
+The Chrome DevTools idea now has a pure PBLang command/normalization core and
+three real Linux browser acceptance cases, including script-disabled rendering,
+explicit script execution and infinite-loop cleanup. The fixed test harness uses
+private CDP pipes and verified namespace/cgroup containment. It is not an
+installed MCP tool or an engine provenance/update system. See
+[BROWSER_INSPECTION.md](BROWSER_INSPECTION.md). Live-page navigation, browser
+permissions, screenshots/actions and production client integration remain work.
+No new broad disk scan or marketplace migration is claimed in this slice.
