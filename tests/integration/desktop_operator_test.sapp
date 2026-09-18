@@ -95,4 +95,22 @@ policy = map{ version: 2, profile: "synthetic-ai", mode: "each_connection", scop
 sealed = Trust.seal(policy, "synthetic-local-key");
 check(Trust.unseal(sealed, "synthetic-local-key", "synthetic-ai").limits.max_events == 3, "signed total limits round trip");
 check(Trust.unseal(str_replace_all(sealed, "1000", "2000"), "synthetic-local-key", "synthetic-ai") == nil, "tampered duration rejected");
+let messages = [];
+let startup = Operator.new(fn(message) { array_push(messages, message); }, true);
+check(not startup.startup_share(true), "startup waits for a connected view");
+let initial = map{ stopped: false, busy: false, capture_enabled: false, input_enabled: true,
+    active_control: 0, pending_control: 0, review_token: "", control: nil,
+    connection_identity: map{ client: "Fixture", model: "Not supplied", verified: false } };
+startup.receive(map{ event: "view", view: initial });
+check(not startup.startup_share(false) and len(messages) == 0, "startup requires observed foreground");
+check(startup.startup_share(true) and messages[0].action == "share" and messages[0].enabled, "local configured startup sharing");
+check(not startup.startup_share(true) and len(messages) == 1, "startup does not duplicate while waiting");
+initial.capture_enabled = true; startup.receive(map{ event: "view", view: initial });
+check(startup.action("share", "", true) and not messages[1].enabled, "local sharing revocation");
+initial.capture_enabled = false; startup.receive(map{ event: "view", view: initial });
+check(not startup.startup_share(true) and len(messages) == 2, "revocation is not undone by startup preference");
+let default_off = Operator.new(fn(message) { array_push(messages, message); });
+default_off.receive(map{ event: "view", view: initial });
+check(not default_off.startup_share(true) and len(messages) == 2, "other profiles keep default OFF");
+startup.stop(); check(not startup.startup_share(true), "Stop cannot restore startup sharing");
 print "desktop_operator_pass";

@@ -13,7 +13,12 @@ fn run() {
             throw "operator pipe unavailable";
         }
     }
-    let model = Operator.new(send);
+    let startup_preference = try env_get("PB_DESKTOP_SHARING_STARTUP") catch "";
+    if startup_preference == nil { startup_preference = ""; }
+    if startup_preference != "" and startup_preference != "0" and startup_preference != "1" {
+        native.close(); throw "Invalid screen-sharing startup preference";
+    }
+    let model = Operator.new(send, startup_preference == "1");
     let resources = map{ window: 0, buffer: 0, overlay: nil, trust: nil, dialog: nil };
     let phase = "initialize";
     fn render() {
@@ -87,6 +92,7 @@ fn run() {
         let duration = limit_row("Duration (seconds)", "120", "No time limit");
         let events = limit_row("Input events", "512", "No event limit");
         let limit_note = label("Move + click uses 2 events. Text submission uses 1 event.");
+        if startup_preference == "1" { label("Local startup preference: screen sharing ON when this window is foreground. Turning sharing OFF lasts for this connection."); }
         fn set_limits(limits) {
             g("gtk_check_button_set_active", "ptr,bool->void", [duration.unlimited, limits.duration_ms == 0]);
             g("gtk_check_button_set_active", "ptr,bool->void", [events.unlimited, limits.max_events == 0]);
@@ -187,6 +193,7 @@ fn run() {
                     newline = str_index_of(pending, "\n");
                 }
             }
+            model.startup_share(foreground);
             let view = model.snapshot();
             phase = "overlay";
             resources.overlay.update(view.overlay, now_ms());
@@ -271,7 +278,7 @@ fn run() {
                     if not write_ok { throw "saved approval unavailable"; }
                     saved = resources.trust.policy(); admitted = true;
                 }
-                if saved != nil and not admitted and view.connected {
+                if saved != nil and not admitted and view.connected and view.ready and not view.startup_pending {
                     admitted = true;
                     let saved_limits = try saved.limits catch Budget.unlimited();
                     if saved.mode == "until_revoked" and not Budget.finite(saved_limits) {

@@ -39,8 +39,9 @@ fn _valid(view) {
     }
     return view.active_control == 1 and view.pending_control == 0 and view.review_token == "";
 }
-fn new(send) {
-    let state = map{ view: nil, waiting: true, stopped: false, note: "Waiting for the local session" };
+fn new(send, startup_sharing = false) {
+    if type(startup_sharing) != "bool" { throw "Invalid local sharing preference"; }
+    let state = map{ startup_pending: startup_sharing, view: nil, waiting: true, stopped: false, note: "Waiting for the local session" };
     fn deliver(message) { send(message); return true; }
     fn stop() {
         if not state.stopped {
@@ -66,7 +67,7 @@ fn new(send) {
         let out = map{ stopped: state.stopped, status: state.note,
             context: "Displays: unavailable\nFocused application: unavailable\nObservation only; no target restriction",
             identity: "Client: Not supplied · Model: Not supplied\nClient declarations — identity not verified\nScope: X11 desktop; not restricted to one application\nActivity: waiting for connection",
-            input_budget: nil, overlay: Overlay.presentation(nil, now_ms()), remembered_input: false, scopes: [], connected: false,
+            startup_pending: state.startup_pending, ready: false, input_budget: nil, overlay: Overlay.presentation(nil, now_ms()), remembered_input: false, scopes: [], connected: false,
             requested_limits: map{ duration_ms: 120000, max_events: 512 },
             details: "No control request\n", review_token: "", sharing: false,
             can_share: false, can_approve: false, can_deny: false };
@@ -77,6 +78,7 @@ fn new(send) {
         out.remembered_input = try v.remembered_input catch false;
         out.input_budget = try v.input_budget catch nil;
         out.connected = map_has(v, "connection_identity");
+        out.ready = not state.waiting and not v.busy;
         let context = try v.desktop_context catch nil;
         if context != nil and now_ms() >= context.observed_at_ms and now_ms() - context.observed_at_ms <= 3000 {
             out.context = "Displays: " + str(len(context.monitors)) + " · Desktop: " + str(context.root_width) + " × " + str(context.root_height);
@@ -138,6 +140,15 @@ fn new(send) {
         if not (try deliver(message) catch false) { stop(); return false; }
         return true;
     }
+    fn startup_share(foreground) {
+        let s = snapshot();
+        if not state.startup_pending or state.stopped or not s.connected or not s.ready { return false; }
+        if s.sharing { state.startup_pending = false; return false; }
+        if not s.can_share or type(foreground) != "bool" or not foreground { return false; }
+        // One attempt only. Revocation or failure must never auto-enable again.
+        state.startup_pending = false;
+        return action("share", "", foreground);
+    }
     fn authorize_session(scopes, secret, limits = nil) {
         if state.stopped { return false; }
         if limits == nil { limits = Budget.unlimited(); }
@@ -146,6 +157,6 @@ fn new(send) {
         if not (try deliver(map{ action: "authorize_session", scopes: scopes, nonce: secret, limits: limits }) catch false) { stop(); return false; }
         return true;
     }
-    return map{ authorize_session: authorize_session, receive: receive, snapshot: snapshot, action: action, stop: stop };
+    return map{ startup_share: startup_share, authorize_session: authorize_session, receive: receive, snapshot: snapshot, action: action, stop: stop };
 }
 export new;
