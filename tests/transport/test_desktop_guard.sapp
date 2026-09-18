@@ -19,6 +19,42 @@ spec.loader.exec_module(guard)
 
 
 class BoundaryTests(unittest.TestCase):
+    def test_catalog_schema_integer_tokens_and_no_tool_result_rewrite(self):
+        schema = {"type":"object", "properties":{"scopes":{"type":"array",
+                  "minItems":1.0,"maxItems":2.0,"uniqueItems":True},
+                  "ttl_ms":{"type":"integer","maximum":120000.0},
+                  "ratio":{"minimum":0.25}}, "examples":["2.0",False,None]}
+        value = {"id":1.0,"result":{"tools":[{"name":"request","inputSchema":schema,
+                 "outputSchema":{"maximum":512.0}}],"untouched":2.0}}
+        encoded = json.loads(guard.encode_mcp(value,"tools/list"))
+        fixed = encoded["result"]["tools"][0]["inputSchema"]
+        self.assertIs(type(fixed["properties"]["scopes"]["maxItems"]),int)
+        self.assertIs(type(fixed["properties"]["scopes"]["uniqueItems"]),bool)
+        self.assertEqual(fixed["properties"]["ttl_ms"]["maximum"],120000)
+        self.assertEqual(fixed["properties"]["ratio"]["minimum"],.25)
+        self.assertEqual(fixed["examples"],["2.0",False,None])
+        self.assertIs(type(encoded["result"]["untouched"]),float)
+        self.assertIs(type(schema["properties"]["scopes"]["maxItems"]),float)
+        for method in (None,"tools/call","initialize"):
+            v={"id":1,"result":{"tools":[{"inputSchema":schema}]}}
+            out=json.loads(guard.encode_mcp(v,method))
+            self.assertIs(type(out["result"]["tools"][0]["inputSchema"]["properties"]["scopes"]["maxItems"]),float)
+
+    def test_catalog_schema_limits_and_numeric_edges(self):
+        for number in [0.0,-1.0,9007199254740991.0]:
+            self.assertIs(type(guard.schema_numbers(number)),int)
+        for number in [.5,9007199254740992.0]:
+            self.assertIs(type(guard.schema_numbers(number)),float)
+        for number in [float("nan"),float("inf")]:
+            with self.assertRaises(guard.GuardError):guard.schema_numbers(number)
+        deep={}
+        for _ in range(33):deep={"items":deep}
+        for schema in [deep,{"enum":[0]*4096}]:
+            with self.assertRaises(guard.GuardError):guard.schema_numbers(schema)
+        for tools in [None,{},[{}]*65,[None],[{"inputSchema":[]}]]:
+            with self.assertRaises(guard.GuardError):
+                guard.encode_mcp({"id":1,"result":{"tools":tools}},"tools/list")
+
     def test_parent_lifetime_is_a_distinct_pipe_before_spawn(self):
         a,b=socket.socketpair();rd,wr=os.pipe();out_rd,out_wr=os.pipe()
         try:

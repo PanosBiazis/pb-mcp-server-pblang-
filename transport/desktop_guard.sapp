@@ -61,8 +61,31 @@ def id_key(value):
     return None
 
 
-def encode_mcp(response):
-    """Canonicalize MCP envelope integers, never desktop/tool payload values."""
+def schema_numbers(schema):
+    """Normalize exact integral JSON schema numbers for strict MCP clients.
+
+    PBLang emits numeric values as floats. Some clients reject e.g. maxItems=2.0.
+    Walk only catalog schemas, with a separate bounded budget; never tool results.
+    """
+    remaining = 4096
+    def visit(value, depth):
+        nonlocal remaining
+        remaining -= 1
+        if remaining < 0 or depth > 32:
+            raise GuardError("catalog schema budget exceeded")
+        if type(value) is float:
+            if not math.isfinite(value): raise GuardError("invalid schema number")
+            if abs(value) <= 2**53 - 1 and value.is_integer(): return int(value)
+        if type(value) is dict:
+            return {key: visit(item, depth + 1) for key, item in value.items()}
+        if type(value) is list:
+            return [visit(item, depth + 1) for item in value]
+        return value
+    return visit(schema, 0)
+
+
+def encode_mcp(response, method=None):
+    """Canonicalize envelope and catalog schema integers, never tool results."""
     key = id_key(response.get("id"))
     if key is None:
         raise GuardError("invalid response identifier")
@@ -73,6 +96,16 @@ def encode_mcp(response):
         if type(code) not in (int, float) or not -2147483648 <= code <= 2147483647 or int(code) != code:
             raise GuardError("invalid response error code")
         fault["code"] = int(code)
+    if method == "tools/list" and "result" in response:
+        result = response["result"]
+        if type(result) is not dict or type(result.get("tools")) is not list or len(result["tools"]) > 64:
+            raise GuardError("invalid catalog result")
+        for tool in result["tools"]:
+            if type(tool) is not dict: raise GuardError("invalid catalog tool")
+            for field in ("inputSchema", "outputSchema"):
+                if field in tool:
+                    if type(tool[field]) is not dict: raise GuardError("invalid catalog schema")
+                    tool[field] = schema_numbers(tool[field])
     return encode(response)
 
 
@@ -161,14 +194,15 @@ def _session(process, operator_fd, incoming, outgoing, request_seconds, heartbea
     sequence = 0
     active = (0, "ready", None)
     active_action = ""
+    active_method = ""
     deadline = time.monotonic() + request_seconds
     heartbeat = time.monotonic()
     reason = "session_closed"
     seen = set()
     after_notification = None
 
-    def queue(fd, message):
-        body = encode_mcp(message) if fd == outgoing else encode(message)
+    def queue(fd, message, method=None):
+        body = encode_mcp(message, method) if fd == outgoing else encode(message)
         maximum = 262144 if fd == outgoing else 65536
         if len(queues[fd]) + len(body) > maximum:
             raise GuardError("output backpressure")
@@ -181,10 +215,11 @@ def _session(process, operator_fd, incoming, outgoing, request_seconds, heartbea
                          "error": {"code": -32000, "message": "Desktop worker busy; request was not executed"}})
 
     def dispatch(channel, message, identifier=None):
-        nonlocal sequence, active, deadline, active_action
+        nonlocal sequence, active, deadline, active_action, active_method
         sequence += 1
         active = (sequence, channel, identifier)
         active_action = message.get("action", "") if channel == "local" else ""
+        active_method = message.get("method", "") if channel == "mcp" else ""
         deadline = time.monotonic() + request_seconds
         queue(worker_in, {"sequence": sequence, "channel": channel, "message": message})
 
@@ -273,7 +308,7 @@ def _session(process, operator_fd, incoming, outgoing, request_seconds, heartbea
                         if active[1] == "mcp" and active[2] is not None:
                             if type(response) is not dict or id_key(response.get("id")) != id_key(active[2]):
                                 raise GuardError("worker response identity")
-                            queue(outgoing, response)
+                            queue(outgoing, response, active_method)
                         elif active[1] == "mcp" and response is not None:
                             raise GuardError("notification produced response")
                         queue(operator_fd, {"event": "view", "view": message["view"],

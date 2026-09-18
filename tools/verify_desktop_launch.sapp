@@ -244,7 +244,13 @@ def run(installed_release=None, manifest_pin=None, viewer_only=False):
                 client=Client(launcher)
                 assert client.rpc(1,"initialize",{"protocolVersion":"2025-06-18"})["result"]
                 client.send({"jsonrpc":"2.0","method":"notifications/initialized"})
-                assert len(client.rpc(2,"tools/list")["result"]["tools"])==11
+                catalog=client.rpc(2,"tools/list")["result"]["tools"]
+                assert len(catalog)==11
+                request=next(t for t in catalog if t["name"]=="pbremote_control_request")
+                fields=request["inputSchema"]["properties"]
+                assert type(fields["scopes"]["minItems"]) is int and fields["scopes"]["minItems"]==1
+                assert type(fields["scopes"]["maxItems"]) is int and fields["scopes"]["maxItems"]==2
+                assert type(fields["ttl_ms"]["maximum"]) is int and fields["ttl_ms"]["maximum"]==120000
                 window=command(["/usr/bin/xdotool","search","--sync","--name","^PB-MCP Local Control$"],env).splitlines()[0]
                 assert client.call(3,"pbremote_desktop_capture")["isError"] is True
                 assert client.call(30,"pbremote_desktop_context")["isError"] is True
