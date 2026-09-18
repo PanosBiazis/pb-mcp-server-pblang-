@@ -476,6 +476,10 @@ class LiveBrowserTests(unittest.TestCase):
                     if line in (b'\r\n',b''):break
                 path=lines[0].split(b' ')[1].decode();cls.requests.append(b''.join(lines))
                 if path=='/redirect':status='302 Found';headers='Location: /page\r\n';body=b''
+                elif path=='/protected':
+                    authorized=b'Authorization: Bearer fixture_browser_account_token_not_real\r\n' in lines
+                    status='200 OK' if authorized else '401 Unauthorized';headers='Content-Type: text/html\r\n'
+                    body=b'<h1>Authenticated fixture</h1>' if authorized else b'<h1>Sign in required</h1>'
                 elif path=='/blocked':status='302 Found';headers='Location: https://unapproved.example/private\r\n';body=b''
                 elif path=='/style.css':status='200 OK';headers='Content-Type: text/css\r\n';body=b'p { color: green; }'
                 elif path=='/script.js':status='200 OK';headers='Content-Type: application/javascript\r\n';body=b"document.getElementById('result').textContent='loaded via HTTPS script';"
@@ -605,7 +609,7 @@ raise SystemExit(h.main())
         self.assertIsNone(result);self.assertTrue(errors)
 
     @contextlib.contextmanager
-    def live_mcp(self, idle=30, lifetime=300):
+    def live_mcp(self, idle=30, lifetime=300, account=None):
         root,pin,engine,epin=CONFIG
         resource_code="""import importlib.util,sys,socket,ssl
 spec=importlib.util.spec_from_file_location('fetch_boundary',sys.argv[1])
@@ -632,6 +636,7 @@ sys.argv=args
 raise SystemExit(g.main())
 """
         args=[str(root/'transport/browser_guard.py'),'--enable-isolated-browser',pin,str(engine),epin,'--origin=https://fixture.example']
+        if account is not None:args.append('--account='+str(account))
         process=subprocess.Popen(['/usr/bin/python3','-I','-B','-c',guard_code,args[0],resource_code,str(self.cert),str(self.server.server_address[1]),json.dumps(args),json.dumps([idle,lifetime])],cwd=root,env={},stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE)
         def call(message):
             process.stdin.write(json.dumps(message).encode()+b'\n');process.stdin.flush()
@@ -666,6 +671,27 @@ raise SystemExit(g.main())
             again=visit(6,{'url':'https://fixture.example/redirect'})
             self.assertFalse(again['result']['isError'],repr(again))
             self.assertTrue(any(n['name']=='before script' for n in again['result']['structuredContent']['nodes']))
+
+    def test_live_mcp_private_bearer_account_and_removal(self):
+        with tempfile.TemporaryDirectory(prefix='pb-live-bearer-account-') as folder:
+            account=Path(folder)/'account.json';token='fixture_browser_account_token_not_real'
+            account.write_text(json.dumps({'format':'pb_mcp.browser-bearer.v1','origin':'https://fixture.example','token':token}));account.chmod(0o600)
+            with self.live_mcp(account=account) as (process,call):
+                def tool(number,name,args):return call({'jsonrpc':'2.0','id':number,'method':'tools/call','params':{'name':name,'arguments':args}})
+                opened=tool(1,'browser_session_open_url',{'url':'https://fixture.example/protected'})
+                self.assertFalse(opened['result']['isError'],repr(opened));data=opened['result']['structuredContent']
+                self.assertTrue(any(n['name']=='Authenticated fixture' for n in data['nodes']))
+                self.assertIs(data['network']['credentials_forwarded'],True)
+                self.assertGreaterEqual(data['network']['credentialed_successes'],1)
+                self.assertNotIn(token,json.dumps(opened));self.assertNotIn(str(account),json.dumps(opened))
+                group,pids=BrowserMCPTests.scope(self,process)
+                closed=tool(2,'browser_session_close',{'session_id':data['session_id']});self.assertFalse(closed['result']['isError'])
+                BrowserMCPTests.empty(self,group,pids)
+                count=len(self.requests);account.unlink()
+                refused=tool(3,'browser_visit_url',{'url':'https://fixture.example/protected'})
+                self.assertTrue(refused.get('result',{}).get('isError') is True or 'error' in refused)
+                self.assertEqual(len(self.requests),count)
+                self.assertEqual(call({'jsonrpc':'2.0','id':4,'method':'ping'})['result'],{})
 
     def test_live_mcp_compressed_html_script_and_invalid_stream(self):
         with self.live_mcp() as (process,call):

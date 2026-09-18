@@ -2,6 +2,7 @@
 let boundary_language = "python";
 export boundary_language;
 @python {
+import json
 """Exact CDP admission policy tests; no browser is launched."""
 import importlib.util
 import shutil
@@ -44,6 +45,26 @@ class LiveScopeTests(unittest.TestCase):
         self.assertEqual(B.origin_grants(['--origin=HTTPS://EXAMPLE.ORG:443']),('https://example.org',))
         for values in [['https://example.org'],['--origin=http://example.org'],['--origin=https://example.org/path'],['--origin=https://example.org','--origin=https://EXAMPLE.ORG:443'],['--origin=https://127.0.0.1'],['--origin=https://example.org']*17]:
             with self.assertRaises(ValueError):B.origin_grants(values)
+
+    def test_local_account_flag_is_separate_and_origin_bound(self):
+        with tempfile.TemporaryDirectory(prefix='pb-browser-local-options-') as folder:
+            account=Path(folder)/'account.json'
+            account.write_text(json.dumps({'format':'pb_mcp.browser-bearer.v1','origin':'https://example.org','token':'fixture_browser_token_not_real'}));account.chmod(0o600)
+            flags=['--origin=https://example.org','--account='+str(account)]
+            self.assertEqual(B.local_options(flags),(('https://example.org',),str(account),'https://example.org'))
+            for bad in [[flags[1]],flags+[flags[1]],['--origin=https://other.example',flags[1]],flags+['--header=secret']]:
+                with self.assertRaises(ValueError):B.local_options(bad)
+
+    def test_credential_attempts_are_reported_even_when_fetch_fails(self):
+        with tempfile.TemporaryDirectory(prefix='pb-browser-auth-scope-') as folder:
+            path=Path(folder)/'account.json';path.write_text(json.dumps({'format':'pb_mcp.browser-bearer.v1','origin':'https://example.org','token':'fixture_browser_token_not_real'}));path.chmod(0o600)
+            L=live_boundary();scope=L.LiveScope(ROOT,'/unused','fixture',{'url':'https://example.org'},time.monotonic()+3,approved_origins=['https://example.org'],account=path,account_origin='https://example.org')
+            self.addCleanup(scope.dispose);scope.session='session';scope.frame='frame';scope.target='target';scope.send=Mock()
+            with patch.object(scope.resources,'fetch',side_effect=ValueError('failed after send')):scope.service(self.paused())
+            self.assertEqual(scope.summary['credentialed_attempts'],1);self.assertEqual(scope.summary['credentialed_successes'],0)
+            resource={'body_base64':'eA==','body_bytes':1,'encoded_body_bytes':1,'status':200,'headers':[],'credential_used':True}
+            with patch.object(scope.resources,'fetch',return_value=resource):scope.service(self.paused(identifier='second'))
+            self.assertEqual(scope.summary['credentialed_attempts'],2);self.assertEqual(scope.summary['credentialed_successes'],1)
 
     def scope(self):
         L=live_boundary();scope=L.LiveScope(ROOT,'/unused','fixture',{'url':'https://example.org/'},time.monotonic()+3,approved_origins=['https://example.org'])

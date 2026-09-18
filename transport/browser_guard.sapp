@@ -99,7 +99,7 @@ class Sessions:
                 if job.tool != "browser_session_open_url" or not job.origins or job.phase is not None or self.scope is not None: raise G.FrameError()
                 if not S.same_json(params, original): raise G.FrameError()
                 self.expires = time.monotonic() + SESSION_SECONDS
-                self.scope = C.LiveSessionScope(job.root, job.engine, job.version, original, min(job.deadline, self.expires), approved_origins=list(job.origins), absolute_deadline=self.expires)
+                self.scope = C.LiveSessionScope(job.root, job.engine, job.version, original, min(job.deadline, self.expires), approved_origins=list(job.origins), absolute_deadline=self.expires, account=getattr(job,"account",None), account_origin=getattr(job,"account_origin",None))
                 self.identifier = secrets.token_hex(16); self.revision = 0; job.phase = "opening"
                 return {"session_id": self.identifier, "origins": list(job.origins)}
             if method == "PB.session.open":
@@ -169,11 +169,12 @@ class Sessions:
 
 
 class BrowserJob(G.Job):
-    def __init__(self, command, root, line, identifier, method, events, wake, process=None, *, engine, version, sessions, origins=()):
+    def __init__(self, command, root, line, identifier, method, events, wake, process=None, *, engine, version, sessions, origins=(), account=None, account_origin=None):
         self.root = Path(root); self.engine = engine; self.version = version
         self.lock = threading.Lock(); self.cancelled = False; self.scope = None
         self.sessions = sessions; self.phase = None; self.tool = None
         self.origins = tuple(origins)
+        self.account=account;self.account_origin=account_origin
         super().__init__(command, root, line, identifier, method, events, wake, process)
 
     def stop(self):
@@ -232,7 +233,7 @@ class BrowserJob(G.Job):
                             if self.scope is None:
                                 expected={'method':'PB.network.open','params':arguments}
                                 if sequence!=1 or not S.same_json(command,expected):raise G.FrameError()
-                                self.scope=L.LiveScope(self.root,self.engine,self.version,arguments,self.deadline,approved_origins=list(self.origins))
+                                self.scope=L.LiveScope(self.root,self.engine,self.version,arguments,self.deadline,approved_origins=list(self.origins),account=self.account,account_origin=self.account_origin)
                                 result={'origins':list(self.origins)}
                             else: result=None
                         if self.scope is None:
@@ -278,16 +279,16 @@ def main():
         if hard != resource.RLIM_INFINITY:
             raise ValueError("browser guard requires an unlimited hard address-space limit")
         resource.setrlimit(resource.RLIMIT_AS, (536870912, hard))
-        if not 5<=len(sys.argv)<=21 or sys.argv[1] != "--enable-isolated-browser":
+        if not 5<=len(sys.argv)<=22 or sys.argv[1] != "--enable-isolated-browser":
             raise ValueError("explicit isolated-browser grant required")
-        origins=origin_grants(sys.argv[5:])
         root = Path(__file__).absolute().parent.parent
         command = pinned_command(root, sys.argv[2])
+        origins,account,account_origin=local_options(sys.argv[5:])
         if origins:command.append('--live')
         engine = Path(sys.argv[3]).absolute(); info = E.verify(engine, sys.argv[4])
         sessions = Sessions()
         try:
-            factory = functools.partial(BrowserJob, engine=engine, version=info["version"], sessions=sessions,origins=origins)
+            factory = functools.partial(BrowserJob, engine=engine, version=info["version"], sessions=sessions,origins=origins,account=account,account_origin=account_origin)
             return G.serve(command, root, job_factory=factory, cancel_on_eof=True, handle_signals=True)
         finally: sessions.dispose()
     except (OSError, ValueError, RecursionError, G.FrameError, subprocess.SubprocessError):
@@ -302,6 +303,17 @@ def origin_grants(arguments):
     values=[value[len('--origin='):] for value in arguments]
     L.H.plan(values[0],'GET',values)
     return tuple(L.H.parse_url(value)['origin'] for value in values)
+
+
+def local_options(arguments):
+    if type(arguments) is not list or len(arguments)>17 or any(type(a) is not str for a in arguments):raise ValueError('invalid browser options')
+    accounts=[a[len('--account='):] for a in arguments if a.startswith('--account=')]
+    if len(accounts)>1:raise ValueError('one private browser account required')
+    origins=origin_grants([a for a in arguments if not a.startswith('--account=')])
+    if not accounts:return origins,None,None
+    account=accounts[0]
+    record=L.H.read_account(account,list(origins))
+    return origins,account,record['origin']
 
 
 if __name__ == "__main__":

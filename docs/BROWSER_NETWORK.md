@@ -5,7 +5,9 @@ It is exposed only when the local launcher has one or more explicit
 `--origin=https://example.org` flags after the normal package and engine pins.
 Without those flags, the existing four HTML/session tools remain the entire
 catalog. Tool arguments and page content cannot add origin grants. This requires
-no OpenAI API key, tunnel or public listener.
+no OpenAI API key, tunnel or public listener. Optional operator-configured
+[origin-bound bearer authentication](BROWSER_AUTHENTICATION.md) is separate from
+public tool arguments; anonymous access remains the default.
 
 Example tool arguments: `{"url":"https://example.org/","javascript":false}`.
 Optional `width`, `height` and `screenshot` use the existing viewport rules.
@@ -39,7 +41,7 @@ and percent-encoded paths are supported.
 
 There are up to 16 explicit origins and 8,192 ASCII URL characters per request.
 These are budgets of this MCP network capability, not PBLang language or
-application size limits. Other ports, schemes, authenticated browsing and other
+application size limits. Other ports, schemes, cookie/OAuth authentication and other
 network methods require an additional explicit contract; they are not silently
 enabled by this implementation.
 

@@ -19,6 +19,7 @@ import select
 import signal
 import socket
 import ssl
+import stat
 import subprocess
 import sys
 import threading
@@ -151,9 +152,50 @@ class BodyDecoder:
         return self.body
 
 
-def fetch(url, method, approved_origins, *, max_bytes=MAX_BYTES):
+def read_account(path, approved_origins):
+    """Private operator file, never a page-selected path or public tool input."""
+    path=Path(path)
+    if not path.is_absolute() or '..' in path.parts or len(os.fsencode(path))>4096:raise ValueError('private browser account path required')
+    directory=os.open('/',os.O_RDONLY|os.O_DIRECTORY|os.O_CLOEXEC)
+    try:
+        for part in path.parts[1:-1]:
+            child=os.open(part,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW|os.O_CLOEXEC,dir_fd=directory)
+            os.close(directory);directory=child
+        info=os.fstat(directory)
+        if info.st_uid!=os.getuid() or stat.S_IMODE(info.st_mode)!=0o700:raise ValueError('private browser account directory required')
+        fd=os.open(path.name,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK|os.O_CLOEXEC,dir_fd=directory)
+        with os.fdopen(fd,'rb') as stream:
+            info=os.fstat(stream.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_uid!=os.getuid() or stat.S_IMODE(info.st_mode)!=0o600 or info.st_nlink!=1 or info.st_size>8192:
+                raise ValueError('private browser account file required')
+            raw=stream.read(8193)
+            if len(raw)>8192:raise ValueError('browser account size bound')
+    finally:os.close(directory)
+    def pairs(items):
+        result={}
+        for key,value in items:
+            if key in result:raise ValueError('duplicate browser account property')
+            result[key]=value
+        return result
+    value=json.loads(raw,object_pairs_hook=pairs)
+    if type(value) is not dict or set(value)!={'format','origin','token'} or value['format']!='pb_mcp.browser-bearer.v1':
+        raise ValueError('unsupported browser account')
+    origin=plan(value['origin'],'GET',approved_origins)['origin']
+    if value['origin']!=origin:raise ValueError('canonical account origin required')
+    token=value['token']
+    if type(token) is not str or not 16<=len(token)<=4096 or not re.fullmatch(r'[A-Za-z0-9._~=-]+',token):raise ValueError('invalid browser bearer token')
+    return {'origin':origin,'token':token}
+
+
+def fetch(url, method, approved_origins, *, max_bytes=MAX_BYTES, account=None, account_origin=None):
     if type(max_bytes) is not int or not 1 <= max_bytes <= MAX_BYTES: raise ValueError('invalid resource budget')
     request = plan(url, method, approved_origins)  # Before DNS or socket creation.
+    token=None
+    if account is not None:
+        credential=read_account(account,approved_origins)
+        if credential['origin']!=account_origin:raise ValueError('browser account origin changed')
+        if request['origin']==account_origin:token=credential['token']
+    elif account_origin is not None:raise ValueError('browser account binding required')
     deadline = time.monotonic() + 15
     family, address = public_addresses(request['host'])[0]
     context = ssl.create_default_context(); context.minimum_version = ssl.TLSVersion.TLSv1_2
@@ -169,8 +211,10 @@ def fetch(url, method, approved_origins, *, max_bytes=MAX_BYTES):
         connection = http.client.HTTPConnection(request['host'], 443, timeout=remaining())
         connection.sock = tls; connection.response_class = Response
         tls.settimeout(remaining())
-        connection.request(method, request['path'], headers={'Host':request['host'], 'Accept':'*/*', 'Accept-Encoding':'gzip, deflate, identity',
-            'User-Agent':'PB-MCP-browser/1.0', 'Connection':'close'})
+        outgoing={'Host':request['host'], 'Accept':'*/*', 'Accept-Encoding':'gzip, deflate, identity',
+            'User-Agent':'PB-MCP-browser/1.0', 'Connection':'close'}
+        if token is not None:outgoing['Authorization']='Bearer '+token
+        connection.request(method, request['path'], headers=outgoing)
         tls.settimeout(remaining()); response = connection.getresponse()
         if not 200 <= response.status <= 599: raise ValueError('unsupported browser response')
         if response.headers.defects: raise ValueError('malformed browser response headers')
@@ -187,6 +231,7 @@ def fetch(url, method, approved_origins, *, max_bytes=MAX_BYTES):
         headers = []
         for name, value in response.getheaders():
             if any(ord(c) < 32 or ord(c) > 126 for c in value): raise ValueError('invalid resource header')
+            if token is not None and token in value:raise ValueError('browser credential reflection refused')
             if name.lower() in KEEP_HEADERS: headers.append({'name':name.lower(), 'value':value})
         if encoding=='identity' or not has_body:
             # Preserve the uncompressed hot path: no per-chunk codec dispatch.
@@ -205,9 +250,10 @@ def fetch(url, method, approved_origins, *, max_bytes=MAX_BYTES):
                 decoder.feed(chunk)
             body=decoder.finish();encoded_bytes=decoder.encoded
         if has_body and sizes and encoded_bytes!=int(sizes[0]):raise ValueError('incomplete resource')
+        if token is not None and token.encode('ascii') in body:raise ValueError('browser credential reflection refused')
         return {'status':response.status,'headers':headers,'body_base64':base64.b64encode(body).decode('ascii'),
             'body_bytes':len(body),'encoded_body_bytes':encoded_bytes,'content_encoding':encoding,
-            'tls_verification':True,'dns_pinned':True,'redirects_followed':False}
+            'tls_verification':True,'dns_pinned':True,'redirects_followed':False,'credential_used':token is not None}
     finally:
         if connection is not None: connection.close()
         if tls is not None: tls.close()
@@ -221,10 +267,14 @@ class ResourceOwner:
     permanently revokes the owner. The caller must close on session teardown
     and pass its existing absolute deadline, not extend it for each resource.
     """
-    def __init__(self, approved_origins):
+    def __init__(self, approved_origins, *, account=None, account_origin=None):
         if type(approved_origins) is not list or not approved_origins: raise ValueError('origins required')
         plan(approved_origins[0], 'GET', approved_origins)
         self.origins = tuple(approved_origins)
+        self.account=None if account is None else str(account);self.account_origin=account_origin
+        if account is not None:
+            if read_account(account,approved_origins)['origin']!=account_origin:raise ValueError('browser account binding changed')
+        elif account_origin is not None:raise ValueError('browser account binding required')
         self.lock = threading.Lock(); self.busy = threading.Lock()
         self.closed = False; self.process = None
 
@@ -241,7 +291,9 @@ class ResourceOwner:
         if type(deadline) not in (int, float) or not time.monotonic() < deadline < float('inf'):
             raise ValueError('live resource deadline required')
         request = plan(url, method, list(self.origins))
-        data = json.dumps({'url':request['url'], 'method':method, 'origins':self.origins, 'max_bytes':max_bytes},
+        private={'url':request['url'], 'method':method, 'origins':self.origins, 'max_bytes':max_bytes}
+        if self.account is not None:private.update(account=self.account,account_origin=self.account_origin)
+        data = json.dumps(private,
                           ensure_ascii=True, separators=(',', ':')).encode() + b'\n'
         if len(data) > INPUT_BYTES: raise ValueError('resource request bound')
         if not self.busy.acquire(blocking=False): raise ValueError('resource already active')
@@ -305,8 +357,9 @@ def main():
         raw = sys.stdin.buffer.read(INPUT_BYTES+1)
         if len(raw) > INPUT_BYTES or not raw.endswith(b'\n'): raise ValueError('resource frame bound')
         request = json.loads(raw)
-        if type(request) is not dict or not {'url','method','origins'} <= set(request) <= {'url','method','origins','max_bytes'}: raise ValueError('invalid resource request')
-        result = {'ok':True,'resource':fetch(request['url'],request['method'],request['origins'],max_bytes=request.get('max_bytes',MAX_BYTES))}
+        if type(request) is not dict or not {'url','method','origins'} <= set(request) <= {'url','method','origins','max_bytes','account','account_origin'}: raise ValueError('invalid resource request')
+        if ('account' in request)!=('account_origin' in request):raise ValueError('incomplete browser account binding')
+        result = {'ok':True,'resource':fetch(request['url'],request['method'],request['origins'],max_bytes=request.get('max_bytes',MAX_BYTES),account=request.get('account'),account_origin=request.get('account_origin'))}
     except (OSError,ValueError,TimeoutError,http.client.HTTPException,RecursionError):
         result = {'ok':False,'error':'resource unavailable or refused'}
     encoded = json.dumps(result,ensure_ascii=True,separators=(',',':')).encode()+b'\n'
