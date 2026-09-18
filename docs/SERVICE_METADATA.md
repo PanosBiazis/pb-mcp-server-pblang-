@@ -30,8 +30,9 @@ configuration, never through MCP. The prepared local location is
 `$HOME/.config/pb-mcp-services/account.json`; the empty directory exists, but no
 placeholder credential file is created. Use an owner-only directory (0700) and
 regular owner-only file (0600), with no symlink path component or hard links.
-Create the account file locally, outside chat, shell command history, project
-source and reports. Its contract is:
+Use the [local account setup command](SERVICE_ACCOUNT_SETUP.md) to create,
+rotate or remove credentials in a private terminal, outside chat, shell command
+history, project source and reports. The legacy Supabase contract remains:
 
 ```json
 {
@@ -46,8 +47,9 @@ permissions. The official API documents `projects_read` and
 `organizations_read` for corresponding fine-grained tokens. OAuth scopes are
 `projects:read` and `organizations:read`, respectively. Use provider-side scoped
 credentials as well: this adapter does not reduce a broader token's powers in
-other software. OAuth enrollment, refresh and rotation automation are not yet
-implemented. A removed/changed account file is rechecked on the next call;
+other software. Local token replacement is implemented; OAuth enrollment,
+provider-side token creation, revocation and refresh are not implemented.
+A removed/changed account file is rechecked on the next call;
 a token already used by an in-flight request is not retroactively revoked.
 
 After configuring the account, enable this one profile and validate actual
@@ -60,9 +62,11 @@ project and organization names must be intentional data to share.
 Credential reads use descriptor-relative traversal without following symlinks,
 regular-file/ownership/permissions/link checks and an 8 KiB read bound. The
 credential permits one or both exact operations. Unknown operations and missing
-or invalid grants fail before DNS or network access. Tokens never become PBLang
-worker input, process arguments, tool output or diagnostic text. Python memory
-is not claimed to provide guaranteed secret zeroization or protection against
+or invalid grants fail before DNS or network access. Tokens never become MCP
+worker input, process arguments, tool output or diagnostic text. The separate
+operator-only setup command passes credentials through a private pipe to its
+effect-denied PBLang policy worker for validation. Neither host nor PBLang memory
+is claimed to provide guaranteed secret zeroization or protection against
 an attacker already controlling the same user account.
 
 Only the fixed provider origin is contacted. All DNS answers must be global
@@ -99,8 +103,9 @@ The existing fixed-profile builder now accepts this additional explicit profile:
 python3 -I -B "$PB_MCP_MAINTENANCE_DIR/build_documentation_release.py" NEW_DIRECTORY --profile services
 ```
 
-The default documentation build remains unchanged. The new closure is thirteen
-files with a portable lock and a fixed inventory verified at startup. There is
+The default documentation build remains unchanged. The current closure is sixteen
+files, including local account setup, with a portable lock and a fixed inventory
+verified at startup. There is
 no token in the release. Its retained runtime and process boundary currently
 require Linux; Windows/macOS and other-platform acceptance remain unverified.
 
