@@ -1,13 +1,14 @@
 let Target=import("src/desktop_text_target.sapp");
 fn check(ok,note) { if not ok { throw "text target: "+note; } }
 fn fake() {
- let s=map{refs:[],released:[],closes:0,calls:[],flags:31,role:61,pid:42,count:2,offset:3,result:true,fail:false,duplicate:false,child:4};
+ let s=map{refs:[],released:[],closes:0,calls:[],flags:31,role:61,pid:42,count:2,offset:3,result:true,fail:false,duplicate:false,child:4,events:[],overflow:false};
  fn acquire(p) { array_push(s.refs,p);return p; }
  let t=Target.new(map{
   root:fn() { return acquire(1); },count:fn(p) { if p==1 { return s.count; }return 1; },
   child:fn(p,i) { if s.fail { throw "fixture query failed"; }if p==1 { return acquire(i+2); }return acquire(s.child); },
   pid:fn(p) { if p==3 and not s.duplicate { return 90; }return s.pid; },
   role:fn(p) { return s.role; },flags:fn(p) { return s.flags; },caret:fn(p) { return s.offset; },
+  events:fn() { let events=s.events;s.events=[];return map{format:"pb_mcp.target-events.v1",overflow:s.overflow,events:events}; },
   insert:fn(p,text) { array_push(s.calls,[p,text]);if s.fail { throw "fixture insertion uncertain"; }return s.result; },
   release:fn(p) { array_push(s.released,p); },close:fn() { s.closes=s.closes+1; }
  });return map{state:s,target:t};
@@ -61,4 +62,9 @@ f=fake();f.target.bind(42,[0]);f.state.fail=true;check(not f.target.execute(acti
 for offset in [-1,0.5,2147483648,nil] { f=fake();f.target.bind(42,[0]);f.state.offset=offset;check(not f.target.execute(action("x")).ok and len(f.state.calls)==0,"invalid caret refused");cleaned(f); }
 let failed_close=Target.new(map{close:fn() { throw "fixture close failed"; }});
 check(not failed_close.close().ok and failed_close.status().closed and not failed_close.status().cleanup_confirmed,"cleanup failure is not reported as success");
+f=fake();f.target.bind(42,[0]);f.state.events=[[2,1,0]];
+check(f.target.status().closed,"lifetime event closes unchanged snapshot");cleaned(f);
+check(not f.target.execute(action("restored")).ok and len(f.state.calls)==0,"draining event cannot reactivate target");
+f=fake();f.target.bind(42,[0]);f.state.overflow=true;
+check(not f.target.execute(action("lost history")).ok and len(f.state.calls)==0,"lost event history refuses input");cleaned(f);
 print "desktop_text_target_pass";

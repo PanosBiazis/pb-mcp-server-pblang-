@@ -1,0 +1,19 @@
+let Lifetime=import("src/desktop_target_lifetime.sapp");
+fn check(ok,note) { if not ok { throw "target lifetime: "+note; } }
+fn frame(events) { return map{format:"pb_mcp.target-events.v1",overflow:false,events:events}; }
+let watched=[2,3,4];
+check(Lifetime.permits(frame([]),watched),"empty snapshot");
+check(Lifetime.permits(frame([[99,1,0],[3,4,0],[4,4,1],[4,2,0],[4,3,1]]),watched),"unrelated and nonrevoking observations");
+for event in [[2,1,0],[3,1,0],[4,2,1],[3,3,0],[4,4,0],[4,5,0],[4,6,0]] {
+ check(not Lifetime.permits(frame([event]),watched),"selected lifetime change rejected");
+ check(not Lifetime.permits(frame([event,[4,3,1],[4,4,1]]),watched),"later restoration cannot erase earlier revocation");
+}
+for invalid in [nil,map{},map{format:"pb_mcp.target-events.v1",overflow:1,events:[]},
+ map{format:"pb_mcp.target-events.v1",overflow:true,events:[]},map{format:"pb_mcp.target-events.v1",overflow:false,events:[],extra:1},
+ frame([[]]),frame([[4,7,0]]),frame([[4,2,0.5]]),frame([[4,3,-1]]),frame([[4,4,2]]),frame([[0,1,0]]),frame([[4,2,0,0]])] {
+ check(not Lifetime.permits(invalid,watched),"malformed/overflow snapshot refused");
+}
+let excess=[];for i 129 { array_push(excess,[99,1,0]); }
+check(not Lifetime.permits(frame(excess),watched),"snapshot bound");
+for invalid in [[],[1],nil,[1,"2"],[1,2.5]] { check(not Lifetime.permits(frame([]),invalid),"invalid local handles"); }
+print "desktop_target_lifetime_pass";

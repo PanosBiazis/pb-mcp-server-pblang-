@@ -56,6 +56,9 @@ operation, not a PBLang program, compiler or library allocation.
   libatspi state is not taken over. Reference releases precede native shutdown.
   Cleanup failures are reported separately from stopped admission; the native
   test also checks libatspi's shutdown result for reported reference leaks.
+- [PBLang lifetime history](DESKTOP_TARGET_LIFETIME.md) now latches reported
+  focus, visibility, tree and identity changes. Restoring the old snapshot does
+  not restore authority; event overflow also closes the binding.
 
 All checks are observations of a cooperating application and OS library, not
 authenticated application code or an application sandbox. The binding API belongs
@@ -92,6 +95,9 @@ Observed native results:
 | Unsupported named key | Bridge and target closed; no fallback |
 | Invalid explicit bus with working ambient session | No fallback/binding |
 | Field becomes read-only, hidden, unfocused or removed after binding | Input rejected and target closed |
+| Focus/visibility loss followed by restoration of the same object | Old binding remains revoked |
+| Remove/reinsert with a changed object path | Old binding remains revoked |
+| Native event history overflows | Overflow stays latched; no partial history accepted |
 | Field becomes password input after binding | **Failed: GTK reports TEXT and insertion is accepted** |
 
 The pure PBLang suite covers malformed addresses, invalid paths/PIDs, duplicate
@@ -103,20 +109,20 @@ no replay. These mock role checks do not supersede the real password-mode failur
 
 Reliable password-field exclusion needs an independently enforceable application
 contract or another supported backend; trusting this GTK role is insufficient.
-Object lifetime events must be latched across unobserved remove/reinsert changes,
-and object-path reuse needs a real regression test. Native library message
+Reported lifetime events are now latched, including tested restore transitions;
+destroyed-object path reuse still needs a real regression test. Native library message
 allocation and total request time still require a reviewed worker containment
 boundary; per-call timeouts and bounded traversal do not prove whole-process
 resource bounds. The UI must show and approve the exact target, and Stop must
 terminate in-flight work independently of a blocked native call.
 
 There is no pointer support, window-only capture, live target-selection UI,
-application-behavior isolation, multi-platform acceptance or performance claim
+application-behavior isolation, multi-platform acceptance or performance improvement claim
 for this experimental backend. Status explicitly reports the missing password
-guarantee and lifetime-event latching. Further library replacement remains open;
+guarantee and limits lifetime history to reported AT-SPI events. Further library replacement remains open;
 this is PBLang policy plus a temporary native boundary, not pure-PBLang AT-SPI.
 
-## Review and regression scope
+## Initial selected-field review (0abd70d)
 
 The Astra review covered input/address admission, pointer/reference ownership,
 actual retained-FFI signatures, no-fallback behavior, exact local lease composition,
@@ -139,3 +145,6 @@ unrelated files matched their preservation hashes. The installed stable manifest
 still verifies all 82 files and excludes both experimental backends. No personal
 desktop, EnterpriseOrg server or protected reference project was used. There is no
 new before/after performance measurement or overhead-free claim for this slice.
+
+The subsequent lifetime-history changes and their current measurements, tests
+and remaining limits are documented in [DESKTOP_TARGET_LIFETIME.md](DESKTOP_TARGET_LIFETIME.md).

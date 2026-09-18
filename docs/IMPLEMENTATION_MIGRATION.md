@@ -43,6 +43,11 @@ source remains intact and the installed release excludes the experimental ABI.
 The pure PBLang target policy already lives outside the temporary OS boundary.
 The other existing foreign blocks have **not** yet been connected to this switch.
 
+The selected-text backend also uses a [pure PBLang lifetime-event policy](DESKTOP_TARGET_LIFETIME.md).
+The temporary native boundary supplies bounded event tuples; revocation decisions
+and permanent closure stay in PBLang. This replaces no complete external library
+and retains the disabled predecessor source and explicit activation gate.
+
 ## Bounded dependency inventory
 
 [Machine-readable inventory](POLYGLOT_DEPENDENCY_INVENTORY.json) records 64
