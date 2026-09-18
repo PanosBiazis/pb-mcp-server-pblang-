@@ -110,7 +110,7 @@ class Harness:
         # Exercise a real client’s initialized + list pipeline in one write.
         os.write(self.in_write, guard.encode({"jsonrpc": "2.0", "method": "notifications/initialized"}) +
                  guard.encode({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}))
-        assert len(self.read(self.out_read)["result"]["tools"]) == 6
+        assert len(self.read(self.out_read)["result"]["tools"]) == 7
         self.view(); self.view()
 
     def approve(self):
@@ -158,6 +158,10 @@ def harness(stage, mode="normal", timeout=10):
 
 
 def checks(stage):
+    with tempfile.TemporaryDirectory(prefix="context-policy-",dir=stage) as private:
+        env={"PATH":"/usr/bin:/bin","HOME":private,"PB_MASTER_CONTROL_HOME":private,"PB_MASTER_CONTROL":"1","PB_MASTER_CONTROL_AUDIT":"events"}
+        for name in ("desktop_context_test.sapp","desktop_identity_test.sapp","desktop_operator_test.sapp","pbremote_desktop_bridge_test.sapp"):
+            subprocess.run([str(stage/"pblang/target/release/pblang"),"run","tests/integration/"+name,"--allow-all"],cwd=stage/"pb-mcp-server",env=env,umask=0o077,check=True,timeout=20)
     h=Harness(stage,await_ready=False)
     try:
         h.send({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}})
@@ -194,12 +198,15 @@ def checks(stage):
         ("input-hang", "remote-stop", "remote_stop"),
         ("input-hang", "deny", "local_revocation"),
         ("capture-hang", "withdraw", "local_revocation"),
+        ("context-hang", "stop", "local_stop"),
+        ("context-hang", "withdraw", "local_revocation"),
     ):
         with harness(stage, mode) as h:
             h.initialize()
-            if mode == "capture-hang":
+            if mode in ("capture-hang","context-hang"):
                 h.local({"action": "share", "enabled": True, "foreground": True}); h.view()
-                h.send({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "pbremote_desktop_capture", "arguments": {}}})
+                name="pbremote_desktop_capture" if mode=="capture-hang" else "pbremote_desktop_context"
+                h.send({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": name, "arguments": {}}})
                 h.wait_file("fixture-started")
             else:
                 h.approve(); h.effect(); h.wait_file("fixture-child" if mode == "child-hang" else "fixture-temp" if mode == "file-hang" else "fixture-effects")
@@ -219,7 +226,8 @@ def checks(stage):
             if mode == "file-hang":
                 temporary = Path((h.root / "fixture-temp").read_text())
                 assert not temporary.exists() and not temporary.parent.exists(), "partial capture file survived Stop"
-            if mode != "capture-hang": assert (h.root / "fixture-effects").read_text() == "one\n"
+            if mode not in ("capture-hang","context-hang"): assert (h.root / "fixture-effects").read_text() == "one\n"
+            else: assert not (h.root / "fixture-effects").exists(),"read-only operation produced input"
             print(f"PASS {mode}/{action}: independent termination {elapsed*1000:.1f} ms, no replay/late result", flush=True)
 
     with harness(stage, "file-quota") as h:

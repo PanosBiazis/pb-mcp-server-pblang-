@@ -2,9 +2,10 @@
 // and providers. Keep .local in the operator UI; expose only .call to MCP.
 let FORMAT = "pb_mcp.pbremote_desktop.v1";
 let DesktopPNG = import("src/desktop_png.sapp");
+let Context = import("src/desktop_context.sapp");
 let NAMES = ["pbremote_desktop_status", "pbremote_desktop_capture",
     "pbremote_control_request", "pbremote_control_status",
-    "pbremote_desktop_input", "pbremote_desktop_stop"];
+    "pbremote_desktop_input", "pbremote_desktop_stop", "pbremote_desktop_context"];
 
 fn _contains(values, value) {
     for i len(values) { if values[i] == value { return true; } }
@@ -50,7 +51,7 @@ fn catalog() {
                 button: map{ type: "integer", minimum: 1, maximum: 3 }
             }, additionalProperties: false }
         }, ["kind", "payload"]),
-        _schema(map{})
+        _schema(map{}), _schema(map{})
     ];
     let descriptions = [
         "Read this bridge's consent and lease state without paths, credentials or screen content.",
@@ -58,14 +59,15 @@ fn catalog() {
         "Request a bounded input lease. Only the local operator can approve it.",
         "Read the state of this bridge's own input lease.",
         "Execute one validated input operation under this bridge's exact active PBRemote lease.",
-        "Latch this bridge closed, revoke screen sharing and pending/active input authority. No automatic restart."
+        "Latch this bridge closed, revoke screen sharing and pending/active input authority. No automatic restart.",
+        "Read sampled monitor geometry and the focused application's declared class after local screen-sharing consent. This does not restrict input to an application or authenticate its identity."
     ];
     for i len(NAMES) {
         array_push(entries, map{ name: NAMES[i], description: descriptions[i],
             inputSchema: schemas[i], annotations: map{
-                readOnlyHint: i == 0 or i == 1 or i == 3,
-                destructiveHint: i == 4, openWorldHint: i == 1 or i == 4,
-                idempotentHint: i == 0 or i == 3 or i == 5
+                readOnlyHint: i == 0 or i == 1 or i == 3 or i == 6,
+                destructiveHint: i == 4, openWorldHint: i == 1 or i == 4 or i == 6,
+                idempotentHint: i == 0 or i == 3 or i == 5 or i == 6
             } });
     }
     return entries;
@@ -97,7 +99,7 @@ fn _input(args) {
 fn new(desktop, options = nil) {
     // These are local constructor values, never deserialized MCP arguments.
     if options == nil { options = map{}; }
-    _strict(options, ["capture_provider", "input_executor"]);
+    _strict(options, ["capture_provider", "input_executor", "context_provider"]);
     // Module exports use member access; modules are not dynamically keyed maps.
     let required = try [desktop.new, desktop.status, desktop.request_control,
         desktop.control_status, desktop.input_leased, desktop.capture_preview,
@@ -115,11 +117,27 @@ fn new(desktop, options = nil) {
         max_pending_leases: 1, max_pending_input: 1,
         max_streams: 1, max_frame_bytes: 4194304 };
     let keys = map_keys(options);
-    for i len(keys) { config[keys[i]] = options[keys[i]]; }
+    for i len(keys) { if keys[i] != "context_provider" { config[keys[i]] = options[keys[i]]; } }
+    let context_provider = try options.context_provider catch Context.read;
     let service = desktop.new(config);
     let owner = base64_encode_bytes(random_bytes(32));
     let state = map{ stopped: false, busy: false, lease_id: "", cleanup_ok: true,
-        frame_key: "", frame: nil, frame_size: 0, review: "", requested_ttl: 0 };
+        frame_key: "", frame: nil, frame_size: 0, review: "", requested_ttl: 0,
+        context: nil, context_attempt_ms: -1000 };
+
+    fn refresh_context() {
+        if state.stopped { return nil; }
+        let now = now_ms();
+        if now >= state.context_attempt_ms and now - state.context_attempt_ms < 1000 {
+            return json_parse(json_stringify(state.context));
+        }
+        state.context_attempt_ms = now; state.context = nil;
+        let observed = try context_provider() catch nil;
+        if state.stopped or not (try Context.valid(observed) catch false) { return nil; }
+        if observed.observed_at_ms > now_ms() or now_ms() - observed.observed_at_ms > 3000 { return nil; }
+        state.context = json_parse(json_stringify(observed));
+        return json_parse(json_stringify(state.context));
+    }
 
     fn clear_frame() {
         state.frame_key = ""; state.frame = nil; state.frame_size = 0;
@@ -127,6 +145,7 @@ fn new(desktop, options = nil) {
 
     fn stop() {
         state.stopped = true;
+        state.context = nil;
         clear_frame();
         // Deny new admission before backend cleanup, including re-entrant calls.
         service.input_enabled = false;
@@ -157,6 +176,16 @@ fn new(desktop, options = nil) {
             scopes: out.scopes };
     }
     fn dispatch(name, args) {
+        if name == "pbremote_desktop_context" {
+            _strict(args, []);
+            let consent_revision = service.capture_consent_revision;
+            if not service.capture_enabled or not status().local_capture_consent { return _failure("Local screen-sharing consent is required"); }
+            let observed = refresh_context();
+            if state.stopped or not service.capture_enabled or service.capture_consent_revision != consent_revision
+                or not status().local_capture_consent { return _failure("Desktop context consent changed"); }
+            if observed == nil { return _failure("Desktop context is unavailable"); }
+            return map{ ok: true, format: FORMAT, context: observed };
+        }
         if name == "pbremote_control_request" {
             _strict(args, ["scopes", "ttl_ms", "max_events"]);
             let scopes = try args.scopes catch nil;
@@ -251,6 +280,7 @@ fn new(desktop, options = nil) {
     }
     fn share(enabled, context = nil) {
         clear_frame();
+        state.context = nil; state.context_attempt_ms = -1000;
         if state.stopped { return _failure("Desktop bridge is stopped"); }
         return desktop.set_capture_enabled(service, enabled, context);
     }
@@ -274,6 +304,7 @@ fn new(desktop, options = nil) {
     }
     fn review() {
         let view = status();
+        view.desktop_context = json_parse(json_stringify(state.context));
         view.review_token = "";
         view.control = nil;
         if not state.stopped and state.lease_id != "" {
@@ -301,7 +332,7 @@ fn new(desktop, options = nil) {
     }
     return map{ call: call, catalog: catalog,
         local: map{ share: share, approve: approve, approve_review: approve_review,
-            review: review, deny: deny, stop: stop, status: status } };
+            review: review, refresh_context: refresh_context, deny: deny, stop: stop, status: status } };
 }
 
 export new, catalog, FORMAT;

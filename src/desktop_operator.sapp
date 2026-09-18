@@ -1,12 +1,14 @@
 // Local operator presentation and decision logic. The renderer supplies real
 // foreground/visibility observations; remote messages cannot call action().
 let Identity = import("src/desktop_identity.sapp");
+let Context = import("src/desktop_context.sapp");
 fn _integer(n, low, high) {
     return type(n) == "number" and n == num_floor(n) and n >= low and n <= high;
 }
 fn _valid(view) {
     if type(view) != "map" { return false; }
     if map_has(view, "connection_identity") and not Identity.valid(view.connection_identity) { return false; }
+    if (try view.desktop_context catch nil) != nil and not Context.valid(view.desktop_context) { return false; }
     for key in ["stopped", "busy", "capture_enabled", "input_enabled"] {
         if type(try view[key] catch nil) != "bool" { return false; }
     }
@@ -52,12 +54,20 @@ fn new(send) {
     }
     fn snapshot() {
         let out = map{ stopped: state.stopped, status: state.note,
+            context: "Displays: unavailable\nFocused application: unavailable\nObservation only; no target restriction",
             identity: "Client: Not supplied · Model: Not supplied\nClient declarations — identity not verified\nScope: X11 desktop; not restricted to one application\nActivity: waiting for connection",
             details: "No control request\n", review_token: "", sharing: false,
             can_share: false, can_approve: false, can_deny: false };
         if state.stopped { out.status = "Stopped — start a new local session to reconnect"; return out; }
         let v = state.view;
         if v == nil { return out; }
+        let context = try v.desktop_context catch nil;
+        if context != nil and now_ms() >= context.observed_at_ms and now_ms() - context.observed_at_ms <= 3000 {
+            out.context = "Displays: " + str(len(context.monitors)) + " · Desktop: " + str(context.root_width) + " × " + str(context.root_height);
+            if context.monitor_source == "root" { out.context = "Display layout unavailable · Virtual desktop: " + str(context.root_width) + " × " + str(context.root_height); }
+            out.context = out.context + "\nFocused application (unverified): " + context.application
+                + "\nRecent sample; focus can change before an action";
+        }
         if map_has(v, "connection_identity") {
             out.identity = "Client: " + v.connection_identity.client + " · Model: " + v.connection_identity.model
                 + "\nClient declarations — identity not verified\nScope: X11 desktop; not restricted to one application";
