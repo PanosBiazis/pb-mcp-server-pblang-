@@ -8,7 +8,7 @@ fn exchange(spec) {
 }
 fn request(method, params) { return P.handle(map{ jsonrpc: "2.0", id: 1, method: method, params: params }, exchange); }
 let tools = request("tools/list", map{}).result.tools;
-expect(len(tools) == 2 and tools[0].name == "supabase_projects" and tools[1].name == "supabase_organizations", "fixed service catalog");
+expect(len(tools) == 3 and tools[0].name == "supabase_projects" and tools[1].name == "supabase_organizations", "fixed service catalog");
 expect(tools[0].annotations.readOnlyHint and tools[0].annotations.openWorldHint, "external read-only metadata");
 expect(request("initialize", map{ protocolVersion: "2025-06-18" }).result.serverInfo.name == "pb-mcp-services-pblang", "service server identity");
 expect(request("tools/call", map{ name: "delete_project" }).error.code == -32601, "mutation not admitted");
@@ -26,3 +26,12 @@ expect(calls == 2, "one callback per read");
 let error = P.handle(map{ jsonrpc: "2.0", id: 1, method: "tools/call", params: map{ name: "supabase_projects" } }, fn(spec) { throw "PRIVATE_MARKER"; });
 expect(error.result.isError and not str_contains(json_stringify(error), "PRIVATE_MARKER"), "callback error sanitized");
 print "pb_mcp_services_protocol_pass";
+
+let vercel = P.handle(map{ jsonrpc: "2.0", id: 2, method: "tools/call", params: map{ name: "vercel_projects", arguments: map{ cursor: "123" } } }, fn(spec) {
+    expect(spec.operation == "vercel_projects" and spec.cursor == "123", "MCP continuation dispatched");
+    return map{ ok: true, provider: "vercel", operation: spec.operation, tls_verified: true, dns_pinned: true,
+        redirects_followed: false, items: [], pagination_supported: true, next_cursor: nil };
+});
+expect(not vercel.result.isError and vercel.result.structuredContent.pagination_exhausted, "Vercel page through MCP");
+expect(request("tools/call", map{ name: "vercel_projects", arguments: map{ token: "PRIVATE_MARKER" } }).result.isError, "Vercel caller credential rejected");
+print "pb_mcp_vercel_protocol_pass";

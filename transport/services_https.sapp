@@ -2,7 +2,7 @@
 let boundary_language = "python";
 export boundary_language;
 @python {
-"""Supabase metadata reads with operator-owned credentials and fixed origins."""
+"""Provider-bound metadata reads with operator-owned credentials and fixed origins."""
 import http.client
 import importlib.util
 from pathlib import Path
@@ -28,13 +28,35 @@ def load(name):
 DNS = load("documentation_https")
 JSON = load("stdio_guard")
 OPERATIONS = {"supabase_projects": ("api.supabase.com", "/v1/projects"),
-              "supabase_organizations": ("api.supabase.com", "/v1/organizations")}
+              "supabase_organizations": ("api.supabase.com", "/v1/organizations"),
+              "vercel_projects": ("api.vercel.com", "/v10/projects")}
 FIELDS = {"supabase_projects": ("id", "name", "organization_id", "region", "created_at", "status"),
-          "supabase_organizations": ("id", "name")}
+          "supabase_organizations": ("id", "name"), "vercel_projects": ("id", "name")}
 MAX_BYTES = 2097152
 
 
-def read_credential(path, operation):
+def provider(operation):
+    if type(operation) is not str or operation not in OPERATIONS: raise ValueError("unknown service operation")
+    return "vercel" if operation == "vercel_projects" else "supabase"
+
+
+def cursor_value(value):
+    if type(value) is not str or len(value) > 1024 or not re.fullmatch(r"(?:[0-9]*|[A-Z2-7]*)", value):
+        raise ValueError("invalid service cursor")
+    return value
+
+
+def request_cursor(operation, args):
+    provider(operation)
+    if type(args) is not dict: raise ValueError("invalid service arguments")
+    if operation != "vercel_projects":
+        if args: raise ValueError("unsupported service arguments")
+        return ""
+    if set(args) - {"cursor"}: raise ValueError("unsupported service arguments")
+    return cursor_value(args.get("cursor", ""))
+
+
+def read_account(path, operation):
     if operation not in OPERATIONS:
         raise ValueError("unknown service operation")
     path = Path(path)
@@ -58,15 +80,36 @@ def read_credential(path, operation):
     finally:
         os.close(parent)
     value = JSON.decode(raw)
-    if type(value) is not dict or set(value) != {"format", "token", "operations"} or value["format"] != "pb_mcp.supabase-account.v1":
-        raise ValueError("invalid credential contract")
-    allowed = value["operations"]
-    if type(allowed) is not list or not 1 <= len(allowed) <= 2 or any(type(x) is not str or x not in OPERATIONS for x in allowed) or len(set(allowed)) != len(allowed) or operation not in allowed:
+    selected = provider(operation)
+    if type(value) is not dict: raise ValueError("invalid credential contract")
+    if value.get("format") == "pb_mcp.supabase-account.v1":
+        if set(value) != {"format", "token", "operations"} or selected != "supabase":
+            raise ValueError("credential provider mismatch")
+        accounts = {"supabase": {"token": value["token"], "operations": value["operations"]}}
+    elif value.get("format") == "pb_mcp.service-accounts.v2":
+        if set(value) != {"format", "accounts"}: raise ValueError("invalid credential contract")
+        accounts = value["accounts"]
+        if type(accounts) is not dict or not accounts or set(accounts) - {"supabase", "vercel"}:
+            raise ValueError("invalid credential providers")
+    else: raise ValueError("invalid credential contract")
+    for name, account in accounts.items():
+        if type(account) is not dict or not {"token", "operations"} <= set(account) or set(account) - ({"token", "operations", "team_id"} if name == "vercel" else {"token", "operations"}):
+            raise ValueError("invalid provider account")
+        allowed = account["operations"]
+        if type(allowed) is not list or not 1 <= len(allowed) <= 2 or any(type(x) is not str or x not in OPERATIONS or provider(x) != name for x in allowed) or len(set(allowed)) != len(allowed):
+            raise ValueError("invalid provider operation grants")
+        token = account["token"]
+        if type(token) is not str or not re.fullmatch(r"[A-Za-z0-9._~=-]{16,4096}", token):
+            raise ValueError("invalid bearer credential")
+        if "team_id" in account and (type(account["team_id"]) is not str or not re.fullmatch(r"team_[A-Za-z0-9]{1,128}", account["team_id"])):
+            raise ValueError("invalid operator team")
+    if selected not in accounts or operation not in accounts[selected]["operations"]:
         raise ValueError("operation not granted by operator")
-    token = value["token"]
-    if type(token) is not str or not re.fullmatch(r"[A-Za-z0-9._~=-]{16,4096}", token):
-        raise ValueError("invalid bearer credential")
-    return token
+    return accounts[selected]
+
+
+def read_credential(path, operation):
+    return read_account(path, operation)["token"]
 
 
 def normalize(operation, raw):
@@ -88,6 +131,12 @@ def normalize(operation, raw):
             if depth < 0: raise ValueError("invalid provider structure")
     if depth != 0 or quoted: raise ValueError("incomplete provider structure")
     rows = JSON.decode(raw)
+    pagination = None
+    if operation == "vercel_projects" and type(rows) is dict:
+        pagination = rows.get("pagination")
+        if type(pagination) is not dict or "count" not in pagination or "next" not in pagination:
+            raise ValueError("missing provider pagination")
+        rows = rows.get("projects")
     if type(rows) is not list or len(rows) > 500: raise ValueError("provider list bound")
     out = []; ids = set(); text_bytes = 0
     for row in rows:
@@ -102,15 +151,36 @@ def normalize(operation, raw):
             item[name] = text
         if item["id"] in ids: raise ValueError("duplicate provider identity")
         ids.add(item["id"]); out.append(item)
-    return {"ok": True, "provider": "supabase", "operation": operation, "items": out,
-            "tls_verified": True, "dns_pinned": True, "redirects_followed": False}
+    result = {"ok": True, "provider": provider(operation), "operation": operation, "items": out,
+              "tls_verified": True, "dns_pinned": True, "redirects_followed": False}
+    if operation == "vercel_projects":
+        if len(rows) > 100: raise ValueError("provider page bound")
+        next_cursor = None
+        if pagination is not None:
+            count = pagination["count"]
+            if type(count) is not int or count != len(rows): raise ValueError("invalid provider page count")
+            next_cursor = pagination["next"]
+            if type(next_cursor) is int:
+                if not 0 <= next_cursor <= 9007199254740991: raise ValueError("invalid provider timestamp")
+                next_cursor = str(next_cursor)
+            if next_cursor is not None and cursor_value(next_cursor) == "":
+                raise ValueError("invalid provider continuation")
+        result.update(pagination_supported=pagination is not None, next_cursor=next_cursor)
+    return result
 
 
-def fetch(operation, credential):
+def fetch(operation, credential, cursor=""):
     if type(operation) is not str or operation not in OPERATIONS:
         raise ValueError("unknown service operation")
-    token = read_credential(credential, operation)
+    cursor = request_cursor(operation, {"cursor": cursor} if operation == "vercel_projects" else ({} if cursor == "" else {"cursor": cursor}))
+    account = read_account(credential, operation)
+    token = account["token"]
     host, path = OPERATIONS[operation]
+    if operation == "vercel_projects":
+        # Only ASCII validated values enter the fixed query; no caller URLs.
+        path += "?limit=100"
+        if cursor: path += "&from=" + cursor
+        if "team_id" in account: path += "&teamId=" + account["team_id"]
     deadline = time.monotonic() + 15
     family, address = DNS.public_addresses(host)[0]
     context = ssl.create_default_context()
@@ -167,6 +237,8 @@ def fetch(operation, credential):
         if sizes and len(body) != int(sizes[0]):
             raise ValueError("incomplete response")
         result = normalize(operation, bytes(body))
+        if operation == "vercel_projects" and result["next_cursor"] is not None and result["next_cursor"] == cursor:
+            raise ValueError("provider continuation did not advance")
         if token in json.dumps(result, ensure_ascii=True):
             raise ValueError("credential reflected in provider metadata")
         return result
@@ -187,9 +259,9 @@ def main():
     def expired(signum, frame): raise TimeoutError("service request deadline")
     signal.signal(signal.SIGALRM, expired); signal.alarm(20)
     try:
-        if len(sys.argv) not in (3, 4): raise ValueError("operation and operator credential required")
-        if len(sys.argv) == 4: load("documentation_child").bind_parent(sys.argv[3])
-        result = fetch(sys.argv[1], sys.argv[2])
+        if len(sys.argv) not in (3, 4, 5): raise ValueError("operation and operator credential required")
+        if len(sys.argv) >= 4: load("documentation_child").bind_parent(sys.argv[3])
+        result = fetch(sys.argv[1], sys.argv[2], sys.argv[4] if len(sys.argv) == 5 else "")
     except (OSError, ValueError, TypeError, RecursionError, TimeoutError, http.client.HTTPException):
         result = {"ok": False, "error": "service request unavailable or refused"}
     finally:
