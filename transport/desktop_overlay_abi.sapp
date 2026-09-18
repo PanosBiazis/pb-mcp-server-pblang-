@@ -15,7 +15,7 @@ export boundary_language;
 static Display *d;
 static Window root, windows[LIMIT][PARTS];
 static GC gc;
-static XFontStruct *font;
+static XFontStruct *font, *large_font;
 static Atom opacity;
 static int count, shown, current_mode, dirty;
 static int geometry[LIMIT][4];
@@ -27,11 +27,12 @@ int64_t pbo_close(void) {
     if (d) {
         for (int i=0;i<LIMIT;i++) for (int j=0;j<PARTS;j++)
             if (windows[i][j]) XDestroyWindow(d,windows[i][j]);
+        if (large_font) XFreeFont(d,large_font);
         if (font) XFreeFont(d,font);
         if (gc) XFreeGC(d,gc);
         XCloseDisplay(d);
     }
-    d=NULL; gc=0; font=NULL; count=shown=current_mode=dirty=0;
+    d=NULL; gc=0; font=NULL; large_font=NULL; count=shown=current_mode=dirty=0;
     memset(windows,0,sizeof(windows)); memset(geometry,0,sizeof(geometry));
     caption[0]=0; last_alpha=-1;
     return 1;
@@ -46,6 +47,7 @@ static int initialize(void) {
     root=DefaultRootWindow(d);
     opacity=XInternAtom(d,"_NET_WM_WINDOW_OPACITY",False);
     gc=XCreateGC(d,root,0,NULL);
+    large_font=XLoadQueryFont(d,"12x24");
     font=XLoadQueryFont(d,"9x15");
     if (!font) font=XLoadQueryFont(d,"fixed");
     XColor color,exact;
@@ -108,8 +110,10 @@ int64_t pbo_layout(void) {
         for(int i=0;i<n;i++) {
             memcpy(geometry[i],next[i],sizeof(next[i]));
             int x=next[i][0],y=next[i][1],w=next[i][2],h=next[i][3];
-            int bw=w-24; if(bw>940) bw=940;
-            int positions[5][4]={{x,y,w,4},{x,y+h-4,w,4},{x,y,4,h},{x+w-4,y,4,h},{x+(w-bw)/2,y+10,bw,48}};
+            int scale=(w>=2560 && large_font)?2:1;
+            int bw=w-24; if(bw>940*scale) bw=940*scale;
+            int edge=4*scale;
+            int positions[5][4]={{x,y,w,edge},{x,y+h-edge,w,edge},{x,y,edge,h},{x+w-edge,y,edge,h},{x+(w-bw)/2,y+10,bw,48*scale}};
             for(int j=0;j<PARTS;j++) {
                 if(!windows[i][j]) windows[i][j]=make_window(j==4);
                 XMoveResizeWindow(d,windows[i][j],positions[j][0],positions[j][1],positions[j][2],positions[j][3]);
@@ -132,13 +136,13 @@ int64_t pbo_mode(int64_t mode) {
     if(mode!=1 && mode!=2) return 0;
     current_mode=(int)mode; dirty=1; return 1;
 }
-static void text_line(Window w,const char *text,int n,int y,int width) {
+static void text_line(Window w,const char *text,int n,int y,int width,XFontStruct *chosen) {
     if(n>255) n=255;
     int original=n;
     char clipped[256]; memcpy(clipped,text,(size_t)n); clipped[n]=0;
-    while(n && XTextWidth(font,clipped,n)>width-24) { n--; clipped[n]=0; }
+    while(n && XTextWidth(chosen,clipped,n)>width-24) { n--; clipped[n]=0; }
     if(n<original && n>=3) { clipped[n-3]='.'; clipped[n-2]='.'; clipped[n-1]='.'; }
-    int x=(width-XTextWidth(font,clipped,n))/2;
+    int x=(width-XTextWidth(chosen,clipped,n))/2;
     XDrawString(d,w,gc,x,y,clipped,n);
 }
 int64_t pbo_tick(int64_t alpha) {
@@ -149,11 +153,14 @@ int64_t pbo_tick(int64_t alpha) {
     for(int i=0;i<count;i++) {
         if(dirty) {
             for(int j=0;j<PARTS;j++) { XSetWindowBackground(d,windows[i][j],color); XClearWindow(d,windows[i][j]); }
-            int bw=geometry[i][2]-24; if(bw>940) bw=940;
+            int scale=(geometry[i][2]>=2560 && large_font)?2:1;
+            XFontStruct *chosen=scale==2?large_font:font;
+            XSetFont(d,gc,chosen->fid);
+            int bw=geometry[i][2]-24; if(bw>940*scale) bw=940*scale;
             XSetForeground(d,gc,white);
             const char *split=strstr(caption," | Model:");
-            if(split) { text_line(windows[i][4],caption,(int)(split-caption),19,bw); text_line(windows[i][4],split+3,(int)strlen(split+3),38,bw); }
-            else text_line(windows[i][4],caption,(int)strlen(caption),28,bw);
+            if(split) { text_line(windows[i][4],caption,(int)(split-caption),19*scale,bw,chosen); text_line(windows[i][4],split+3,(int)strlen(split+3),38*scale,bw,chosen); }
+            else text_line(windows[i][4],caption,(int)strlen(caption),28*scale,bw,chosen);
         }
         if(alpha!=last_alpha) {
             unsigned long value=(unsigned long)((uint64_t)0xffffffffU*(uint64_t)alpha/1000U);

@@ -3,6 +3,7 @@
 let FORMAT = "pb_mcp.pbremote_desktop.v1";
 let DesktopPNG = import("src/desktop_png.sapp");
 let Context = import("src/desktop_context.sapp");
+let Budget = import("src/desktop_budget.sapp");
 let Streams = import("src/desktop_stream.sapp");
 let NAMES = ["pbremote_desktop_status", "pbremote_desktop_capture",
     "pbremote_control_request", "pbremote_control_status",
@@ -197,16 +198,33 @@ fn new(desktop, options = nil) {
         finish_cleanup();
         return stopped_result();
     }
+    fn deny() {
+        state.sustained = nil;
+        if state.lease_id == "" { return _failure("No local request is available"); }
+        state.review = "";
+        let id = state.lease_id; state.lease_id = "";
+        let closed = try desktop.close_control(service, map{ request_id: id }, owner) catch nil;
+        if closed == nil or not closed.ok { return stop(); }
+        return map{ ok: true, format: FORMAT, state: "closed" };
+    }
+    fn expire_budget() {
+        if state.sustained != nil and not state.busy
+            and not Budget.refresh(state.sustained.budget, num_floor(now_ms())) { deny(); }
+    }
     fn status() {
+        expire_budget();
         let s = desktop.status(service);
         if s.active_streams == 0 { stream.reset(); }
+        let budget = nil;
+        if state.sustained != nil { budget = Budget.snapshot(state.sustained.budget); }
         return map{ ok: true, format: FORMAT, stopped: state.stopped,
-            busy: state.busy, remembered_input: state.sustained != nil, capture_enabled: s.capture_enabled,
+            busy: state.busy, input_budget: budget, remembered_input: state.sustained != nil, capture_enabled: s.capture_enabled,
             local_capture_consent: s.capture_local_consent_active,
             input_enabled: s.input_enabled, pending_control: s.pending_control_leases,
             active_control: s.active_control_leases, active_streams: s.active_streams, cleanup_confirmed: state.cleanup_ok };
     }
     fn lease_status() {
+        expire_budget();
         if state.lease_id == "" { return _failure("No control request belongs to this bridge"); }
         let out = desktop.control_status(service,
             map{ request_id: state.lease_id }, owner);
@@ -218,6 +236,7 @@ fn new(desktop, options = nil) {
     fn renewed_lease(required_events = 1) {
         let allowed = state.sustained;
         if allowed == nil or state.stopped { return false; }
+        if not Budget.refresh(allowed.budget, num_floor(now_ms())) { deny(); return false; }
         let current = lease_status();
         if current.ok and current.state == "active" {
             if current.remaining_events >= required_events { return true; }
@@ -318,7 +337,10 @@ fn new(desktop, options = nil) {
             let count = _integer(try args.max_events catch 64, 1, 512);
             if state.sustained != nil {
                 for scope in scopes { if not _contains(state.sustained.scopes, scope) { return _failure("Scope exceeds remembered local approval"); } }
-                if not renewed_lease() { stop(); return _failure("Remembered session admission failed"); }
+                if not renewed_lease() {
+                    if state.sustained != nil { stop(); }
+                    return _failure("Local input allowance ended; new local approval required");
+                }
                 return lease_status();
             }
             if state.lease_id != "" and lease_status().ok { return _failure("A control request already exists"); }
@@ -337,15 +359,23 @@ fn new(desktop, options = nil) {
                 let scope = if args.kind == "key" { "keyboard" } else { "pointer" };
                 if not _contains(state.sustained.scopes, scope) { return _failure("Input exceeds remembered local approval"); }
                 let cost = if args.kind == "pointer" and map_has(args.payload, "button") { 2 } else { 1 };
-                if not renewed_lease(cost) { stop(); return _failure("Remembered session admission failed"); }
+                if not renewed_lease(cost) {
+                    if state.sustained != nil { stop(); }
+                    return _failure("Local input allowance ended; new local approval required");
+                }
+                if not Budget.reserve(state.sustained.budget, cost, num_floor(now_ms())) {
+                    deny(); return _failure("Local input allowance is insufficient; new local approval required");
+                }
             }
             if state.lease_id == "" { return _failure("Local control approval is required"); }
             let applied = desktop.input_leased(service, args.kind, args.payload,
                 state.lease_id, owner);
             if not applied.ok { stop(); return _failure("PBRemote rejected the input operation; bridge stopped"); }
             if applied.state != "executed_under_control_lease" { stop(); return _failure("Unexpected input state; bridge stopped"); }
+            let budget = nil;
+            if state.sustained != nil { budget = Budget.snapshot(state.sustained.budget); }
             return map{ ok: true, format: FORMAT, effect_performed: true,
-                remaining_events: applied.remaining_events };
+                remaining_events: applied.remaining_events, input_budget: budget };
         }
         if name == "pbremote_desktop_capture" {
             _strict(args, []);
@@ -389,15 +419,6 @@ fn new(desktop, options = nil) {
         if state.stopped { return _failure("Desktop bridge is stopped"); }
         return desktop.set_capture_enabled(service, enabled, context);
     }
-    fn deny() {
-        state.sustained = nil;
-        if state.lease_id == "" { return _failure("No local request is available"); }
-        state.review = "";
-        let id = state.lease_id; state.lease_id = "";
-        let closed = try desktop.close_control(service, map{ request_id: id }, owner) catch nil;
-        if closed == nil or not closed.ok { return stop(); }
-        return map{ ok: true, format: FORMAT, state: "closed" };
-    }
     fn approve(nonce) {
         if state.stopped or state.busy or state.lease_id == "" { return _failure("No local approval is available"); }
         let approved = try desktop.approve_control(service, state.lease_id, nonce) catch nil;
@@ -427,25 +448,28 @@ fn new(desktop, options = nil) {
         }
         return view;
     }
-    fn approve_review(token, nonce) {
+    fn authorize_session(scopes, nonce, limits = nil) {
+        // Only the private local channel calls this. No name/model is trusted.
+        if limits == nil { limits = Budget.unlimited(); }
+        if not Budget.valid(limits) { return _failure("Invalid local input limits"); }
+        if state.stopped or state.busy or type(scopes) != "array" or len(scopes) < 1 or len(scopes) > 2
+            or type(nonce) != "string" or len(nonce) < 8 or len(nonce) > 256 { return _failure("Invalid local session approval"); }
+        for scope in scopes { if not _contains(["keyboard", "pointer"], scope) { return _failure("Invalid local scope"); } }
+        if len(scopes) == 2 and scopes[0] == scopes[1] { return _failure("Duplicate local scope"); }
+        if state.lease_id != "" { deny(); }
+        state.sustained = map{ scopes: json_parse(json_stringify(scopes)), nonce: nonce, previous_lease: nil, budget: Budget.new(limits, num_floor(now_ms())) };
+        if not renewed_lease() { stop(); return _failure("Local session approval failed"); }
+        return map{ ok: true, remembered_input: true };
+    }
+    fn approve_review(token, nonce, limits = nil) {
         if type(token) != "string" or token == "" or token != state.review {
             return _failure("The displayed control request is no longer current");
         }
         let current = review();
         if current.review_token != token { return _failure("The displayed control request expired"); }
         state.review = "";
+        if limits != nil { return authorize_session(current.control.scopes, nonce, limits); }
         return approve(nonce);
-    }
-    fn authorize_session(scopes, nonce) {
-        // Only the private local channel calls this. No name/model is trusted.
-        if state.stopped or state.busy or type(scopes) != "array" or len(scopes) < 1 or len(scopes) > 2
-            or type(nonce) != "string" or len(nonce) < 8 or len(nonce) > 256 { return _failure("Invalid local session approval"); }
-        for scope in scopes { if not _contains(["keyboard", "pointer"], scope) { return _failure("Invalid local scope"); } }
-        if len(scopes) == 2 and scopes[0] == scopes[1] { return _failure("Duplicate local scope"); }
-        if state.lease_id != "" { deny(); }
-        state.sustained = map{ scopes: json_parse(json_stringify(scopes)), nonce: nonce, previous_lease: nil };
-        if not renewed_lease() { stop(); return _failure("Local session approval failed"); }
-        return map{ ok: true, remembered_input: true };
     }
     return map{ call: call, catalog: catalog,
         local: map{ authorize_session: authorize_session, share: share, approve: approve, approve_review: approve_review,

@@ -73,4 +73,26 @@ policy.sharing = true;
 check(not Trust.valid(policy, "synthetic-ai"), "input preference cannot silently grant screen sharing");
 policy.sharing = false; policy.scopes = ["keyboard", "shell"];
 check(not Trust.valid(policy, "synthetic-ai"), "unsupported scope fails closed");
+let Budget = import("src/desktop_budget.sapp");
+let limits = map{ duration_ms: 1000, max_events: 3 };
+let budget = Budget.new(limits, 100);
+check(Budget.reserve(budget, 2, 200) and budget.remaining_events == 1, "composite consumes two events");
+check(not Budget.reserve(budget, 2, 300) and budget.remaining_events == 1, "insufficient composite has no partial reservation");
+check(Budget.reserve(budget, 1, 400) and not Budget.refresh(budget, 500), "event exhaustion");
+budget = Budget.new(map{ duration_ms: 1000, max_events: 0 }, 100);
+check(Budget.refresh(budget, 1099) and not Budget.reserve(budget, 1, 1100), "exact deadline refuses before effect");
+budget = Budget.new(limits, 100);
+check(not Budget.refresh(budget, 99), "backward clock cannot extend authorization");
+budget = Budget.new(Budget.unlimited(), 100);
+for i 600 { check(Budget.reserve(budget, 2, 100 + i), "explicit unlimited does not exhaust"); }
+check(budget.remaining_events == 0, "unlimited avoids growing counter");
+for text in ["", "0", "-1", "1.5", "1e3", " 2", "NaN", "9007199254740992"] {
+    check((try Budget.parse(text, 9007199254740991) catch nil) == nil, "invalid numeric input rejected");
+}
+check(Budget.parse("9007199254740991", 9007199254740991) == 9007199254740991, "exact maximum");
+check(not Budget.valid(map{ duration_ms: -1, max_events: 1 }), "negative duration rejected");
+policy = map{ version: 2, profile: "synthetic-ai", mode: "each_connection", scopes: ["keyboard"], sharing: false, limits: limits };
+sealed = Trust.seal(policy, "synthetic-local-key");
+check(Trust.unseal(sealed, "synthetic-local-key", "synthetic-ai").limits.max_events == 3, "signed total limits round trip");
+check(Trust.unseal(str_replace_all(sealed, "1000", "2000"), "synthetic-local-key", "synthetic-ai") == nil, "tampered duration rejected");
 print "desktop_operator_pass";

@@ -1,3 +1,4 @@
+let Budget = import("src/desktop_budget.sapp");
 // Local operator presentation and decision logic. The renderer supplies real
 // foreground/visibility observations; remote messages cannot call action().
 let Identity = import("src/desktop_identity.sapp");
@@ -11,6 +12,12 @@ fn _valid(view) {
     if map_has(view, "connection_identity") and not Identity.valid(view.connection_identity) { return false; }
     if (try view.desktop_context catch nil) != nil and not Context.valid(view.desktop_context) { return false; }
     if map_has(view, "remembered_input") and type(view.remembered_input) != "bool" { return false; }
+    if (try view.input_budget catch nil) != nil {
+        let b = view.input_budget;
+        if not Budget.valid(map{ duration_ms: b.duration_ms, max_events: b.max_events })
+            or not _integer(b.remaining_ms, 0, b.duration_ms)
+            or not _integer(b.remaining_events, 0, b.max_events) { return false; }
+    }
     if map_has(view, "active_streams") and not _integer(view.active_streams, 0, 1) { return false; }
     for key in ["stopped", "busy", "capture_enabled", "input_enabled"] {
         if type(try view[key] catch nil) != "bool" { return false; }
@@ -59,7 +66,8 @@ fn new(send) {
         let out = map{ stopped: state.stopped, status: state.note,
             context: "Displays: unavailable\nFocused application: unavailable\nObservation only; no target restriction",
             identity: "Client: Not supplied · Model: Not supplied\nClient declarations — identity not verified\nScope: X11 desktop; not restricted to one application\nActivity: waiting for connection",
-            overlay: Overlay.presentation(nil, now_ms()), remembered_input: false, scopes: [], connected: false,
+            input_budget: nil, overlay: Overlay.presentation(nil, now_ms()), remembered_input: false, scopes: [], connected: false,
+            requested_limits: map{ duration_ms: 120000, max_events: 512 },
             details: "No control request\n", review_token: "", sharing: false,
             can_share: false, can_approve: false, can_deny: false };
         if state.stopped { out.status = "Stopped — start a new local session to reconnect"; return out; }
@@ -67,6 +75,7 @@ fn new(send) {
         if v == nil { return out; }
         out.overlay = Overlay.presentation(v, now_ms());
         out.remembered_input = try v.remembered_input catch false;
+        out.input_budget = try v.input_budget catch nil;
         out.connected = map_has(v, "connection_identity");
         let context = try v.desktop_context catch nil;
         if context != nil and now_ms() >= context.observed_at_ms and now_ms() - context.observed_at_ms <= 3000 {
@@ -91,6 +100,7 @@ fn new(send) {
         out.can_deny = v.active_control == 1 or v.pending_control == 1 or out.remembered_input;
         if v.control != nil {
             let c = v.control;
+            out.requested_limits = map{ duration_ms: c.requested_ttl_ms, max_events: c.remaining_events };
             out.scopes = json_parse(json_stringify(c.scopes));
             out.details = if c.state == "active" { "Active: " } else { "Requested: " };
             out.details = out.details + str_join(c.scopes, ", ") + "\nDuration: "
@@ -99,9 +109,17 @@ fn new(send) {
             out.can_approve = out.can_share and c.state == "pending_local_approval"
                 and c.expires_at > now_ms();
         }
+        let budget = try v.input_budget catch nil;
+        if budget != nil {
+            out.details = "Approved: " + Budget.describe(map{ duration_ms: budget.duration_ms, max_events: budget.max_events });
+            let time = "unlimited"; let events = "unlimited";
+            if budget.duration_ms != 0 { time = str(num_ceil(budget.remaining_ms / 1000)) + " s"; }
+            if budget.max_events != 0 { events = str(budget.remaining_events); }
+            out.details = out.details + "\nRemaining: " + time + " · " + events + " events";
+        }
         return out;
     }
-    fn action(name, nonce = "", foreground = false) {
+    fn action(name, nonce = "", foreground = false, limits = nil) {
         if name == "stop" { stop(); return true; }
         if state.stopped { return false; }
         let s = snapshot();
@@ -111,17 +129,21 @@ fn new(send) {
             message = map{ action: "share", enabled: not s.sharing, foreground: true };
         } elif name == "approve" and s.can_approve and type(foreground) == "bool" and foreground
             and type(nonce) == "string" and len(nonce) > 0 and len(nonce) <= 256 {
+            if limits != nil and not Budget.valid(limits) { return false; }
             message = map{ action: "approve", review_token: s.review_token, nonce: nonce, foreground: true };
+            if limits != nil { message.limits = limits; }
         } else { return false; }
         // Disable further grants before putting authority on the private pipe.
         state.waiting = true;
         if not (try deliver(message) catch false) { stop(); return false; }
         return true;
     }
-    fn authorize_session(scopes, secret) {
+    fn authorize_session(scopes, secret, limits = nil) {
         if state.stopped { return false; }
+        if limits == nil { limits = Budget.unlimited(); }
+        if not Budget.valid(limits) { return false; }
         state.waiting = true;
-        if not (try deliver(map{ action: "authorize_session", scopes: scopes, nonce: secret }) catch false) { stop(); return false; }
+        if not (try deliver(map{ action: "authorize_session", scopes: scopes, nonce: secret, limits: limits }) catch false) { stop(); return false; }
         return true;
     }
     return map{ authorize_session: authorize_session, receive: receive, snapshot: snapshot, action: action, stop: stop };

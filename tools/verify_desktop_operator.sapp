@@ -182,15 +182,22 @@ print('PASS private preference ABI: permissions, bounds, symlink rejection, atom
             # Fixed coordinates belong only to this synthetic profile window.
             click(w,30,580)
             if mode=='until_revoked':click(w,30,618)
+            # Coordinates refer only to this owned synthetic GTK display.
+            if mode=='until_revoked':
+                click(w,329,739);click(w,292,785)
+            else:
+                click(w,200,739);command(['/usr/bin/xdotool','key','ctrl+a','type','900'],env)
+                click(w,180,785);command(['/usr/bin/xdotool','key','ctrl+a','type','3'],env)
             click(w,250,258)
-            dialog=window('Confirm remembered AI input access')
+            dialog=window('Confirm AI input access')
             command(['/usr/bin/import','-window',dialog,str(stage/'trust-dialog.png')],env)
             # Cancel initially has focus; activate confirmation with the keyboard.
             command(['/usr/bin/xdotool','windowfocus','--sync',dialog,'key','--delay','150','Tab','space'],env)
             deadline=time.monotonic()+5
             while not (profile/'approval.json').exists():
                 assert time.monotonic()<deadline,'remembered preference not saved';time.sleep(.1)
-            record=json.loads((profile/'approval.json').read_text());assert json.loads(record['body'])['mode']==mode
+            record=json.loads((profile/'approval.json').read_text());policy=json.loads(record['body']);assert policy['mode']==mode
+            assert policy['limits']==({'duration_ms':900000,'max_events':3} if mode=='each_connection' else {'duration_ms':0,'max_events':0})
             assert 'transport-synthetic-nonce' not in (profile/'approval.json').read_text()
             assert (profile/'approval.json').stat().st_mode&0o777==0o600
             assert rpc('pbremote_desktop_status')['structuredContent']['remembered_input']
@@ -204,13 +211,13 @@ print('PASS private preference ABI: permissions, bounds, symlink rejection, atom
                 (profile/'approval.json').write_bytes(saved_record);(profile/'approval.json').chmod(0o600)
             w=begin()
             if mode=='each_connection':
-                dialog=window('Confirm remembered AI input access')
+                dialog=window('Confirm AI input access')
                 command(['/usr/bin/xdotool','windowfocus','--sync',dialog,'key','space'],env)
                 time.sleep(.3)
                 assert not rpc('pbremote_desktop_status')['structuredContent']['remembered_input']
                 end();w=begin()
             if mode=='each_connection':
-                dialog=window('Confirm remembered AI input access')
+                dialog=window('Confirm AI input access')
                 assert not rpc('pbremote_desktop_status')['structuredContent']['remembered_input']
                 command(['/usr/bin/xdotool','windowfocus','--sync',dialog,'key','--delay','150','Tab','space'],env)
             deadline=time.monotonic()+5
@@ -259,7 +266,7 @@ def run(stage):
     read_fd, write_fd = os.pipe(); server = ui = None; h = None
     with (stage/"operator-errors").open("wb") as log:
         try:
-            server = subprocess.Popen(["/usr/bin/Xvfb","-displayfd",str(write_fd),"-screen","0","800x900x24","-nolisten","tcp","-auth",str(auth)],env=env,pass_fds=(write_fd,),stdout=log,stderr=log,start_new_session=True)
+            server = subprocess.Popen(["/usr/bin/Xvfb","-displayfd",str(write_fd),"-screen","0","1000x1100x24","-nolisten","tcp","-auth",str(auth)],env=env,pass_fds=(write_fd,),stdout=log,stderr=log,start_new_session=True)
             os.close(write_fd); write_fd = None
             assert select.select([read_fd],[],[],10)[0]
             display_number=os.read(read_fd,32).strip(); assert display_number.isdigit() and display_number!=b"0"
@@ -290,6 +297,8 @@ def run(stage):
             # layout; coordinates are relative to this owned 520x420 window.
             command(["/usr/bin/xdotool","mousemove","--window",window,"250","166","click","1","type","--clearmodifiers","transport-synthetic-nonce"],env)
             command(["/usr/bin/xdotool","mousemove","--window",window,"250","258","click","1"],env)
+            dialog=command(["/usr/bin/xdotool","search","--sync","--name","^Confirm AI input access$"],env).splitlines()[0]
+            command(["/usr/bin/xdotool","windowfocus","--sync",dialog,"key","--delay","150","Tab","space"],env)
             time.sleep(.4)
             h.send({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"pbremote_control_status","arguments":{}}})
             reply=h.read(h.out_read)
@@ -326,6 +335,12 @@ def run(stage):
                 start=time.monotonic()
                 if operation=="wm-delete":request_window_close(display,str(auth),window)
                 else:command(["/usr/bin/xdotool",operation,window],env)
+                if operation=="windowunmap":
+                    time.sleep(6)
+                    assert ui.poll() is None and not h.done.is_set(), "minimized/unmapped operator must keep heartbeats"
+                    command(["/usr/bin/xdotool","windowmap",window,"windowfocus","--sync",window],env)
+                    time.sleep(.3)
+                    request_window_close(display,str(auth),window)
                 h.terminal("operator_disconnected" if operation=="windowclose" else "local_stop",3)
                 code=ui.wait(timeout=3)
                 if operation!="windowclose":assert code==0
