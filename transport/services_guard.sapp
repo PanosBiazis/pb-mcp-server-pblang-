@@ -60,12 +60,12 @@ class ServicesJob(G.Job):
             helper.wait(timeout=2)
         super().stop()
 
-    def fetch(self, operation, cursor=""):
+    def fetch(self, operation, cursor="", project_id=""):
         with self.lock:
             if self.cancelled:
                 raise G.FrameError()
             helper = subprocess.Popen(["/usr/bin/python3", "-I", "-B",
-                str(self.root / "transport/services_https.py"), operation, str(self.credential), str(os.getpid()), *([cursor] if operation == "vercel_projects" else [])],
+                str(self.root / "transport/services_https.py"), operation, str(self.credential), str(os.getpid()), *([cursor,project_id] if operation=="vercel_deployments" else ([cursor] if operation=="vercel_projects" else []))],
                 cwd=self.root, env={}, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL, start_new_session=True)
             self.helper = helper
@@ -100,20 +100,22 @@ class ServicesJob(G.Job):
             args = params.get("arguments", {}) if type(params) is dict else None
             operation = response.get("operation")
             try:
-                cursor = HTTPS.request_cursor(operation, args)
+                options = HTTPS.request_options(operation, args);cursor=options["cursor"]
             except (ValueError, TypeError):
                 raise G.FrameError()
             keys = {"kind", "id", "operation"}
-            if operation == "vercel_projects": keys.add("cursor")
+            if operation in ("vercel_projects","vercel_deployments"): keys.add("cursor")
+            if operation=="vercel_deployments":keys.add("project_id")
             if (set(response) != keys
-                or (operation == "vercel_projects" and response.get("cursor") != cursor)
+                or (operation in ("vercel_projects","vercel_deployments") and response.get("cursor") != cursor)
+                or (operation=="vercel_deployments" and response.get("project_id")!=options["project_id"])
                 or response["kind"] != "pb_mcp.services_request.v1"
                 or not G.valid_id(response.get("id")) or response["id"] != self.identifier
                 or original.get("method") != "tools/call" or type(params) is not dict
                 or type(operation) is not str or operation not in HTTPS.OPERATIONS
                 or params.get("name") != operation):
                 raise G.FrameError()
-            reply = self.fetch(operation, cursor)
+            reply = self.fetch(operation,cursor,options["project_id"]) if operation=="vercel_deployments" else self.fetch(operation, cursor)
             self.process.stdin.write(reply)
             self.process.stdin.flush()
             body = self.process.stdout.readline(G.OUTPUT_BYTES + 1)

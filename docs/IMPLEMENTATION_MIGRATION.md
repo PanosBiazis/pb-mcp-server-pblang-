@@ -58,7 +58,7 @@ source is retained as a candidate; no performance-based activation is implied.
 
 ## Bounded dependency inventory
 
-[Machine-readable inventory](POLYGLOT_DEPENDENCY_INVENTORY.json) records 65
+[Machine-readable inventory](POLYGLOT_DEPENDENCY_INVENTORY.json) records 66
 explicit Python/C blocks under this repository's `transport`, `tools`,
 `maintenance` and `tests`, with source SHA-256, Python AST imports, parsable
 embedded-source imports and C include names. Extraction used the retained

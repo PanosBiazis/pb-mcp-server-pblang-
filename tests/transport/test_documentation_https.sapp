@@ -861,7 +861,7 @@ class VercelTLSTests(unittest.TestCase):
                     self.assertTrue(select.select([worker.stdout], [], [], 5)[0], "PBLang reply deadline")
                     return json.loads(worker.stdout.readline())
                 send({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
-                self.assertEqual(len(receive()["result"]["tools"]), 3)
+                self.assertEqual(len(receive()["result"]["tools"]), 4)
                 for identifier, cursor, next_cursor in [(2, "", "ABC234"), (3, "ABC234", None)]:
                     send({"jsonrpc": "2.0", "id": identifier, "method": "tools/call", "params": {
                         "name": "vercel_projects", "arguments": {"cursor": cursor}}})
@@ -883,6 +883,91 @@ class VercelTLSTests(unittest.TestCase):
         with self.assertRaises(ValueError): self.run_fetch(next_cursor="ABC234", cursor="ABC234")
         with self.assertRaises(ValueError): self.run_fetch(name="fixture_vercel_not_a_real_credential")
         with self.assertRaises(ssl.SSLCertVerificationError): self.run_fetch(trusted=False)
+
+
+class VercelDeploymentTests(unittest.TestCase):
+    def test_native_deployment_contract_and_existing_service_suites(self):
+        with tempfile.TemporaryDirectory(prefix="pb-deployments-native-") as folder:
+            stage=Path(folder);(stage/"src").mkdir()
+            for name in ["services_core.sapp","services_protocol.sapp","service_accounts.sapp"]:shutil.copy2(ROOT/"src"/name,stage/"src"/name)
+            for name in ["pb_mcp_services_core_test.sapp","pb_mcp_services_protocol_test.sapp","pb_mcp_vercel_deployments_test.sapp"]:
+                shutil.copy2(ROOT/"tests/semantics"/name,stage/"main.sapp")
+                result=subprocess.run([str(ROOT.parent/"pblang/target/release/pblang"),"run","main.sapp",
+                    *["--deny-"+cap for cap in ("exec","ffi","fs","env","net","http","sqlite","spawn","gfx")],"--allow-import"],cwd=stage,env={},capture_output=True,check=True,timeout=15)
+                self.assertIn(b"_pass",result.stdout)
+
+    def test_deployment_grant_and_argument_validation_before_network(self):
+        with tempfile.TemporaryDirectory(prefix="pb-deployment-account-") as folder:
+            path=Path(folder)/"account.json";doc=service_accounts(path)
+            with patch.object(services.DNS,"public_addresses",side_effect=AssertionError("network forbidden")):
+                with self.assertRaises(ValueError):services.fetch("vercel_deployments",path,"","prj_fixture")
+                doc["accounts"]["vercel"]["operations"]=["vercel_deployments"];path.write_text(json.dumps(doc))
+                self.assertEqual(services.read_account(path,"vercel_deployments")["operations"],["vercel_deployments"])
+                with self.assertRaises(ValueError):services.fetch("vercel_projects",path)
+                for project,cursor in [("",""),(True,""),("x&teamId=other",""),("α",""),("prj_fixture","ABC"),("prj_fixture","01"),("prj_fixture","9007199254740992")]:
+                    with self.assertRaises(ValueError):services.fetch("vercel_deployments",path,cursor,project)
+
+    def test_deployment_projection_and_malformed_provider_data(self):
+        row={"uid":"dpl_fixture","projectId":"prj_fixture","name":"Example","readyState":"READY","created":9007199254740991,"creator":{"email":"PRIVATE_MARKER"},"env":"PRIVATE_MARKER"}
+        def normalize(rows,page):return services.normalize("vercel_deployments",json.dumps({"deployments":rows,"pagination":page}).encode())
+        result=normalize([row],{"count":1,"next":0});self.assertEqual(result["next_cursor"],"0")
+        self.assertEqual(result["items"][0],{"id":"dpl_fixture","project_id":"prj_fixture","name":"Example","state":"READY","created_ms":"9007199254740991"})
+        self.assertNotIn("PRIVATE_MARKER",json.dumps(result))
+        for field,values in [("created",[True,-1,9007199254740992,1.5,None]),("readyState",[None,"UNKNOWN",True]),("projectId",[None,"x&x=y"]),("uid",[None,True,""])]:
+            for value in values:
+                with self.assertRaises(ValueError):normalize([{**row,field:value}],{"count":1,"next":None})
+        for page in [None,{}, {"count":True,"next":None},{"count":0,"next":None},*[{"count":1,"next":v} for v in [True,"123","ABC",-1,9007199254740992]]]:
+            with self.assertRaises(ValueError):normalize([row],page)
+        with self.assertRaises(ValueError):normalize([row,row],{"count":2,"next":None})
+        with self.assertRaises(ValueError):normalize([{**row,"uid":str(i)} for i in range(101)],{"count":101,"next":None})
+        with self.assertRaises(ValueError):services.normalize("vercel_deployments",b'[]')
+
+
+class VercelDeploymentTLSTests(unittest.TestCase):
+    setUpClass=classmethod(LocalTLSTests.setUpClass.__func__)
+    tearDownClass=classmethod(LocalTLSTests.tearDownClass.__func__)
+    def run_fetch(self,cursor="",next_cursor=None,project="prj_fixture",name="Example",trusted=True):
+        path=Path(self.temporary.name)/"account.json";doc=service_accounts(path)
+        doc["accounts"]["vercel"]["operations"]=["vercel_deployments"];path.write_text(json.dumps(doc))
+        body=json.dumps({"deployments":[{"uid":"dpl_fixture","projectId":project,"name":name,"readyState":"READY","created":101,"env":"PRIVATE_MARKER","url":None}],"pagination":{"count":1,"next":next_cursor}}).encode()
+        type(self).payload=b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: "+str(len(body)).encode()+b"\r\nConnection: close\r\n\r\n"+body
+        context=ssl.create_default_context(cafile=str(self.cert) if trusted else None)
+        with patch.dict(services.OPERATIONS,{"vercel_deployments":("localhost","/v7/deployments")}),patch.object(services.DNS,"public_addresses",return_value=[(socket.AF_INET,self.server.server_address)]),patch.object(services.ssl,"create_default_context",return_value=context):
+            return services.fetch("vercel_deployments",path,cursor,"prj_fixture")
+
+    def test_deployment_query_bearer_scope_and_refusals(self):
+        result=self.run_fetch(cursor="200",next_cursor=100)
+        self.assertEqual(result["next_cursor"],"100")
+        request=self.requests[-1]
+        self.assertTrue(request.startswith(b"GET /v7/deployments?limit=100&projectId=prj_fixture&until=200&teamId=team_fixture HTTP/1.1\r\n"))
+        self.assertIn(b"Authorization: Bearer fixture_vercel_not_a_real_credential\r\n",request)
+        self.assertNotIn(FAKE_TOKEN.encode(),request)
+        for options in [{"project":"prj_other"},{"cursor":"200","next_cursor":200},{"cursor":"200","next_cursor":201},{"name":"fixture_vercel_not_a_real_credential"}]:
+            with self.assertRaises(ValueError):self.run_fetch(**options)
+        with self.assertRaises(ssl.SSLCertVerificationError):self.run_fetch(trusted=False)
+
+    def test_real_tls_pages_through_pblang_worker(self):
+        with tempfile.TemporaryDirectory(prefix="pb-deployment-worker-") as folder:
+            stage=Path(folder)
+            for name in ["src/services_core.sapp","src/services_protocol.sapp","tools/services_stdio.sapp"]:
+                target=stage/name;target.parent.mkdir(parents=True,exist_ok=True);shutil.copy2(ROOT/name,target)
+            worker=subprocess.Popen([str(ROOT.parent/"pblang/target/release/pblang"),"run","tools/services_stdio.sapp",
+                *["--deny-"+cap for cap in ("exec","ffi","fs","env","net","http","sqlite","spawn","gfx")],"--allow-import"],cwd=stage,env={},stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL)
+            def send(value):worker.stdin.write(json.dumps(value).encode()+b"\n");worker.stdin.flush()
+            def receive():
+                self.assertTrue(select.select([worker.stdout],[],[],5)[0]);return json.loads(worker.stdout.readline())
+            try:
+                for identifier,cursor,next_cursor in [(1,"",100),(2,"100",None)]:
+                    send({"jsonrpc":"2.0","id":identifier,"method":"tools/call","params":{"name":"vercel_deployments","arguments":{"project_id":"prj_fixture","cursor":cursor}}})
+                    self.assertEqual(receive(),{"kind":"pb_mcp.services_request.v1","id":identifier,"operation":"vercel_deployments","project_id":"prj_fixture","cursor":cursor})
+                    send(self.run_fetch(cursor=cursor,next_cursor=next_cursor));result=receive()["result"]
+                    self.assertFalse(result["isError"]);self.assertEqual(result["structuredContent"]["project_id"],"prj_fixture")
+                    self.assertEqual(result["structuredContent"]["pagination_exhausted"],next_cursor is None)
+                    self.assertNotIn("PRIVATE_MARKER",json.dumps(result));self.assertNotIn("fixture_vercel_not_a_real_credential",json.dumps(result))
+                worker.stdin.close();self.assertEqual(worker.wait(timeout=5),0)
+            finally:
+                if worker.poll() is None:worker.kill();worker.wait(timeout=5)
+                worker.stdin.close();worker.stdout.close()
 
 
 if __name__ == "__main__": unittest.main()

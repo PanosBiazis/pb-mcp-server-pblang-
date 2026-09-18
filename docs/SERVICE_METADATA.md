@@ -7,12 +7,14 @@ The PBLang service profile implements these authenticated read operations:
 | `supabase_projects` | `GET https://api.supabase.com/v1/projects` | id, name, organization_id, region, created_at, status |
 | `supabase_organizations` | `GET https://api.supabase.com/v1/organizations` | id, name |
 | `vercel_projects` | `GET https://api.vercel.com/v10/projects?limit=100` | id, name and page continuation |
+| `vercel_deployments` | `GET https://api.vercel.com/v7/deployments?limit=100&projectId=...` | id, name, project_id, state, created_ms and page continuation |
 
-The Supabase tools accept an empty arguments object. Vercel accepts an optional
-page cursor, described below. PBLang owns MCP dispatch, validation and
+The Supabase tools accept an empty arguments object. Vercel projects accept an
+optional page cursor, described below. [Deployment reads](VERCEL_DEPLOYMENTS.md)
+require an explicit project ID and a separate local grant. PBLang owns MCP dispatch, validation and
 result projection; the temporary HTTPS/process/credential boundary is PBLang
 polyglot code. It is not a Supabase database driver or a replacement for the
-provider's complete MCP catalog. SQL, keys, database configuration, deployments,
+provider's complete MCP catalog. SQL, keys, database configuration, deployment mutations,
 writes, arbitrary URLs, headers, account selection and file paths are not tool
 arguments. No OpenAI API key is used by this local stdio profile.
 

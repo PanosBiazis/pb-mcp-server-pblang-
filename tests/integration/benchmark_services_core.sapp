@@ -1,0 +1,62 @@
+// Trusted local comparison. Both variants run PBLang with OS effects denied.
+let boundary_language="python";
+export boundary_language;
+@python {
+"""Compare an existing metadata operation before/after an adapter extension.
+
+The baseline is a reviewed local commit, not downloaded or caller-supplied code.
+This measures pure PBLang projection, not provider latency or the whole MCP host.
+"""
+import argparse
+import hashlib
+import json
+from pathlib import Path
+import re
+import statistics
+import subprocess
+import sys
+import tempfile
+
+MEASURE="""import json,resource,subprocess,sys,time
+start=time.perf_counter()
+run=subprocess.run(sys.argv[1:],env={},capture_output=True,check=True,timeout=20)
+elapsed=time.perf_counter()-start;usage=resource.getrusage(resource.RUSAGE_CHILDREN)
+print(json.dumps({'wall_ms':elapsed*1000,'cpu_ms':(usage.ru_utime+usage.ru_stime)*1000,'rss_kib':usage.ru_maxrss,'result':json.loads(run.stdout)}))
+"""
+WORK='''let S=import("src/services_core.sapp");
+let rows=[];for i 16 { array_push(rows,map{id:"fixture-"+str(i),name:"Example α"}); }
+let payload=map{ok:true,provider:"supabase",operation:"supabase_organizations",tls_verified:true,dns_pinned:true,redirects_followed:false,items:rows};
+let exchange=fn(spec) { return payload; };let out=map{};
+for i 1000 { out=S.read("supabase_organizations",map{},exchange); }
+print json_stringify(out);
+'''
+
+def main():
+    parser=argparse.ArgumentParser(description=__doc__);parser.add_argument('baseline_ref');args=parser.parse_args()
+    if not re.fullmatch(r'[0-9a-f]{40}',args.baseline_ref):raise ValueError('exact reviewed commit required')
+    root=Path.cwd();source='src/services_core.sapp'
+    old=subprocess.run(['git','show',args.baseline_ref+':'+source],cwd=root,capture_output=True,check=True,timeout=5).stdout
+    new=(root/source).read_bytes();records={'baseline':[],'candidate':[]};expected=None
+    with tempfile.TemporaryDirectory(prefix='pb-services-measure-') as folder:
+        stages={}
+        for name,code in [('baseline',old),('candidate',new)]:
+            stage=Path(folder)/name;(stage/'src').mkdir(parents=True);(stage/source).write_bytes(code);(stage/'main.sapp').write_text(WORK);stages[name]=stage
+        command=[str(root.parent/'pblang/target/release/pblang'),'run','main.sapp',
+            *['--deny-'+cap for cap in ('exec','ffi','fs','env','net','http','sqlite','spawn','gfx')],'--allow-import']
+        for sample in range(9):
+            order=list(stages)
+            if sample%2:order.reverse()
+            for name in order:
+                run=subprocess.run([sys.executable,'-I','-B','-c',MEASURE,*command],cwd=stages[name],env={},capture_output=True,check=True,timeout=25)
+                value=json.loads(run.stdout);output=value.pop('result')
+                if expected is None:expected=output
+                if output!=expected:raise ValueError('existing service output changed')
+                if sample>=2:records[name].append(value)
+    summary={name:{key:{'median':statistics.median(row[key] for row in rows),'p95_nearest_rank':max(row[key] for row in rows)}
+        for key in ('cpu_ms','wall_ms','rss_kib')} for name,rows in records.items()}
+    print(json.dumps({'format':'pb_mcp.services-core-measurement.v1','warmups':2,'samples':7,'calls':1000,'rows_per_call':16,
+        'baseline_ref':args.baseline_ref,'baseline_sha256':hashlib.sha256(old).hexdigest(),'candidate_sha256':hashlib.sha256(new).hexdigest(),
+        'workload_sha256':hashlib.sha256(WORK.encode()).hexdigest(),'summary':summary,'raw_samples':records}))
+
+if __name__=='__main__':main()
+}
