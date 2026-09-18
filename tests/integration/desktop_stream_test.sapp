@@ -1,0 +1,111 @@
+let Desktop = import("pbremote:core/desktop_service.sapp");
+let Bridge = import("src/pbremote_desktop_bridge.sapp");
+let Protocol = import("src/desktop_protocol.sapp");
+let Streams = import("src/desktop_stream.sapp");
+let Operator = import("src/desktop_operator.sapp");
+let Delta = import("pbremote:core/frame_delta.sapp");
+fn check(ok, message) { if not ok { throw "desktop stream: " + message; } }
+let png = base64_decode_bytes("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNgaPj/HwAEggJ/59habAAAAABJRU5ErkJggg==");
+let state = map{ count: 0, b: nil, revoke: false, stop: false };
+fn make() {
+    let b = Bridge.new(Desktop, map{ context_provider: fn() { return nil; },
+        capture_provider: fn() {
+            state.count = state.count + 1;
+            if state.revoke {
+                state.b.local.share(false);
+                state.b.local.share(true, map{ source: "local_ui", foreground: true, at_ms: num_floor(now_ms()) });
+            }
+            if state.stop { state.b.local.stop(); }
+            return png;
+        } });
+    state.b = b; return b;
+}
+fn share(b) { check(b.local.share(true, map{ source: "local_ui", foreground: true, at_ms: num_floor(now_ms()) }).ok, "local consent"); }
+let b = make();
+check(not b.call("pbremote_stream_open").ok and state.count == 0, "default denied without capture");
+share(b);
+let opened = b.call("pbremote_stream_open", map{ fps: 10, max_frames: 2 });
+check(opened.ok and state.count == 0 and not map_has(opened, "stream_id"), "private open does not capture");
+check(not b.call("pbremote_stream_open").ok, "one stream quota");
+let ui = Operator.new(fn(message) {}); ui.receive(map{ event: "view", view: b.local.review() });
+check(str_contains(ui.snapshot().identity, "Screen stream open"), "visible stream activity");
+let before = state.count;
+let early = b.call("pbremote_stream_next");
+check(early.ok and early.state == "wait" and state.count == before, "rate limit does not capture");
+sleep_ms(120);
+let first = b.call("pbremote_stream_next");
+check(first.ok and first.content_captured and first.stream.frame_index == 1 and first.stream.remaining_frames == 1, "first validated PNG");
+sleep_ms(120);
+let same = b.call("pbremote_stream_next");
+check(same.ok and same.state == "unchanged" and not map_has(same, "data_b64") and state.count == before + 2, "unchanged frame has no redundant image");
+check(not b.call("pbremote_stream_next").ok and b.local.status().active_streams == 0, "frame budget closes stream");
+check(b.call("pbremote_stream_close").ok and b.call("pbremote_stream_close").ok, "idempotent close");
+check(b.call("pbremote_stream_open", map{ fps: 10 }).ok, "reopen after close");
+let pressure = b.call("pbremote_stream_feedback", map{ queue_depth: 8 });
+check(pressure.ok and pressure.profile == "critical" and pressure.fps == 1, "client pressure reduces resource demand");
+check(not b.call("pbremote_stream_feedback").ok, "feedback has independent rate bound");
+b.local.share(false);
+check(not b.call("pbremote_stream_next").ok and b.local.status().active_streams == 0, "revocation closes stream");
+share(b);check(not b.call("pbremote_stream_next").ok, "regrant does not resume old stream");
+check(b.call("pbremote_stream_open", map{ fps: 10 }).ok, "revocation race fixture");
+sleep_ms(120);state.revoke = true;
+check(not b.call("pbremote_stream_next").ok and b.local.status().stopped, "in-flight revoke/regrant suppresses image");
+state.revoke = false;b = make();share(b);b.call("pbremote_stream_open",map{ fps: 10 });
+sleep_ms(120);state.stop = true;
+check(not b.call("pbremote_stream_next").ok and b.local.status().stopped, "Stop suppresses image");
+state.stop = false;
+for bad in [map{ queue_depth: -1 },map{ decode_ms: 60001 },map{ power_save: "true" },map{ stream_id: "injected" }] {
+    b = make();share(b);b.call("pbremote_stream_open");before = state.count;
+    check(not b.call("pbremote_stream_feedback",bad).ok and b.local.status().stopped and state.count == before,"invalid feedback does not capture or retain authority");
+}
+b = make();share(b);b.call("pbremote_stream_open",map{ fps: 10 });sleep_ms(120);
+let original = png[40];png[40] = bit_xor(original,1);
+check(not b.call("pbremote_stream_next").ok and b.local.status().stopped,"stream PNG CRC failure closes bridge");png[40] = original;
+for args in [map{ fps: 0 },map{ fps: 11 },map{ fps: 1.5 },map{ max_frames: 3601 },map{ stream_id: "other-owner" },map{ owner: "injected" }] {
+    b = make();share(b);before = state.count;
+    check(not b.call("pbremote_stream_open",args).ok and b.local.status().stopped and state.count == before,"invalid options fail closed before capture");
+}
+b = make();share(b);
+let session = Protocol.new(b);
+fn rpc(id, name, args = nil) { return session.handle(map{ jsonrpc: "2.0", id: id, method: "tools/call", params: map{ name: name, arguments: if args == nil { map{} } else { args } } }); }
+session.handle(map{ jsonrpc: "2.0", id: 1, method: "initialize", params: map{ protocolVersion: "2025-06-18" } });
+session.handle(map{ jsonrpc: "2.0", method: "notifications/initialized" });
+check(not rpc(2,"pbremote_stream_open",map{ fps: 10 }).result.isError,"MCP opens stream");
+sleep_ms(120);
+let message = rpc(3,"pbremote_stream_next").result;
+check(not message.isError and message.content[1].type == "image" and message.structuredContent.frame_index == 1,"MCP image and cadence metadata");
+check(not str_contains(json_stringify(message.structuredContent),"data_b64"),"no image duplication in metadata");
+before = state.count;
+check(map_has(rpc(3,"pbremote_stream_next"),"error") and state.count == before,"duplicate frame request is not replayed");
+session.disconnect();check(b.local.status().active_streams == 0,"disconnect revokes stream");
+let service = Desktop.new(map{ capture_provider: fn() { state.count = state.count + 1;return png; } });
+Desktop.set_capture_enabled(service,true,map{ source: "local_ui", foreground: true, at_ms: num_floor(now_ms()) });
+let expired = Streams.new(Desktop,service,"expiry-fixture");expired.open(map{});
+let ids = map_keys(service.streams);service.streams[ids[0]].expires_at = 0;
+before = state.count;check(not expired.next(map{}).ok and state.count == before and len(map_keys(service.streams)) == 0,"expired stream cannot capture");
+// Exercise the existing PBRemote delta format without depending on compression.
+let base = str_repeat("A", 1500); let changed = str_slice(base, 0, 750) + "BBBB" + str_slice(base, 754, 1500);
+let fixture = map{ step: 0, corrupt: false, closes: 0 };
+let backend = map{
+    stream_open: fn(service, args, owner) { return map{ ok: true, stream_id: "private-stream-id", fps: 2, max_frames: 3, next_frame_in_ms: 500, expires_at: 1234, profile: "normal" }; },
+    stream_close: fn(service, args, owner) { fixture.closes = fixture.closes + 1; return map{ ok: true }; },
+    stream_next: fn(service, args, owner) {
+        fixture.step = fixture.step + 1;
+        let f = map{ ok: true, state: "frame", data_b64: base, sha256: sha256(base) };
+        if fixture.step > 1 {
+            f = Delta.encode(base, changed, sha256(base), sha256(changed));
+            check(f.useful, "delta fixture is useful");f.state = "delta";
+            if fixture.corrupt { f.middle = "BAD"; }
+        }
+        f.frame_index = fixture.step;f.remaining_frames = 3 - fixture.step;
+        f.next_frame_in_ms = 500;f.captured_at = 123;f.profile = "normal";f.fps = 2;
+        return f;
+    }
+};
+let adapter = Streams.new(backend, map{}, "private-owner");adapter.open(map{});
+check(adapter.next(map{}).frame.data_b64 == base, "stream base cached");
+check(adapter.next(map{}).frame.data_b64 == changed, "delta reconstructed for the PNG validation boundary");
+adapter.close();fixture.step = 0;fixture.corrupt = true;adapter.open(map{});adapter.next(map{});
+check(try { adapter.next(map{}); false } catch true,"corrupt delta rejected");adapter.close();
+check(fixture.closes == 2,"stream closure clears owned state");
+print "desktop_stream_pass";
