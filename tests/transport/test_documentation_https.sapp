@@ -17,13 +17,83 @@ import ssl
 import subprocess
 import tempfile
 import threading
+import time
 import unittest
+import base64
 from unittest.mock import patch
 
 ROOT = Path.cwd().resolve()
 spec = importlib.util.spec_from_file_location("documentation_https", generated_transport() / "documentation_https.py")
 https = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(https)
+
+_BROWSER_STAGE = None
+_BROWSER_HTTPS = None
+def browser_https():
+    global _BROWSER_STAGE, _BROWSER_HTTPS
+    if _BROWSER_HTTPS is None:
+        _BROWSER_STAGE = tempfile.TemporaryDirectory(prefix='pb-browser-https-boundary-')
+        output = Path(_BROWSER_STAGE.name)
+        subprocess.run([str(ROOT.parent/'pblang/target/release/pblang'),'build-polyglot',
+            str(ROOT/'transport/browser_https.sapp'),'--out-dir',str(output)],cwd=ROOT,env={},capture_output=True,check=True,timeout=15)
+        shutil.copy2(generated_transport()/'documentation_child.py',output/'documentation_child.py')
+        spec=importlib.util.spec_from_file_location('browser_https_boundary',output/'browser_https_unnamed.py')
+        _BROWSER_HTTPS=importlib.util.module_from_spec(spec);spec.loader.exec_module(_BROWSER_HTTPS)
+    return _BROWSER_HTTPS
+
+
+class BrowserOriginTests(unittest.TestCase):
+    def test_native_pblang_and_boundary_origin_contract(self):
+        boundary=browser_https()
+        good=['https://example.org','HTTPS://EXAMPLE.ORG:443/a?x=%CE%B1#part','https://example.org?',
+              'https://example.org/a%2fb?q=one+two','https://example.org/#', 'https://xn--hxajbheg2az3al.example/a']
+        bad=['http://example.org/','https://example.org:444/','https://example.org:/','https://example.org:0443/',
+             'https://example.org:443:443/','https://PRIVATE_MARKER@example.org/','https://example.org\\@other.example/',
+             'https://example.org.evil.example/','https://example.org./','https://%65xample.org/',
+             'https://127.0.0.1/','https://2130706433/','https://0x7f000001/','https://[::1]/',
+             'https://host.local/','https://host.internal/','https://host.onion/','https://example.org/%',
+             'https://example.org/%GG','https://example.org/a\r\nPRIVATE_MARKER','https://example.org/a b',
+             'https://example.org/α','https://-bad.example/',None,{},'https://example.org/'+'x'*8192]
+        cases=[{'url':url,'method':'GET','origins':['https://example.org','https://xn--hxajbheg2az3al.example']} for url in good+bad]
+        cases += [{'url':'https://example.org','method':method,'origins':['https://example.org']} for method in ['HEAD','POST','CONNECT','get',None]]
+        cases += [{'url':'https://example.org','method':'GET','origins':origins} for origins in [[],None,['https://example.org/path'],['https://example.org?'],['https://example.org#'],['https://example.org','HTTPS://EXAMPLE.ORG:443']]]
+        with tempfile.TemporaryDirectory(prefix='pb-browser-origin-native-') as temporary:
+            stage=Path(temporary);shutil.copy2(ROOT/'src/browser_navigation.sapp',stage/'navigation.sapp')
+            (stage/'main.sapp').write_text('let N=import("navigation.sapp"); let cases=json_parse(read_line()); let out=[]; for item in cases { let result=try N.plan(item.url,item.method,item.origins) catch nil; array_push(out,result); } print json_stringify(out);\n')
+            denied=['--deny-'+name for name in ('exec','ffi','fs','env','net','http','sqlite','spawn','gfx')]
+            result=subprocess.run([str(ROOT.parent/'pblang/target/release/pblang'),'run','main.sapp',*denied,'--allow-import'],cwd=stage,env={},input=json.dumps(cases).encode()+b'\n',capture_output=True,timeout=15,check=True)
+            native=json.loads(result.stdout)
+        expected=[]
+        for item in cases:
+            try:expected.append(boundary.plan(item['url'],item['method'],item['origins']))
+            except ValueError:expected.append(None)
+        self.assertEqual(native,expected)
+        self.assertTrue(all(value is not None for value in native[:len(good)]))
+        self.assertTrue(all(value is None for value in native[len(good):len(good)+len(bad)]))
+        self.assertEqual(native[1]['origin'],'https://example.org')
+        self.assertEqual(native[1]['path'],'/a?x=%CE%B1')
+        self.assertEqual(native[2]['path'],'/?')
+        self.assertNotIn(b'PRIVATE_MARKER',result.stdout+result.stderr)
+
+    def test_refused_origin_or_method_never_resolves(self):
+        boundary=browser_https()
+        with patch.object(boundary.socket,'getaddrinfo',side_effect=AssertionError('DNS forbidden')):
+            for url,method,origins in [('https://other.example','GET',['https://example.org']),('https://example.org','POST',['https://example.org']),('https://example.org','GET',[])]:
+                with self.assertRaises(ValueError):boundary.fetch(url,method,origins)
+
+    def test_special_and_translated_dns_answers_are_refused(self):
+        boundary=browser_https()
+        for address in ['127.0.0.1','100.79.0.1','169.254.169.254','192.0.0.8','224.0.0.1',
+                        '::1','::ffff:8.8.8.8','64:ff9b::7f00:1','64:ff9b:1::1','2002:7f00:1::1','2001::1']:
+            family=socket.AF_INET6 if ':' in address else socket.AF_INET
+            endpoint=(address,443,0,0) if family==socket.AF_INET6 else (address,443)
+            with patch.object(boundary.socket,'getaddrinfo',return_value=[(family,socket.SOCK_STREAM,socket.IPPROTO_TCP,'',endpoint)]):
+                with self.assertRaises(ValueError):boundary.public_addresses('example.org')
+        for address in ['8.8.8.8','2606:4700:4700::1111']:
+            family=socket.AF_INET6 if ':' in address else socket.AF_INET
+            endpoint=(address,443,0,0) if family==socket.AF_INET6 else (address,443)
+            with patch.object(boundary.socket,'getaddrinfo',return_value=[(family,socket.SOCK_STREAM,socket.IPPROTO_TCP,'',endpoint)]):
+                self.assertEqual(boundary.public_addresses('example.org'),[(family,endpoint)])
 
 
 class PolicyTests(unittest.TestCase):
@@ -63,7 +133,7 @@ class LocalTLSTests(unittest.TestCase):
         cls.cert = root / "fixture-cert.pem"
         key = root / "fixture-key.pem"
         subprocess.run(["/usr/bin/openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
-                        "-subj", "/CN=localhost", "-addext", "subjectAltName=DNS:localhost",
+                        "-subj", "/CN=localhost", "-addext", "subjectAltName=DNS:localhost,DNS:fixture.example",
                         "-keyout", str(key), "-out", str(cls.cert)], check=True, stdout=subprocess.DEVNULL,
                        stderr=subprocess.DEVNULL, timeout=10)
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
@@ -148,6 +218,225 @@ class LocalTLSTests(unittest.TestCase):
     def test_valid_chunked_response(self):
         result = self.run_fetch(b"HTTP/1.1 200 OK\r\nContent-Type: text/markdown\r\nTransfer-Encoding: chunked\r\n\r\n4\r\ndocs\r\n0\r\n\r\n")
         self.assertEqual(result["body_text"], "docs")
+
+
+class BrowserResourceTLSTests(unittest.TestCase):
+    setUpClass = classmethod(LocalTLSTests.setUpClass.__func__)
+    tearDownClass = classmethod(LocalTLSTests.tearDownClass.__func__)
+
+    def run_fetch(self, wire, method='GET', trusted=True, host='fixture.example', path='/resource?q=%CE%B1#local'):
+        boundary=browser_https();type(self).payload=wire
+        context=ssl.create_default_context(cafile=str(self.cert) if trusted else None)
+        with patch.object(boundary,'public_addresses',return_value=[(socket.AF_INET,self.server.server_address)]), \
+             patch.object(boundary.ssl,'create_default_context',return_value=context):
+            return boundary.fetch('https://'+host+path,method,['https://'+host])
+
+    def test_request_target_spelling_is_preserved(self):
+        for path in ['//double/path','///triple','/a%2fb?q=%CE%B1','/?','/a/../b','/%23encoded#fragment']:
+            result=self.run_fetch(b'HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n',path=path)
+            self.assertEqual(result['status'],200)
+            self.assertEqual(self.requests[-1].split(b'\r\n',1)[0],b'GET '+path.split('#',1)[0].encode()+b' HTTP/1.1')
+
+    def test_resource_bytes_headers_and_private_request(self):
+        for content_type,body in [('text/html',b'<p>hello</p>'),('text/css',b'p {color:red}'),
+                                  ('application/javascript',b'const value=1;'),('image/png',bytes(range(256)))]:
+            wire=b'HTTP/1.1 200 OK\r\nContent-Type: '+content_type.encode()+b'\r\nContent-Length: '+str(len(body)).encode()+b'\r\nSet-Cookie: PRIVATE_MARKER=1\r\nContent-Security-Policy: default-src self\r\n\r\n'+body
+            with patch.dict(os.environ,{'HTTPS_PROXY':'http://127.0.0.1:1','HTTP_PROXY':'http://127.0.0.1:1'}):
+                result=self.run_fetch(wire)
+            self.assertEqual(base64.b64decode(result['body_base64']),body)
+            self.assertEqual(result['body_bytes'],len(body))
+            self.assertIn({'name':'content-type','value':content_type},result['headers'])
+            self.assertIn({'name':'content-security-policy','value':'default-src self'},result['headers'])
+            self.assertNotIn('PRIVATE_MARKER',json.dumps(result))
+            request=self.requests[-1].lower()
+            self.assertTrue(request.startswith(b'get /resource?q=%ce%b1 http/1.1\r\n'))
+            for name in [b'authorization:',b'cookie:',b'proxy-authorization:',b'#local']:self.assertNotIn(name,request)
+            self.assertIn(b'host: fixture.example\r\n',request)
+            self.assertTrue(result['tls_verification'] and result['dns_pinned'])
+
+    def test_certificate_and_hostname_still_required(self):
+        for options in [{'trusted':False},{'host':'wrong.example'}]:
+            with self.assertRaises(ssl.SSLCertVerificationError):self.run_fetch(b'',**options)
+
+    def test_redirect_is_data_and_never_followed(self):
+        before=len(self.requests)
+        result=self.run_fetch(b'HTTP/1.1 302 Found\r\nLocation: https://127.0.0.1/private\r\nContent-Length: 0\r\n\r\n')
+        self.assertEqual(result['status'],302)
+        self.assertFalse(result['redirects_followed'])
+        self.assertEqual(len(self.requests),before+1)
+
+    def test_head_and_bodyless_metadata_are_not_downloads(self):
+        for status,method in [(200,'HEAD'),(304,'GET')]:
+            result=self.run_fetch(b'HTTP/1.1 '+str(status).encode()+b' Status\r\nContent-Length: 999999999\r\n\r\n',method)
+            self.assertEqual(result['body_bytes'],0)
+        result=self.run_fetch(b'HTTP/1.1 204 No Content\r\n\r\n')
+        self.assertEqual(result['body_bytes'],0)
+
+    def test_chunked_and_exact_limit_payloads(self):
+        result=self.run_fetch(b'HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nDATA\r\n0\r\n\r\n')
+        self.assertEqual(base64.b64decode(result['body_base64']),b'DATA')
+        body=b'x'*browser_https().MAX_BYTES
+        result=self.run_fetch(b'HTTP/1.1 200 OK\r\nContent-Length: '+str(len(body)).encode()+b'\r\n\r\n'+body)
+        self.assertEqual(result['body_bytes'],len(body))
+
+    def test_refused_framing_compression_truncation_and_metadata(self):
+        limit=browser_https().MAX_BYTES
+        cases=[b'Content-Length: 1\r\nContent-Length: 1\r\n\r\nx',
+               b'Content-Length: 1\r\nTransfer-Encoding: chunked\r\n\r\nx',
+               b'Transfer-Encoding: gzip\r\n\r\n',b'Content-Encoding: gzip\r\nContent-Length: 0\r\n\r\n',
+               b'Content-Length: -1\r\n\r\n',b'Content-Length: 9\r\n\r\nx',
+               b'Content-Length: '+str(limit+1).encode()+b'\r\n\r\n',
+               b'Connection: close\r\n\r\n'+b'x'*(limit+1),
+               b'Transfer-Encoding: chunked\r\n\r\n9\r\nx',
+               b'X-Large: '+b'x'*8192+b'\r\n\r\n',
+               (b'X-Padding: '+b'x'*8000+b'\r\n')*9+b'\r\n',
+               b'Transfer-Encoding: chunked\r\n\r\n0\r\nX-Trailer: '+b'x'*8192+b'\r\n\r\n',
+               b'Invalid Header: PRIVATE_MARKER\r\nContent-Length: 0\r\n\r\n',
+               b'Content-Type: text/plain\r\n\tPRIVATE_MARKER\r\nContent-Length: 0\r\n\r\n']
+        for case in cases:
+            before=len(self.requests)
+            with self.assertRaises((ValueError,OSError,http.client.HTTPException)):
+                self.run_fetch(b'HTTP/1.1 200 OK\r\n'+case)
+            self.assertEqual(len(self.requests),before+1)
+
+
+    def test_owned_subprocess_real_tls_and_clean_exit(self):
+        boundary=browser_https();owner=boundary.ResourceOwner(['https://fixture.example'])
+        type(self).payload=b'HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nDATA'
+        actual=subprocess.Popen; children=[]
+        script="""import importlib.util,sys,socket,ssl
+spec=importlib.util.spec_from_file_location('owned_resource',sys.argv[1])
+b=importlib.util.module_from_spec(spec);spec.loader.exec_module(b)
+context=ssl.create_default_context(cafile=sys.argv[2])
+endpoint=('127.0.0.1',int(sys.argv[3]))
+b.ssl.create_default_context=lambda:context
+b.public_addresses=lambda host:[(socket.AF_INET,endpoint)]
+sys.argv=[sys.argv[1],'--owned-fetch',sys.argv[4]]
+raise SystemExit(b.main())
+"""
+        # Only test DNS routing and the fixture trust anchor differ. The owned
+        # entry, pipe protocol, limits and parent binding run unchanged.
+        def launch(args,**kwargs):
+            child=actual(['/usr/bin/python3','-I','-B','-c',script,boundary.__file__,str(self.cert),str(self.server.server_address[1]),str(os.getpid())],**kwargs)
+            children.append(child);return child
+        try:
+            with patch.object(boundary.subprocess,'Popen',side_effect=launch):
+                result=owner.fetch('https://fixture.example/resource','GET',time.monotonic()+5)
+            self.assertEqual(base64.b64decode(result['body_base64']),b'DATA')
+            self.assertIsNone(owner.process)
+            self.assertEqual([p.returncode for p in children],[0])
+            self.assertTrue(all(p.stdin.closed and p.stdout.closed for p in children))
+        finally:owner.close()
+
+
+class BrowserResourceOwnerTests(unittest.TestCase):
+    def test_closed_bad_method_origin_and_deadline_do_not_spawn(self):
+        boundary=browser_https();owner=boundary.ResourceOwner(['https://example.org'])
+        with patch.object(boundary.subprocess,'Popen',side_effect=AssertionError('spawn forbidden')):
+            for url,method,end in [('https://other.example','GET',time.monotonic()+2),('https://example.org','POST',time.monotonic()+2),('https://example.org','GET',0),('https://example.org','GET',float('nan'))]:
+                with self.assertRaises(ValueError):owner.fetch(url,method,end)
+            owner.close()
+            with self.assertRaises(ValueError):owner.fetch('https://example.org','GET',time.monotonic()+2)
+
+    def test_stalled_dns_wall_timeout_and_cancellation_reap_child(self):
+        boundary=browser_https();actual=subprocess.Popen
+        for cancel in [False,True]:
+            owner=boundary.ResourceOwner(['https://example.org']);created=threading.Event();children=[];errors=[]
+            script="""import importlib.util,sys,time
+spec=importlib.util.spec_from_file_location('owned_resource',sys.argv[1])
+b=importlib.util.module_from_spec(spec);spec.loader.exec_module(b)
+b.socket.getaddrinfo=lambda *args,**kwargs:time.sleep(60)
+sys.argv=[sys.argv[1],'--owned-fetch',sys.argv[2]]
+raise SystemExit(b.main())
+"""
+            def launch(args,**kwargs):
+                child=actual(['/usr/bin/python3','-I','-B','-c',script,boundary.__file__,str(os.getpid())],**kwargs)
+                children.append(child);created.set();return child
+            def work():
+                try:owner.fetch('https://example.org','GET',time.monotonic()+(5 if cancel else .35))
+                except Exception as error:errors.append(error)
+            thread=threading.Thread(target=work)
+            try:
+                with patch.object(boundary.subprocess,'Popen',side_effect=launch):
+                    start=time.monotonic();thread.start();self.assertTrue(created.wait(2))
+                    if cancel:
+                        time.sleep(.1)
+                        with self.assertRaises(ValueError):owner.fetch('https://example.org','GET',time.monotonic()+2)
+                        owner.close()
+                    thread.join(3)
+                self.assertFalse(thread.is_alive());self.assertLess(time.monotonic()-start,3)
+                self.assertEqual(len(errors),1)
+                self.assertIsNone(owner.process)
+                self.assertEqual(len(children),1)
+                self.assertIsNotNone(children[0].returncode)
+                self.assertTrue(children[0].stdin.closed and children[0].stdout.closed)
+            finally:owner.close();thread.join(3)
+
+    def test_worker_failure_frames_overflow_and_nonreading_input(self):
+        boundary=browser_https();actual=subprocess.Popen
+        scripts=["import sys;sys.stdout.buffer.write(b'x'*3145729)",
+                 "print('{}')", "print('{\"ok\":true,\"resource\":{}}');print('{}')",
+                 "import time;time.sleep(60)"]
+        for script in scripts:
+            owner=boundary.ResourceOwner(['https://example.org']);children=[]
+            def launch(args,**kwargs):
+                child=actual(['/usr/bin/python3','-I','-B','-c',script],**kwargs);children.append(child);return child
+            try:
+                with patch.object(boundary.subprocess,'Popen',side_effect=launch):
+                    with self.assertRaises((ValueError,OSError,TimeoutError)):
+                        owner.fetch('https://example.org/'+'x'*8000,'GET',time.monotonic()+.4)
+                self.assertIsNone(owner.process)
+                self.assertTrue(all(p.poll() is not None for p in children))
+            finally:owner.close()
+
+    def test_private_entry_refuses_bad_parent_and_sensitive_frames(self):
+        boundary=browser_https()
+        for parent,raw in [('1',b'{}\n'),(str(os.getpid()),b'{"PRIVATE_MARKER":1}\n'),
+                          (str(os.getpid()),b'x'*16385)]:
+            result=subprocess.run(['/usr/bin/python3','-I','-B',boundary.__file__,'--owned-fetch',parent],
+                env={},input=raw,capture_output=True,timeout=3)
+            self.assertEqual(result.returncode,1)
+            self.assertEqual(json.loads(result.stdout),{'ok':False,'error':'resource unavailable or refused'})
+            self.assertNotIn(b'PRIVATE_MARKER',result.stdout+result.stderr)
+
+    def test_parent_death_terminates_worker_during_dns(self):
+        boundary=browser_https()
+        with tempfile.TemporaryDirectory(prefix='pb-resource-parent-') as temporary:
+            marker=Path(temporary)/'dns-entered'
+            child_code="""import importlib.util,sys,time,os
+from pathlib import Path
+spec=importlib.util.spec_from_file_location('owned_resource',sys.argv[1])
+b=importlib.util.module_from_spec(spec);spec.loader.exec_module(b)
+marker=Path(sys.argv[2])
+def dns(*args,**kwargs):
+    marker.write_text(str(os.getpid()))
+    time.sleep(60)
+b.socket.getaddrinfo=dns
+sys.argv=[sys.argv[1],'--owned-fetch',sys.argv[3]]
+raise SystemExit(b.main())
+"""
+            parent_code="""import subprocess,sys,os,json
+child=subprocess.Popen(['/usr/bin/python3','-I','-B','-c',sys.argv[1],sys.argv[2],sys.argv[3],str(os.getpid())],stdin=subprocess.PIPE,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,env={})
+child.communicate((json.dumps({'url':'https://example.org/','method':'GET','origins':['https://example.org']})+'\\n').encode())
+"""
+            parent=subprocess.Popen(['/usr/bin/python3','-I','-B','-c',parent_code,child_code,boundary.__file__,str(marker)],env={},stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+            pid=None
+            def running(value):
+                try:return Path('/proc/'+str(value)+'/stat').read_text().rsplit(')',1)[1].split()[0] not in ('Z','X')
+                except FileNotFoundError:return False
+            try:
+                end=time.monotonic()+3
+                while not marker.exists() and parent.poll() is None and time.monotonic()<end:time.sleep(.01)
+                self.assertTrue(marker.exists(),'child entered DNS after parent binding')
+                pid=int(marker.read_text());self.assertTrue(running(pid))
+                parent.kill();parent.wait(timeout=2)
+                end=time.monotonic()+2
+                while running(pid) and time.monotonic()<end:time.sleep(.01)
+                self.assertFalse(running(pid),'DNS worker survived owner death')
+            finally:
+                if parent.poll() is None:parent.kill()
+                parent.wait(timeout=2)
+                if pid is not None and running(pid):os.kill(pid,9)
 
 
 spec = importlib.util.spec_from_file_location("services_https", generated_transport() / "services_https.py")
