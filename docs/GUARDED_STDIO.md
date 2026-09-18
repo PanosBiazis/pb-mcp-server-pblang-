@@ -21,7 +21,7 @@ compiler/language limits or restrictions on ordinary PBLang programs.
 | Accepted request | One active request; concurrent distinct IDs receive a busy error; duplicate active IDs close the connection |
 | Request deadline | 30 seconds elapsed; terminate the worker and return a fixed error |
 | Cancellation | Matching `notifications/cancelled` stops the active non-initialize request and frees its process; no response/replay for a cancelled request |
-| Worker output | Read one line with a 16 MiB allocation bound; validate JSON and matching request ID before forwarding |
+| Worker output | Read one line with a 16 MiB allocation bound; validate JSON and matching request ID, and encode envelope IDs/error codes as integers before forwarding |
 | Slow output consumer | Five-second write deadline, then disconnect; a partially transmitted frame cannot be recovered |
 | Worker lifetime | Reuse after success; destroy on cancellation, deadline, malformed output or worker failure; a later distinct request can start a fresh worker |
 | Process admission | Token bucket: initial burst 16, refill 8 accepted requests/second |
@@ -65,6 +65,13 @@ The installed Codex entry changed only its PB-MCP table, with a private local
 backup; other configured tools/settings were preserved. Existing conversations
 may still require a client reload to refresh discovery.
 
+The retained runtime emits integral values as JSON doubles, including request
+IDs such as `0.0`. The guard now emits integer ID/error-code tokens accepted by
+strict MCP clients, while preserving numeric types inside tool results. Normal
+sorted success envelopes use a scalar splice instead of re-encoding payloads.
+Other envelope layouts use the general serializer and remain bounded.
+See [actual Codex client acceptance and measurements](CODEX_MCP_INTEROPERABILITY.md).
+
 ## Historical seven-tool validation and measurements
 
 Seven selected PBLang suites passed in an isolated dependency snapshot: neural
@@ -107,8 +114,9 @@ is separate from local Codex stdio. The user deferred ChatGPT integration in
 favor of local Codex without an OpenAI API key. Browser sign-in does not connect
 this server. Credentials must not be sent in chat or committed.
 
-Desktop/master control has a separate contained local implementation and
-installation; it remains disabled pending successful personal enrollment.
+Desktop/master control has a separate contained local implementation and enabled
+installation with personal enrollment present. Catalog discovery does not grant
+capture/input permission; the local approval and Stop controls still apply.
 Browser/service adapters, broader idea migration, automatic project indexing,
 resolved call graphs and actual multi-platform verification remain separate
 work. Supplied PBLang source now has an AST structure graph tool; its current

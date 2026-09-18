@@ -124,6 +124,9 @@ client restart/reload may be required to discover changed tools; subprocess
 validation does not prove that an already-running chat refreshed its tools.
 Other enabled plugins remain separate connections with their own permissions.
 
+The installed guarded profile has also passed [actual Codex MCP client
+discovery](CODEX_MCP_INTEROPERABILITY.md), including integer request-ID handling.
+
 ChatGPT connection is deferred by the user in favor of local Codex without an
 OpenAI API key. Browser sign-in is not server integration. No new key, external
 endpoint or public listener is required for this local profile. Any later

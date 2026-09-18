@@ -1,0 +1,111 @@
+// Maintainer acceptance through the installed Codex MCP client, without a turn.
+let boundary_language = "python";
+export boundary_language;
+@python {
+"""Read-only MCP discovery with the real local Codex app-server client.
+
+Launches are operator-owned test inputs, never an MCP tool argument. This does
+not create a thread, call a model/tool, change config, or request desktop access.
+"""
+import argparse
+import json
+import os
+from pathlib import Path
+import re
+import selectors
+import signal
+import subprocess
+import time
+import tomllib
+
+
+def verify(launches, codex="codex", timeout=45):
+    if type(launches) is not dict or not 1 <= len(launches) <= 5:
+        raise ValueError("one to five explicit local profiles required")
+    config = tomllib.loads((Path.home() / ".codex/config.toml").read_text())
+    args = [codex, "app-server", "-c", "analytics.enabled=false",
+            "-c", "features.apps=false", "-c", "features.plugins=false",
+            "-c", "features.remote_plugin=false"]
+    for name in config.get("mcp_servers", {}):
+        if not re.fullmatch(r"[A-Za-z0-9_-]+", name):
+            raise ValueError("unsupported configured MCP name")
+        args += ["-c", "mcp_servers." + name + ".enabled=false"]
+    for name, launch in launches.items():
+        if not re.fullmatch(r"pb-mcp-[a-z-]+", name) or type(launch) is not dict:
+            raise ValueError("explicit PB-MCP launch required")
+        if set(launch) - {"command", "args", "env", "expected_tools"}:
+            raise ValueError("unexpected launch field")
+        if type(launch.get("command")) is not str or not Path(launch["command"]).is_absolute():
+            raise ValueError("absolute local executable required")
+        if type(launch.get("args")) is not list or any(type(v) is not str for v in launch["args"]):
+            raise ValueError("explicit argument vector required")
+        if type(launch.get("expected_tools")) is not int or not 1 <= launch["expected_tools"] <= 128:
+            raise ValueError("positive expected tool count required")
+        prefix = "mcp_servers." + name + "."
+        args += ["-c", prefix + "enabled=true", "-c", prefix + "startup_timeout_sec=5"]
+        for field in ("command", "args"):
+            args += ["-c", prefix + field + "=" + json.dumps(launch[field], ensure_ascii=False)]
+        environment = launch.get("env", {})
+        if type(environment) is not dict or any(not re.fullmatch(r"[A-Z_][A-Z_0-9]*", k) or type(v) is not str for k, v in environment.items()):
+            raise ValueError("invalid explicit test environment")
+        for key, value in environment.items():
+            args += ["-c", prefix + "env." + key + "=" + json.dumps(value)]
+    process = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                               stderr=subprocess.DEVNULL, start_new_session=True)
+    selector = selectors.DefaultSelector(); selector.register(process.stdout, selectors.EVENT_READ)
+    pending = bytearray(); started = time.monotonic(); result = None
+    def send(value):
+        process.stdin.write(json.dumps(value).encode() + b"\n"); process.stdin.flush()
+    try:
+        send({"id": 1, "method": "initialize", "params": {
+            "clientInfo": {"name": "pb_mcp_local_validation", "version": "1.0.0"},
+            "capabilities": {"experimentalApi": True}}})
+        while time.monotonic() - started < timeout and result is None:
+            if not selector.select(.25):
+                if process.poll() is not None: raise RuntimeError("Codex client exited before discovery")
+                continue
+            data = os.read(process.stdout.fileno(), 65536)
+            if not data: raise RuntimeError("Codex client closed before discovery")
+            if len(pending) + len(data) > 1048576: raise RuntimeError("client inventory exceeds test budget")
+            pending.extend(data)
+            while b"\n" in pending:
+                line, _, tail = pending.partition(b"\n"); pending = bytearray(tail)
+                message = json.loads(line)
+                if message.get("id") == 1:
+                    if "result" not in message: raise RuntimeError("Codex client initialization failed")
+                    send({"method": "initialized", "params": {}})
+                    send({"id": 2, "method": "mcpServerStatus/list", "params": {"detail": "full", "limit": 100}})
+                elif message.get("id") == 2:
+                    payload = message.get("result")
+                    if type(payload) is not dict or payload.get("nextCursor") is not None:
+                        raise RuntimeError("client inventory missing or incomplete")
+                    data = payload.get("data")
+                    if type(data) is not list: raise RuntimeError("client inventory unavailable")
+                    result = {}
+                    for entry in data:
+                        name = entry.get("name")
+                        if name not in launches: continue
+                        tools = entry.get("tools", {})
+                        if type(tools) is not dict or len(tools) != launches[name]["expected_tools"] or not entry.get("serverInfo"):
+                            raise RuntimeError(name + " failed actual Codex discovery")
+                        result[name] = {"tools": sorted(tools), "server_info": entry["serverInfo"]}
+                    if set(result) != set(launches): raise RuntimeError("requested profile missing from Codex")
+        if result is None: raise RuntimeError("Codex discovery deadline exceeded")
+        return {"profiles": result, "seconds": round(time.monotonic() - started, 3),
+                "model_called": False, "thread_created": False, "tools_called": False}
+    finally:
+        process.stdin.close()
+        try: process.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            os.killpg(process.pid, signal.SIGTERM)
+            try: process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                os.killpg(process.pid, signal.SIGKILL); process.wait(timeout=3)
+        selector.close(); process.stdout.close()
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(); parser.add_argument("launches", type=Path)
+    args = parser.parse_args()
+    print(json.dumps(verify(json.loads(args.launches.read_text())), sort_keys=True))
+}

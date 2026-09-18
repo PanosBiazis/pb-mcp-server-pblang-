@@ -1,0 +1,69 @@
+// Isolated maintainer benchmark; export through PBLang build-polyglot.
+let boundary_language = "python";
+export boundary_language;
+@python {
+"""Compare decoded-response forwarding against canonical MCP encoding.
+
+Arguments select reviewed local guard modules. No network, model or desktop.
+CPU excludes module loading; peak RSS includes this isolated Python worker.
+"""
+import argparse
+import hashlib
+import json
+import math
+from pathlib import Path
+import statistics
+import subprocess
+import sys
+
+
+WORKER = '''import hashlib,importlib.util,json,resource,sys,time
+path,variant,case=sys.argv[1:];kind=case.removeprefix('canonical_')
+s=importlib.util.spec_from_file_location('measured_guard',path);g=importlib.util.module_from_spec(s);s.loader.exec_module(g)
+payload=({'protocolVersion':'2025-06-18','capabilities':{'tools':{}},'serverInfo':{'name':'fixture','version':'1'}} if kind=='initialize' else
+         {'values':[i/7 for i in range(4096)],'id':1.0} if kind=='numbers' else {'text':'x'*1048576,'id':1.0})
+body=json.dumps({'jsonrpc':'2.0','id':0.0,'result':payload},separators=(',',':'),sort_keys=case.startswith('canonical_')).encode()+b'\\n'
+def operation():
+ r=g.decode(body)
+ assert g.valid_id(r.get('id')) and r['id']==0
+ return g.response_frame(r,body) if variant=='after' else body
+for _ in range(3):operation()
+cpu=time.process_time();wall=time.monotonic()
+for _ in range(25):out=operation()
+cpu=(time.process_time()-cpu)*1000;wall=(time.monotonic()-wall)*1000
+decoded=json.loads(out);assert decoded['result']==payload
+assert type(decoded['id']) is (int if variant=='after' else float)
+print(json.dumps({'cpu_ms':cpu,'wall_ms':wall,'peak_rss_kib':resource.getrusage(resource.RUSAGE_SELF).ru_maxrss,
+ 'payload_sha256':hashlib.sha256(json.dumps(decoded['result'],sort_keys=True).encode()).hexdigest(),'input_bytes':len(body)}))
+'''
+
+
+def run(before, after):
+    result = {}
+    # Keep the original generic-order workloads, and separately measure the
+    # sorted envelope emitted by the retained PBLang runtime.
+    for case in ("initialize", "numbers", "text_1mib", "canonical_initialize", "canonical_numbers", "canonical_text_1mib"):
+        samples = {"before": [], "after": []}
+        for index in range(7):
+            for variant in (("before", "after") if index % 2 == 0 else ("after", "before")):
+                output = subprocess.check_output([sys.executable, "-I", "-B", "-c", WORKER,
+                    str(before if variant == "before" else after), variant, case], timeout=15, env={})
+                samples[variant].append(json.loads(output))
+        assert len({s["payload_sha256"] for values in samples.values() for s in values}) == 1
+        summary = {}
+        for variant, values in samples.items():
+            summary[variant] = {key: {"median": statistics.median(v[key] for v in values),
+                "p95": sorted(v[key] for v in values)[math.ceil(.95 * len(values))-1]}
+                for key in ("cpu_ms", "wall_ms", "peak_rss_kib")}
+        result[case] = {"samples": samples, "summary": summary}
+    return {"iterations_per_sample": 25, "warmup_iterations": 3, "cases": result,
+        "python_version": sys.version.split()[0],
+        "before_sha256": hashlib.sha256(before.read_bytes()).hexdigest(),
+        "after_sha256": hashlib.sha256(after.read_bytes()).hexdigest(),
+        "scope": "response decode/identity/encoding only; excludes MCP transport, PBLang and actual tool execution"}
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(); parser.add_argument("before", type=Path); parser.add_argument("after", type=Path)
+    args = parser.parse_args(); print(json.dumps(run(args.before, args.after), sort_keys=True))
+}

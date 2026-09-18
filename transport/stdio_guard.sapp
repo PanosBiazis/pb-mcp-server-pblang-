@@ -168,6 +168,50 @@ def write_frame(fd, body):
         view = view[size:]
 
 
+def response_frame(response, body=None):
+    """Encode protocol integers without coercing tool-result numbers.
+
+    The retained PBLang runtime represents numbers as doubles. Strict MCP
+    clients deserialize request IDs and error codes as integer JSON tokens.
+    This owns a freshly decoded response, after request identity validation.
+    """
+    identifier = response.get("id")
+    if not valid_id(identifier):
+        raise FrameError()
+    if body is not None:
+        if len(body) > OUTPUT_BYTES:
+            raise FrameError()
+        # Job already decoded this exact frame and checked its request ID.
+        # The retained runtime emits sorted envelope keys, placing id first in
+        # successful responses. Splice only that scalar; never parse/rewrite
+        # tool content a second time. Other layouts use the general encoder.
+        if "error" not in response:
+            if type(identifier) in (str, int):
+                return body
+            if body.startswith(b'\x7b"id":'):
+                end = body.find(b",", 6, 80)
+                if end != -1:
+                    token = decode(body[6:end])
+                    if type(token) in (int, float) and token == identifier:
+                        framed = b"".join((b'\x7b"id":', str(int(identifier)).encode(), memoryview(body)[end:]))
+                        if len(framed) > OUTPUT_BYTES:
+                            raise FrameError()
+                        return framed
+    if type(identifier) in (int, float):
+        response["id"] = int(identifier)
+    if "error" in response:
+        fault = response["error"]
+        code = fault.get("code") if type(fault) is dict else None
+        if type(code) not in (int, float) or not -2147483648 <= code <= 2147483647 or int(code) != code:
+            raise FrameError()
+        fault["code"] = int(code)
+    body = json.dumps(response, ensure_ascii=False, separators=(",", ":"),
+                      allow_nan=False).encode("utf-8") + b"\n"
+    if len(body) > OUTPUT_BYTES:
+        raise FrameError()
+    return body
+
+
 def pinned_command(root):
     """Verify the owner-only installed release before starting its runtime."""
     if sys.platform != "linux":
@@ -281,6 +325,7 @@ class Job:
                 or response.get("id") != self.identifier
             ):
                 raise FrameError()
+            body = response_frame(response, body)
             self.ok = True
         except (
             OSError,
