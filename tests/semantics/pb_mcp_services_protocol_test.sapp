@@ -1,0 +1,28 @@
+let P = import("src/services_protocol.sapp");
+fn expect(value, message) { if not value { throw message; } }
+let calls = 0;
+fn exchange(spec) {
+    calls = calls + 1;
+    return map{ ok: true, provider: "supabase", operation: spec.operation, tls_verified: true,
+        dns_pinned: true, redirects_followed: false, items: [] };
+}
+fn request(method, params) { return P.handle(map{ jsonrpc: "2.0", id: 1, method: method, params: params }, exchange); }
+let tools = request("tools/list", map{}).result.tools;
+expect(len(tools) == 2 and tools[0].name == "supabase_projects" and tools[1].name == "supabase_organizations", "fixed service catalog");
+expect(tools[0].annotations.readOnlyHint and tools[0].annotations.openWorldHint, "external read-only metadata");
+expect(request("initialize", map{ protocolVersion: "2025-06-18" }).result.serverInfo.name == "pb-mcp-services-pblang", "service server identity");
+expect(request("tools/call", map{ name: "delete_project" }).error.code == -32601, "mutation not admitted");
+for bad in [nil, [], map{ token: "PRIVATE_MARKER" }, map{ url: "https://localhost" }] {
+    expect(request("tools/call", map{ name: "supabase_projects", arguments: bad }).result.isError, "caller grant override rejected");
+}
+expect(P.handle(map{ jsonrpc: "2.0", method: "tools/call", params: map{ name: "supabase_projects" } }, exchange) == nil, "notification cannot execute");
+expect(calls == 0, "no callback on invalid requests or notification");
+for name in ["supabase_projects", "supabase_organizations"] {
+    let result = request("tools/call", map{ name: name, arguments: map{} }).result;
+    expect(not result.isError and result.structuredContent.count == 0, "metadata through MCP");
+    expect(len(result.content) == 1 and result.content[0].type == "text", "one normalized result");
+}
+expect(calls == 2, "one callback per read");
+let error = P.handle(map{ jsonrpc: "2.0", id: 1, method: "tools/call", params: map{ name: "supabase_projects" } }, fn(spec) { throw "PRIVATE_MARKER"; });
+expect(error.result.isError and not str_contains(json_stringify(error), "PRIVATE_MARKER"), "callback error sanitized");
+print "pb_mcp_services_protocol_pass";

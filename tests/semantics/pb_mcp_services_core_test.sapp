@@ -1,0 +1,43 @@
+let S = import("src/services_core.sapp");
+fn expect(value, message) { if not value { throw message; } }
+fn rejected(work) { return try { work(); false } catch true; }
+let calls = 0;
+let payload = map{ ok: true, provider: "supabase", operation: "supabase_projects", tls_verified: true,
+    dns_pinned: true, redirects_followed: false, items: [map{ id: "project-fixture", name: "Example α",
+    organization_id: "org-fixture", region: "test-region", created_at: "fixture-date", status: "ACTIVE_HEALTHY",
+    database: map{ password: "PRIVATE_MARKER" }, token: "PRIVATE_MARKER" }] };
+fn exchange(spec) { calls = calls + 1; expect(spec.operation == "supabase_projects", "fixed operation"); return payload; }
+let result = S.read("supabase_projects", map{}, exchange);
+expect(result.count == 1 and result.items[0].name == "Example α", "normalized service metadata");
+expect(not str_contains(json_stringify(result), "PRIVATE_MARKER"), "unknown sensitive fields omitted");
+for bad in [nil, [], map{ url: "https://localhost" }, map{ token: "PRIVATE_MARKER" }, map{ operation: "delete" }] {
+    expect(rejected(fn() { S.read("supabase_projects", bad, exchange); }), "caller cannot select account or request");
+}
+expect(rejected(fn() { S.read("delete", map{}, exchange); }), "unlisted operation rejected");
+expect(calls == 1, "validation before callback");
+let original = payload.items;
+payload.items = [original[0], original[0]];
+expect(rejected(fn() { S.read("supabase_projects", map{}, exchange); }), "duplicate identity rejected");
+payload.items = original;
+payload.tls_verified = false;
+expect(rejected(fn() { S.read("supabase_projects", map{}, exchange); }), "unverified transport refused");
+payload.tls_verified = true;
+payload.redirects_followed = true;
+expect(rejected(fn() { S.read("supabase_projects", map{}, exchange); }), "redirect refused");
+payload.redirects_followed = false;
+payload.items = [map{ id: "x", name: true }];
+expect(rejected(fn() { S.read("supabase_projects", map{}, exchange); }), "malformed row refused");
+payload.operation = "supabase_organizations"; payload.items = [map{ id: "o", name: "Example", private_field: "PRIVATE_MARKER" }];
+result = S.read("supabase_organizations", map{}, fn(spec) { return payload; });
+expect(len(map_keys(result.items[0])) == 2 and result.count == 1, "organization whitelist");
+payload.items = []; result = S.read("supabase_organizations", map{}, fn(spec) { return payload; });
+expect(result.count == 0, "empty provider list is valid");
+payload.items = []; for i 501 { array_push(payload.items, map{ id: str(i), name: "Example" }); }
+expect(rejected(fn() { S.read("supabase_organizations", map{}, fn(spec) { return payload; }); }), "list bound");
+payload.items = [map{ id: "o", name: str_repeat("β", 257) }];
+expect(rejected(fn() { S.read("supabase_organizations", map{}, fn(spec) { return payload; }); }), "UTF8 metadata bound");
+payload.items = [];
+for i 300 { array_push(payload.items, map{ id: str(i) + str_repeat("i", 500), name: str_repeat("n", 512) }); }
+expect(rejected(fn() { S.read("supabase_organizations", map{}, fn(spec) { return payload; }); }), "aggregate text bound");
+expect(len(S.catalog_entries()) == 2, "two explicit read capabilities");
+print "pb_mcp_services_core_pass";

@@ -21,23 +21,25 @@ POLY = importlib.util.module_from_spec(spec); spec.loader.exec_module(POLY)
 SOURCES = ("src/documentation_core.sapp", "src/documentation_protocol.sapp", "tools/documentation_stdio.sapp")
 
 
-def build(destination, products=None):
+def build(destination, products=None, profile="documentation"):
+    if profile not in ("documentation", "services"): raise ValueError("unknown metadata profile")
+    selected_sources = SOURCES if profile == "documentation" else ("src/services_core.sapp", "src/services_protocol.sapp", "tools/services_stdio.sapp")
     products = Path(products) if products is not None else ROOT.parent
     destination = Path(destination).absolute()
     if destination.exists() or destination.is_symlink(): raise ValueError("new release directory required")
     with tempfile.TemporaryDirectory(prefix="pb-documentation-build-", dir=destination.parent) as temporary:
         temporary = Path(temporary); release = temporary / "release"; release.mkdir(mode=0o700)
         (release / "transport").mkdir()
-        for name, source in POLY.extract_boundaries(products, "documentation").items():
+        for name, source in POLY.extract_boundaries(products, profile).items():
             (release / "transport" / (name + ".py")).write_text(source)
-        for name in SOURCES:
+        for name in selected_sources:
             target = release / name; target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(products / "pb-mcp-server" / name, target)
         for name in ("sha256_pb.sapp",):
             target = release / "stdlib" / name; target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(products / "pblang/stdlib" / name, target)
         binary = release / "pblang"; shutil.copy2(products / "pblang/target/release/pblang", binary); binary.chmod(0o700)
-        (release / "pblang.toml").write_text('[package]\nname="pb-mcp-documentation-pblang"\nversion="0.1.0"\nentry="tools/documentation_stdio.sapp"\n[dependencies]\nstdlib={path="./stdlib"}\n')
+        (release / "pblang.toml").write_text(('[package]\nname="pb-mcp-documentation-pblang"\nversion="0.1.0"\nentry="tools/documentation_stdio.sapp"\n[dependencies]\nstdlib={path="./stdlib"}\n').replace("documentation", profile))
         env = {"PATH": "/usr/bin:/bin", "HOME": str(temporary), "LANG": "C.UTF-8"}
         subprocess.run([str(binary), "build"], cwd=release, env=env, check=True, stdout=subprocess.DEVNULL, timeout=60)
         # Use PBLang’s canonical publisher in a separate build-only package.
@@ -61,7 +63,7 @@ def build(destination, products=None):
         subprocess.run([str(binary), "run", "main.sapp", "--allow-all"], cwd=publisher,
                        env=dict(env, PB_DOCUMENTATION_BUILD=str(release)), check=True, stdout=subprocess.DEVNULL, timeout=30)
         shutil.rmtree(release / "target", ignore_errors=True)
-        spec = importlib.util.spec_from_file_location("documentation_guard_verify", release / "transport/documentation_guard.py")
+        spec = importlib.util.spec_from_file_location("documentation_guard_verify", release / "transport" / (profile + "_guard.py"))
         guard = importlib.util.module_from_spec(spec); spec.loader.exec_module(guard)
         actual = {p.relative_to(release).as_posix() for p in release.rglob("*") if p.is_file()}
         if actual != guard.FILES: raise ValueError("documentation release inventory differs from the fixed closure")
@@ -83,6 +85,7 @@ def build(destination, products=None):
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(); parser.add_argument("destination")
-    print(json.dumps(build(parser.parse_args().destination), sort_keys=True))
+    parser = argparse.ArgumentParser(); parser.add_argument("destination"); parser.add_argument("--profile", choices=("documentation", "services"), default="documentation")
+    args = parser.parse_args()
+    print(json.dumps(build(args.destination, profile=args.profile), sort_keys=True))
 }

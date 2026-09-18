@@ -1,0 +1,202 @@
+// PBLang polyglot HTTPS/account boundary; exported through the fixed services profile.
+let boundary_language = "python";
+export boundary_language;
+@python {
+"""Supabase metadata reads with operator-owned credentials and fixed origins."""
+import http.client
+import importlib.util
+from pathlib import Path
+import ipaddress
+import json
+import os
+import re
+import resource
+import signal
+import socket
+import ssl
+import stat
+import sys
+import time
+
+
+def load(name):
+    spec = importlib.util.spec_from_file_location(name, Path(__file__).with_name(name + ".py"))
+    module = importlib.util.module_from_spec(spec); spec.loader.exec_module(module)
+    return module
+
+
+DNS = load("documentation_https")
+JSON = load("stdio_guard")
+OPERATIONS = {"supabase_projects": ("api.supabase.com", "/v1/projects"),
+              "supabase_organizations": ("api.supabase.com", "/v1/organizations")}
+FIELDS = {"supabase_projects": ("id", "name", "organization_id", "region", "created_at", "status"),
+          "supabase_organizations": ("id", "name")}
+MAX_BYTES = 2097152
+
+
+def read_credential(path, operation):
+    if operation not in OPERATIONS:
+        raise ValueError("unknown service operation")
+    path = Path(path)
+    if not path.is_absolute() or ".." in path.parts or len(os.fsencode(path)) > 4096:
+        raise ValueError("absolute operator credential path required")
+    parent = os.open("/", os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        for part in path.parts[1:-1]:
+            child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+            os.close(parent); parent = child
+        info = os.fstat(parent)
+        if info.st_uid != os.getuid() or info.st_mode & 0o077:
+            raise ValueError("private owned credential directory required")
+        fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+        with os.fdopen(fd, "rb") as stream:
+            info = os.fstat(stream.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077 or info.st_nlink != 1 or info.st_size > 8192:
+                raise ValueError("private regular credential required")
+            raw = stream.read(8193)
+            if len(raw) > 8192: raise ValueError("credential size bound")
+    finally:
+        os.close(parent)
+    value = JSON.decode(raw)
+    if type(value) is not dict or set(value) != {"format", "token", "operations"} or value["format"] != "pb_mcp.supabase-account.v1":
+        raise ValueError("invalid credential contract")
+    allowed = value["operations"]
+    if type(allowed) is not list or not 1 <= len(allowed) <= 2 or any(type(x) is not str or x not in OPERATIONS for x in allowed) or len(set(allowed)) != len(allowed) or operation not in allowed:
+        raise ValueError("operation not granted by operator")
+    token = value["token"]
+    if type(token) is not str or not re.fullmatch(r"[A-Za-z0-9._~=-]{16,4096}", token):
+        raise ValueError("invalid bearer credential")
+    return token
+
+
+def normalize(operation, raw):
+    if operation not in FIELDS or type(raw) is not bytes or len(raw) > MAX_BYTES:
+        raise ValueError("invalid provider response")
+    # Bound nesting before JSON allocation, including ignored provider fields.
+    depth = 0; quoted = False; escaped = False
+    for ch in raw:
+        if quoted:
+            if escaped: escaped = False
+            elif ch == 92: escaped = True
+            elif ch == 34: quoted = False
+        elif ch == 34: quoted = True
+        elif ch in (91, 123):
+            depth += 1
+            if depth > 32: raise ValueError("provider response nesting bound")
+        elif ch in (93, 125):
+            depth -= 1
+            if depth < 0: raise ValueError("invalid provider structure")
+    if depth != 0 or quoted: raise ValueError("incomplete provider structure")
+    rows = JSON.decode(raw)
+    if type(rows) is not list or len(rows) > 500: raise ValueError("provider list bound")
+    out = []; ids = set(); text_bytes = 0
+    for row in rows:
+        if type(row) is not dict: raise ValueError("invalid provider row")
+        item = {}
+        for name in FIELDS[operation]:
+            text = row.get(name)
+            if type(text) is not str or not 1 <= len(text.encode("utf-8")) <= 512:
+                raise ValueError("invalid provider metadata")
+            text_bytes += len(text.encode("utf-8"))
+            if text_bytes > 262144: raise ValueError("provider metadata text bound")
+            item[name] = text
+        if item["id"] in ids: raise ValueError("duplicate provider identity")
+        ids.add(item["id"]); out.append(item)
+    return {"ok": True, "provider": "supabase", "operation": operation, "items": out,
+            "tls_verified": True, "dns_pinned": True, "redirects_followed": False}
+
+
+def fetch(operation, credential):
+    if type(operation) is not str or operation not in OPERATIONS:
+        raise ValueError("unknown service operation")
+    token = read_credential(credential, operation)
+    host, path = OPERATIONS[operation]
+    deadline = time.monotonic() + 15
+    family, address = DNS.public_addresses(host)[0]
+    context = ssl.create_default_context()
+    context.minimum_version = ssl.TLSVersion.TLSv1_2
+    raw = socket.socket(family, socket.SOCK_STREAM, socket.IPPROTO_TCP)
+    connection = None
+    tls = None
+
+    def remaining():
+        value = deadline - time.monotonic()
+        if value <= 0:
+            raise TimeoutError("document deadline")
+        return value
+
+    try:
+        raw.settimeout(min(5, remaining()))
+        raw.connect(address)
+        raw.settimeout(remaining())
+        tls = context.wrap_socket(raw, server_hostname=host)
+        if ipaddress.ip_address(tls.getpeername()[0]) != ipaddress.ip_address(address[0]):
+            raise ValueError("peer mismatch")
+        # The connected socket is already pinned and hostname-verified; no
+        # automatic resolver, proxy, redirect or cookie jar is involved.
+        connection = http.client.HTTPConnection(host, 443, timeout=remaining())
+        connection.sock = tls
+        tls.settimeout(remaining())
+        connection.request("GET", path, headers={"Accept": "application/json", "Authorization": "Bearer " + token, "Accept-Encoding": "identity",
+                                               "User-Agent": "PB-MCP-services/1.0", "Connection": "close"})
+        tls.settimeout(remaining())
+        response = connection.getresponse()
+        if response.status != 200:
+            raise ValueError("document status")
+        if response.getheader("Content-Encoding", "identity").strip().lower() not in ("", "identity"):
+            raise ValueError("compressed response refused")
+        if response.getheader("Content-Type", "").split(";", 1)[0].strip().lower() not in ("application/json",):
+            raise ValueError("text response required")
+        sizes = response.headers.get_all("Content-Length", [])
+        transfers = response.headers.get_all("Transfer-Encoding", [])
+        if len(sizes) > 1 or len(transfers) > 1 or (sizes and transfers):
+            raise ValueError("ambiguous response framing")
+        if sizes and (not sizes[0].isascii() or not sizes[0].isdigit() or int(sizes[0]) > MAX_BYTES):
+            raise ValueError("response size bound")
+        if transfers and transfers[0].strip().lower() != "chunked":
+            raise ValueError("unsupported transfer encoding")
+        body = bytearray()
+        while not response.isclosed():
+            tls.settimeout(remaining())
+            chunk = response.read1(min(16384, MAX_BYTES + 1 - len(body)))
+            if not chunk:
+                break
+            body.extend(chunk)
+            if len(body) > MAX_BYTES:
+                raise ValueError("response size bound")
+        if sizes and len(body) != int(sizes[0]):
+            raise ValueError("incomplete response")
+        result = normalize(operation, bytes(body))
+        if token in json.dumps(result, ensure_ascii=True):
+            raise ValueError("credential reflected in provider metadata")
+        return result
+    finally:
+        if connection is not None:
+            connection.close()
+        if tls is not None:
+            tls.close()
+        raw.close()
+
+
+def main():
+    resource.setrlimit(resource.RLIMIT_AS, (134217728, 134217728))
+    resource.setrlimit(resource.RLIMIT_CPU, (15, 15))
+    resource.setrlimit(resource.RLIMIT_NOFILE, (32, 32))
+    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    http.client._MAXLINE = 8192; http.client._MAXHEADERS = 64
+    def expired(signum, frame): raise TimeoutError("service request deadline")
+    signal.signal(signal.SIGALRM, expired); signal.alarm(20)
+    try:
+        if len(sys.argv) not in (3, 4): raise ValueError("operation and operator credential required")
+        if len(sys.argv) == 4: load("documentation_child").bind_parent(sys.argv[3])
+        result = fetch(sys.argv[1], sys.argv[2])
+    except (OSError, ValueError, TypeError, RecursionError, TimeoutError, http.client.HTTPException):
+        result = {"ok": False, "error": "service request unavailable or refused"}
+    finally:
+        signal.alarm(0)
+    print(json.dumps(result, ensure_ascii=True, separators=(",", ":")))
+    return 0 if result["ok"] else 1
+
+
+if __name__ == "__main__": sys.exit(main())
+}

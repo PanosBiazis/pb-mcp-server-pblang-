@@ -33,6 +33,14 @@ def alive(pid):
 
 
 class DocumentationGuardTests(unittest.TestCase):
+    source = SOURCE
+    profile = "documentation"
+    frame_key = "source_id"
+    frame_value = "python-3.12-json"
+    mismatch_value = "vercel-mcp-current"
+    tool = "documentation_fetch"
+    helper_name = "documentation_https.py"
+    factory = "d.DocumentationJob"
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix="pb-documentation-guard-test-")
         self.addCleanup(self.temp.cleanup)
@@ -54,14 +62,14 @@ class DocumentationGuardTests(unittest.TestCase):
                   "Path('helper.pid').write_text(str(os.getpid()))\n"
                   f"time.sleep({delay!r})\n"
                   "print(json.dumps({'ok':True,'fixture':True}))\n")
-        (self.root / "transport/documentation_https.py").write_text(helper)
+        (self.root / "transport" / self.helper_name).write_text(helper)
         worker = ("import os,sys,json\nfrom pathlib import Path\n" + bind + "\n"
                   "Path('worker.pid').write_text(str(os.getpid()))\n"
                   "for line in sys.stdin:\n"
                   " m=json.loads(line)\n"
                   " if m.get('method')=='tools/call':\n"
-                  "  frame={'kind':'pb_mcp.documentation_request.v1','id':m['id'],'source_id':'python-3.12-json'}\n"
-                  + ("  frame['source_id']='vercel-mcp-current'\n" if mode == "mismatch" else "")
+                  f"  frame={{'kind':'pb_mcp.{self.profile}_request.v1','id':m['id'],{self.frame_key!r}:{self.frame_value!r}}}\n"
+                  + (f"  frame[{self.frame_key!r}]={self.mismatch_value!r}\n" if mode == "mismatch" else "")
                   + ("  frame['id']=True\n" if mode == "bool_id" else "")
                   + ("  frame['url']='https://localhost'\n" if mode == "extra" else "")
                   + "  print(json.dumps(frame),flush=True)\n"
@@ -69,12 +77,12 @@ class DocumentationGuardTests(unittest.TestCase):
                   "  if not reply:break\n"
                   + ("  print(json.dumps(frame),flush=True)\n" if mode == "twice" else "")
                   + " print(json.dumps({'jsonrpc':'2.0','id':m['id'],'result':{'fixture':True}}),flush=True)\n")
-        launcher = ("import importlib.util,sys,os;"
-                    f"s=importlib.util.spec_from_file_location('d',{str(SOURCE)!r});"
+        launcher = ("import importlib.util,sys,os,functools;"
+                    f"s=importlib.util.spec_from_file_location('d',{str(self.source)!r});"
                     "d=importlib.util.module_from_spec(s);s.loader.exec_module(d);"
                     f"d.G.REQUEST_SECONDS={deadline!r};"
                     f"sys.exit(d.G.serve([sys.executable,'-I','-B','-c',{worker!r},str(os.getpid())],{str(self.root)!r},"
-                    "job_factory=d.DocumentationJob,cancel_on_eof=True,handle_signals=True))")
+                    f"job_factory={self.factory},cancel_on_eof=True,handle_signals=True))")
         p = subprocess.Popen([sys.executable, "-I", "-B", "-c", launcher], env={}, stdin=subprocess.PIPE,
                              stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         self.addCleanup(self.cleanup, p)
@@ -98,9 +106,11 @@ class DocumentationGuardTests(unittest.TestCase):
     def send(self, p, message):
         p.stdin.write(json.dumps(message).encode() + b"\n"); p.stdin.flush()
 
-    def call(self, p, identifier=1, name="documentation_fetch"):
+    def call(self, p, identifier=1, name=None):
+        name = self.tool if name is None else name
+        args = {"source_id": self.frame_value} if self.profile == "documentation" else {}
         self.send(p, {"jsonrpc": "2.0", "id": identifier, "method": "tools/call",
-                      "params": {"name": name, "arguments": {"source_id": "python-3.12-json"}}})
+                      "params": {"name": name, "arguments": args}})
 
     def response(self, p):
         self.assertTrue(select.select([p.stdout], [], [], 5)[0])
@@ -168,7 +178,7 @@ class DocumentationGuardTests(unittest.TestCase):
 
     def test_missing_grant_and_pin_fail_closed(self):
         for args in ([], ["--enable-fixed-documentation", "bad"]):
-            p = subprocess.run([sys.executable, "-I", "-B", str(SOURCE), *args], env={}, capture_output=True, timeout=5)
+            p = subprocess.run([sys.executable, "-I", "-B", str(self.source), *args], env={}, capture_output=True, timeout=5)
             self.assertEqual(p.returncode, 1)
             self.assertEqual(p.stdout, b"")
             self.assertNotIn(str(ROOT).encode(), p.stderr)
@@ -177,6 +187,38 @@ class DocumentationGuardTests(unittest.TestCase):
         p = subprocess.run([sys.executable, "-I", "-B", str(CHILD), "1"], env={}, capture_output=True, timeout=5)
         self.assertEqual(p.returncode, 1)
         self.assertEqual(p.stdout + p.stderr, b"")
+
+
+class ServicesGuardTests(DocumentationGuardTests):
+    source = generated_transport() / "services_guard.py"
+    profile = "services"
+    frame_key = "operation"
+    frame_value = "supabase_projects"
+    mismatch_value = "supabase_organizations"
+    tool = "supabase_projects"
+    helper_name = "services_https.py"
+    factory = "functools.partial(d.ServicesJob, credential='/unused-fixture-credential')"
+    def test_success_hides_private_frame_and_reuses_worker(self): return super().test_success_hides_private_frame_and_reuses_worker()
+    def test_private_frame_validation_no_helper(self): return super().test_private_frame_validation_no_helper()
+    def test_wrong_tool_cannot_trigger_helper(self): return super().test_wrong_tool_cannot_trigger_helper()
+    def test_second_private_phase_refused(self): return super().test_second_private_phase_refused()
+    def test_cancel_stops_both_and_next_request_works(self): return super().test_cancel_stops_both_and_next_request_works()
+    def test_deadline_stops_both(self): return super().test_deadline_stops_both()
+    def test_disconnect_and_signals_stop_both(self): return super().test_disconnect_and_signals_stop_both()
+    def test_missing_grant_and_pin_fail_closed(self): return super().test_missing_grant_and_pin_fail_closed()
+    def test_expected_parent_mismatch_exits(self): return super().test_expected_parent_mismatch_exits()
+
+    def test_omitted_arguments_and_extra_argument_refusal(self):
+        p = self.launch()
+        self.send(p, {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": self.tool}})
+        self.assertIn("result", self.response(p))
+        self.cleanup(p)
+        (self.root / "helper.pid").unlink()
+        p = self.launch()
+        self.send(p, {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": self.tool, "arguments": {"credential": "PRIVATE_MARKER"}}})
+        self.assertIn("error", self.response(p))
+        self.assertFalse((self.root / "helper.pid").exists())
 
 
 if __name__ == "__main__":

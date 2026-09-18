@@ -117,3 +117,6 @@ an overall speedup, or completion of PB-MCP. The transport test modules have sin
 two `.py` files under `tests/fixtures/` remain passive parser-input samples. Live browser navigation/actions, service
 account integrations, broader platform acceptance and other roadmap items
 remain open. No EnterpriseOrg server or protected reference project was used.
+
+The fixed metadata builder also supports the [Supabase services profile](SERVICE_METADATA.md)
+with `--profile services`; its default documentation output is unchanged.
