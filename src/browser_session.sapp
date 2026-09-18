@@ -1,6 +1,6 @@
 // Pure stateful browser controller. Use only with a connection-owned internal
 // transport implementing PB.session.* admission and independently checked CDP.
-// This module grants no OS capability and is not yet exposed by the MCP profile.
+// This module grants no OS capability; the owner independently admits effects.
 let K = import("src/browser_inspection.sapp");
 
 fn _fields(value, allowed) {
@@ -140,4 +140,19 @@ fn new(exchange) {
     fn active() { return state.current != nil; }
     return map{ open: open, step: step, close: close, active: active, abort: abort_session };
 }
-export new;
+fn catalog_entries() {
+    let opening = K.catalog_entries()[0];
+    opening.name = "browser_session_open";
+    opening.description = "Open one isolated caller-HTML page retained across steps. No external network or personal browser. Expires after 30 seconds idle or 5 minutes total. Keep the returned session_id and revision; never retry uncertain actions automatically.";
+    let identity = map{ type: "string", pattern: "^[0-9a-f]{32}$" };
+    let step = map{ name: "browser_session_step", open_world: false,
+        description: "Act on the same isolated page using its current revision. Stale revisions are refused before input. Returns the next revision, accessibility tree and optional PNG. Does not reload the page.",
+        input_schema: map{ type: "object", additionalProperties: false, required: ["session_id", "revision"], properties: map{
+            session_id: identity, revision: map{ type: "integer", minimum: 0, maximum: 9007199254740990 },
+            actions: opening.input_schema.properties.actions, screenshot: map{ type: "boolean", default: false } } } };
+    let closing = map{ name: "browser_session_close", open_world: false,
+        description: "Close the isolated page and release its browser. Only this connection's session may be closed.",
+        input_schema: map{ type: "object", additionalProperties: false, required: ["session_id"], properties: map{ session_id: identity } } };
+    return [opening, step, closing];
+}
+export new, catalog_entries;

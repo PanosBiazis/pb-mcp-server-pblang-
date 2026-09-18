@@ -1,6 +1,7 @@
 // Fixed isolated-browser MCP profile. Pure dispatch and validation; the injected
 // transport is an internal boundary, never an argument supplied by the caller.
 let K = import("src/browser_inspection.sapp");
+let S = import("src/browser_session.sapp");
 
 fn _error(id, code, message) { return map{ jsonrpc: "2.0", id: id, error: map{ code: code, message: message } }; }
 fn _result(id, result) { return map{ jsonrpc: "2.0", id: id, result: result }; }
@@ -19,16 +20,21 @@ fn _keys(value, allowed) {
     }
     return true;
 }
-fn _allowed(name) {
+fn _allowed(name, session) {
     if type(name) != "string" or len(name) > 128 { return false; }
     // Exact names: caller arguments, environment and broad catalog metadata
     // cannot grant a new capability to this deployment.
-    return name == "browser_inspect_html";
+    return name == "browser_inspect_html" or (session != nil and
+        (name == "browser_session_open" or name == "browser_session_step" or name == "browser_session_close"));
 }
-fn _call(name, args, request) {
+fn _call(name, args, request, session) {
+    if name == "browser_session_open" { return session.open(args); }
+    if name == "browser_session_step" { return session.step(args); }
+    if name == "browser_session_close" { return session.close(args); }
+    if session != nil and session.active() { throw "close the active session before stateless inspection"; }
     return K.inspect(args, request);
 }
-fn handle(message, request) {
+fn handle(message, request, session = nil) {
     if type(message) != "map" { return _error(nil, -32600, "Invalid request"); }
     let notification = not map_has(message, "id");
     let id = try message.id catch nil;
@@ -59,9 +65,10 @@ fn handle(message, request) {
         if not _keys(params, ["cursor", "_meta"]) { return _error(id, -32602, "Invalid list parameters"); }
         if map_has(params, "cursor") and params.cursor != "0" { return _error(id, -32602, "Invalid cursor"); }
         let entries = K.catalog_entries(); let descriptors = [];
+        if session != nil { for entry in S.catalog_entries() { array_push(entries, entry); } }
         for i len(entries) {
             let e = entries[i];
-            if not _allowed(e.name) { throw "browser catalog and allowlist disagree"; }
+            if not _allowed(e.name, session) { throw "browser catalog and allowlist disagree"; }
             descriptors[len(descriptors)] = map{ name: e.name, description: e.description,
                 inputSchema: e.input_schema,
                 annotations: map{ readOnlyHint: false, destructiveHint: false, openWorldHint: e.open_world } };
@@ -70,10 +77,10 @@ fn handle(message, request) {
     }
     if method == "tools/call" {
         if not _keys(params, ["name", "arguments", "_meta"]) { return _error(id, -32602, "Invalid call parameters"); }
-        if not _allowed(try params.name catch nil) { return _error(id, -32601, "Tool unavailable in browser deployment"); }
+        if not _allowed(try params.name catch nil, session) { return _error(id, -32601, "Tool unavailable in browser deployment"); }
         let args = try params.arguments catch map{};
-        let result = try _call(params.name, args, request) catch nil;
-        if result == nil { return _result(id, map{ isError: true, content: [map{ type: "text", text: "Invalid input or browser inspection failed" }] }); }
+        let result = try _call(params.name, args, request, session) catch nil;
+        if result == nil { return _result(id, map{ isError: true, content: [map{ type: "text", text: "Invalid input or browser operation failed. An action may have occurred; do not replay automatically." }] }); }
         let image = try result.image_data catch nil;
         if image != nil { map_remove(result, "image_data"); }
         let content = [map{ type: "text", text: json_stringify(result) }];

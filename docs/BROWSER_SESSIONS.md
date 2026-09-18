@@ -1,9 +1,22 @@
-# Retained browser sessions: implementation and remaining integration
+# Retained browser sessions over MCP
 
 The PBLang controller in `src/browser_session.sapp` can open a page, act on the
-same page in later steps and close it. A real isolated Chromium acceptance
-fixture verifies this behavior. **These operations are internal APIs; the
-installed MCP profile still exposes only `browser_inspect_html`.**
+same page in later steps and close it. The browser profile exposes
+`browser_session_open`, `browser_session_step` and `browser_session_close`,
+alongside the existing fresh-page `browser_inspect_html` tool. One retained
+session belongs to one MCP connection. Close it before a stateless inspection.
+
+Open with the existing HTML/viewport/script arguments, then use the returned
+`session_id` and `revision` in each step:
+
+```json
+{"session_id":"<returned identifier>","revision":0,"actions":[{"type":"click","x":30,"y":30}],"screenshot":true}
+```
+
+Use the newly returned revision for the next step. A failed operation may have
+already affected the page; never automatically replay it. Close with
+`{"session_id":"<returned identifier>"}`. No raw CDP command or caller URL is
+accepted. All page content is untrusted data.
 
 ## Controller contract
 
@@ -27,9 +40,11 @@ come from tool arguments or untrusted page content.
   requires a new connection. Dropping an in-memory reference is not reported
   as confirmed cleanup. Errors after an action acknowledge possible effects.
 
-Internal `PB.session.open/resume/commit/close/end/abort` messages are a contract
-for the future connection owner, not existing MCP methods. The owner must bind
-them independently to the original request, session identity and revision.
+Internal `PB.session.open/resume/commit/close/end/abort` messages are consumed by
+the connection owner in `transport/browser_guard.sapp`. They are not public MCP
+methods. The owner independently checks original arguments, session identity,
+revision, complete CDP plans and final response state. IDs come from the OS
+cryptographic random generator. Another MCP connection cannot acquire them.
 
 ## OS boundary
 
@@ -40,10 +55,26 @@ previous inspection finishes. It refuses changed HTML, dimensions, script
 policy and foreign sessions. All action parameters are checked again.
 
 Per-step sequence numbers restart, but CDP wire IDs increase across steps.
-Responses to old commands cannot satisfy a later step. Retention never extends
-the supplied deadline or resets cumulative receive/event budgets. The existing
-25-second contained-browser lifetime remains in effect. This is not yet a
-long-running browser session policy and does not add general PBLang limits.
+Responses to old commands cannot satisfy a later step. A new step gets the
+normal 20-second request deadline, bounded by the session's absolute expiry.
+Cumulative receive/event budgets are not reset. Default idle expiry is 30
+seconds; the absolute session lifetime is 300 seconds, also enforced by the
+browser scope. Successful steps refresh idle time only. Ping, malformed requests
+and rejected actions do not extend it. These are isolated-tool budgets, not
+general PBLang program limits.
+
+A watcher closes the scope and worker on idle expiry, absolute expiry or worker
+death, without waiting for another client request. Cancellation, disconnect and
+guard death also terminate owned processes. A persistent launch thread keeps
+the parent-death binding alive across requests: on Linux, that binding follows
+the creating thread, not merely the process ID. Shutdown joins that thread.
+
+Stateful screenshots reuse the same bounded worker so the page/controller
+survive. The allocator may therefore retain memory while the session is idle.
+The worker retires on idle expiry, disconnect, cancellation or failure; its
+768 MiB virtual-address limit remains. Explicit page close releases Chromium
+immediately; the worker may remain until idle expiry to support idempotent
+close. Stateless screenshot calls still retire their worker before success.
 
 ## Verification, 2026-09-18
 
@@ -53,29 +84,45 @@ environment, graphics and other effects denied. Imports remain allowed.
 Tests cover stale revisions, validation before effects, cleanup failures,
 late commit failures, admission ambiguity and refusal of unsafe reconnection.
 
-`tools/verify_browser_mcp.sapp` adds one internal-controller acceptance case to
-the existing real MCP tests. It uses only test-owned HTML, starts one isolated
-browser, verifies button state `0 -> 1 -> 2`, rejects an old revision before
-dispatch and confirms scope cleanup. The fixture uses the real PBLang
-controller and independently checked `BrowserScope`; its small owner adapter
-is test code, not the production connection manager.
+`tools/verify_browser_mcp.sapp` tests actual MCP open/step/close through the
+production connection manager using only test-owned HTML. It verifies page
+state `0 -> 1 -> 2`, rejects stale revisions, preserves the page across images,
+rejects implicit replacement, isolates clients and checks maximum action plans.
+It also exercises cancellation during an infinite event handler, idle and
+absolute expiry, client EOF, guard SIGKILL and worker death. Observed browser
+PIDs and cgroups must disappear. Shortened timer tests override constants only
+inside the acceptance harness; callers cannot supply those overrides.
 
-The candidate browser package built with 17 files and 33,559,260 bytes. Fourteen
-real-browser cases passed, including the retained-page fixture and the existing
-MCP cancellation, disconnect, signal, screenshot and input cases. No browser
-engine download was needed. The maintained transport/packaging runner passed
-157 tests, including the native controller suite. Lint passed for seven touched
-PBLang sources with analyzer/style warnings. Graphify refreshed its graph, but
-does not supply semantic coverage for these PBLang modules.
-This is functional Linux evidence, not a claim of
-speedup, zero overhead, universal compatibility or overall completion.
+The code closure now contains 18 files and 33,580,134 bytes; the existing pinned
+engine is reused. The transport/packaging runner passed 164 tests. Twenty-one real
+browser cases passed against the final candidate, including retained full-HD
+image acceptance. Four PBLang browser semantic suites also passed in a private
+package with effects denied. Lint completed for ten changed source/test files
+with analyzer/style warnings; Graphify refreshed its AST graph without semantic
+PBLang coverage.
 
-## Still required before exposing session tools
+After two retained full-HD image steps, the worker had 13,168 KiB RSS in each
+sample and stayed under its 768 MiB virtual-address ceiling. These are two
+post-operation observations, not peak or total session RAM, percentiles or a
+before/after efficiency claim. Holding a page keeps its browser and state alive
+until explicit close or expiry. No CPU/GPU/NPU speedup or zero overhead is claimed.
 
-Implement the production connection manager and MCP catalog/dispatch; issue
-random IDs; bind owner handshakes to client requests; coordinate cancellation,
-worker death, disconnect, idle/absolute expiry and cleanup races. Retaining
-state across screenshots also needs an explicit worker-memory lifecycle.
-Test these paths through actual MCP calls, then update the installed profile.
-Live URL navigation, service accounts and other operating systems remain
-separate unfinished requirements.
+The frozen candidate was installed locally with a private configuration backup
+and external manifest pin. All other profile settings were preserved. The exact
+configured command then completed discovery of all four tools, two steps on one
+page and explicit close with clean exit. The current model tool inventory still
+does not expose this server; a Codex reload may be needed before actual model
+tool calls. Direct launcher acceptance is not substituted for that client check.
+
+This is functional Linux evidence,
+not a claim of speedup, zero overhead, universal compatibility or completion of
+the overall PB-MCP project.
+
+## Remaining scope
+
+Live URL navigation and authenticated external browsing are not implemented by
+these HTML session tools. Service accounts, real desktop operations from the
+Codex client, other operating systems and the wider requested tool/product
+integration remain unfinished. No claim of complete security is made by these
+bounded acceptance cases. Engine freshness must still be checked before using
+untrusted pages; see [BROWSER_PROFILE.md](BROWSER_PROFILE.md).

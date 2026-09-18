@@ -9,9 +9,12 @@ import importlib.util
 import json
 import os
 import resource
+import secrets
+import subprocess
 from pathlib import Path
 import sys
 import threading
+import time
 
 
 def load(name):
@@ -25,17 +28,140 @@ S = load("browser_scope")
 E = load("browser_engine")
 G.REQUEST_SECONDS = 20
 G.OUTPUT_BYTES = 4194304
-FILES = {"pblang", "pblang.toml", "pblang.lock", "src/browser_inspection.sapp", "src/browser_protocol.sapp",
+FILES = {"pblang", "pblang.toml", "pblang.lock", "src/browser_inspection.sapp", "src/browser_protocol.sapp", "src/browser_session.sapp",
     "src/browser_image.sapp", "src/desktop_png.sapp", "stdlib/flate.sapp",
     "tools/browser_stdio.sapp", "transport/stdio_guard.py", "transport/browser_guard.py", "transport/browser_scope.py",
     "transport/browser_engine.py", "transport/browser_frontend.py", "transport/browser_bootstrap.py",
     "transport/browser_worker.py", "transport/documentation_child.py"}
 
+SESSION_TOOLS = {"browser_session_open", "browser_session_step", "browser_session_close"}
+SESSION_SECONDS = 300
+IDLE_SECONDS = 30
+
+
+class Sessions:
+    """One connection owner; no CDP pipe or lease is shared between clients."""
+    def __init__(self):
+        self.lock = threading.RLock(); self.scope = None; self.owner = None
+        self.identifier = None; self.revision = 0; self.closed_id = None
+        self.busy = False; self.broken = False; self.expires = 0; self.touched = time.monotonic()
+        self.shutdown = threading.Event()
+        self.watcher = threading.Thread(target=self.watch, daemon=True); self.watcher.start()
+
+    def bind(self, process):
+        with self.lock:
+            if self.broken: raise G.FrameError()
+            now = time.monotonic()
+            if self.scope is not None and (now >= self.expires or (not self.busy and now - self.touched >= IDLE_SECONDS)):
+                self.close(); raise G.FrameError()
+            if process is not self.owner:
+                if self.scope is not None: raise G.FrameError()
+                self.owner = process; self.closed_id = None; self.touched = time.monotonic()
+            self.busy = True
+
+    def close(self, process=None):
+        with self.lock:
+            if process is not None and process is not self.owner: return
+            if self.owner is not None and self.owner.poll() is None:
+                self.owner.kill(); self.owner.wait(timeout=2)
+            self.busy = False
+            if self.scope is not None:
+                try: self.scope.dispose()
+                except (OSError, ValueError, subprocess.SubprocessError):
+                    self.broken = True; raise
+                self.scope = None; self.identifier = None
+            self.owner = None; self.closed_id = None
+
+    def watch(self):
+        while not self.shutdown.wait(.1):
+            with self.lock:
+                expired = (self.owner is not None and self.owner.poll() is not None) or (self.scope is not None and time.monotonic() >= self.expires) or (
+                    self.owner is not None and not self.busy and time.monotonic() - self.touched >= IDLE_SECONDS)
+                if expired:
+                    try: self.close()
+                    except (OSError, ValueError, subprocess.SubprocessError): self.broken = True
+
+    def dispose(self):
+        self.shutdown.set()
+        try: self.close()
+        finally: self.watcher.join(timeout=5)
+
+    def control(self, job, command, original):
+        with self.lock:
+            if self.broken or job.cancelled or job.process is not self.owner: raise G.FrameError()
+            if set(command) != {"method", "params"} or type(command["params"]) is not dict: raise G.FrameError()
+            method = command["method"]; params = command["params"]
+            if method == "PB.session.open":
+                if job.tool != "browser_session_open" or job.phase is not None or self.scope is not None: raise G.FrameError()
+                if not S.same_json(S.arguments(params), S.arguments(original)): raise G.FrameError()
+                self.expires = time.monotonic() + SESSION_SECONDS
+                self.scope = S.BrowserScope(job.root, job.engine, job.version, original, min(job.deadline, self.expires), retain=True)
+                self.identifier = secrets.token_hex(16); self.revision = 0; job.phase = "opening"
+                return {"session_id": self.identifier}
+            if method == "PB.session.abort":
+                if job.tool != "browser_session_open" or job.phase not in (None, "opening"): raise G.FrameError()
+                if self.scope is not None and job.phase != "opening": raise G.FrameError()
+                if params: raise G.FrameError()
+                return self.end(job)
+            if self.scope is None or params.get("session_id") != self.identifier: raise G.FrameError()
+            if time.monotonic() >= self.expires: raise G.FrameError()
+            if method == "PB.session.resume":
+                if job.tool != "browser_session_step" or job.phase is not None: raise G.FrameError()
+                if type(original) is not dict or not set(original) <= {"session_id", "revision", "actions", "screenshot"}: raise G.FrameError()
+                expected = dict(original, actions=original.get("actions", []), screenshot=original.get("screenshot", False))
+                if not S.same_json(params, expected) or type(params.get("revision")) not in (int, float) or params["revision"] != self.revision: raise G.FrameError()
+                self.scope.deadline = min(job.deadline, self.expires)
+                self.scope.begin_step({"actions": params["actions"], "screenshot": params["screenshot"]})
+                self.revision += 1; job.phase = "stepping"
+                return {"ready": True}
+            if method == "PB.session.commit":
+                if job.phase not in ("opening", "stepping") or not S.same_json(params, {"session_id": self.identifier, "revision": self.revision}): raise G.FrameError()
+                if not self.scope.inspection_complete(): raise G.FrameError()
+                job.phase = "committed"; self.touched = time.monotonic()
+                return {"kept": True}
+            if method == "PB.session.close":
+                if job.tool != "browser_session_close" or job.phase is not None or not S.same_json(original, params) or set(params) != {"session_id"}: raise G.FrameError()
+                self.scope.deadline = min(job.deadline, self.expires); job.phase = "closing"
+                return {"closing": True}
+            if method == "PB.session.end":
+                if job.phase not in ("opening", "stepping", "closing") or set(params) != {"session_id"}: raise G.FrameError()
+                return self.end(job)
+            raise G.FrameError()
+
+    def end(self, job):
+        if self.scope is not None:
+            self.scope.dispose(); self.closed_id = self.identifier
+        self.scope = None; self.identifier = None; job.phase = "ended"; self.touched = time.monotonic()
+        return {"closed": True}
+
+    def browser(self, job, command):
+        with self.lock:
+            if self.broken or job.cancelled or job.process is not self.owner or self.scope is None or job.phase not in ("opening", "stepping", "closing"): raise G.FrameError()
+            scope = self.scope
+        # Do not hold the owner lock during I/O: cancellation must close pipes.
+        return scope.exchange(command, scope.step + 1)
+
+    def finish(self, job, frame, original):
+        with self.lock:
+            if self.broken or job.cancelled or job.process is not self.owner: raise G.FrameError()
+            if self.scope is not None and time.monotonic() >= self.expires: raise G.FrameError()
+            if job.phase not in (None, "committed", "ended"): raise G.FrameError()
+            result = frame.get("result", {})
+            success = type(result) is dict and result.get("isError") is False
+            if job.tool in SESSION_TOOLS and success:
+                data = result.get("structuredContent", {})
+                if type(data) is not dict: raise G.FrameError()
+                if job.tool == "browser_session_close":
+                    if self.scope is not None or type(original) is not dict or original.get("session_id") != self.closed_id or data.get("session_id") != self.closed_id or data.get("session_closed") is not True: raise G.FrameError()
+                elif job.phase != "committed" or self.scope is None or data.get("session_id") != self.identifier or not S.same_json(data.get("revision"), self.revision): raise G.FrameError()
+            self.busy = False
+
 
 class BrowserJob(G.Job):
-    def __init__(self, command, root, line, identifier, method, events, wake, process=None, *, engine, version):
+    def __init__(self, command, root, line, identifier, method, events, wake, process=None, *, engine, version, sessions):
         self.root = Path(root); self.engine = engine; self.version = version
         self.lock = threading.Lock(); self.cancelled = False; self.scope = None
+        self.sessions = sessions; self.phase = None; self.tool = None
         super().__init__(command, root, line, identifier, method, events, wake, process)
 
     def stop(self):
@@ -46,12 +172,18 @@ class BrowserJob(G.Job):
             if scope is not None:
                 scope.stop()
         finally:
-            super().stop()
+            try: self.sessions.close(self.process)
+            finally: super().stop()
 
     def exchange(self, line):
         original = G.decode(line)
-        body = super().exchange(line)
+        params = original.get("params", {})
+        arguments = params.get("arguments", {}) if type(params) is dict else None
+        self.tool = params.get("name") if type(params) is dict and original.get("method") == "tools/call" else None
+        completed = False; sequence = 0
         try:
+            self.sessions.bind(self.process)
+            body = super().exchange(line)
             while True:
                 if len(body) > G.OUTPUT_BYTES or not body.endswith(b"\n"):
                     raise G.FrameError()
@@ -63,26 +195,36 @@ class BrowserJob(G.Job):
                         raise G.FrameError()
                     if self.scope is not None and not self.scope.closed:
                         raise G.FrameError()
+                    self.sessions.finish(self, frame, arguments)
+                    completed = True
                     return body
-                params = original.get("params")
                 if (set(frame) != {"kind", "request_id", "seq", "command"}
                     or frame["kind"] != "pb_mcp.browser_cdp.v1"
                     or not G.valid_id(frame["request_id"]) or frame["request_id"] != self.identifier
                     or original.get("method") != "tools/call" or type(params) is not dict
-                    or params.get("name") != "browser_inspect_html"):
+                    or self.tool not in SESSION_TOOLS | {"browser_inspect_html"}
+                    or type(frame["seq"]) not in (int, float) or frame["seq"] != sequence + 1 or sequence >= 144):
                     raise G.FrameError()
-                with self.lock:
-                    if self.cancelled:
-                        raise G.FrameError()
-                    if self.scope is None:
-                        self.scope = S.BrowserScope(self.root, self.engine, self.version, params.get("arguments"), self.deadline)
-                result = self.scope.exchange(frame["command"], frame["seq"])
+                sequence += 1
+                command = frame["command"]
+                if type(command) is not dict or type(command.get("method")) is not str: raise G.FrameError()
+                if self.tool in SESSION_TOOLS:
+                    if command["method"].startswith("PB.session."):
+                        result = self.sessions.control(self, command, arguments)
+                    else: result = self.sessions.browser(self, command)
+                else:
+                    with self.lock:
+                        if self.cancelled or self.sessions.scope is not None: raise G.FrameError()
+                        if self.scope is None:
+                            self.scope = S.BrowserScope(self.root, self.engine, self.version, arguments, self.deadline)
+                    result = self.scope.exchange(command, sequence)
                 reply = json.dumps({"seq": frame["seq"], "ok": True, "result": result}, separators=(",", ":")).encode() + b"\n"
                 if len(reply) > G.OUTPUT_BYTES:
                     raise G.FrameError()
                 self.process.stdin.write(reply); self.process.stdin.flush()
                 body = self.process.stdout.readline(G.OUTPUT_BYTES + 1)
         finally:
+            if not completed: self.sessions.close(self.process)
             if self.scope is not None:
                 try:
                     self.scope.dispose()
@@ -120,9 +262,12 @@ def main():
         root = Path(__file__).absolute().parent.parent
         command = pinned_command(root, sys.argv[2])
         engine = Path(sys.argv[3]).absolute(); info = E.verify(engine, sys.argv[4])
-        factory = functools.partial(BrowserJob, engine=engine, version=info["version"])
-        return G.serve(command, root, job_factory=factory, cancel_on_eof=True, handle_signals=True)
-    except (OSError, ValueError, RecursionError, G.FrameError):
+        sessions = Sessions()
+        try:
+            factory = functools.partial(BrowserJob, engine=engine, version=info["version"], sessions=sessions)
+            return G.serve(command, root, job_factory=factory, cancel_on_eof=True, handle_signals=True)
+        finally: sessions.dispose()
+    except (OSError, ValueError, RecursionError, G.FrameError, subprocess.SubprocessError):
         print("PB-MCP isolated browser transport could not start", file=sys.stderr)
         return 1
 

@@ -86,6 +86,8 @@ def same_json(actual, expected):
         return type(actual) is dict and set(actual) == set(expected) and all(same_json(actual[key], value) for key, value in expected.items())
     if type(expected) in (int, float):
         return type(actual) in (int, float) and actual == expected
+    if type(expected) is list:
+        return type(actual) is list and len(actual) == len(expected) and all(same_json(a, b) for a, b in zip(actual, expected))
     return type(actual) is type(expected) and actual == expected
 
 
@@ -100,6 +102,7 @@ class BrowserScope:
         self.unit = "pb-mcp-browser-" + uuid.uuid4().hex
         self.env = {"PATH": "/usr/bin:/bin", "XDG_RUNTIME_DIR": "/run/user/" + str(os.getuid())}
         self.process = None; self.cancelled = False; self.lock = threading.Lock()
+        self.keeper = None; self.launched = threading.Event(); self.launch_failed = False
         self.stop_lock = threading.Lock(); self.stopped = False; self.cgroup = None
         self.pending = bytearray(); self.received = 0; self.events = 0
         self.step = 0; self.target = None; self.session = None; self.frame = None; self.closed = False
@@ -123,23 +126,49 @@ class BrowserScope:
         self.wire_base += self.step; self.step = 0; self.action_offset = 0
         self.methods = [item["method"] for item in plan] + METHODS[8:-1] + (["Page.captureScreenshot"] if screenshot else [])
 
+    def _spawn_locked(self):
+        self.process = subprocess.Popen(["/usr/bin/python3", "-I", "-B", str(self.root / "transport/browser_frontend.py"),
+            str(os.getpid()), str(self.engine), self.unit, "300" if self.retain else "25"], env=self.env, stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, start_new_session=True)
+        os.set_blocking(self.process.stdin.fileno(), False)
+        os.set_blocking(self.process.stdout.fileno(), False)
+
+    def _keep_parent_alive(self):
+        # Linux parent-death signals follow the creating thread. A per-request
+        # thread cannot own a browser that must outlive that request.
+        try:
+            with self.lock:
+                if self.cancelled: return
+                self._spawn_locked()
+        except (OSError, ValueError):
+            self.launch_failed = True
+        finally:
+            self.launched.set()
+        if self.process is not None:
+            self.process.wait()
+
     def start(self):
         with self.lock:
             if self.cancelled:
                 raise ValueError("browser cancelled")
             if self.process is not None:
                 return
-            self.process = subprocess.Popen(["/usr/bin/python3", "-I", "-B", str(self.root / "transport/browser_frontend.py"),
-                str(os.getpid()), str(self.engine), self.unit], env=self.env, stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, start_new_session=True)
-            os.set_blocking(self.process.stdin.fileno(), False)
-            os.set_blocking(self.process.stdout.fileno(), False)
+            if not self.retain:
+                self._spawn_locked(); return
+            if self.keeper is None:
+                self.keeper = threading.Thread(target=self._keep_parent_alive, daemon=True)
+                self.keeper.start()
+        if not self.launched.wait(max(0, self.deadline - time.monotonic())) or self.launch_failed or self.cancelled:
+            raise ValueError("browser launch failed or was cancelled")
 
     def stop(self):
         with self.stop_lock:
             if self.stopped:
                 return
             self._stop()
+            if self.keeper is not None:
+                self.keeper.join(timeout=2)
+                if self.keeper.is_alive(): raise ValueError("browser parent thread remained active")
             self.stopped = True
 
     def _stop(self):
@@ -240,7 +269,7 @@ class BrowserScope:
             raise ValueError("browser scope metadata bound")
         values = dict(line.split("=", 1) for line in output.decode().splitlines() if "=" in line)
         if any(values.get(key) != value for key, value in {"MemoryMax": "805306368", "MemorySwapMax": "0",
-                "TasksMax": "256", "CPUQuotaPerSecUSec": "1s", "RuntimeMaxUSec": "25s"}.items()):
+                "TasksMax": "256", "CPUQuotaPerSecUSec": "1s", "RuntimeMaxUSec": "5min" if self.retain else "25s"}.items()):
             raise ValueError("browser scope limits unavailable")
         group = values.get("ControlGroup", "")
         cgroup = self.group_path(group)

@@ -104,6 +104,6 @@ or zero overhead. Actions necessarily add CDP round trips and page processing.
 The unchanged no-action path still uses eleven commands (twelve with capture).
 Platform-wide performance and PB-MCP completion remain unverified.
 
-The next internal implementation supports the same page across multiple steps;
-see [retained-session contracts and acceptance](BROWSER_SESSIONS.md). This has
-not yet changed the installed MCP catalog or this tool's fresh-page behavior.
+The browser profile also supports the same page across multiple calls through
+separate session tools; see [retained-session contracts and acceptance](BROWSER_SESSIONS.md).
+The existing `browser_inspect_html` tool keeps its fresh-page behavior.
