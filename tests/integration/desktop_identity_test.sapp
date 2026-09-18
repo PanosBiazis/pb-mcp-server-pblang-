@@ -1,0 +1,27 @@
+let Identity = import("src/desktop_identity.sapp");
+let Worker = import("src/desktop_worker.sapp");
+fn check(ok, reason) { if not ok { throw "desktop identity: " + reason; } }
+let input = map{ clientInfo: map{ name: "Fixture client" }, _meta: map{ "pb-mcp/model": "Fixture model" } };
+let identity = Identity.from_initialize(input);
+check(Identity.valid(identity) and not identity.verified, "claims never authenticate");
+for invalid in [nil, true, 5, "", "line\nbreak", "\u001b[31mred", "invisible\u202eright", str_repeat("x", 81)] {
+    let label = Identity.from_initialize(map{ clientInfo: map{ name: invalid } });
+    check(Identity.valid(label), "invalid labels replaced safely");
+    check(label.client == "Not supplied" or label.client == "Unsupported label", "unsupported claim is not rendered");
+}
+let counters = map{ calls: 0, stops: 0 };
+let bridge = map{ catalog: fn() { return []; }, call: fn(name, args) { counters.calls = counters.calls + 1; return map{ ok: true }; },
+    local: map{ stop: fn() { counters.stops = counters.stops + 1; return map{ ok: true }; }, review: fn() { return map{ stopped: false }; } } };
+let worker = Worker.new(bridge);
+let params = json_parse(json_stringify(input)); params.protocolVersion = "2025-06-18";
+let response = worker.handle(map{ sequence: 1, channel: "mcp", message: map{
+    jsonrpc: "2.0", id: 1, method: "initialize", params: params } });
+check(response.view.connection_identity.model == "Fixture model", "successful initialization displays identity");
+response.view.connection_identity.model = "Tampered view";
+check(worker.view().connection_identity.model == "Fixture model", "view has no mutable authority");
+params._meta["pb-mcp/model"] = "Replacement";
+response = worker.handle(map{ sequence: 2, channel: "mcp", message: map{ jsonrpc: "2.0", id: 2, method: "initialize", params: params } });
+check(map_has(response.response, "error") and worker.view().connection_identity.model == "Fixture model", "duplicate initialization cannot replace identity");
+check(counters.calls == 0, "identity never invokes a desktop effect");
+worker.close(); check(counters.stops == 1, "normal stop preserved");
+print "desktop_identity_pass";

@@ -1,10 +1,12 @@
 // Local operator presentation and decision logic. The renderer supplies real
 // foreground/visibility observations; remote messages cannot call action().
+let Identity = import("src/desktop_identity.sapp");
 fn _integer(n, low, high) {
     return type(n) == "number" and n == num_floor(n) and n >= low and n <= high;
 }
 fn _valid(view) {
     if type(view) != "map" { return false; }
+    if map_has(view, "connection_identity") and not Identity.valid(view.connection_identity) { return false; }
     for key in ["stopped", "busy", "capture_enabled", "input_enabled"] {
         if type(try view[key] catch nil) != "bool" { return false; }
     }
@@ -50,11 +52,20 @@ fn new(send) {
     }
     fn snapshot() {
         let out = map{ stopped: state.stopped, status: state.note,
+            identity: "Client: Not supplied · Model: Not supplied\nClient declarations — identity not verified\nScope: X11 desktop; not restricted to one application\nActivity: waiting for connection",
             details: "No control request\n", review_token: "", sharing: false,
             can_share: false, can_approve: false, can_deny: false };
         if state.stopped { out.status = "Stopped — start a new local session to reconnect"; return out; }
         let v = state.view;
         if v == nil { return out; }
+        if map_has(v, "connection_identity") {
+            out.identity = "Client: " + v.connection_identity.client + " · Model: " + v.connection_identity.model
+                + "\nClient declarations — identity not verified\nScope: X11 desktop; not restricted to one application";
+        } else {
+            out.identity = "Client: Not supplied · Model: Not supplied\nClient declarations — identity not verified\nScope: X11 desktop; not restricted to one application";
+        }
+        if state.waiting or v.busy { out.identity = out.identity + "\nActivity: operation pending"; }
+        else { out.identity = out.identity + "\nActivity: waiting for next request"; }
         out.sharing = v.capture_enabled;
         out.status = if v.capture_enabled { "Screen sharing ON" } else { "Screen sharing OFF" };
         out.status = out.status + if v.active_control == 1 { " · Input control ON" } else { " · Input control OFF" };

@@ -1,6 +1,7 @@
 // Only the local transport may supply channel envelopes. Never expose handle()
 // directly to an MCP connection: its local channel is the operator's authority.
 let Protocol = import("src/desktop_protocol.sapp");
+let Identity = import("src/desktop_identity.sapp");
 
 fn _keys(value, allowed) {
     if type(value) != "map" { return false; }
@@ -13,7 +14,12 @@ fn _keys(value, allowed) {
 }
 fn new(bridge) {
     let session = Protocol.new(bridge);
-    let state = map{ sequence: 0, closed: false };
+    let state = map{ sequence: 0, closed: false, identity: nil };
+    fn view() {
+        let current = bridge.local.review();
+        if state.identity != nil { current.connection_identity = json_parse(json_stringify(state.identity)); }
+        return current;
+    }
     fn handle(envelope) {
         if state.closed { throw "desktop worker closed"; }
         if not _keys(envelope, ["sequence", "channel", "message"])
@@ -24,6 +30,10 @@ fn new(bridge) {
         let output = map{ response: nil };
         if envelope.channel == "mcp" {
             output.response = session.handle(envelope.message);
+            if state.identity == nil and (try envelope.message.method catch nil) == "initialize"
+                and (try output.response.result.serverInfo.name catch nil) == "pb-mcp-desktop-pblang" {
+                state.identity = Identity.from_initialize(envelope.message.params);
+            }
         } elif envelope.channel == "local" {
             let command = envelope.message;
             if not _keys(command, ["action", "review_token", "nonce", "enabled", "foreground"]) {
@@ -44,10 +54,10 @@ fn new(bridge) {
             } else { throw "unsupported operator message"; }
         } else { throw "invalid private channel"; }
         return map{ sequence: state.sequence, channel: envelope.channel,
-            response: output.response, view: bridge.local.review() };
+            response: output.response, view: view() };
     }
     fn close() { state.closed = true; return session.disconnect(); }
-    return map{ handle: handle, close: close, view: bridge.local.review };
+    return map{ handle: handle, close: close, view: view };
 }
 fn serve(bridge) {
     let worker = new(bridge);
