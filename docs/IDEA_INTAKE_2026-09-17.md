@@ -43,3 +43,21 @@ credentials; extend independently implemented neural/data helpers; validate
 Windows/macOS/Android hosts. Existing broad PB-MCP availability must continue
 to distinguish complete, planning-only, blocked and missing functionality.
 No claim of PBLang 1.0.0 readiness or universal platform support is made.
+
+
+## 2026-09-18: supplied PBLang AST graphs implemented
+
+The Graphify idea now has an independently implemented `pblang_source_graph`
+tool in PBLang. It reuses the self-hosted parser and emits structural containment
+and exact supplied-module import links without executing source, following
+imports or inventing resolved dynamic calls. The Graphify node/link export was
+queried by the installed Graphify tool against synthetic source. This does not
+replace Graphify's built-in analyzer or complete automatic whole-project indexing.
+See [SOURCE_GRAPH.md](SOURCE_GRAPH.md) for contracts, privacy, tested bounds and
+measured cost. No additional disk sweep or marketplace intake was performed in
+this slice; the earlier inventory remains partial.
+
+Desktop/master control now has a separate contained implementation, synthetic
+tests and an installed but disabled client entry; personal enrollment has not
+completed. ChatGPT integration is deferred in favor of local Codex without an
+OpenAI API key. These updates supersede older status observations above.

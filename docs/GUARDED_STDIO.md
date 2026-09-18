@@ -1,6 +1,6 @@
 # Guarded local MCP transport
 
-The Linux Codex installation exposes seven numeric/document/graph tools from
+The Linux Codex installation exposes eight numeric/document/graph tools from
 PBLang through `transport/stdio_guard.py`. The Python standard-library adapter
 is a temporary OS boundary: the retained PBLang `read_line()` currently takes
 no arguments and allocates a complete line before returning it. No Rust was
@@ -28,7 +28,7 @@ compiler/language limits or restrictions on ordinary PBLang programs.
 
 The cancellation behavior follows the [MCP cancellation specification](https://modelcontextprotocol.io/specification/2025-06-18/basic/utilities/cancellation).
 Already-completed and unknown requests are ignored; cancellation cannot undo a
-completed result. No automatic retry is performed. These seven tools have no
+completed result. No automatic retry is performed. These eight tools have no
 external effects. Reusing a worker for future stateful/effectful tools requires
 a separate review and cannot inherit this deployment's approval.
 
@@ -41,8 +41,11 @@ itself can access OS pipes/processes and the installed release; this is not a
 claim that its interpreter has an OS-enforced filesystem sandbox.
 
 Deployment uses an owner-only frozen release, exact relative SHA-256 inventory,
-no symlinks and no dependencies in its minimal manifest. Each startup verifies
-the expected seven release files (including the runtime and guard). This
+no symlinks and one fixed compiler dependency in its minimal manifest. Each
+startup verifies eleven release files (including runtime, guard, portable lock
+and two self-hosted compiler modules). `tools/build_offline_release.py` constructs
+this closure; build-only lock-publisher modules are not deployed. The source
+graph parser loads lazily. See [SOURCE_GRAPH.md](SOURCE_GRAPH.md). This
 detects changes relative to that local manifest; it is not a publisher signature
 or protection from a compromised owning user/kernel. Python and `prlimit` are
 trusted system dependencies, not bundled or covered by that release manifest.
@@ -60,7 +63,7 @@ The installed Codex entry changed only its PB-MCP table, with a private local
 backup; other configured tools/settings were preserved. Existing conversations
 may still require a client reload to refresh discovery.
 
-## Validation and measurements
+## Historical seven-tool validation and measurements
 
 Seven selected PBLang suites passed in an isolated dependency snapshot: neural
 preprocessing, knowledge computation, normal registry integration, interop,
@@ -98,12 +101,16 @@ claimed. Worker reuse improved on the initial disposable-per-request design
 This is a tested local Linux transport, not Windows/macOS/Android containment
 or a completed ChatGPT connection. No network listener or tunnel was opened.
 The [OpenAI tunnel setup](https://developers.openai.com/api/docs/guides/secure-mcp-tunnels)
-requires Platform sign-in, a tunnel ID and runtime credentials; the browser is
-waiting for user sign-in. Credentials must not be sent in chat or committed.
+is separate from local Codex stdio. The user deferred ChatGPT integration in
+favor of local Codex without an OpenAI API key. Browser sign-in does not connect
+this server. Credentials must not be sent in chat or committed.
 
-Desktop/master control, browser/service adapters, broader idea migration,
-Graphify PBLang parsing and actual multi-platform verification remain separate
-implementation stages. No EnterpriseOrg server or read-only source tree was used
+Desktop/master control has a separate contained local implementation and
+installation; it remains disabled pending successful personal enrollment.
+Browser/service adapters, broader idea migration, automatic project indexing,
+resolved call graphs and actual multi-platform verification remain separate
+work. Supplied PBLang source now has an AST structure graph tool; its current
+validation and measurements are in [SOURCE_GRAPH.md](SOURCE_GRAPH.md). No EnterpriseOrg server or read-only source tree was used
 for execution or modified. The primary agent performed the scoped review under
 the user's instruction to proceed; Daybreak was not called again. Neither
 these tests nor that review establish general production readiness.

@@ -4,14 +4,15 @@ The guarded local deployment and cancellation contract are documented in
 [GUARDED_STDIO.md](GUARDED_STDIO.md). Neural preprocessing is now included;
 see [NEURAL_PREPROCESS.md](NEURAL_PREPROCESS.md).
 
-Seven independently implemented PBLang tools are available in the normal server
-catalog and through `tools/offline_stdio.sapp`. The latter imports only
-`src/offline_protocol.sapp`, `src/knowledge_compute_tools.sapp` and
-`src/neural_preprocess.sapp`. It does not
+Eight independently implemented PBLang tools are available in the normal server
+catalog and through `tools/offline_stdio.sapp`. The latter uses the fixed protocol/knowledge/neural modules and lazily loads
+`src/source_graph.sapp` plus two self-hosted compiler modules for AST extraction.
+See [SOURCE_GRAPH.md](SOURCE_GRAPH.md). It does not
 import the normal router, provider modules, database drivers or desktop bridges.
 
 | Tool | Actual behavior | Request bounds |
 | --- | --- | --- |
+| `pblang_source_graph` | Supplied-module AST structure, call syntax and exact literal import links; no source execution | 64 modules; 64 KiB/module and 256 KiB total UTF-8; 32,768 tokens; 2,048 nodes |
 | `documentation_search` | Literal, case-insensitive term ranking; exact library/version filters; stable input-order ties; identifiers and scores only | 256 documents; 16,384 characters per body; 262,144 aggregate body/title characters; 32 distinct query terms; 50 results |
 | `knowledge_graph_path` | Iterative shortest unweighted path; directed by default; optional undirected edges; cycle-safe | 2,048 unique scalar node IDs; 8,192 edges; 128 characters per ID |
 | `browser_metrics_summary` | HTTP status counts, failed requests, transfer bytes, mean and nearest-rank p95 duration | 4,096 numeric records; no URLs, headers or bodies |
@@ -32,7 +33,8 @@ It does not download current documentation, infer a compatible version or
 provide semantic/vector search. Document IDs must be unique across the batch.
 An absent graph path has `found:false`, empty `path`, and `distance:null`.
 Graphify exports require a caller projection to scalar `nodes` and
-`edges:[{source,target}]`; this is not Graphify source indexing or AST analysis.
+`edges:[{source,target}]`; that path tool itself does not parse source. The separate
+`pblang_source_graph` tool now provides supplied-source AST structure graphs.
 Browser durations may overlap; their sum is not page-load duration. Empty
 request sets have null mean/p95. Dense inference loads no model file, changes
 no weights and performs no training. It has a deterministic CPU path; no GPU
@@ -44,10 +46,10 @@ text grants permissions or overrides client instructions.
 
 ## Direct stdio profile (superseded for the Codex installation)
 
-Freeze the three modules, entrypoint and exact retained runtime in an owner-only
-release directory. Record relative-file SHA-256 values, verify them before
-activation and use an absolute entrypoint and exact release working directory.
-The deployment needs only a minimal package manifest, with no dependencies.
+The historical direct profile used three modules, an entrypoint and the retained
+runtime without package dependencies. The current eight-tool release uses
+`tools/build_offline_release.py`, including a fixed compiler dependency and
+portable lock; see GUARDED_STDIO.md.
 It runs PBLang source on the retained host; it is not a Rust-free runtime.
 
 The earlier, directly launched profile used the following shape. The Codex
@@ -63,7 +65,7 @@ installation now uses the guarded profile described in GUARDED_STDIO.md:
 
 This is one command; placeholders are replaced by local absolute paths during
 installation. Do not use `--allow-all` or inherit legacy effect-enabling
-variables. The server-owned seven-name allowlist covers discovery and calls;
+variables. The server-owned eight-name allowlist covers discovery and calls;
 client-side filtering alone is not an authorization boundary. No principal is
 read from the environment. Unknown methods/tools, malformed IDs, additional
 tool properties and unsupported shapes fail without echoing argument values
@@ -117,10 +119,9 @@ client restart/reload may be required to discover changed tools; subprocess
 validation does not prove that an already-running chat refreshed its tools.
 Other enabled plugins remain separate connections with their own permissions.
 
-ChatGPT setup is not complete. The Platform tunnel settings require sign-in in
-the currently inspected browser; no tunnel,
-new key, external endpoint or public listener was created. OpenAI documents
-Secure MCP Tunnels as an option for private servers, but this preview's framing
-and containment contract must be extended and reviewed before remote exposure.
+ChatGPT connection is deferred by the user in favor of local Codex without an
+OpenAI API key. Browser sign-in is not server integration. No new key, external
+endpoint or public listener is required for this local profile. Any later
+ChatGPT/tunnel transport is separate work and needs its own verified contract.
 See [Codex MCP](https://developers.openai.com/codex/mcp) and
 [Secure MCP Tunnels](https://developers.openai.com/api/docs/guides/secure-mcp-tunnels).

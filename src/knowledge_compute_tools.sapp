@@ -209,11 +209,12 @@ fn _schemas() {
             activation: map{ type: "string", enum: ["linear", "relu", "sigmoid"] } }, ["input", "weights", "bias"]),
         neural_minmax_fit: _o(map{ samples: matrix }, ["samples"]),
         neural_minmax_transform: _o(map{ samples: matrix, calibration: calibration, clip: map{ type: "boolean" } }, ["samples", "calibration"]),
-        neural_softmax: _o(map{ logits: _a(sample, 65536, 1), temperature: _n(0.000001, 1000000) }, ["logits"])
+        neural_softmax: _o(map{ logits: _a(sample, 65536, 1), temperature: _n(0.000001, 1000000) }, ["logits"]),
+        pblang_source_graph: _o(map{ modules: _a(_o(map{ id: _s(128), source: _s(65536, 0) }, ["id", "source"]), 64, 1) }, ["modules"])
     };
 }
 fn implemented_tools() { return ["documentation_search", "knowledge_graph_path", "browser_metrics_summary", "neural_dense_forward",
-    "neural_minmax_fit", "neural_minmax_transform", "neural_softmax"]; }
+    "neural_minmax_fit", "neural_minmax_transform", "neural_softmax", "pblang_source_graph"]; }
 fn catalog_entries() {
     let names = implemented_tools(); let schemas = _schemas(); let out = [];
     let descriptions = [
@@ -223,7 +224,8 @@ fn catalog_entries() {
         "Compute one dense neural layer from caller-supplied numeric weights, bias and input with linear, ReLU or stable sigmoid activation; CPU-only, without loading files or training.",
         "Fit per-feature min/max calibration on supplied numeric training samples; at most 65,536 cells with equal row widths. Returns calibration for reuse without loading or training a model.",
         "Transform supplied samples using supplied min/max calibration without refitting; at most 65,536 cells. Constant columns use denominator 1; extrapolation is default, clipping is explicit.",
-        "Compute stable softmax over supplied logits with optional positive temperature; CPU-only normalized weights, not a claim of calibrated confidence. No model loading or training."
+        "Compute stable softmax over supplied logits with optional positive temperature; CPU-only normalized weights, not a claim of calibrated confidence. No model loading or training.",
+        "Parse supplied PBLang modules into a Graphify-compatible AST structure graph with callable/call-syntax containment and exact supplied-module import links. Does not execute source, open imports or resolve dynamic call targets."
     ];
     for i len(names) { out[len(out)] = map{ name: names[i], category: "knowledge-compute", profile: "core-code", read_only: true,
         destructive: false, open_world: false, source: "src/knowledge_compute_tools.sapp", description: descriptions[i], input_schema: schemas[names[i]] }; }
@@ -233,7 +235,7 @@ fn functional_records() {
     let names = implemented_tools(); let schemas = _schemas(); let out = [];
     for i len(names) { out[len(out)] = map{ name: names[i], status: "complete", public_mcp: true,
         input_schema: schemas[names[i]], reason: "offline native PBLang computation on bounded caller data",
-        evidence_ids: ["pb_mcp_knowledge_compute:positive", "pb_mcp_knowledge_compute:negative", "pb_mcp_knowledge_compute:protocol", "pb_mcp_neural_preprocess:regression"] }; }
+        evidence_ids: if names[i] == "pblang_source_graph" { ["pb_mcp_source_graph:positive", "pb_mcp_source_graph:negative", "pb_mcp_source_graph:privacy", "pb_mcp_source_graph:graphify"] } else { ["pb_mcp_knowledge_compute:positive", "pb_mcp_knowledge_compute:negative", "pb_mcp_knowledge_compute:protocol", "pb_mcp_neural_preprocess:regression"] } }; }
     return out;
 }
 fn call_knowledge_compute(tool, args) {
@@ -244,6 +246,10 @@ fn call_knowledge_compute(tool, args) {
     if tool == "neural_minmax_fit" { return NEURAL.minmax_fit(args); }
     if tool == "neural_minmax_transform" { return NEURAL.minmax_transform(args); }
     if tool == "neural_softmax" { return NEURAL.softmax(args); }
+    if tool == "pblang_source_graph" {
+        let SOURCE_GRAPH = import("src/source_graph.sapp");
+        return SOURCE_GRAPH.source_graph(args);
+    }
     return nil;
 }
 export implemented_tools, catalog_entries, functional_records, call_knowledge_compute,

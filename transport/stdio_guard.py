@@ -26,7 +26,11 @@ WRITE_SECONDS = 5.0
 FILES = {
     "pblang",
     "pblang.toml",
+    "pblang.lock",
     "src/knowledge_compute_tools.sapp",
+    "src/source_graph.sapp",
+    "stdlib/compiler/tokenizer.sapp",
+    "stdlib/compiler/parser.sapp",
     "src/neural_preprocess.sapp",
     "src/offline_protocol.sapp",
     "tools/offline_stdio.sapp",

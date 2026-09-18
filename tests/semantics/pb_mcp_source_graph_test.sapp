@@ -1,0 +1,65 @@
+let G = import("src/source_graph.sapp");
+let K = import("src/knowledge_compute_tools.sapp");
+let MCP = import("src/offline_protocol.sapp");
+fn expect(value, message) { if not value { throw "FAIL " + message; } }
+fn rejected(work) { return try { work(); false } catch true; }
+fn one(source) { return map{ modules: [map{ id: "main.sapp", source: source }] }; }
+fn labels(result, kind) {
+    let values = [];
+    for node in result.graph.nodes { if node.kind == kind { array_push(values, node.label); } }
+    return values;
+}
+
+let input = map{ modules: [
+    map{ id: "main.sapp", source: "let Lib = import(\"lib.sapp\");\nfn outer(x) { fn nested() { return x; } return Lib.run(nested()); }\nexport outer;" },
+    map{ id: "lib.sapp", source: "fn run(x) { return x; } export run;" }
+] };
+let result = G.source_graph(input);
+expect(labels(result, "callable_ast") == ["outer", "nested", "run"], "nested callable extraction");
+expect(labels(result, "call_syntax") == ["import", "Lib.run", "nested"], "call syntax from parser");
+let imports = [];
+for edge in result.graph.links { if edge.relation == "imports_literal" { array_push(imports, edge); } }
+expect(len(imports) == 1 and imports[0].target == "m1", "literal module import edge");
+expect(result.graph.directed and not result.graph.multigraph and not result.call_target_resolution, "honest graph semantics");
+expect(result == G.source_graph(input), "deterministic traversal");
+let projection = map{ nodes: [], edges: [], start: "m0", end: "m1" };
+for node in result.graph.nodes { array_push(projection.nodes, node.id); }
+for edge in result.graph.links { array_push(projection.edges, map{ source: edge.source, target: edge.target }); }
+expect(K.knowledge_graph_path(projection).distance == 2, "path-tool interoperability");
+result.graph.nodes[0].label = "changed";
+expect(input.modules[0].id == "main.sapp", "detached graph output");
+
+let inert = G.source_graph(one("// fn fake() { malicious(); }\nlet text=\"fn also_fake() { run(); }\"; fn real() { return 1; }"));
+expect(labels(inert, "callable_ast") == ["real"] and len(labels(inert, "call_syntax")) == 0, "comments and strings are not code");
+let sensitive = G.source_graph(one("let secret=\"PRIVATE_LITERAL_928\"; let M=import(\"/private/PRIVATE_PATH_928\"); fn f() { return fs_write(\"PRIVATE_TARGET_928\",secret); }"));
+let encoded = json_stringify(sensitive);
+expect(not str_contains(encoded, "PRIVATE_") and sensitive.unresolved_imports == 1, "literal/import content is not exposed");
+expect(not sensitive.effect_performed and not sensitive.network_used and not sensitive.instructions_from_data, "source stays data");
+let dynamic = G.source_graph(one("let f=fn(x) { return x; }; (fn() { return f; })()(1);"));
+expect(dynamic.computed_calls > 0 and len(labels(dynamic, "callable_ast")) == 2, "anonymous and computed calls");
+expect(len(G.source_graph(one("")).graph.nodes) == 1, "empty module");
+expect(G.source_graph(map{ modules: [map{ id: "πηγή.sapp", source: "fn f() { return 1; }" }] }).graph.nodes[0].label == "πηγή.sapp", "Unicode logical module id");
+expect(len(G.source_graph(one("let x=\"" + str_repeat("{", 100) + "\";")).graph.nodes) == 1, "delimiters in strings are inert");
+
+for bad in ["let x=0x;", "fn f( {", "let x=\"unterminated", "(", "[)", "/* unfinished"] {
+    expect(rejected(fn() { G.source_graph(one(bad)); }), "malformed source rejected");
+}
+for id in ["../private.sapp", "/private.sapp", "C:\\private.sapp", "a//b.sapp", "a/./b.sapp", "x\n.sapp", "<script>.sapp"] {
+    expect(rejected(fn() { G.source_graph(map{ modules: [map{ id: id, source: "" }] }); }), "unsafe logical id rejected");
+}
+expect(rejected(fn() { G.source_graph(map{ modules: [input.modules[0], input.modules[0]] }); }), "duplicate ids rejected");
+expect(rejected(fn() { G.source_graph(map{ modules: [], extra: true }); }), "unknown arguments rejected");
+expect(rejected(fn() { G.source_graph(map{ modules: [] }); }), "empty batch rejected");
+expect(rejected(fn() { G.source_graph(one(str_repeat(" ", 65537))); }), "source byte bound");
+expect(rejected(fn() { G.source_graph(one("//" + str_repeat("π", 32768))); }), "UTF-8 byte bound");
+expect(rejected(fn() { G.source_graph(one(str_repeat("(", 65) + "1" + str_repeat(")", 65))); }), "pre-parser nesting bound");
+expect(rejected(fn() { G.source_graph(one(str_repeat("0;", 17000))); }), "aggregate token bound");
+expect(rejected(fn() { G.source_graph(one(str_repeat("f();", 2048))); }), "graph node bound");
+let large = [];
+for i 5 { array_push(large, map{ id: "m" + str(i) + ".sapp", source: "//" + str_repeat("x", 60000) }); }
+expect(rejected(fn() { G.source_graph(map{ modules: large }); }), "aggregate source byte bound");
+let after = G.source_graph(one("fn valid() { return 1; }"));
+expect(labels(after, "callable_ast") == ["valid"], "recovery after rejected request");
+let denied = MCP.handle(map{ jsonrpc: "2.0", id: 7, method: "tools/call", params: map{ name: "pblang_source_graph", arguments: one("fn PRIVATE_PARSE_928(") } });
+expect(denied.result.isError and not str_contains(json_stringify(denied), "PRIVATE_PARSE_928"), "fixed protocol error");
+print "pb_mcp_source_graph_pass";
