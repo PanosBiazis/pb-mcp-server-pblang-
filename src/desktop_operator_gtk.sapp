@@ -1,0 +1,155 @@
+// GTK4 renderer and temporary libc socket boundary. All policy is PBLang.
+// fd 0 must be the dedicated inherited operator socket, never MCP stdin.
+let Operator = import("src/desktop_operator.sapp");
+fn _library(name) {
+    for arch in ["x86_64-linux-gnu", "aarch64-linux-gnu"] {
+        for prefix in ["/usr/lib/", "/lib/"] {
+            let path = prefix + arch + "/" + name;
+            if fs_exists(path) { return ffi_load(path); }
+        }
+    }
+    throw "required system UI library is unavailable";
+}
+fn run() {
+    if platform() != "linux" { throw "verified operator backend requires Linux"; }
+    let gtk = _library("libgtk-4.so.1"); let glib = _library("libglib-2.0.so.0");
+    let libc = _library("libc.so.6");
+    let abi = ffi_load(cwd() + "/transport/operator_gtk_abi.so");
+    fn g(name, signature, args) {
+        // GTK gboolean is a C int, not the C _Bool ABI used by the host's bool.
+        let native_args = [];
+        for arg in args {
+            if type(arg) == "bool" {
+                if arg { array_push(native_args, 1); } else { array_push(native_args, 0); }
+            } else { array_push(native_args, arg); }
+        }
+        let native_signature = str_replace_all(signature, "bool", "i32");
+        if str_ends_with(signature, "->void") {
+            return ffi_call_typed(abi, "pbui_" + name, str_replace_all(native_signature, "->void", "->i32"), native_args);
+        }
+        if str_ends_with(signature, "->bool") { return ffi_call_typed(gtk, name, native_signature, native_args) != 0; }
+        return ffi_call_typed(gtk, name, signature, args);
+    }
+    fn c(name, signature, args) { return ffi_call_typed(libc, name, signature, args); }
+    fn send(message) {
+        let text = json_stringify(message) + "\n"; let size = len(str_to_bytes(text));
+        if size > 4096 or ffi_call_typed(abi, "pbui_send", "string->i64", [text]) != size {
+            throw "operator pipe unavailable";
+        }
+    }
+    let model = Operator.new(send);
+    let resources = map{ window: 0, buffer: 0 };
+    let phase = "initialize";
+    fn render() {
+        if not g("gtk_init_check", "->bool", []) { throw "display unavailable"; }
+        phase = "window";
+        let window = g("gtk_window_new", "->ptr", []); resources.window = window;
+        g("gtk_window_set_title", "ptr,string->void", [window, "PB-MCP Local Control"]);
+        g("gtk_window_set_hide_on_close", "ptr,bool->void", [window, true]);
+        g("gtk_window_set_default_size", "ptr,i32,i32->void", [window, 520, 420]);
+        let box = g("gtk_box_new", "i32,i32->ptr", [1, 12]);
+        phase = "margins";
+        for side in ["top", "bottom", "start", "end"] {
+            g("gtk_widget_set_margin_" + side, "ptr,i32->void", [box, 18]);
+        }
+        fn label(text) {
+            let widget = g("gtk_label_new", "string->ptr", [text]);
+            g("gtk_label_set_wrap", "ptr,bool->void", [widget, true]);
+            g("gtk_box_append", "ptr,ptr->void", [box, widget]); return widget;
+        }
+        let status = label("Connecting to local session…");
+        phase = "labels";
+        label("Screen content may be sent to your AI provider. Approve only the control you intend to grant.");
+        let details = label("No control request");
+        let nonce = g("gtk_entry_new", "->ptr", []);
+        phase = "entry";
+        g("gtk_entry_set_visibility", "ptr,bool->void", [nonce, false]);
+        g("gtk_entry_set_max_length", "ptr,i32->void", [nonce, 256]);
+        g("gtk_entry_set_placeholder_text", "ptr,string->void", [nonce, "Local unlock code"]);
+        g("gtk_box_append", "ptr,ptr->void", [box, nonce]);
+        let actions = [];
+        phase = "buttons";
+        for item in [["share", "Toggle screen sharing"], ["approve", "Approve displayed request"], ["deny", "Deny / revoke input"], ["stop", "STOP — disconnect immediately"]] {
+            let button = g("gtk_toggle_button_new_with_label", "string->ptr", [item[1]]);
+            g("gtk_box_append", "ptr,ptr->void", [box, button]);
+            array_push(actions, map{ name: item[0], widget: button });
+        }
+        g("gtk_window_set_child", "ptr,ptr->void", [window, box]);
+        g("gtk_window_present", "ptr->void", [window]);
+        phase = "channel";
+        let buffer = c("calloc", "i64,i64->ptr", [4097, 1]); resources.buffer = buffer;
+        if buffer == 0 { throw "operator read buffer unavailable"; }
+        let pending = ""; let last_heartbeat = 0; let last_review = 0;
+        let previous_token = ""; let visible_once = false;
+        while not model.snapshot().stopped {
+            phase = "events";
+            for iteration 16 {
+                if ffi_call_typed(glib, "g_main_context_iteration", "ptr,i32->i32", [0, 0]) == 0 { break; }
+            }
+            let visible = g("gtk_widget_get_visible", "ptr->bool", [window]);
+            let surface = g("gtk_native_get_surface", "ptr->ptr", [window]);
+            let flags = 1;
+            if surface != 0 { flags = g("gdk_toplevel_get_state", "ptr->i32", [surface]); }
+            let shown = visible and surface != 0 and bit_and(flags, 65537) == 0
+                and g("gdk_surface_get_mapped", "ptr->bool", [surface]);
+            if shown { visible_once = true; }
+            elif visible_once { model.stop(); break; }
+            let foreground = shown and g("gtk_window_is_active", "ptr->bool", [window]);
+            phase = "receive";
+            c("memset", "ptr,i32,i64->ptr", [buffer, 0, 4097]);
+            let count = ffi_call_typed(abi, "pbui_receive", "ptr->i64", [buffer]);
+            if count == 0 { model.stop(); break; }
+            if count > 0 {
+                if count > 4096 { throw "operator read overflow"; }
+                let chunk = ffi_call_typed(abi, "pbui_text", "ptr->string", [buffer]);
+                if len(str_to_bytes(chunk)) != count or len(pending) + len(chunk) > 16384 { throw "invalid operator frame"; }
+                pending = pending + chunk;
+                let newline = str_index_of(pending, "\n");
+                while newline >= 0 {
+                    model.receive(json_parse(str_slice(pending, 0, newline)));
+                    pending = str_slice(pending, newline + 1, len(pending));
+                    newline = str_index_of(pending, "\n");
+                }
+            }
+            let view = model.snapshot();
+            phase = "update";
+            if view.review_token != previous_token {
+                g("gtk_editable_set_text", "ptr,string->void", [nonce, ""]);
+                previous_token = view.review_token;
+            }
+            g("gtk_label_set_text", "ptr,string->void", [status, view.status]);
+            g("gtk_label_set_text", "ptr,string->void", [details, view.details]);
+            g("gtk_widget_set_sensitive", "ptr,bool->void", [nonce, view.can_approve and foreground]);
+            // Stop is inspected first, even if several buttons were activated.
+            let order = [3, 2, 0, 1];
+            for index in order {
+                let a = actions[index];
+                let enabled = a.name == "stop" or (a.name == "deny" and view.can_deny)
+                    or (a.name == "share" and view.can_share and foreground)
+                    or (a.name == "approve" and view.can_approve and foreground);
+                if g("gtk_toggle_button_get_active", "ptr->bool", [a.widget]) {
+                    g("gtk_toggle_button_set_active", "ptr,bool->void", [a.widget, false]);
+                    let secret = "";
+                    if a.name == "approve" { secret = g("gtk_editable_get_text", "ptr->string", [nonce]); }
+                    if a.name == "approve" { g("gtk_editable_set_text", "ptr,string->void", [nonce, ""]); }
+                    if enabled { model.action(a.name, secret, foreground); }
+                }
+                g("gtk_widget_set_sensitive", "ptr,bool->void", [a.widget, enabled]);
+            }
+            if shown and not model.snapshot().stopped {
+                let now = now_ms();
+                if now - last_heartbeat >= 200 { send(map{ action: "heartbeat" }); last_heartbeat = now; }
+                if now - last_review >= 1000 { send(map{ action: "review" }); last_review = now; }
+            }
+            sleep_ms(25);
+        }
+        return true;
+    }
+    let ok = try render() catch false;
+    model.stop();
+    if resources.window != 0 { try g("gtk_window_destroy", "ptr->void", [resources.window]) catch nil; }
+    if resources.buffer != 0 { try c("free", "ptr->void", [resources.buffer]) catch nil; }
+    ffi_close(abi); ffi_close(libc); ffi_close(glib); ffi_close(gtk);
+    if not ok { throw "local operator closed after a UI or channel failure: " + phase; }
+}
+export run;

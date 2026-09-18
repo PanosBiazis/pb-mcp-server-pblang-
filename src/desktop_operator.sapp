@@ -1,0 +1,93 @@
+// Local operator presentation and decision logic. The renderer supplies real
+// foreground/visibility observations; remote messages cannot call action().
+fn _integer(n, low, high) {
+    return type(n) == "number" and n == num_floor(n) and n >= low and n <= high;
+}
+fn _valid(view) {
+    if type(view) != "map" { return false; }
+    for key in ["stopped", "busy", "capture_enabled", "input_enabled"] {
+        if type(try view[key] catch nil) != "bool" { return false; }
+    }
+    if not _integer(try view.active_control catch nil, 0, 1)
+        or not _integer(try view.pending_control catch nil, 0, 1)
+        or type(try view.review_token catch nil) != "string" or len(view.review_token) > 128 { return false; }
+    let c = try view.control catch nil;
+    if c == nil { return view.active_control == 0 and view.pending_control == 0; }
+    if type(c) != "map" or (c.state != "pending_local_approval" and c.state != "active")
+        or type(c.scopes) != "array" or len(c.scopes) < 1 or len(c.scopes) > 2
+        or not _integer(c.requested_ttl_ms, 5000, 120000)
+        or not _integer(c.remaining_events, 0, 512)
+        or type(c.expires_at) != "number" or c.expires_at != c.expires_at
+        or c.expires_at < 0 or c.expires_at > 9007199254740991 { return false; }
+    for scope in c.scopes { if scope != "pointer" and scope != "keyboard" { return false; } }
+    if c.state == "pending_local_approval" {
+        return view.pending_control == 1 and view.active_control == 0 and view.review_token != "";
+    }
+    return view.active_control == 1 and view.pending_control == 0 and view.review_token == "";
+}
+fn new(send) {
+    let state = map{ view: nil, waiting: true, stopped: false, note: "Waiting for the local session" };
+    fn deliver(message) { send(message); return true; }
+    fn stop() {
+        if not state.stopped {
+            state.stopped = true; state.view = nil; state.waiting = true;
+            try send(map{ action: "stop" }) catch nil;
+        }
+    }
+    fn receive(message) {
+        if state.stopped { return; }
+        if (try message.event catch "") == "stopped" { stop(); return; }
+        if (try message.event catch "") == "busy" {
+            state.waiting = true; state.note = "Operation in progress; Stop remains available"; return;
+        }
+        if (try message.event catch "") != "view" or not (try _valid(message.view) catch false) {
+            stop(); return;
+        }
+        state.view = json_parse(json_stringify(message.view));
+        state.waiting = false;
+        state.note = if (try message.local_result.ok catch true) { "Local session connected" } else { "Approval or sharing was refused; review the current request" };
+        if state.view.stopped { stop(); }
+    }
+    fn snapshot() {
+        let out = map{ stopped: state.stopped, status: state.note,
+            details: "No control request", review_token: "", sharing: false,
+            can_share: false, can_approve: false, can_deny: false };
+        if state.stopped { out.status = "Stopped — start a new local session to reconnect"; return out; }
+        let v = state.view;
+        if v == nil { return out; }
+        out.sharing = v.capture_enabled;
+        out.status = if v.capture_enabled { "Screen sharing ON" } else { "Screen sharing OFF" };
+        out.status = out.status + if v.active_control == 1 { " · Input control ON" } else { " · Input control OFF" };
+        out.can_share = not state.waiting and not v.busy and v.active_control == 0;
+        out.can_deny = v.active_control == 1 or v.pending_control == 1;
+        if v.control != nil {
+            let c = v.control;
+            out.details = if c.state == "active" { "Active: " } else { "Requested: " };
+            out.details = out.details + str_join(c.scopes, ", ") + "\nDuration: "
+                + str(c.requested_ttl_ms / 1000) + " s · Events remaining: " + str(c.remaining_events);
+            out.review_token = v.review_token;
+            out.can_approve = out.can_share and c.state == "pending_local_approval"
+                and c.expires_at > now_ms();
+        }
+        return out;
+    }
+    fn action(name, nonce = "", foreground = false) {
+        if name == "stop" { stop(); return true; }
+        if state.stopped { return false; }
+        let s = snapshot();
+        let message = map{};
+        if name == "deny" and s.can_deny { message = map{ action: "deny" }; }
+        elif name == "share" and s.can_share and type(foreground) == "bool" and foreground {
+            message = map{ action: "share", enabled: not s.sharing, foreground: true };
+        } elif name == "approve" and s.can_approve and type(foreground) == "bool" and foreground
+            and type(nonce) == "string" and len(nonce) > 0 and len(nonce) <= 256 {
+            message = map{ action: "approve", review_token: s.review_token, nonce: nonce, foreground: true };
+        } else { return false; }
+        // Disable further grants before putting authority on the private pipe.
+        state.waiting = true;
+        if not (try deliver(message) catch false) { stop(); return false; }
+        return true;
+    }
+    return map{ receive: receive, snapshot: snapshot, action: action, stop: stop };
+}
+export new;

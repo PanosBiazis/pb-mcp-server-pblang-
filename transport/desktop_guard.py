@@ -137,6 +137,7 @@ def _session(process, operator_fd, incoming, outgoing, request_seconds, heartbea
         os.set_blocking(fd, False)
     sequence = 0
     active = (0, "ready", None)
+    active_action = ""
     deadline = time.monotonic() + request_seconds
     heartbeat = time.monotonic()
     reason = "session_closed"
@@ -157,9 +158,10 @@ def _session(process, operator_fd, incoming, outgoing, request_seconds, heartbea
                          "error": {"code": -32000, "message": "Desktop worker busy; request was not executed"}})
 
     def dispatch(channel, message, identifier=None):
-        nonlocal sequence, active, deadline
+        nonlocal sequence, active, deadline, active_action
         sequence += 1
         active = (sequence, channel, identifier)
+        active_action = message.get("action", "") if channel == "local" else ""
         deadline = time.monotonic() + request_seconds
         queue(worker_in, {"sequence": sequence, "channel": channel, "message": message})
 
@@ -228,10 +230,12 @@ def _session(process, operator_fd, incoming, outgoing, request_seconds, heartbea
                                 raise GuardError("request capacity")
                             seen.add(key)
                         if active is not None:
-                            # Clients commonly pipeline initialized + tools/list.
-                            # Defer only one request behind a notification ack;
-                            # never queue input behind an uncertain effect.
-                            if key is not None and active[1] == "mcp" and active[2] is None and after_notification is None:
+                            # Startup and periodic local review must not race a
+                            # client's initialize/call. Defer one request behind
+                            # these non-effect operations or a notification ack.
+                            # Never queue input behind an uncertain effect.
+                            defer = active[1] == "ready" or (active[1] == "local" and active_action == "review") or (active[1] == "mcp" and active[2] is None)
+                            if key is not None and defer and after_notification is None:
                                 after_notification = message
                             elif key is not None: busy(identifier)
                             else: raise GuardError("notification arrived during an active request")

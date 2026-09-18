@@ -2,7 +2,8 @@
 
 Status: implemented and tested with the real PBLang worker in a disposable Linux
 workspace. This is an embedding component, **not an installed desktop plugin**.
-The visible operator window and verified installer remain required. The existing
+The visible operator window now passes isolated end-to-end tests; see
+[operator evidence](DESKTOP_OPERATOR.md). A verified launcher/installer remains required. The existing
 seven offline Codex tools are unchanged; no OpenAI API key or tunnel is needed.
 
 ## Components
@@ -42,8 +43,8 @@ a heartbeat alone does not prove that a human or a visible window is present.
 
 Only one worker operation runs at a time. Approvals are never queued behind an
 effect. A busy UI must acquire a fresh review before retrying. One MCP request can
-wait behind a notification acknowledgment to support the normal initialized /
-tools-list pipeline. Other busy requests return an explicit non-execution error;
+wait behind worker startup, a local review or a notification acknowledgment to
+support normal initialization and periodic UI refresh. Other busy requests return an explicit non-execution error;
 their IDs remain consumed. Duplicate IDs cannot replay an effect.
 
 Local Stop and valid MCP `pbremote_desktop_stop` calls terminate the worker group
@@ -119,7 +120,8 @@ Renewal must require a new, visible pending review after previous input authorit
 has ended. Window close/visibility loss must revoke authority independently of the
 worker, and the launcher must verify its fixed release before granting capabilities.
 
-Actual Codex desktop installation, the GUI-to-supervisor end-to-end test and real
+The Linux GUI-to-supervisor end-to-end test now passes on a disposable display.
+Actual Codex desktop installation, the verified launcher and real
 Windows/macOS/Android equivalents remain incomplete. Browser/documentation/service
 adapters, additional AI/Graphify integration and other original PB-MCP requirements
 are separate unfinished work. No complete-implementation or absolute-safety claim

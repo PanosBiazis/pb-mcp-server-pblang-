@@ -23,7 +23,7 @@ spec.loader.exec_module(guard)
 
 
 class Harness:
-    def __init__(self, stage, mode="normal", timeout=10):
+    def __init__(self, stage, mode="normal", timeout=10, await_ready=True):
         self.root = stage / "pb-mcp-server"
         self.binary = stage / "pblang/target/release/pblang"
         for name in ("fixture-effects", "fixture-started", "fixture-child", "fixture-temp"):
@@ -63,7 +63,8 @@ class Harness:
         self.thread = threading.Thread(target=serve)
         self.beats = threading.Thread(target=heartbeat)
         self.thread.start(); self.beats.start()
-        try: self.view()
+        try:
+            if await_ready: self.view()
         except BaseException:
             self.close(); raise
 
@@ -151,6 +152,13 @@ def harness(stage, mode="normal", timeout=10):
 
 
 def checks(stage):
+    h=Harness(stage,await_ready=False)
+    try:
+        h.send({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}})
+        assert h.read(h.out_read)["result"]["protocolVersion"]=="2025-06-18"
+        h.view();h.view()
+    finally:h.close()
+    print("PASS initialize queued safely during worker startup",flush=True)
     with harness(stage) as h:
         h.initialize(); h.approve(); h.effect()
         response = h.read(h.out_read); h.view()
@@ -260,10 +268,18 @@ def idle_measurements(stage):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--stage", help="reuse a trusted synthetic test workspace")
-    parser.add_argument("--idle-measurements", action="store_true")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--idle-measurements", action="store_true")
+    mode.add_argument("--operator-ui", action="store_true")
     args = parser.parse_args()
+    def verify(stage):
+        if args.operator_ui:
+            import verify_desktop_operator
+            verify_desktop_operator.run(stage)
+        else:
+            (idle_measurements if args.idle_measurements else checks)(stage)
     if args.stage:
-        (idle_measurements if args.idle_measurements else checks)(Path(args.stage)); return
+        verify(Path(args.stage)); return
     products = ROOT.parent
     with tempfile.TemporaryDirectory(prefix="pb-desktop-transport-") as tmp:
         stage = Path(tmp)
@@ -280,7 +296,7 @@ def main():
         for name in ("pblang", "pbremote", "pb-mcp-server"):
             for command in (("build",), ("run", "tools/pblock.sapp", "--allow-all"), ("build",)):
                 subprocess.run([str(binary),*command],cwd=stage/name,check=True,stdout=subprocess.DEVNULL,timeout=30)
-        (idle_measurements if args.idle_measurements else checks)(stage)
+        verify(stage)
     print("PASS temporary transport workspace removed", flush=True)
 
 
