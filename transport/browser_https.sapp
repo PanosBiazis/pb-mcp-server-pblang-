@@ -1,0 +1,267 @@
+// PBLang polyglot OS boundary; not installed or routed by the browser guard yet.
+let boundary_language = "python";
+export boundary_language;
+@python {
+"""Mediated public HTTPS resources. ResourceOwner is the trusted internal API.
+
+The browser guard does not route this module yet. The process entry is private
+owner plumbing, not an MCP tool or a caller-selected command.
+"""
+import base64
+import http.client
+import importlib.util
+import ipaddress
+import json
+import os
+from pathlib import Path
+import re
+import select
+import signal
+import socket
+import ssl
+import subprocess
+import sys
+import threading
+import time
+import urllib.parse
+
+MAX_BYTES = 2 * 1024 * 1024
+INPUT_BYTES = 16384
+OUTPUT_BYTES = 3 * 1024 * 1024
+KEEP_HEADERS = {'content-type', 'content-language', 'cache-control', 'etag', 'last-modified', 'location',
+    'content-security-policy', 'content-security-policy-report-only', 'referrer-policy', 'permissions-policy',
+    'cross-origin-resource-policy', 'cross-origin-opener-policy', 'cross-origin-embedder-policy',
+    'access-control-allow-origin', 'access-control-expose-headers', 'vary', 'x-content-type-options'}
+
+
+def parse_url(value):
+    if type(value) is not str or not 9 <= len(value) <= 8192 or not value.isascii():
+        raise ValueError('invalid browser URL')
+    if any(ord(c) < 33 or ord(c) > 126 or c in '\\"<>^`{|}' for c in value):
+        raise ValueError('explicit browser URL encoding required')
+    if re.search(r'%(?![0-9a-fA-F]{2})', value) or value[:8].lower() != 'https://':
+        raise ValueError('invalid browser HTTPS URL')
+    parts = urllib.parse.urlsplit(value)
+    host = parts.netloc.lower()
+    if ':' in host:
+        host, port = host.split(':', 1)
+        if port != '443': raise ValueError('default HTTPS port required')
+    if not 3 <= len(host) <= 253: raise ValueError('invalid browser host')
+    labels = host.split('.')
+    if len(labels) < 2 or any(not re.fullmatch(r'[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?', label) for label in labels):
+        raise ValueError('invalid browser hostname')
+    if not labels[-1][0].isalpha() or labels[-1] in {'localhost', 'local', 'internal', 'home', 'test', 'invalid', 'onion'}:
+        raise ValueError('nonpublic or numeric browser host refused')
+    origin = 'https://' + host
+    # Keep a literal trailing query marker, matching the PBLang policy.
+    tail = value[8 + len(parts.netloc):]
+    if not tail.startswith('/'): tail = '/' + tail
+    path = tail.split('#', 1)[0]
+    return {'origin': origin, 'host': host, 'path': path, 'url': origin + path, 'navigation_url': origin + tail}
+
+
+def plan(url, method, approved_origins):
+    if type(method) is not str or method not in ('GET', 'HEAD'): raise ValueError('unapproved browser method')
+    if type(approved_origins) is not list or not 1 <= len(approved_origins) <= 16: raise ValueError('explicit origins required')
+    allowed = set()
+    for entry in approved_origins:
+        parsed = parse_url(entry)
+        if parsed['navigation_url'] != parsed['origin'] + '/' or parsed['origin'] in allowed: raise ValueError('invalid origin grant')
+        allowed.add(parsed['origin'])
+    parsed = parse_url(url)
+    if parsed['origin'] not in allowed: raise ValueError('unapproved browser origin')
+    return dict(parsed, method=method)
+
+
+def public_addresses(host):
+    answers = socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM, proto=socket.IPPROTO_TCP)
+    if not answers or len(answers) > 32: raise ValueError('DNS answer bound')
+    selected = []
+    for family, kind, protocol, _, address in answers:
+        if family not in (socket.AF_INET, socket.AF_INET6) or kind != socket.SOCK_STREAM or protocol != socket.IPPROTO_TCP:
+            raise ValueError('invalid DNS socket contract')
+        if '%' in address[0]: raise ValueError('scoped address refused')
+        ip = ipaddress.ip_address(address[0])
+        if ip.version != (4 if family == socket.AF_INET else 6) or address[1] != 443:
+            raise ValueError('DNS family or port mismatch')
+        if not ip.is_global or ip.is_multicast or ip.is_reserved or ip.is_loopback or ip.is_link_local:
+            raise ValueError('public address required')
+        if ip.version == 6:
+            # Do not interpret translated/tunneled IPv4 using platform-specific
+            # is_global classifications. Admit ordinary global IPv6 unicast.
+            if address[2:] != (0, 0) or ip not in ipaddress.ip_network('2000::/3') or ip in ipaddress.ip_network('2001::/23') or ip in ipaddress.ip_network('2002::/16'):
+                raise ValueError('unsupported translated or special IPv6')
+        if ip.version == 4 and ip in ipaddress.ip_network('192.0.0.0/24') and str(ip) not in ('192.0.0.9', '192.0.0.10'):
+            raise ValueError('special IPv4 refused')
+        if (family, address) not in selected: selected.append((family, address))
+    if len(selected) > 16: raise ValueError('DNS address bound')
+    return selected
+
+
+class LimitedLines:
+    def __init__(self, stream): self.stream = stream; self.metadata = 0
+    def readline(self, size=-1):
+        line = self.stream.readline(8193 if size < 0 else min(size, 8193))
+        self.metadata += len(line)
+        if len(line) > 8192 or self.metadata > 65536: raise ValueError('HTTP metadata bound')
+        return line
+    def __getattr__(self, name): return getattr(self.stream, name)
+
+
+class Response(http.client.HTTPResponse):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs); self.fp = LimitedLines(self.fp)
+
+
+def fetch(url, method, approved_origins):
+    request = plan(url, method, approved_origins)  # Before DNS or socket creation.
+    deadline = time.monotonic() + 15
+    family, address = public_addresses(request['host'])[0]
+    context = ssl.create_default_context(); context.minimum_version = ssl.TLSVersion.TLSv1_2
+    raw = socket.socket(family, socket.SOCK_STREAM, socket.IPPROTO_TCP); tls = None; connection = None
+    def remaining():
+        left = deadline - time.monotonic()
+        if left <= 0: raise TimeoutError('browser resource deadline')
+        return left
+    try:
+        raw.settimeout(min(5, remaining())); raw.connect(address); raw.settimeout(remaining())
+        tls = context.wrap_socket(raw, server_hostname=request['host'])
+        if ipaddress.ip_address(tls.getpeername()[0]) != ipaddress.ip_address(address[0]): raise ValueError('browser peer mismatch')
+        connection = http.client.HTTPConnection(request['host'], 443, timeout=remaining())
+        connection.sock = tls; connection.response_class = Response
+        tls.settimeout(remaining())
+        connection.request(method, request['path'], headers={'Host':request['host'], 'Accept':'*/*', 'Accept-Encoding':'identity',
+            'User-Agent':'PB-MCP-browser/1.0', 'Connection':'close'})
+        tls.settimeout(remaining()); response = connection.getresponse()
+        if not 200 <= response.status <= 599: raise ValueError('unsupported browser response')
+        if response.headers.defects: raise ValueError('malformed browser response headers')
+        if response.getheader('Content-Encoding', 'identity').strip().lower() not in ('', 'identity'):
+            raise ValueError('compressed browser resource refused')
+        sizes = response.headers.get_all('Content-Length', []); transfers = response.headers.get_all('Transfer-Encoding', [])
+        if len(sizes) > 1 or len(transfers) > 1 or (sizes and transfers): raise ValueError('ambiguous resource framing')
+        has_body = method != 'HEAD' and response.status not in (204, 304)
+        if sizes and (not sizes[0].isascii() or not sizes[0].isdigit()): raise ValueError('invalid resource length')
+        if has_body and sizes and int(sizes[0]) > MAX_BYTES: raise ValueError('resource size bound')
+        if transfers and transfers[0].strip().lower() != 'chunked': raise ValueError('unsupported resource transfer')
+        headers = []
+        for name, value in response.getheaders():
+            if any(ord(c) < 32 or ord(c) > 126 for c in value): raise ValueError('invalid resource header')
+            if name.lower() in KEEP_HEADERS: headers.append({'name':name.lower(), 'value':value})
+        body = bytearray()
+        while not response.isclosed():
+            tls.settimeout(remaining()); chunk = response.read1(min(16384, MAX_BYTES + 1 - len(body)))
+            if not chunk: break
+            body.extend(chunk)
+            if len(body) > MAX_BYTES: raise ValueError('resource size bound')
+        if has_body and sizes and len(body) != int(sizes[0]): raise ValueError('incomplete resource')
+        return {'status':response.status, 'headers':headers, 'body_base64':base64.b64encode(body).decode('ascii'),
+            'body_bytes':len(body), 'tls_verification':True, 'dns_pinned':True, 'redirects_followed':False}
+    finally:
+        if connection is not None: connection.close()
+        if tls is not None: tls.close()
+        raw.close()
+
+
+class ResourceOwner:
+    """One in-flight resource, owned by a trusted browser session.
+
+    Approval is supplied out of band, never read from page content. close()
+    permanently revokes the owner. The caller must close on session teardown
+    and pass its existing absolute deadline, not extend it for each resource.
+    """
+    def __init__(self, approved_origins):
+        if type(approved_origins) is not list or not approved_origins: raise ValueError('origins required')
+        plan(approved_origins[0], 'GET', approved_origins)
+        self.origins = tuple(approved_origins)
+        self.lock = threading.Lock(); self.busy = threading.Lock()
+        self.closed = False; self.process = None
+
+    def close(self):
+        with self.lock:
+            self.closed = True; process = self.process
+            if process is not None and process.poll() is None:
+                try: process.kill()
+                except ProcessLookupError: pass
+        if process is not None: process.wait(timeout=2)
+
+    def fetch(self, url, method, deadline):
+        if type(deadline) not in (int, float) or not time.monotonic() < deadline < float('inf'):
+            raise ValueError('live resource deadline required')
+        request = plan(url, method, list(self.origins))
+        data = json.dumps({'url':request['url'], 'method':method, 'origins':self.origins},
+                          ensure_ascii=True, separators=(',', ':')).encode() + b'\n'
+        if len(data) > INPUT_BYTES: raise ValueError('resource request bound')
+        if not self.busy.acquire(blocking=False): raise ValueError('resource already active')
+        process = None
+        try:
+            with self.lock:
+                if self.closed: raise ValueError('resource owner closed')
+                process = subprocess.Popen(['/usr/bin/python3', '-I', '-B', str(Path(__file__).absolute()),
+                    '--owned-fetch', str(os.getpid())], env={}, cwd='/', stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, start_new_session=True)
+                self.process = process
+            # A selector drives both directions: even a worker that refuses to
+            # read its input cannot stall cancellation or the wall deadline.
+            os.set_blocking(process.stdin.fileno(), False); os.set_blocking(process.stdout.fileno(), False)
+            end = min(deadline, time.monotonic() + 15); sent = 0; output = bytearray(); eof = False
+            while not eof:
+                with self.lock:
+                    if self.closed: raise ValueError('resource owner closed')
+                remaining = end - time.monotonic()
+                if remaining <= 0: raise TimeoutError('resource wall deadline')
+                readers, writers, _ = select.select([process.stdout], [process.stdin] if sent < len(data) else [], [], min(.05, remaining))
+                if writers:
+                    sent += os.write(process.stdin.fileno(), data[sent:])
+                    if sent == len(data): process.stdin.close()
+                if readers:
+                    chunk = os.read(process.stdout.fileno(), min(65536, OUTPUT_BYTES + 1 - len(output)))
+                    if not chunk: eof = True
+                    output.extend(chunk)
+                    if len(output) > OUTPUT_BYTES: raise ValueError('resource response bound')
+            status = process.wait(timeout=max(.001, end - time.monotonic()))
+            with self.lock:
+                if self.closed: raise ValueError('resource owner closed')
+            if time.monotonic() >= end: raise TimeoutError('resource wall deadline')
+            if status != 0 or not output.endswith(b'\n'): raise ValueError('resource unavailable or refused')
+            result = json.loads(output)
+            if type(result) is not dict or set(result) != {'ok', 'resource'} or result['ok'] is not True or type(result['resource']) is not dict:
+                raise ValueError('invalid resource response')
+            return result['resource']
+        finally:
+            if process is not None:
+                if process.poll() is None: process.kill()
+                process.wait(timeout=2)
+                process.stdin.close(); process.stdout.close()
+            with self.lock: self.process = None
+            self.busy.release()
+
+
+def main():
+    try:
+        if sys.platform != 'linux' or len(sys.argv) != 3 or sys.argv[1] != '--owned-fetch':
+            raise ValueError('private Linux resource owner required')
+        spec = importlib.util.spec_from_file_location('resource_parent',Path(__file__).absolute().with_name('documentation_child.py'))
+        parent = importlib.util.module_from_spec(spec); spec.loader.exec_module(parent)
+        parent.bind_parent(sys.argv[2])
+        import resource
+        resource.setrlimit(resource.RLIMIT_AS,(134217728,134217728))
+        resource.setrlimit(resource.RLIMIT_CPU,(15,15))
+        resource.setrlimit(resource.RLIMIT_NOFILE,(32,32))
+        resource.setrlimit(resource.RLIMIT_CORE,(0,0))
+        signal.signal(signal.SIGALRM,signal.SIG_DFL); signal.setitimer(signal.ITIMER_REAL,15)
+        raw = sys.stdin.buffer.read(INPUT_BYTES+1)
+        if len(raw) > INPUT_BYTES or not raw.endswith(b'\n'): raise ValueError('resource frame bound')
+        request = json.loads(raw)
+        if type(request) is not dict or set(request) != {'url','method','origins'}: raise ValueError('invalid resource request')
+        result = {'ok':True,'resource':fetch(request['url'],request['method'],request['origins'])}
+    except (OSError,ValueError,TimeoutError,http.client.HTTPException,RecursionError):
+        result = {'ok':False,'error':'resource unavailable or refused'}
+    encoded = json.dumps(result,ensure_ascii=True,separators=(',',':')).encode()+b'\n'
+    if len(encoded) > OUTPUT_BYTES: return 1
+    sys.stdout.buffer.write(encoded); sys.stdout.buffer.flush()
+    return 0 if result['ok'] else 1
+
+
+if __name__ == '__main__':
+    sys.exit(main())
+}
