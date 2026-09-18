@@ -51,12 +51,11 @@ read-only root/cgroups, hidden user bus, denied host process-root access,
 effective temporary filesystem sizes and writable runtime cleanup. Tests never
 read a real credential or control the personal desktop.
 
-The final clean-checkout run passed 61 Python tests and the native enrollment,
-direct-launch and contained-service scenarios. Main-process SIGKILL cleanup
-took 31.1 ms in that run; this is one observation, not a deadline guarantee.
-The installed frozen package has 75 files and 34,595,511 bytes. Its external
-pin was verified after installation. The desktop registration was updated to
-this entry while remaining disabled; unrelated client settings were preserved.
+The current clean-checkout run passed 68 Python tests and the native enrollment,
+direct-launch, contained-service and client-disconnection scenarios. Main-process
+SIGKILL cleanup took 46.4 ms; client SIGKILL/SIGTERM/input EOF/output closure
+took 74.0/73.9/74.2/77.7 ms respectively. These are individual observations,
+not deadline guarantees. The package has 75 files and 34,599,731 bytes.
 
 The first space-limit test caught conflicting `PrivateTmp` and explicit tmpfs
 settings. The final profile uses explicit tmpfs mounts without that conflict;
@@ -73,12 +72,33 @@ broad native authority. This is not a sandbox for arbitrary hostile plugins.
 Screen-reader/session-bus compatibility, other operating systems, publisher
 authentication and encrypted credential storage remain unverified or unfinished.
 
-The `systemd-run` client and service launcher are different processes. Killing
-the client alone while another process keeps its MCP input pipe open does not
-constitute a tested stop guarantee. Local Stop, pipe EOF and service-main exit
-are the relevant boundaries; actual Codex cancellation remains an activation
-check. Kernel-uninterruptible tasks may exceed termination deadlines. No
-universal latency or zero-overhead claim is made.
+The original entry replaced itself with `systemd-run`, which passed the client's
+pipes directly to the service. A regression test reproduced a live desktop
+session after that entry was killed while the outer client kept stdin open.
+The current entry instead owns distinct service pipes. The kernel closes the
+sole service-input writer when the entry dies, delivering EOF independently of
+the outer client. Normal termination, incoming EOF and broken output also close
+those pipes before waiting for the systemd client. The relay never stops a unit
+by name, so a rejected competing invocation cannot stop the admitted session.
+
+The relay forwards opaque bytes with two queues bounded to 64 KiB each. It does
+not decode MCP, log content or replay effects. Client EOF discards queued input;
+closing the response channel can lose an acknowledgement for a completed effect.
+The caller must not assume that retrying is safe. A queue stalled for five
+seconds closes the connection. Seven targeted tests include a 2 MiB all-byte
+roundtrip with fragmented writes, final-response draining, failure status,
+EOF/output closure, slow-consumer termination and invalid pipe rejection.
+
+Native disconnection tests keep the outer stdin open after killing the entry.
+The SIGKILL case begins with an active keyboard lease. UI/worker/runtime cleanup
+is verified in all four cases. Actual Codex-client integration remains an
+activation check. Kernel-uninterruptible tasks may exceed termination deadlines.
+
+The added relay process used 18,844 KiB RSS/HWM in the clean run, excluding the
+systemd client, GTK and worker. Two 200 ms warmups preceded five 200 ms idle CPU
+samples, all reported as 0 ms with a 10 ms accounting resolution. This does not
+prove zero CPU usage or measure busy forwarding cost. No whole-session speedup
+or zero-overhead claim is made.
 
 ## Installation
 
