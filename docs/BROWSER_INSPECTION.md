@@ -112,8 +112,8 @@ is not summed process memory. No speedup, disk saving or universal support is
 claimed.
 
 The separate profile now supplies pinned engine admission, bounded IPC, request
-cancellation, descendant cleanup and MCP registration. Remaining work includes
-browser actions and live-page navigation with separately verified network/target
+cancellation, descendant cleanup and MCP registration. Ordered input actions now run in the owned page; see [BROWSER_ACTIONS.md](BROWSER_ACTIONS.md).
+Remaining work includes persistent interaction and live-page navigation with separately verified network/target
 authority, then actual Windows/macOS and other platform checks.
 This slice does not connect provider accounts or complete PB-MCP/PBLang 1.0.0.
 

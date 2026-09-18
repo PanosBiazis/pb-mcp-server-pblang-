@@ -23,7 +23,7 @@ METHODS = ["Browser.getVersion", "Target.createTarget", "Target.attachToTarget",
 
 
 def arguments(value):
-    if type(value) is not dict or not set(value) <= {"html", "width", "height", "javascript", "screenshot"}:
+    if type(value) is not dict or not set(value) <= {"html", "width", "height", "javascript", "screenshot", "actions"}:
         raise ValueError("invalid browser arguments")
     if type(value.get("html")) is not str or len(value["html"].encode("utf-8")) > 262144:
         raise ValueError("invalid browser HTML")
@@ -35,6 +35,49 @@ def arguments(value):
             raise ValueError("invalid browser dimension")
     if type(out["javascript"]) is not bool or type(out["screenshot"]) is not bool:
         raise ValueError("invalid browser script permission")
+    out["actions"] = actions(value.get("actions", []), out["width"], out["height"])
+    return out
+
+
+KEYS = {"Tab": 9, "Enter": 13, "Escape": 27, "Backspace": 8, "Delete": 46,
+        "ArrowLeft": 37, "ArrowUp": 38, "ArrowRight": 39, "ArrowDown": 40, "Home": 36, "End": 35}
+
+
+def actions(value, width, height):
+    if type(value) is not list or len(value) > 64:
+        raise ValueError("invalid browser action list")
+    out = []; text_bytes = 0
+    for action in value:
+        if type(action) is not dict:
+            raise ValueError("invalid browser action")
+        kind = action.get("type")
+        if kind == "click" and set(action) == {"type", "x", "y"}:
+            for key, upper in (("x", width), ("y", height)):
+                number = action[key]
+                if type(number) not in (int, float) or not 0 <= number < upper or int(number) != number:
+                    raise ValueError("invalid browser click coordinate")
+            for event, buttons in (("mousePressed", 1), ("mouseReleased", 0)):
+                out.append({"method": "Input.dispatchMouseEvent", "params": {"type": event,
+                    "x": action["x"], "y": action["y"], "button": "left", "buttons": buttons, "clickCount": 1}})
+        elif kind == "text" and set(action) == {"type", "text"}:
+            text = action["text"]
+            if type(text) is not str or not 1 <= len(text.encode("utf-8")) <= 4096:
+                raise ValueError("invalid browser action text")
+            text_bytes += len(text.encode("utf-8"))
+            if text_bytes > 16384:
+                raise ValueError("browser action text budget exceeded")
+            out.append({"method": "Input.insertText", "params": {"text": text}})
+        elif kind == "key" and set(action) == {"type", "key"}:
+            key = action["key"]
+            if type(key) is not str or key not in KEYS:
+                raise ValueError("unsupported browser action key")
+            for event in ("keyDown", "keyUp"):
+                params = {"type": event, "key": key, "code": key, "windowsVirtualKeyCode": KEYS[key]}
+                if key == "Enter" and event == "keyDown":
+                    params.update(text="\r", unmodifiedText="\r")
+                out.append({"method": "Input.dispatchKeyEvent", "params": params})
+        else:
+            raise ValueError("unsupported browser action")
     return out
 
 
@@ -50,7 +93,7 @@ class BrowserScope:
     def __init__(self, root, engine, version, args, deadline):
         self.root = Path(root); self.engine = Path(engine); self.version = version
         self.args = arguments(args); self.deadline = deadline
-        self.methods = METHODS[:-1] + (["Page.captureScreenshot"] if self.args["screenshot"] else []) + METHODS[-1:]
+        self.methods = METHODS[:8] + [item["method"] for item in self.args["actions"]] + METHODS[8:-1] + (["Page.captureScreenshot"] if self.args["screenshot"] else []) + METHODS[-1:]
         self.unit = "pb-mcp-browser-" + uuid.uuid4().hex
         self.env = {"PATH": "/usr/bin:/bin", "XDG_RUNTIME_DIR": "/run/user/" + str(os.getuid())}
         self.process = None; self.cancelled = False; self.lock = threading.Lock()
@@ -205,7 +248,10 @@ class BrowserScope:
         closing = method == "Target.closeTarget" and self.target is not None
         if self.step >= len(self.methods) or (method != self.methods[self.step] and not closing):
             raise ValueError("browser command order mismatch")
-        params = {"Browser.getVersion": {}, "Target.createTarget": {"url": "about:blank"},
+        if not closing and 8 <= self.step < 8 + len(self.args["actions"]):
+            params = self.args["actions"][self.step - 8]["params"]
+        else:
+            params = {"Browser.getVersion": {}, "Target.createTarget": {"url": "about:blank"},
             "Target.attachToTarget": {"targetId": self.target, "flatten": True},
             "Emulation.setDeviceMetricsOverride": {"width": self.args["width"], "height": self.args["height"], "deviceScaleFactor": 1, "mobile": False},
             "Emulation.setScriptExecutionDisabled": {"value": not self.args["javascript"]}, "Performance.enable": {},
