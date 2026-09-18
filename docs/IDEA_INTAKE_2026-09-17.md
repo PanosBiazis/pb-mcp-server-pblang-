@@ -101,3 +101,17 @@ installed MCP tool or an engine provenance/update system. See
 [BROWSER_INSPECTION.md](BROWSER_INSPECTION.md). Live-page navigation, browser
 permissions, screenshots/actions and production client integration remain work.
 No new broad disk scan or marketplace migration is claimed in this slice.
+
+
+## Isolated browser tool installed in Codex
+
+The real-browser core now has a separate MCP profile with fixed command
+admission, a pinned current-Stable engine candidate, bounded private CDP pipes
+and tested request/parent lifetimes. This turns the earlier DevTools-inspired
+inspection idea into a usable local tool in original PBLang plus a narrow OS
+boundary. It renders supplied HTML; live browsing, screenshots/actions and
+provider accounts remain distinct unfinished work. See
+[BROWSER_PROFILE.md](BROWSER_PROFILE.md) for installation, costs and limits.
+No additional disk scan, marketplace inventory or third-party source migration
+is claimed in this slice. The downloaded browser is a third-party runtime,
+not a claim of a PBLang-native browser engine.

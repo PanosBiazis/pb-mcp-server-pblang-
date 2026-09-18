@@ -5,7 +5,9 @@ Chrome DevTools Protocol transport. It opens a blank target, sets a viewport and
 script policy, supplies HTML, reads the real accessibility tree and performance
 metrics, then closes that target. The browser executes the rendering work;
 PBLang owns the request validation, command sequence and result normalization.
-This is a working internal core, **not yet an installed MCP browser tool**.
+The core is now exposed through the separate installed local MCP profile
+described in [BROWSER_PROFILE.md](BROWSER_PROFILE.md). The historical acceptance
+results below describe the earlier internal-core slice.
 
 The existing `stdlib:browser.sapp` HTML reader remains separate: it parses page
 source without a DOM/JavaScript engine. This new module addresses the real-browser
@@ -107,10 +109,10 @@ infinite-loop case timed out at approximately 4.004 seconds. Reported heap use
 is not summed process memory. No speedup, disk saving or universal support is
 claimed.
 
-Next: a production adapter with pinned engine admission, bounded IPC, request
-cancellation and complete descendant cleanup; MCP catalog/router/profile
-integration; snapshots/actions and live-page navigation with separately verified
-network/target authority; then actual Windows/macOS and other platform checks.
+The separate profile now supplies pinned engine admission, bounded IPC, request
+cancellation, descendant cleanup and MCP registration. Remaining work includes
+snapshots/actions and live-page navigation with separately verified network/target
+authority, then actual Windows/macOS and other platform checks.
 This slice does not connect provider accounts or complete PB-MCP/PBLang 1.0.0.
 
 ## Reference contracts
