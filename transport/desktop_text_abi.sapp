@@ -38,7 +38,10 @@ static unsigned int registered_count,event_count;
 static int event_overflow;
 static const char *const event_types[]={"object:children-changed","object:state-changed:defunct",
     "object:state-changed:showing","object:state-changed:focused",
-    "object:property-change:accessible-parent","object:property-change:accessible-role"};
+    "object:property-change:accessible-parent","object:property-change:accessible-role",
+    "object:state-changed:editable","object:state-changed:sensitive","object:state-changed:visible",
+    "object:state-changed:read-only","object:state-changed:busy","object:state-changed:stale"};
+#define EVENT_TYPE_COUNT (sizeof event_types / sizeof event_types[0])
 static struct { uint64_t source;int kind,detail; } events[128];
 /* Public AtspiEvent leading fields. Copy only this prefix, never inspect or
  * retain the GValue payload, names, labels or field contents. */
@@ -51,7 +54,7 @@ static void receive_event(AtspiEvent *event,void *unused) {
         if (!data.source || !data.type || strnlen(data.type,128)>=128) event_overflow=1;
         else {
           int recognized=0;
-          for (unsigned int i=0;i<6;i++) {
+          for (unsigned int i=0;i<EVENT_TYPE_COUNT;i++) {
             size_t n=strlen(event_types[i]);
             if (!strncmp(data.type,event_types[i],n) && (data.type[n]==0 || data.type[n]==':')) {
                 recognized=1;
@@ -107,7 +110,7 @@ int64_t pbtext_open(void) {
     if (result!=0) { if (result!=1) atspi_exit();return 0; }
     listener=atspi_event_listener_new(receive_event,NULL,NULL);
     if (!listener) { atspi_exit();return 0; }
-    for (unsigned int i=0;i<6;i++) {
+    for (unsigned int i=0;i<EVENT_TYPE_COUNT;i++) {
         void *error=NULL;registered_count=i+1;
         int ok=atspi_event_listener_register(listener,event_types[i],&error);
         if (!ok || error) {
@@ -124,13 +127,13 @@ int64_t pbtext_close(int64_t owner) {
 }
 const char *pbtext_events(void) {
     static char encoded[8192];
-    const char *failed="{\"format\":\"pb_mcp.target-events.v1\",\"overflow\":true,\"events\":[]}";
+    const char *failed="{\"format\":\"pb_mcp.target-events.v2\",\"overflow\":true,\"events\":[]}";
     if (!active_owner || !listener) return failed;
     unsigned int steps=0;
     while (steps<128 && g_main_context_pending(NULL)) { g_main_context_iteration(NULL,0);steps++; }
     if (g_main_context_pending(NULL)) event_overflow=1;
     if (event_overflow) return failed;
-    int n=snprintf(encoded,sizeof encoded,"{\"format\":\"pb_mcp.target-events.v1\",\"overflow\":false,\"events\":[");
+    int n=snprintf(encoded,sizeof encoded,"{\"format\":\"pb_mcp.target-events.v2\",\"overflow\":false,\"events\":[");
     if (n<0 || (size_t)n>=sizeof encoded) { event_overflow=1;return failed; }
     size_t used=(size_t)n;
     for (unsigned int i=0;i<event_count;i++) {
