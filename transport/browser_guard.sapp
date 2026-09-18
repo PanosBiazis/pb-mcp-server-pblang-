@@ -26,13 +26,15 @@ def load(name):
 G = load("stdio_guard")
 S = load("browser_scope")
 E = load("browser_engine")
+L = load("browser_live")
 G.REQUEST_SECONDS = 20
 G.OUTPUT_BYTES = 4194304
 FILES = {"pblang", "pblang.toml", "pblang.lock", "src/browser_inspection.sapp", "src/browser_protocol.sapp", "src/browser_session.sapp",
     "src/browser_image.sapp", "src/desktop_png.sapp", "stdlib/flate.sapp",
     "tools/browser_stdio.sapp", "transport/stdio_guard.py", "transport/browser_guard.py", "transport/browser_scope.py",
     "transport/browser_engine.py", "transport/browser_frontend.py", "transport/browser_bootstrap.py",
-    "transport/browser_worker.py", "transport/documentation_child.py"}
+    "transport/browser_worker.py", "transport/documentation_child.py", "transport/browser_live.py", "transport/browser_https.py",
+    "src/browser_visit.sapp", "src/browser_navigation.sapp", "tools/browser_live_stdio.sapp"}
 
 SESSION_TOOLS = {"browser_session_open", "browser_session_step", "browser_session_close"}
 SESSION_SECONDS = 300
@@ -158,10 +160,11 @@ class Sessions:
 
 
 class BrowserJob(G.Job):
-    def __init__(self, command, root, line, identifier, method, events, wake, process=None, *, engine, version, sessions):
+    def __init__(self, command, root, line, identifier, method, events, wake, process=None, *, engine, version, sessions, origins=()):
         self.root = Path(root); self.engine = engine; self.version = version
         self.lock = threading.Lock(); self.cancelled = False; self.scope = None
         self.sessions = sessions; self.phase = None; self.tool = None
+        self.origins = tuple(origins)
         super().__init__(command, root, line, identifier, method, events, wake, process)
 
     def stop(self):
@@ -202,7 +205,7 @@ class BrowserJob(G.Job):
                     or frame["kind"] != "pb_mcp.browser_cdp.v1"
                     or not G.valid_id(frame["request_id"]) or frame["request_id"] != self.identifier
                     or original.get("method") != "tools/call" or type(params) is not dict
-                    or self.tool not in SESSION_TOOLS | {"browser_inspect_html"}
+                    or self.tool not in SESSION_TOOLS | {"browser_inspect_html", "browser_visit_url"}
                     or type(frame["seq"]) not in (int, float) or frame["seq"] != sequence + 1 or sequence >= 144):
                     raise G.FrameError()
                 sequence += 1
@@ -215,9 +218,18 @@ class BrowserJob(G.Job):
                 else:
                     with self.lock:
                         if self.cancelled or self.sessions.scope is not None: raise G.FrameError()
+                        if self.tool=='browser_visit_url':
+                            if not self.origins: raise G.FrameError()
+                            if self.scope is None:
+                                expected={'method':'PB.network.open','params':arguments}
+                                if sequence!=1 or not S.same_json(command,expected):raise G.FrameError()
+                                self.scope=L.LiveScope(self.root,self.engine,self.version,arguments,self.deadline,approved_origins=list(self.origins))
+                                result={'origins':list(self.origins)}
+                            else: result=None
                         if self.scope is None:
                             self.scope = S.BrowserScope(self.root, self.engine, self.version, arguments, self.deadline)
-                    result = self.scope.exchange(command, sequence)
+                    if self.tool!='browser_visit_url' or result is None:
+                        result = self.scope.exchange(command, self.scope.step+1)
                 reply = json.dumps({"seq": frame["seq"], "ok": True, "result": result}, separators=(",", ":")).encode() + b"\n"
                 if len(reply) > G.OUTPUT_BYTES:
                     raise G.FrameError()
@@ -257,19 +269,30 @@ def main():
         if hard != resource.RLIM_INFINITY:
             raise ValueError("browser guard requires an unlimited hard address-space limit")
         resource.setrlimit(resource.RLIMIT_AS, (536870912, hard))
-        if len(sys.argv) != 5 or sys.argv[1] != "--enable-isolated-browser":
+        if not 5<=len(sys.argv)<=21 or sys.argv[1] != "--enable-isolated-browser":
             raise ValueError("explicit isolated-browser grant required")
+        origins=origin_grants(sys.argv[5:])
         root = Path(__file__).absolute().parent.parent
         command = pinned_command(root, sys.argv[2])
+        if origins:command.append('--live')
         engine = Path(sys.argv[3]).absolute(); info = E.verify(engine, sys.argv[4])
         sessions = Sessions()
         try:
-            factory = functools.partial(BrowserJob, engine=engine, version=info["version"], sessions=sessions)
+            factory = functools.partial(BrowserJob, engine=engine, version=info["version"], sessions=sessions,origins=origins)
             return G.serve(command, root, job_factory=factory, cancel_on_eof=True, handle_signals=True)
         finally: sessions.dispose()
     except (OSError, ValueError, RecursionError, G.FrameError, subprocess.SubprocessError):
         print("PB-MCP isolated browser transport could not start", file=sys.stderr)
         return 1
+
+
+def origin_grants(arguments):
+    if type(arguments) is not list or len(arguments)>16:raise ValueError('invalid local browser grants')
+    if not arguments:return ()
+    if any(type(value) is not str or not value.startswith('--origin=') for value in arguments):raise ValueError('explicit browser origin flags required')
+    values=[value[len('--origin='):] for value in arguments]
+    L.H.plan(values[0],'GET',values)
+    return tuple(L.H.parse_url(value)['origin'] for value in values)
 
 
 if __name__ == "__main__":

@@ -1,0 +1,140 @@
+// Internal live-browser polyglot boundary behind the locally granted MCP tool.
+let boundary_language = "python";
+export boundary_language;
+@python {
+"""Mediated HTTPS inside the existing network-isolated browser scope."""
+import base64
+import importlib.util
+from pathlib import Path
+import time
+
+
+def load(name):
+    spec=importlib.util.spec_from_file_location(name,Path(__file__).absolute().with_name(name+'.py'))
+    module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module);return module
+
+
+B=load('browser_scope')
+H=load('browser_https')
+PAGE_BYTES=8*1024*1024
+REQUESTS=64
+
+
+def arguments(value,origins):
+    if type(value) is not dict or not set(value) <= {'url','width','height','javascript','screenshot'}:
+        raise ValueError('invalid live browser input')
+    request=H.plan(value.get('url'),'GET',origins)
+    args=B.arguments(dict({k:v for k,v in value.items() if k!='url'},html=''))
+    return dict(args,url=request['navigation_url'])
+
+
+class LiveScope(B.BrowserScope):
+    def __init__(self,root,engine,version,args,deadline,*,approved_origins):
+        self.live=arguments(args,approved_origins)
+        initial={k:v for k,v in self.live.items() if k!='url'}
+        super().__init__(root,engine,version,initial,deadline)
+        self.resources=H.ResourceOwner(approved_origins)
+        self.methods=B.METHODS[:7]+['Page.enable','Page.setLifecycleEventsEnabled','Fetch.enable','Page.navigate']+B.METHODS[8:-1]+(['Page.captureScreenshot'] if self.args['screenshot'] else [])+['PB.network.summary','Target.closeTarget']
+        self.acks=set();self.request_ids=set();self.loads=set()
+        self.summary={'requests':0,'fulfilled':0,'refused':0,'body_bytes':0}
+        self.charged_bytes=0
+        self.next_internal=1000000;self.navigation_loaded=False
+
+    def _stop(self):
+        # Revocation closes a live fetch before waiting for Chromium cleanup.
+        try:self.resources.close()
+        finally:super()._stop()
+
+    def service(self,event):
+        if event.get('sessionId')!=self.session or self.session is None or self.frame is None:
+            raise ValueError('foreign browser resource session')
+        params=event.get('params');request=params.get('request') if type(params) is dict else None
+        identifier=params.get('requestId') if type(params) is dict else None
+        if type(request) is not dict or type(identifier) is not str or not 1<=len(identifier)<=128 or 'responseStatusCode' in params or 'responseErrorReason' in params:
+            raise ValueError('invalid browser resource event')
+        if identifier in self.request_ids or len(self.request_ids)>=REQUESTS or self.charged_bytes>=PAGE_BYTES:
+            raise ValueError('browser resource aggregate bound')
+        self.request_ids.add(identifier);self.summary['requests']+=1
+        try:
+            # Header/cookie/body fields supplied by a page are never forwarded.
+            plan=H.plan(request.get('url'),request.get('method'),list(self.resources.origins))
+            if request.get('hasPostData',False) is not False or 'postData' in request or 'postDataEntries' in request:
+                raise ValueError('browser request body refused')
+            allowance=min(H.MAX_BYTES,PAGE_BYTES-self.charged_bytes)
+            # A failed child may already have read its whole body allowance.
+            # Reserve it plus the one-byte overflow probe before any effect.
+            # Only a successful, verified response can refund unused budget.
+            reserved=allowance+1;self.charged_bytes+=reserved
+            resource=self.resources.fetch(plan['url'],plan['method'],self.deadline,
+                max_bytes=allowance)
+        except (ValueError,OSError,TimeoutError):
+            method='Fetch.failRequest';reply={'requestId':identifier,'errorReason':'BlockedByClient'}
+            self.summary['refused']+=1
+        else:
+            body=base64.b64decode(resource['body_base64'],validate=True)
+            if type(resource['body_bytes']) is not int or len(body)!=resource['body_bytes'] or len(body)>min(H.MAX_BYTES,PAGE_BYTES-self.summary['body_bytes']):
+                raise ValueError('invalid browser resource body')
+            if len(body)>allowance:raise ValueError('resource exceeded its reserved budget')
+            self.charged_bytes-=reserved-len(body)
+            self.summary['body_bytes']+=len(body);self.summary['fulfilled']+=1
+            method='Fetch.fulfillRequest';reply={'requestId':identifier,'responseCode':resource['status'],
+                'responseHeaders':resource['headers'],'body':resource['body_base64']}
+        self.next_internal+=1;self.acks.add(self.next_internal)
+        self.send({'id':self.next_internal,'method':method,'params':reply,'sessionId':self.session})
+
+    def receive(self):
+        while True:
+            event=super().receive()
+            if type(event) is not dict:raise ValueError('invalid live browser frame')
+            if 'id' in event and type(event['id']) is not int:raise ValueError('invalid live browser response identifier')
+            if 'id' in event and event['id'] in self.acks:
+                if type(event['id']) is not int or event.get('sessionId')!=self.session or 'error' in event or type(event.get('result')) is not dict:
+                    raise ValueError('browser resource acknowledgement failed')
+                self.acks.remove(event['id']);return {'method':'PB.internal.resourceAcknowledged'}
+            if event.get('method')=='Fetch.requestPaused':
+                self.events+=1
+                if self.events>1024:raise ValueError('browser event bound')
+                self.service(event);continue
+            if event.get('method')=='Fetch.authRequired':raise ValueError('browser authentication unavailable')
+            if event.get('method')=='Page.lifecycleEvent':
+                params=event.get('params')
+                if event.get('sessionId')!=self.session or type(params) is not dict:raise ValueError('foreign browser lifecycle event')
+                if params.get('name')=='load':
+                    pair=(params.get('frameId'),params.get('loaderId'))
+                    if any(type(v) is not str or not 1<=len(v)<=128 for v in pair) or len(self.loads)>=32:
+                        raise ValueError('browser lifecycle bound')
+                    self.loads.add(pair)
+            return event
+
+    def exchange(self,command,seq):
+        custom={'Page.enable':{},'Page.setLifecycleEventsEnabled':{'enabled':True},
+            'Fetch.enable':{'patterns':[{'urlPattern':'*','requestStage':'Request'}]},
+            'Page.navigate':{'url':self.live['url'],'frameId':self.frame},'PB.network.summary':{}}
+        method=command.get('method') if type(command) is dict else None
+        if method not in custom:return super().exchange(command,seq)
+        if type(seq) not in (int,float) or seq!=self.step+1 or self.closed or self.cancelled or self.step>=len(self.methods) or self.methods[self.step]!=method:
+            raise ValueError('invalid live browser command order')
+        expected={'method':method,'params':custom[method]}
+        if method!='PB.network.summary':expected['sessionId']=self.session
+        if not B.same_json(command,expected):raise ValueError('invalid live browser command arguments')
+        self.step+=1
+        if method=='PB.network.summary':
+            if not self.navigation_loaded or self.acks:raise ValueError('browser resources not acknowledged')
+            return dict(self.summary)
+        self.send(dict(command,id=self.step));answer=None
+        while True:
+            event=self.receive()
+            if 'id' in event:
+                if type(event['id']) is not int or event['id']!=self.step or event.get('sessionId')!=self.session or 'error' in event or type(event.get('result')) is not dict or answer is not None:
+                    raise ValueError('live browser response mismatch')
+                answer=event['result']
+                if method!='Page.navigate':return answer
+                if answer.get('errorText') or answer.get('isDownload') or answer.get('frameId')!=self.frame or type(answer.get('loaderId')) is not str:
+                    raise ValueError('browser navigation failed')
+            else:
+                self.events+=1
+                if self.events>1024 or type(event.get('method')) is not str:raise ValueError('browser event bound')
+            if answer is not None and (self.frame,answer['loaderId']) in self.loads and not self.acks:
+                self.navigation_loaded=True
+                return {'load_observed':True}
+}

@@ -121,9 +121,9 @@ the overall PB-MCP project.
 ## Remaining scope
 
 Live URL navigation and authenticated external browsing are not implemented by
-these HTML session tools. The separate [network foundation](BROWSER_NETWORK.md)
-now implements origin admission and owned HTTPS resources, but is not yet
-connected to these tools. Service accounts, real desktop operations from the
+these HTML session tools. The separate [HTTPS visit tool](BROWSER_NETWORK.md)
+implements fresh live-page visits on operator-granted origins; retained live
+interactions and authenticated browsing remain open. Service accounts, real desktop operations from the
 Codex client, other operating systems and the wider requested tool/product
 integration remain unfinished. No claim of complete security is made by these
 bounded acceptance cases. Engine freshness must still be checked before using
