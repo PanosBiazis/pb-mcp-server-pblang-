@@ -99,6 +99,58 @@ class BrowserOriginTests(unittest.TestCase):
                 self.assertEqual(boundary.public_addresses('example.org'),[(family,endpoint)])
 
 
+class BrowserResponsePolicyTests(unittest.TestCase):
+    def test_native_response_contract_and_retained_parity(self):
+        boundary=browser_https()
+        def case(headers,method='GET',status=200,budget=4096):
+            return {'headers':headers,'method':method,'status':status,'budget':budget}
+        cases=[case([]),case([['Content-Length','0004'],['Content-Type','text/plain'],['Set-Cookie','PRIVATE_MARKER']]),
+               case([['Content-Length','9'*7000]],method='HEAD'),case([['Content-Length','0'*5000+'4']]),
+               case([['Content-Security-Policy',"default-src 'none'"],['Content-Security-Policy',"script-src 'none'"]])]
+        good_count=len(cases)
+        for headers in [None,{},[None],[['X']],[['X','v','extra']],[['X',True]],[['','v']],[['Bad Name','v']],
+                        [['X','α']],[['X','v\t']],[['X','v\r\nPRIVATE_MARKER']],[['X','v\x7f']],
+                        [['Content-Length','-1']],[['Content-Length','1,1']],[['Content-Length','1 ']],
+                        [['Content-Length','４']],[['Content-Length','1'],['CONTENT-LENGTH','1']],
+                        [['Content-Length','1'],['Transfer-Encoding','chunked']],[['Transfer-Encoding','gzip']],
+                        [['Content-Encoding','br']],[['Content-Encoding','gzip'],['content-encoding','gzip']],
+                        [['X','v']]*101,[['X','v'*8188]],[['X','v'*8180]]*9]:cases.append(case(headers))
+        invalid_end=len(cases)
+        for budget in [0,-1,2097153,1.5,True,None]:cases.append(case([],budget=budget))
+        for status in [199,600,True,None,200.5]:cases.append(case([],status=status))
+        for method in ['POST','get',None,True]:cases.append(case([],method=method))
+        rng=random.Random(471)
+        for index in range(256):
+            status=rng.choice([200,201,204,302,304,404,503]);method=rng.choice(['GET','HEAD']);budget=rng.choice([1,4,4096,2097152])
+            headers=[['Content-Type','text/plain'],['X-Ignored','PRIVATE_MARKER']]
+            if index%2:headers.append(['Content-Length',rng.choice(['0','0001',str(budget),str(budget+1),'9'*32])])
+            if index%3:headers.append(['Content-Encoding',rng.choice(['',' GZIP ','deflate','x-gzip','identity','gzip, deflate'])])
+            if index%7==0:headers.append(['Transfer-Encoding','chunked'])
+            cases.append(case(headers,method,status,budget))
+        with tempfile.TemporaryDirectory(prefix='pb-browser-response-native-') as folder:
+            stage=Path(folder);(stage/'src').mkdir()
+            for name in ['browser_response_policy.sapp','browser_response_implementation.sapp','implementation_switch.sapp']:
+                shutil.copy2(ROOT/'src'/name,stage/'src'/name)
+            shutil.copy2(ROOT/'tests/integration/browser_response_policy_test.sapp',stage/'unit.sapp')
+            (stage/'main.sapp').write_text('let P=import("src/browser_response_policy.sapp"); let out=[]; for item in json_parse(read_line()) { array_push(out,try P.plan(item.method,item.status,item.headers,item.budget) catch nil); } print json_stringify(out);\n')
+            command=[str(ROOT.parent/'pblang/target/release/pblang'),'run']
+            denied=['--deny-'+name for name in ('exec','ffi','fs','env','net','http','sqlite','spawn','gfx')]+['--allow-import']
+            unit=subprocess.run(command+['unit.sapp']+denied,cwd=stage,env={},capture_output=True,check=True,timeout=15)
+            self.assertIn(b'browser_response_policy_pass',unit.stdout)
+            result=subprocess.run(command+['main.sapp']+denied,cwd=stage,env={},input=json.dumps(cases).encode()+b'\n',capture_output=True,timeout=30,check=True)
+        native=json.loads(result.stdout);expected=[]
+        for item in cases:
+            try:expected.append(boundary.response_policy(item['method'],item['status'],item['headers'],item['budget']))
+            except ValueError:expected.append(None)
+        self.assertEqual(native,expected)
+        self.assertTrue(all(value is not None for value in native[:good_count]))
+        self.assertTrue(all(value is None for value in native[good_count:invalid_end]))
+        self.assertEqual(native[1]['expected_bytes'],4)
+        self.assertIsNone(native[2]['expected_bytes'])
+        self.assertEqual(native[3]['expected_bytes'],4)
+        self.assertNotIn(b'PRIVATE_MARKER',result.stdout+result.stderr)
+
+
 class PolicyTests(unittest.TestCase):
     def answers(self, addresses):
         return [(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", (ip, 443)) for ip in addresses]
@@ -388,6 +440,13 @@ class BrowserResourceTLSTests(unittest.TestCase):
             self.assertEqual(result['body_bytes'],0)
         result=self.run_fetch(b'HTTP/1.1 204 No Content\r\n\r\n')
         self.assertEqual(result['body_bytes'],0)
+
+    def test_long_decimal_lengths_do_not_depend_on_host_integer_conversion(self):
+        for method,number,body in [('GET',b'0'*5000+b'4',b'DATA'),('HEAD',b'9'*7000,b'')]:
+            result=self.run_fetch(b'HTTP/1.1 200 OK\r\nContent-Length: '+number+b'\r\n\r\n'+body,method)
+            self.assertEqual(base64.b64decode(result['body_base64']),body)
+        with self.assertRaises(ValueError):
+            self.run_fetch(b'HTTP/1.1 200 OK\r\nContent-Length: '+b'9'*7000+b'\r\n\r\n')
 
     def test_chunked_and_exact_limit_payloads(self):
         result=self.run_fetch(b'HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nDATA\r\n0\r\n\r\n')

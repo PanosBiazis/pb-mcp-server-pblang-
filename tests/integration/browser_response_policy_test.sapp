@@ -1,0 +1,34 @@
+let Policy=import("src/browser_response_policy.sapp");
+let Implementations=import("src/browser_response_implementation.sapp");
+fn check(value,note) { if not value { throw "browser response policy: "+note; } }
+let pairs=[["Content-Length","0004"],["Content-Type","text/plain"],["Set-Cookie","PRIVATE_MARKER"],
+    ["Content-Security-Policy","default-src 'none'"],["Content-Security-Policy","script-src 'none'"]];
+let result=Policy.plan("GET",200,pairs,4);
+check(result.expected_bytes==4 and result.has_body and result.content_encoding=="identity","body contract");
+check(len(result.headers)==3 and result.headers[0].name=="content-type","projection and preserved duplicate policy headers");
+check(str_index_of(json_stringify(result),"PRIVATE_MARKER")==-1,"dropped private header");
+for method in ["GET","HEAD"] {
+    for status in [200,204,304] {
+        let item=Policy.plan(method,status,[["Content-Encoding"," GZip "]],4);
+        check(item.content_encoding=="gzip" and item.expected_bytes==nil,"encoding with unknown length");
+        check(item.has_body==(method=="GET" and status==200),"bodyless contract");
+    }
+}
+for headers in [nil,[["Bad Name","ok"]],[["X","line\nPRIVATE_MARKER"]],[["X","α"]],[["X",true]],
+    [["Content-Length","-1"]],[["Content-Length","4,4"]],[["Content-Length","5"]],
+    [["Content-Length","4"],["content-length","4"]],[["Content-Length","4"],["Transfer-Encoding","chunked"]],
+    [["Transfer-Encoding","gzip"]],[["Content-Encoding","br"]],[["Content-Encoding","gzip"],["content-encoding","gzip"]]] {
+    check((try Policy.plan("GET",200,headers,4) catch nil)==nil,"invalid metadata refused");
+}
+for budget in [0,-1,2097153,1.5,true,nil] {
+    check((try Policy.plan("GET",200,[],budget) catch nil)==nil,"invalid budget");
+}
+let state=map{calls:0};
+let retained=fn() { state.calls=state.calls+1;return map{plan:Policy.plan}; };
+check((try Implementations.open(false,"polyglot",retained) catch nil)==nil and state.calls==0,"disabled source stays inert");
+let selected=Implementations.open(true,"pblang",retained);
+check(selected.plan("GET",200,[],4).has_body and state.calls==0,"only PBLang selected");
+let old=Implementations.open(true,"polyglot",retained);
+check(old.plan("HEAD",200,[],4).has_body==false and state.calls==1,"explicit retained bridge selection");
+check((try Implementations.open(true,"polyglot") catch nil)==nil,"missing retained bridge refused");
+print "browser_response_policy_pass";

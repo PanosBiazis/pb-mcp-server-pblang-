@@ -1,0 +1,75 @@
+// Local maintainer measurement, not an MCP command or an implementation grant.
+let boundary_language="python";
+export boundary_language;
+@python {
+"""Compare pure PBLang and retained metadata policies on identical fixed inputs.
+
+Run the extracted helper from the reviewed checkout. All fixture files live in
+one private temporary directory. No DNS, browser, account or socket is used.
+"""
+import argparse
+import hashlib
+import json
+from pathlib import Path
+import shutil
+import statistics
+import subprocess
+import sys
+import tempfile
+
+FIXTURES=[['GET',200,[['Content-Length','004096'],['Content-Type','text/plain'],['Set-Cookie','fixture']],4096],
+          ['GET',200,[['Transfer-Encoding','chunked'],['Content-Encoding','gzip'],['Content-Security-Policy',"default-src 'none'"]],4096],
+          ['HEAD',200,[['Content-Length','999999999999999999999999999999'],['ETag','fixture']],4096]]
+MEASURE="""import json,resource,subprocess,sys,time
+start=time.perf_counter()
+run=subprocess.run(sys.argv[1:],env={},capture_output=True,check=True,timeout=30)
+elapsed=time.perf_counter()-start;usage=resource.getrusage(resource.RUSAGE_CHILDREN)
+print(json.dumps({'wall_ms':elapsed*1000,'cpu_ms':(usage.ru_utime+usage.ru_stime)*1000,'rss_kib':usage.ru_maxrss,'result':json.loads(run.stdout)}))
+"""
+NATIVE='''let P=import("src/browser_response_policy.sapp");
+let cases=CASES;let output=[];
+for i ITERATIONS { output=[]; for item in cases { array_push(output,P.plan(item[0],item[1],item[2],item[3])); } }
+print json_stringify(output);
+'''
+RETAINED='''import importlib.util,json
+spec=importlib.util.spec_from_file_location('retained','browser_https_unnamed.py')
+policy=importlib.util.module_from_spec(spec);spec.loader.exec_module(policy)
+cases=CASES
+for i in range(ITERATIONS):output=[policy.response_policy(*item) for item in cases]
+print(json.dumps(output))
+'''
+
+def main():
+    parser=argparse.ArgumentParser(description=__doc__);parser.add_argument('--iterations',type=int,choices=[300,30000],default=300)
+    parser.add_argument('--reference',action='store_true',help='measure the retained initial PBLang fixture')
+    options=parser.parse_args();iterations=options.iterations
+    policy_source='tests/fixtures/browser_response_policy_initial.sapp.txt' if options.reference else 'src/browser_response_policy.sapp'
+    root=Path.cwd();runtime=root.parent/'pblang/target/release/pblang'
+    records={'polyglot':[],'pblang':[]};expected=None
+    with tempfile.TemporaryDirectory(prefix='pb-response-policy-measure-') as folder:
+        stage=Path(folder);(stage/'src').mkdir()
+        shutil.copy2(root/policy_source,stage/'src/browser_response_policy.sapp')
+        subprocess.run([str(runtime),'build-polyglot',str(root/'transport/browser_https.sapp'),'--out-dir',str(stage)],cwd=root,env={},capture_output=True,check=True,timeout=15)
+        (stage/'main.sapp').write_text(NATIVE.replace('CASES',json.dumps(FIXTURES)).replace('ITERATIONS',str(iterations)))
+        (stage/'retained.py').write_text(RETAINED.replace('CASES',repr(FIXTURES)).replace('ITERATIONS',str(iterations)))
+        commands={'polyglot':[sys.executable,'-I','-B','retained.py'],
+            'pblang':[str(runtime),'run','main.sapp',*['--deny-'+x for x in ('exec','ffi','fs','env','net','http','sqlite','spawn','gfx')],'--allow-import']}
+        for iteration in range(9):
+            order=list(commands)
+            if iteration%2:order.reverse()
+            for name in order:
+                ran=subprocess.run([sys.executable,'-I','-B','-c',MEASURE,*commands[name]],cwd=stage,env={},capture_output=True,check=True,timeout=35)
+                result=json.loads(ran.stdout);output=result.pop('result')
+                if expected is None:expected=output
+                if output!=expected:raise ValueError('policy output parity failed')
+                if iteration>=2:records[name].append(result)
+    summaries={name:{key:{'median':statistics.median(v[key] for v in values),'p95_nearest_rank':max(v[key] for v in values)}
+        for key in ('cpu_ms','wall_ms','rss_kib')} for name,values in records.items()}
+    sources=[policy_source,'transport/browser_https.sapp']
+    print(json.dumps({'format':'pb_mcp.response-policy-measurement.v1','warmups':2,'samples':7,'calls_per_process':iterations*len(FIXTURES),
+        'scope':'fresh client lifetime including imports; no transport or browser','summary':summaries,'raw_samples':records,
+        'source_sha256':{s:hashlib.sha256((root/s).read_bytes()).hexdigest() for s in sources},
+        'fixture_sha256':hashlib.sha256(json.dumps(FIXTURES,sort_keys=True).encode()).hexdigest()}))
+
+if __name__=='__main__':main()
+}

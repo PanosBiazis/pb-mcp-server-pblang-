@@ -1,0 +1,69 @@
+// Pure response metadata policy. Inputs are parsed header pairs, not wire data.
+// Socket/TLS, line framing, decompression and secret handling stay with the owner.
+let KEEP = map{"content-type":true,"content-language":true,"cache-control":true,"etag":true,
+    "last-modified":true,"location":true,"content-security-policy":true,
+    "content-security-policy-report-only":true,"referrer-policy":true,"permissions-policy":true,
+    "cross-origin-resource-policy":true,"cross-origin-opener-policy":true,"cross-origin-embedder-policy":true,
+    "access-control-allow-origin":true,"access-control-expose-headers":true,"vary":true,"x-content-type-options":true};
+fn integer(value,low,high) {
+    return type(value)=="number" and value>=low and value<=high and value==num_floor(value);
+}
+fn token(code) {
+    return (code>=48 and code<=57) or (code>=65 and code<=90) or (code>=97 and code<=122)
+        or code==33 or code==35 or code==36 or code==37 or code==38 or code==39 or code==42
+        or code==43 or code==45 or code==46 or code==94 or code==95 or code==96 or code==124 or code==126;
+}
+fn plan(method,status,headers,max_bytes=2097152) {
+    if method!="GET" and method!="HEAD" { throw "unsupported response method"; }
+    if not integer(status,200,599) { throw "unsupported browser response"; }
+    if not integer(max_bytes,1,2097152) { throw "invalid resource budget"; }
+    if type(headers)!="array" or len(headers)>100 { throw "resource header count bound"; }
+    let has_body=method!="HEAD" and status!=204 and status!=304;
+    let encoding="identity";let expected=nil;let framing=map{};let kept=[];let metadata=0;
+    for pair in headers {
+        if type(pair)!="array" or len(pair)!=2 or type(pair[0])!="string" or type(pair[1])!="string" {
+            throw "invalid resource header pair";
+        }
+        let name=pair[0];let value=pair[1];
+        // Check scalar lengths before allocating UTF-8 arrays. Non-ASCII then fails.
+        if len(name)==0 or len(name)+len(value)+4>8192 { throw "resource header line bound"; }
+        metadata=metadata+len(name)+len(value)+4;
+        if metadata>65536 { throw "resource header metadata bound"; }
+        for code in str_to_bytes(name) { if not token(code) { throw "invalid resource header name"; } }
+        for code in str_to_bytes(value) { if code<32 or code>126 { throw "invalid resource header"; } }
+        name=str_lower(name);
+        if name=="content-length" or name=="transfer-encoding" or name=="content-encoding" {
+            if map_has(framing,name) { throw "duplicate resource framing header"; }
+            framing[name]=value;
+        }
+        if map_has(KEEP,name) { array_push(kept,map{name:name,value:value}); }
+    }
+    if map_has(framing,"content-length") and map_has(framing,"transfer-encoding") { throw "ambiguous resource framing"; }
+    if map_has(framing,"transfer-encoding") and str_lower(str_trim(framing["transfer-encoding"]))!="chunked" {
+        throw "unsupported resource transfer";
+    }
+    if map_has(framing,"content-encoding") {
+        encoding=str_lower(str_trim(framing["content-encoding"]));
+        if encoding=="" { encoding="identity"; }
+    }
+    if encoding!="identity" and encoding!="gzip" and encoding!="x-gzip" and encoding!="deflate" {
+        throw "unsupported resource encoding";
+    }
+    if map_has(framing,"content-length") {
+        let value=framing["content-length"];
+        if len(value)==0 { throw "invalid resource length"; }
+        let number=0;
+        for digit in str_to_bytes(value) {
+            if digit<48 or digit>57 { throw "invalid resource length"; }
+            if has_body {
+                // Accumulation never exceeds ten times the bounded allowance.
+                // Bodyless metadata needs no numeric conversion at all.
+                number=number*10+digit-48;
+                if number>max_bytes { throw "resource size bound"; }
+            }
+        }
+        if has_body { expected=number; }
+    }
+    return map{has_body:has_body,content_encoding:encoding,expected_bytes:expected,headers:kept};
+}
+export plan;
