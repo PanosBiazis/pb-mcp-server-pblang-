@@ -175,7 +175,7 @@ def harness(stage, mode="normal", timeout=10):
 def checks(stage):
     with tempfile.TemporaryDirectory(prefix="context-policy-",dir=stage) as private:
         env={"PATH":"/usr/bin:/bin","HOME":private,"PB_MASTER_CONTROL_HOME":private,"PB_MASTER_CONTROL":"1","PB_MASTER_CONTROL_AUDIT":"events"}
-        for name in ("desktop_cleanup_test.sapp","desktop_viewer_test.sapp","desktop_stream_test.sapp","desktop_context_test.sapp","desktop_identity_test.sapp","desktop_operator_test.sapp","pbremote_desktop_bridge_test.sapp"):
+        for name in ("desktop_cleanup_test.sapp","desktop_viewer_test.sapp","desktop_stream_test.sapp","desktop_context_test.sapp","desktop_identity_test.sapp","desktop_operator_test.sapp","desktop_memory_test.sapp","pbremote_desktop_bridge_test.sapp"):
             subprocess.run([str(stage/"pblang/target/release/pblang"),"run","tests/integration/"+name,"--allow-all"],cwd=stage/"pb-mcp-server",env=env,umask=0o077,check=True,timeout=20)
     h=Harness(stage,await_ready=False)
     try:
@@ -184,6 +184,17 @@ def checks(stage):
         h.view();h.view()
     finally:h.close()
     print("PASS initialize queued safely during worker startup",flush=True)
+    with harness(stage) as h:
+        h.initialize(); h.approve()
+        for _ in range(768):
+            h.local({"action":"review"})
+            assert h.view()["view"]["active_control"] == 1
+        h.effect()
+        assert h.read(h.out_read)["result"]["structuredContent"]["effect_performed"]
+        h.view()
+        assert (h.root/"fixture-effects").read_text() == "one\n"
+        h.local({"action":"stop"}); h.terminal("local_stop")
+    print("PASS repeated worker collection preserves lease, single effect and Stop",flush=True)
     with harness(stage) as h:
         h.initialize(); h.approve(); h.effect()
         response = h.read(h.out_read); observed = h.view()["activity"]

@@ -189,3 +189,20 @@ GTK/X11 and process/pipe boundaries still use C/Python polyglot blocks; the
 installed interpreter is still the retained native bootstrap. The dashboard,
 presentation, controls and permission policy are PBLang, not a full self-hosted
 replacement of those native dependencies.
+# Long-running desktop sessions
+
+The operator, Live View and desktop worker perform PBLang memory maintenance
+every 256 completed loop turns or worker replies. The retained VM releases
+unreferenced values but retains weak container-registry entries until
+`gc_collect()`; without upkeep, even an idle window can grow until its process
+memory ceiling is reached. Collection traces live state and does not close
+native handles, grant permissions, replay input, or restart the connection.
+
+After installing an updated desktop release, reconnect the MCP client (restart
+Codex if necessary) to load it. An already running connection keeps its original
+verified release. Any required local confirmation still applies. Stop and
+connection failure remain terminal for that connection; uncertain input is
+never automatically replayed.
+
+See [memory regression validation](DESKTOP_MEMORY_VALIDATION_2026-09-19.md) for
+reproduction, measurements and limits.
