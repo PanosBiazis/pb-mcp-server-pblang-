@@ -36,6 +36,8 @@ class Client:
     def rpc(self, identifier, method, params=None):
         self.send({"jsonrpc":"2.0","id":identifier,"method":method,"params":params or {}})
         response=self.read();assert response.get("id")==identifier,response
+        assert type(response.get("id")) is type(identifier), "MCP request ID must preserve its wire type"
+        if "error" in response: assert type(response["error"]["code"]) is int
         return response
     def call(self, identifier, name, args=None):
         return self.rpc(identifier,"tools/call",{"name":name,"arguments":args or {}})["result"]
@@ -56,7 +58,7 @@ def owned_children(release):
 
 def reviewed_verifier():
     # Load only the verifier extracted from this reviewed source checkout.
-    # Never import an installed package's Python before verifying its pin.
+    # Never import Python from an installed package before verifying its pin.
     source = POLY.extract_boundaries(profile="desktop")["desktop_launch"]
     with tempfile.TemporaryDirectory(prefix="pb-installed-verifier-") as temporary:
         path = Path(temporary) / "desktop_launch.py"; path.write_text(source)
@@ -71,7 +73,7 @@ def snapshot_installed(source, pin, destination, verifier):
         raise ValueError("new independent snapshot destination required")
     verifier.verify(source, pin)
     # Test the exact installed bytes on a disposable display. A separate copy
-    # avoids mixing a user's live enrollment/UI processes with test children.
+    # avoids mixing personal live enrollment/UI processes with test children.
     try:
         shutil.copytree(source, destination, symlinks=True)
         verifier.verify(destination, pin)
@@ -195,7 +197,7 @@ print(json.dumps({'wall_ms':elapsed,'cpu_ms':cpu_ms,'peak_rss_kib':peak}))'''
                 kill(target);kill(server);os.close(rd)
                 if wr is not None:os.close(wr)
                 # On failure as well as success, thaw only this owned snapshot.
-                # Never change the installed source package's permissions.
+                # Never change permissions on the installed source package.
                 for base,dirs,files in os.walk(release):Path(base).chmod(0o700)
     print("PASS launcher test artifacts removed",flush=True)
 

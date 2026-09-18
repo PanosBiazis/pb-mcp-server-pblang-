@@ -188,6 +188,49 @@ class GuardTests(unittest.TestCase):
         self.send(child, self.request(1))
         self.assertEqual(self.response(child)["error"]["code"], -32603)
 
+    def test_runtime_float_envelope_reaches_integer_client(self):
+        worker = (
+            "import json,sys\nfor line in sys.stdin:\n"
+            " m=json.loads(line)\n"
+            " r={'jsonrpc':'2.0','id':m['id'] if isinstance(m['id'],str) else float(m['id'])}\n"
+            " r.update({'error':{'code':-32601.0,'message':'Unsupported'}} if m['method']=='unknown' "
+            "else {'result':{'value':1.0,'fraction':0.25,'id':2.0,'text':'α'}})\n"
+            " print(json.dumps(r),flush=True)\n"
+        )
+        child = self.launch(worker)
+        for identifier in [0, -7, 9007199254740991, -9007199254740991, "0", "", "α"]:
+            self.send(child, self.request(identifier))
+            response = self.response(child)
+            self.assertEqual(type(response["id"]), type(identifier))
+            self.assertEqual(response["id"], identifier)
+            self.assertEqual(response["result"], {"value": 1.0, "fraction": .25, "id": 2.0, "text": "α"})
+            self.assertIs(type(response["result"]["id"]), float)
+        self.send(child, self.request(20, "unknown"))
+        fault = self.response(child)
+        self.assertIs(type(fault["error"]["code"]), int)
+        self.assertEqual(fault["error"]["code"], -32601)
+
+    def test_invalid_error_code_is_not_coerced(self):
+        for code in [True, "-32601", None, 1.5, 2147483648, -2147483649, float("nan"), float("inf")]:
+            with self.subTest(code=code), self.assertRaises(guard.FrameError):
+                guard.response_frame({"id": 1.0, "error": {"code": code}})
+
+    def test_canonical_runtime_fast_path_preserves_payload_bytes(self):
+        for token, expected in [(b"0.0", b"0"), (b"-7.0", b"-7"), (b"1e10", b"10000000000")]:
+            tail = b',"jsonrpc":"2.0","result":{"id":2.0,"text":"id:0.0","tiny":1e-99}}\n'
+            body = b'{"id":' + token + tail
+            self.assertEqual(guard.response_frame(guard.decode(body), body), b'{"id":' + expected + tail)
+        # A different key order is supported without treating nested IDs or
+        # text as envelope fields. Errors must canonicalize their code too.
+        for body in [b'{"result":{"id":2.0},"id":0.0}\n',
+                     b' { "id" : 0.0, "result": {} }\n',
+                     b'{"id":0.0,"error":{"code":-32601.0}}\n']:
+            result = json.loads(guard.response_frame(guard.decode(body), body))
+            self.assertIs(type(result["id"]), int)
+            if "error" in result: self.assertIs(type(result["error"]["code"]), int)
+        for body in [b'{"id":"0","result":1.0}\n', b'{"id":0,"result":1e-99}\n']:
+            self.assertIs(guard.response_frame(guard.decode(body), body), body)
+
     def test_pinned_release_rejects_modified_file(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

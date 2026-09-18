@@ -4,6 +4,7 @@ export boundary_language;
 @python {
 """Boundary tests supplement the real PBLang/process integration supervisor."""
 import importlib.util
+import json
 from test_browser_polyglot import generated_transport
 from pathlib import Path
 import unittest
@@ -14,6 +15,18 @@ spec.loader.exec_module(guard)
 
 
 class BoundaryTests(unittest.TestCase):
+    def test_mcp_envelope_integer_tokens_preserve_payload(self):
+        for identifier in [0.0, -7.0, 9007199254740991.0, -9007199254740991.0, "0", "", "α"]:
+            value = json.loads(guard.encode_mcp({"id": identifier, "result": {"id": 2.0, "value": .25}}))
+            self.assertEqual(value["id"], identifier)
+            self.assertIs(type(value["id"]), str if type(identifier) is str else int)
+            self.assertIs(type(value["result"]["id"]), float)
+        fault = json.loads(guard.encode_mcp({"id": 0.0, "error": {"code": -32601.0}}))
+        self.assertIs(type(fault["error"]["code"]), int)
+        for code in [True, "-32601", None, 1.5, 2147483648, -2147483649, float("nan"), float("inf")]:
+            with self.subTest(code=code), self.assertRaises(guard.GuardError):
+                guard.encode_mcp({"id": 0, "error": {"code": code}})
+
     def test_fragmented_unicode_and_crlf(self):
         reader = guard.Lines(32)
         self.assertEqual(reader.feed(b'{"x":"\xce', 1), [])

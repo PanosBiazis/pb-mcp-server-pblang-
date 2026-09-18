@@ -13,6 +13,10 @@ account's local manager. A concurrent invocation is rejected instead of
 replacing the session. The service is collected after exit and never restarts.
 No unit name, command or service property is accepted over MCP.
 
+The desktop guard canonicalizes only MCP envelope IDs/error codes for strict
+integer clients. The installed profile passed [Codex client catalog discovery](CODEX_MCP_INTEROPERABILITY.md).
+Discovery alone neither enables capture/input nor verifies a model-issued action.
+
 ## Applied profile
 
 - The launcher is the main process. All UI/worker descendants remain in its

@@ -61,6 +61,21 @@ def id_key(value):
     return None
 
 
+def encode_mcp(response):
+    """Canonicalize MCP envelope integers, never desktop/tool payload values."""
+    key = id_key(response.get("id"))
+    if key is None:
+        raise GuardError("invalid response identifier")
+    response["id"] = key[1]
+    if "error" in response:
+        fault = response["error"]
+        code = fault.get("code") if type(fault) is dict else None
+        if type(code) not in (int, float) or not -2147483648 <= code <= 2147483647 or int(code) != code:
+            raise GuardError("invalid response error code")
+        fault["code"] = int(code)
+    return encode(response)
+
+
 class Lines:
     def __init__(self, maximum):
         self.maximum = maximum
@@ -149,7 +164,7 @@ def _session(process, operator_fd, incoming, outgoing, request_seconds, heartbea
     after_notification = None
 
     def queue(fd, message):
-        body = encode(message)
+        body = encode_mcp(message) if fd == outgoing else encode(message)
         maximum = 262144 if fd == outgoing else 65536
         if len(queues[fd]) + len(body) > maximum:
             raise GuardError("output backpressure")
