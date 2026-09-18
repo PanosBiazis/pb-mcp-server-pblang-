@@ -1,5 +1,10 @@
 # Mediated browser HTTPS visits
 
+Response metadata now has a [pure PBLang replacement candidate and explicit
+implementation selection](BROWSER_RESPONSE_POLICY.md). The retained HTTPS
+boundary remains active; its decimal-length correction is installed locally.
+The linked report contains the latest artifact, tests and performance gate.
+
 `browser_visit_url` loads a real HTTPS page in a fresh, network-isolated browser.
 It is exposed only when the local launcher has one or more explicit
 `--origin=https://example.org` flags after the normal package and engine pins.

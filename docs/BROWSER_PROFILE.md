@@ -161,6 +161,15 @@ migration, live navigation with network authority, actual Windows/macOS/other
 platform acceptance, desktop actions from Codex and real provider-account
 acceptance remain open. This is not full PB-MCP or PBLang 1.0.0 completion.
 
+## Response metadata migration
+
+The latest [response policy report](BROWSER_RESPONSE_POLICY.md) records the
+24-file local artifact, 229 transport/packaging checks and 32 real-browser cases.
+The pure PBLang candidate is explicitly selectable in source but excluded from
+the installed browser artifact because its sustained-load performance gate has
+not passed. The retained polyglot source and the previous installed release
+remain available. This does not complete the broader library/runtime migration.
+
 ## Sources
 
 - [Official Chrome for Testing availability](https://googlechromelabs.github.io/chrome-for-testing/)

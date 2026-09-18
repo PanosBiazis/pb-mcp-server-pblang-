@@ -187,6 +187,46 @@ def read_account(path, approved_origins):
     return {'origin':origin,'token':token}
 
 
+def response_policy(method, status, headers, max_bytes=MAX_BYTES):
+    """Retained metadata policy; no socket, credential, decoder or retry effects.
+
+    A pure PBLang candidate implements the same normalized-pair contract.
+    Wire parsing/line budgets and credential-reflection checks stay with fetch.
+    """
+    if type(method) is not str or method not in ('GET','HEAD'):raise ValueError('unsupported response method')
+    if type(status) is not int or not 200<=status<=599:raise ValueError('unsupported browser response')
+    if type(max_bytes) is not int or not 1<=max_bytes<=MAX_BYTES:raise ValueError('invalid resource budget')
+    if type(headers) is not list or len(headers)>100:raise ValueError('resource header count bound')
+    has_body=method!='HEAD' and status not in (204,304)
+    encoding='identity';expected=None;framing={};kept=[];metadata=0
+    for pair in headers:
+        if type(pair) not in (tuple,list) or len(pair)!=2 or any(type(x) is not str for x in pair):raise ValueError('invalid resource header pair')
+        name,value=pair
+        if not name or len(name)+len(value)+4>8192:raise ValueError('resource header line bound')
+        metadata+=len(name)+len(value)+4
+        if metadata>65536:raise ValueError('resource header metadata bound')
+        if not re.fullmatch(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+",name):raise ValueError('invalid resource header name')
+        if any(ord(c)<32 or ord(c)>126 for c in value):raise ValueError('invalid resource header')
+        name=name.lower()
+        if name in ('content-length','transfer-encoding','content-encoding'):
+            if name in framing:raise ValueError('duplicate resource framing header')
+            framing[name]=value
+        if name in KEEP_HEADERS:kept.append({'name':name,'value':value})
+    if 'content-length' in framing and 'transfer-encoding' in framing:raise ValueError('ambiguous resource framing')
+    if 'transfer-encoding' in framing and framing['transfer-encoding'].strip().lower()!='chunked':raise ValueError('unsupported resource transfer')
+    if 'content-encoding' in framing:encoding=framing['content-encoding'].strip().lower() or 'identity'
+    if encoding not in ('identity','gzip','x-gzip','deflate'):raise ValueError('unsupported resource encoding')
+    if 'content-length' in framing:
+        value=framing['content-length']
+        if not value or not value.isascii() or not value.isdigit():raise ValueError('invalid resource length')
+        if has_body:
+            # Compare canonical decimal spelling before bounded conversion.
+            number=value.lstrip('0') or '0';limit=str(max_bytes)
+            if len(number)>len(limit) or (len(number)==len(limit) and number>limit):raise ValueError('resource size bound')
+            expected=int(number)
+    return {'has_body':has_body,'content_encoding':encoding,'expected_bytes':expected,'headers':kept}
+
+
 def fetch(url, method, approved_origins, *, max_bytes=MAX_BYTES, account=None, account_origin=None):
     if type(max_bytes) is not int or not 1 <= max_bytes <= MAX_BYTES: raise ValueError('invalid resource budget')
     request = plan(url, method, approved_origins)  # Before DNS or socket creation.
@@ -216,23 +256,12 @@ def fetch(url, method, approved_origins, *, max_bytes=MAX_BYTES, account=None, a
         if token is not None:outgoing['Authorization']='Bearer '+token
         connection.request(method, request['path'], headers=outgoing)
         tls.settimeout(remaining()); response = connection.getresponse()
-        if not 200 <= response.status <= 599: raise ValueError('unsupported browser response')
         if response.headers.defects: raise ValueError('malformed browser response headers')
-        encodings=response.headers.get_all('Content-Encoding',[])
-        if len(encodings)>1:raise ValueError('multiple resource encodings unsupported')
-        encoding=(encodings[0].strip().lower() if encodings else 'identity') or 'identity'
-        if encoding not in ('identity','gzip','x-gzip','deflate'):raise ValueError('unsupported resource encoding')
-        sizes = response.headers.get_all('Content-Length', []); transfers = response.headers.get_all('Transfer-Encoding', [])
-        if len(sizes) > 1 or len(transfers) > 1 or (sizes and transfers): raise ValueError('ambiguous resource framing')
-        has_body = method != 'HEAD' and response.status not in (204, 304)
-        if sizes and (not sizes[0].isascii() or not sizes[0].isdigit()): raise ValueError('invalid resource length')
-        if has_body and sizes and int(sizes[0]) > max_bytes: raise ValueError('resource size bound')
-        if transfers and transfers[0].strip().lower() != 'chunked': raise ValueError('unsupported resource transfer')
-        headers = []
-        for name, value in response.getheaders():
-            if any(ord(c) < 32 or ord(c) > 126 for c in value): raise ValueError('invalid resource header')
-            if token is not None and token in value:raise ValueError('browser credential reflection refused')
-            if name.lower() in KEEP_HEADERS: headers.append({'name':name.lower(), 'value':value})
+        raw_headers=response.getheaders()
+        policy=response_policy(method,response.status,raw_headers,max_bytes)
+        encoding=policy['content_encoding'];has_body=policy['has_body'];headers=policy['headers']
+        if token is not None and any(token in value for _,value in raw_headers):
+            raise ValueError('browser credential reflection refused')
         if encoding=='identity' or not has_body:
             # Preserve the uncompressed hot path: no per-chunk codec dispatch.
             body=bytearray()
@@ -249,7 +278,7 @@ def fetch(url, method, approved_origins, *, max_bytes=MAX_BYTES, account=None, a
                 if not chunk:break
                 decoder.feed(chunk)
             body=decoder.finish();encoded_bytes=decoder.encoded
-        if has_body and sizes and encoded_bytes!=int(sizes[0]):raise ValueError('incomplete resource')
+        if policy['expected_bytes'] is not None and encoded_bytes!=policy['expected_bytes']:raise ValueError('incomplete resource')
         if token is not None and token.encode('ascii') in body:raise ValueError('browser credential reflection refused')
         return {'status':response.status,'headers':headers,'body_base64':base64.b64encode(body).decode('ascii'),
             'body_bytes':len(body),'encoded_body_bytes':encoded_bytes,'content_encoding':encoding,

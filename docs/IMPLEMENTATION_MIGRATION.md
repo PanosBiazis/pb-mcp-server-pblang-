@@ -41,16 +41,24 @@ The experimental window and [selected-text target](DESKTOP_TEXT_TARGET.md) use
 this seam and default to disabled. Their C
 source remains intact and the installed release excludes the experimental ABI.
 The pure PBLang target policy already lives outside the temporary OS boundary.
-The other existing foreign blocks have **not** yet been connected to this switch.
+The response-metadata candidate now has its own [explicit selector](BROWSER_RESPONSE_POLICY.md).
+Its retained HTTPS path stays active because the pure PBLang sustained-load
+performance gate has not passed. Other existing foreign blocks have **not**
+yet been connected to this switch.
 
 The selected-text backend also uses a [pure PBLang lifetime-event policy](DESKTOP_TARGET_LIFETIME.md).
 The temporary native boundary supplies bounded event tuples; revocation decisions
 and permanent closure stay in PBLang. This replaces no complete external library
 and retains the disabled predecessor source and explicit activation gate.
 
+The [response policy migration](BROWSER_RESPONSE_POLICY.md) adds a pure PBLang
+metadata validator with matching retained-function tests. It keeps TLS, wire
+parsing, decompression and credentials at their reviewed boundaries. Native
+source is retained as a candidate; no performance-based activation is implied.
+
 ## Bounded dependency inventory
 
-[Machine-readable inventory](POLYGLOT_DEPENDENCY_INVENTORY.json) records 64
+[Machine-readable inventory](POLYGLOT_DEPENDENCY_INVENTORY.json) records 65
 explicit Python/C blocks under this repository's `transport`, `tools`,
 `maintenance` and `tests`, with source SHA-256, Python AST imports, parsable
 embedded-source imports and C include names. Extraction used the retained
