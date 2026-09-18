@@ -6,6 +6,7 @@ No installation, client reconfiguration, secret creation or network operation.
 """
 import argparse
 import hashlib
+import importlib.util
 import json
 import os
 from pathlib import Path, PurePosixPath
@@ -17,6 +18,8 @@ import tempfile
 
 
 ROOT = Path(__file__).resolve().parents[1]
+spec = importlib.util.spec_from_file_location("transport_polyglot_builder", ROOT / "tools/build_browser_release.py")
+POLY = importlib.util.module_from_spec(spec); spec.loader.exec_module(POLY)
 
 
 def build(destination, products=None):
@@ -72,12 +75,14 @@ def build(destination, products=None):
                 subprocess.run([str(binary), *command], cwd=project, env=env, check=True,
                                stdout=subprocess.DEVNULL, timeout=60)
         native = stage / "pb-mcp-server/transport/operator_gtk_abi.so"; native.parent.mkdir()
+        native_source = Path(temporary) / "operator_gtk_abi.c"
+        native_source.write_text(POLY.extract_boundaries(products, "desktop_abi")["operator_gtk_abi"])
         subprocess.run(["/usr/bin/cc", "-shared", "-fPIC", "-O2", "-Wall", "-Wextra", "-Werror",
-            "-Wl,-z,relro,-z,now", str(products / "pb-mcp-server/transport/operator_gtk_abi.c"),
+            "-Wl,-z,relro,-z,now", str(native_source),
             "-Wl,--no-as-needed", "-l:libgtk-4.so.1", "-o", str(native)], env=env, check=True, timeout=30)
         (stage / "transport").mkdir()
-        for name in ("desktop_launch.py", "desktop_guard.py", "desktop_enroll.py", "desktop_service.py"):
-            shutil.copy2(products / "pb-mcp-server/transport" / name, stage / "transport" / name)
+        for name, source in POLY.extract_boundaries(products, "desktop").items():
+            (stage / "transport" / (name + ".py")).write_text(source)
         # Build outputs other than the retained runtime are not launch inputs.
         for name in ("pbremote", "pb-mcp-server"):
             shutil.rmtree(stage / name / "target", ignore_errors=True)

@@ -15,7 +15,7 @@ import time
 
 
 def one(root, pin, profile):
-    source = Path(__file__).resolve().parents[1]/"transport/desktop_launch.py"
+    source = root / "transport/desktop_launch.py"
     spec=importlib.util.spec_from_file_location("verify",source)
     module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module)
     if profile=="buffered":

@@ -33,7 +33,7 @@ malicious software already controlling the same desktop account.
 - `src/desktop_operator_gtk.sapp`: native GTK widgets and event loop in PBLang.
 - `tools/desktop_operator.sapp`: private operator entry. Its stdin must be a
   dedicated inherited Unix socket, never the MCP input stream.
-- `transport/operator_gtk_abi.c`: temporary fixed ABI adapter. The retained FFI
+- `transport/operator_gtk_abi.sapp`: `@c` block for the temporary fixed ABI adapter. The retained FFI
   dispatcher lacks some multi-argument void call shapes (including `i,s->v`).
   The adapter declares GTK's actual C prototypes, performs fixed calls and
   returns an integer zero. GTK `gboolean` arguments use C int, not C `_Bool`.

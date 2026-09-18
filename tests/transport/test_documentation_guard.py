@@ -1,6 +1,7 @@
 """Real owned-child lifecycle tests; fixtures never access a network."""
 import hashlib
 import importlib.util
+from test_browser_polyglot import generated_transport
 import json
 import os
 from pathlib import Path
@@ -13,8 +14,8 @@ import time
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
-SOURCE = ROOT / "transport/documentation_guard.py"
-CHILD = ROOT / "transport/documentation_child.py"
+SOURCE = generated_transport() / "documentation_guard.py"
+CHILD = generated_transport() / "documentation_child.py"
 spec = importlib.util.spec_from_file_location("documentation_guard", SOURCE)
 D = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(D)

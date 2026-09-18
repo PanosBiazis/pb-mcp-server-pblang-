@@ -6,13 +6,11 @@ import threading
 from unittest.mock import Mock, patch
 import tempfile
 import unittest
-import types
 
 ROOT = Path(__file__).resolve().parents[2]
-spec = importlib.util.spec_from_file_location("browser_polyglot_builder", ROOT / "tools/build_browser_release.py")
-builder = importlib.util.module_from_spec(spec); spec.loader.exec_module(builder)
-S = types.ModuleType("browser_scope"); S.__file__ = str(ROOT / "transport/browser_scope.py")
-exec(compile(builder.extract_boundaries()["browser_scope"], S.__file__, "exec"), S.__dict__)
+from test_browser_polyglot import generated_transport
+spec = importlib.util.spec_from_file_location("browser_scope", generated_transport() / "browser_scope.py")
+S = importlib.util.module_from_spec(spec); spec.loader.exec_module(S)
 
 
 class BrowserPolicyTests(unittest.TestCase):

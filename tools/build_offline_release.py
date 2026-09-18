@@ -12,8 +12,10 @@ import tempfile
 
 
 ROOT = Path(__file__).resolve().parents[1]
+spec = importlib.util.spec_from_file_location("transport_polyglot_builder", ROOT / "tools/build_browser_release.py")
+POLY = importlib.util.module_from_spec(spec); spec.loader.exec_module(POLY)
 SOURCES = ("src/knowledge_compute_tools.sapp", "src/neural_preprocess.sapp", "src/source_graph.sapp",
-           "src/offline_protocol.sapp", "tools/offline_stdio.sapp", "transport/stdio_guard.py")
+           "src/offline_protocol.sapp", "tools/offline_stdio.sapp")
 
 
 def build(destination, products=None):
@@ -22,6 +24,9 @@ def build(destination, products=None):
     if destination.exists() or destination.is_symlink(): raise ValueError("new release directory required")
     with tempfile.TemporaryDirectory(prefix="pb-offline-build-", dir=destination.parent) as temporary:
         temporary = Path(temporary); release = temporary / "release"; release.mkdir(mode=0o700)
+        (release / "transport").mkdir()
+        for name, source in POLY.extract_boundaries(products, "offline").items():
+            (release / "transport" / (name + ".py")).write_text(source)
         for name in SOURCES:
             target = release / name; target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(products / "pb-mcp-server" / name, target)

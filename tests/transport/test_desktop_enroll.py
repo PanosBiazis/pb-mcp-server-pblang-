@@ -1,6 +1,7 @@
 """Synthetic local enrollment data only; never read a real user's local code."""
 import concurrent.futures
 import importlib.util
+from test_browser_polyglot import generated_transport
 import os
 from pathlib import Path
 import socket
@@ -9,7 +10,7 @@ import threading
 import unittest
 from unittest.mock import patch
 
-spec=importlib.util.spec_from_file_location("enroll",Path(__file__).resolve().parents[2]/"transport/desktop_enroll.py")
+spec=importlib.util.spec_from_file_location("enroll",generated_transport() / "desktop_enroll.py")
 enroll=importlib.util.module_from_spec(spec);spec.loader.exec_module(enroll)
 guard=enroll.load("desktop_guard")
 

@@ -14,7 +14,7 @@ seven offline Codex tools are unchanged; no OpenAI API key or tunnel is needed.
   is its private process entry and requires a bundle declaring the PBRemote and
   stdlib dependencies, as assembled by the integration supervisor. It is not a
   public, independently safe stdin server.
-- `transport/desktop_guard.py` temporarily supplies Linux pipes, process lifetime,
+- `transport/desktop_guard.sapp` temporarily supplies Linux pipes, process lifetime,
   resource limits and independent cancellation. It has no network listener or
   arbitrary-command MCP tool. The embedding host supplies a fixed, verified worker
   command, environment and a distinct inherited Unix operator socket. Product

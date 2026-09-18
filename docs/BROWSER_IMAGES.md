@@ -56,7 +56,7 @@ Six former Python source modules now live as `@python` blocks in PBLang files:
 - `transport/browser_worker.sapp`
 - `transport/browser_engine.sapp`
 
-`src/browser_polyglot.sapp` invokes the existing PBLang polyglot extractor for
+`src/transport_polyglot.sapp` invokes the existing PBLang polyglot extractor for
 this fixed source set. The builder runs extraction in a separate temporary
 PBLang package with runtime effects denied. It checks the expected source set,
 block count, language and sizes; extraction does not execute the foreign code.
@@ -71,10 +71,10 @@ artifact inventory and engine admission are still verified before activation.
 Pure PBLang owns MCP dispatch, browser orchestration, normalization and PNG
 validation; Python remains the temporary OS/runtime boundary.
 
-The broader requested migration is unfinished. Shared stdio/documentation and
-desktop helpers, provisioning/build scripts and verification tools still include
-standalone foreign sources. They must move to tested PBLang/polyglot workflows
-without weakening persistent stdio, process lifetime or admission guarantees.
+The shared stdio/documentation and desktop boundaries have since moved to
+PBLang polyglot blocks as well; see [the complete transport migration](POLYGLOT_TRANSPORT.md).
+Provisioning/build scripts and verification tools still include standalone
+foreign sources. Their migration remains open.
 The finite `polyglot.run_block` capture interface is not silently substituted for
 the live MCP connection.
 

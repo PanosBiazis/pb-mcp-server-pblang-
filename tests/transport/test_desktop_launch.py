@@ -1,6 +1,7 @@
 """Local release integrity tests. Fake package bytes are never executed."""
 import hashlib
 import importlib.util
+from test_browser_polyglot import generated_transport
 import json
 import os
 from pathlib import Path
@@ -8,7 +9,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-spec = importlib.util.spec_from_file_location("desktop_launch", Path(__file__).resolve().parents[2]/"transport/desktop_launch.py")
+spec = importlib.util.spec_from_file_location("desktop_launch", generated_transport() / "desktop_launch.py")
 launch = importlib.util.module_from_spec(spec); spec.loader.exec_module(launch)
 
 

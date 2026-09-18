@@ -1,7 +1,7 @@
 # Guarded local MCP transport
 
 The Linux Codex installation exposes eight numeric/document/graph tools from
-PBLang through `transport/stdio_guard.py`. The Python standard-library adapter
+PBLang through the `@python` boundary in `transport/stdio_guard.sapp`. The Python standard-library adapter
 is a temporary OS boundary: the retained PBLang `read_line()` currently takes
 no arguments and allocates a complete line before returning it. No Rust was
 added. PBLang owns the tool catalog, argument contracts, dispatch and results.

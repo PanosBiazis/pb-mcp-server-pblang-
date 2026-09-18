@@ -17,7 +17,7 @@ result is a new owner-only release with repository-relative dependency paths,
 an exact SHA-256/size inventory and read-only files/directories. Existing
 destination directories are never replaced. No source tree is bulk copied.
 
-`transport/desktop_launch.py` handles fixed Linux files, environment, pipes,
+`transport/desktop_launch.sapp` handles fixed Linux files, environment, pipes,
 sockets and process lifetime. All tool, UI and approval policy remains PBLang.
 Before loading the guard, runtime or native adapter it verifies the inventory
 against an SHA-256 pin supplied by the local client configuration, outside the

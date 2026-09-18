@@ -1,9 +1,10 @@
 """Boundary tests supplement the real PBLang/process integration supervisor."""
 import importlib.util
+from test_browser_polyglot import generated_transport
 from pathlib import Path
 import unittest
 
-spec = importlib.util.spec_from_file_location("desktop_guard", Path(__file__).resolve().parents[2]/"transport/desktop_guard.py")
+spec = importlib.util.spec_from_file_location("desktop_guard", generated_transport() / "desktop_guard.py")
 guard = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(guard)
 

@@ -9,7 +9,7 @@ import json
 import statistics
 import subprocess
 import time
-from verify_desktop_transport import Harness
+from verify_desktop_transport import Harness, POLY
 
 
 def command(args, env, timeout=10):
@@ -55,8 +55,10 @@ def run(stage):
            "DBUS_SESSION_BUS_ADDRESS": "unix:path=" + str(stage / "no-session-bus")}
     native=stage/"pb-mcp-server/transport"
     native.mkdir(exist_ok=True)
+    native_source = stage / "operator_gtk_abi.c"
+    native_source.write_text(POLY.extract_boundaries(profile="desktop_abi")["operator_gtk_abi"])
     subprocess.run(["/usr/bin/cc","-shared","-fPIC","-O2","-Wall","-Wextra","-Werror","-Wl,-z,relro,-z,now",
-        str(Path(__file__).resolve().parents[1]/"transport/operator_gtk_abi.c"),"-Wl,--no-as-needed","-l:libgtk-4.so.1","-o",str(native/"operator_gtk_abi.so")],env=env,check=True,timeout=20)
+        str(native_source),"-Wl,--no-as-needed","-l:libgtk-4.so.1","-o",str(native/"operator_gtk_abi.so")],env=env,check=True,timeout=20)
     subprocess.run([str(binary),"run","tests/integration/desktop_operator_test.sapp","--allow-all"],cwd=stage/"pb-mcp-server",env=env,check=True,timeout=20)
     auth = stage/"operator.auth"; auth.touch(mode=0o600)
     command(["/usr/bin/xauth","-f",str(auth),"add",":9999",".",secrets.token_hex(16)],env)
