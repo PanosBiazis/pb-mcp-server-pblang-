@@ -1,0 +1,12 @@
+// Private fixture bus only. Verify the native snapshot producer independently
+// of the PBLang policy consumer. No input operations are available here.
+let library=ffi_load(cwd()+"/transport/desktop_text_abi.so");
+let owner=ffi_call_typed(library,"pbtext_open","->i64",[]);
+if owner<1 { ffi_close(library);throw "fixture event observer unavailable"; }
+print "text_target_ready";
+if read_line()!="check" { ffi_call_typed(library,"pbtext_close","i64->i64",[owner]);ffi_close(library);throw "fixture handshake failed"; }
+let value=json_parse(ffi_call_typed(library,"pbtext_events","->string",[]));
+let again=json_parse(ffi_call_typed(library,"pbtext_events","->string",[]));
+let closed=ffi_call_typed(library,"pbtext_close","i64->i64",[owner]);ffi_close(library);
+if value.overflow!=true or len(value.events)!=0 or again.overflow!=true or closed!=1 { throw "native overflow was lost, unbounded or leaked references"; }
+print "text_event_overflow_pass";

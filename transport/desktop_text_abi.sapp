@@ -6,6 +6,7 @@ export boundary_language;
 #include <stdlib.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
 /* Public opaque libatspi/GObject ABI. No personal session-bus discovery. */
 extern int atspi_init(void), atspi_exit(void), atspi_is_initialized(void);
 extern void atspi_set_timeout(int,int);
@@ -24,7 +25,62 @@ extern int atspi_text_get_caret_offset(void *,void **);
 extern int atspi_editable_text_insert_text(void *,int,const char *,int,void **);
 extern void g_object_unref(void *), g_error_free(void *);
 extern int g_utf8_validate(const char *,long,const char **);
+typedef struct _AtspiEvent AtspiEvent;
+extern void *atspi_event_listener_new(void (*)(AtspiEvent *,void *),void *,void (*)(void *));
+extern int atspi_event_listener_register(void *,const char *,void **);
+extern int atspi_event_listener_deregister(void *,const char *,void **);
+extern size_t atspi_event_get_type(void);
+extern void g_boxed_free(size_t,void *);
+extern int g_main_context_pending(void *),g_main_context_iteration(void *,int);
 static int active_owner, serial_owner;
+static void *listener;
+static unsigned int registered_count,event_count;
+static int event_overflow;
+static const char *const event_types[]={"object:children-changed","object:state-changed:defunct",
+    "object:state-changed:showing","object:state-changed:focused",
+    "object:property-change:accessible-parent","object:property-change:accessible-role"};
+static struct { uint64_t source;int kind,detail; } events[128];
+/* Public AtspiEvent leading fields. Copy only this prefix, never inspect or
+ * retain the GValue payload, names, labels or field contents. */
+struct event_prefix { char *type;void *source;int detail1,detail2; };
+static void receive_event(AtspiEvent *event,void *unused) {
+    (void)unused;
+    if (!event) { event_overflow=1;return; }
+    struct event_prefix data;memcpy(&data,event,sizeof data);
+    if (active_owner) {
+        if (!data.source || !data.type || strnlen(data.type,128)>=128) event_overflow=1;
+        else {
+          int recognized=0;
+          for (unsigned int i=0;i<6;i++) {
+            size_t n=strlen(event_types[i]);
+            if (!strncmp(data.type,event_types[i],n) && (data.type[n]==0 || data.type[n]==':')) {
+                recognized=1;
+                if (event_count>=128) event_overflow=1;
+                else {
+                    events[event_count].source=(uint64_t)(uintptr_t)data.source;
+                    events[event_count].kind=(int)i+1;events[event_count].detail=data.detail1;event_count++;
+                }
+                break;
+            }
+          }
+          if (!recognized) event_overflow=1;
+        }
+    }
+    /* EventListenerCB transfers ownership of each event to the callback. */
+    g_boxed_free(atspi_event_get_type(),event);
+}
+static int stop_listener(void) {
+    int ok=1;
+    if (listener) {
+        for (unsigned int i=0;i<registered_count;i++) {
+            void *error=NULL;
+            if (!atspi_event_listener_deregister(listener,event_types[i],&error)) ok=0;
+            if (error) { g_error_free(error);ok=0; }
+        }
+        g_object_unref(listener);listener=NULL;
+    }
+    registered_count=0;event_count=0;event_overflow=0;return ok;
+}
 static int64_t checked(int value,void *error) {
     if (error) { g_error_free(error);return -1; }return value;
 }
@@ -49,11 +105,42 @@ int64_t pbtext_open(void) {
     atspi_set_timeout(500,1000);
     int result=atspi_init();
     if (result!=0) { if (result!=1) atspi_exit();return 0; }
+    listener=atspi_event_listener_new(receive_event,NULL,NULL);
+    if (!listener) { atspi_exit();return 0; }
+    for (unsigned int i=0;i<6;i++) {
+        void *error=NULL;registered_count=i+1;
+        int ok=atspi_event_listener_register(listener,event_types[i],&error);
+        if (!ok || error) {
+            if (error) g_error_free(error);
+            stop_listener();atspi_exit();return 0;
+        }
+    }
+    event_count=0;event_overflow=0;
     active_owner=++serial_owner;return active_owner;
 }
 int64_t pbtext_close(int64_t owner) {
     if (!owner || owner!=active_owner) return 0;
-    active_owner=0;return atspi_exit()==0;
+    active_owner=0;int ok=stop_listener();int result=atspi_exit();return ok && result==0;
+}
+const char *pbtext_events(void) {
+    static char encoded[8192];
+    const char *failed="{\"format\":\"pb_mcp.target-events.v1\",\"overflow\":true,\"events\":[]}";
+    if (!active_owner || !listener) return failed;
+    unsigned int steps=0;
+    while (steps<128 && g_main_context_pending(NULL)) { g_main_context_iteration(NULL,0);steps++; }
+    if (g_main_context_pending(NULL)) event_overflow=1;
+    if (event_overflow) return failed;
+    int n=snprintf(encoded,sizeof encoded,"{\"format\":\"pb_mcp.target-events.v1\",\"overflow\":false,\"events\":[");
+    if (n<0 || (size_t)n>=sizeof encoded) { event_overflow=1;return failed; }
+    size_t used=(size_t)n;
+    for (unsigned int i=0;i<event_count;i++) {
+        n=snprintf(encoded+used,sizeof encoded-used,"%s[%llu,%d,%d]",i?",":"",
+            (unsigned long long)events[i].source,events[i].kind,events[i].detail);
+        if (n<0 || (size_t)n>=sizeof encoded-used) { event_overflow=1;return failed; }
+        used+=(size_t)n;
+    }
+    if (used+3>sizeof encoded) { event_overflow=1;return failed; }
+    memcpy(encoded+used,"]}",3);event_count=0;return encoded;
 }
 int64_t pbtext_unref(int64_t object) { if (object) g_object_unref((void *)(uintptr_t)object);return 1; }
 int64_t pbtext_root(void) {
