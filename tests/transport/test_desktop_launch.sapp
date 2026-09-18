@@ -5,11 +5,12 @@ export boundary_language;
 """Local release integrity tests. Fake package bytes are never executed."""
 import hashlib
 import importlib.util
-from test_browser_polyglot import generated_transport
+from test_browser_polyglot import generated_transport, helper_path
 import json
 import os
 from pathlib import Path
 import tempfile
+import sys
 import unittest
 from unittest.mock import patch
 
@@ -86,6 +87,73 @@ class ReleaseTests(unittest.TestCase):
     def test_remote_display(self):
         for display in ["remote:0", "localhost:0", ":0;bad", "", ":0\n"]:
             with self.assertRaises(launch.LaunchError):launch._display({"DISPLAY":display})
+
+
+class InstalledSnapshotTests(unittest.TestCase):
+    setUp = ReleaseTests.setUp
+    publish = ReleaseTests.publish
+
+    def tearDown(self):
+        for base, dirs, files in os.walk(self.tmp.name): Path(base).chmod(0o700)
+        self.tmp.cleanup()
+
+    def helper(self):
+        directory = helper_path("verify_desktop_launch.py").parent
+        sys.path.insert(0, str(directory))
+        try:
+            spec = importlib.util.spec_from_file_location("installed_acceptance", directory / "verify_desktop_launch.py")
+            module = importlib.util.module_from_spec(spec); spec.loader.exec_module(module)
+            return module
+        finally: sys.path.pop(0)
+
+    def inventory(self):
+        return {p.relative_to(self.root).as_posix(): (p.stat().st_mode, p.stat().st_ino, p.stat().st_nlink,
+                hashlib.sha256(p.read_bytes()).hexdigest() if p.is_file() else None)
+                for p in [self.root, *self.root.rglob("*")]}
+
+    def test_exact_installed_snapshot_preserves_source_and_never_imports_it(self):
+        helper = self.helper(); before = self.inventory(); snapshot = Path(self.tmp.name) / "snapshot"
+        result = helper.snapshot_installed(self.root, self.pin, snapshot, launch)
+        self.assertEqual(result["manifest_sha256"], self.pin)
+        self.assertEqual(result["input"], "verified_installed_snapshot")
+        self.assertEqual(result["files"], len(self.files))
+        self.assertEqual(before, self.inventory())
+        self.assertEqual(launch.verify(snapshot, self.pin), snapshot)
+        # This fake installed verifier is invalid Python. Verification must use
+        # the separately reviewed verifier, never import code from the target.
+        self.assertEqual((snapshot / "transport/desktop_launch.py").read_bytes(), b"fixture")
+        for name in self.files:
+            self.assertNotEqual((self.root/name).stat().st_ino, (snapshot/name).stat().st_ino)
+        for base, dirs, files in os.walk(snapshot): Path(base).chmod(0o700)
+        self.assertEqual(before, self.inventory(), "thawing a snapshot must not thaw installed files")
+
+    def test_bad_pin_and_existing_or_nested_destination_leave_source_unchanged(self):
+        helper = self.helper(); before = self.inventory(); destination = Path(self.tmp.name) / "snapshot"
+        with self.assertRaises(launch.LaunchError): helper.snapshot_installed(self.root, "0"*64, destination, launch)
+        self.assertFalse(destination.exists())
+        destination.mkdir(); (destination/"keep").write_text("keep")
+        for target in [destination, self.root, self.root/"child"]:
+            with self.assertRaises(ValueError): helper.snapshot_installed(self.root,self.pin,target,launch)
+        self.assertEqual((destination/"keep").read_text(), "keep"); self.assertEqual(before, self.inventory())
+        link=Path(self.tmp.name)/"link"; link.symlink_to(destination)
+        with self.assertRaises(ValueError): helper.snapshot_installed(self.root,self.pin,link,launch)
+
+    def test_copy_change_is_refused_and_only_owned_snapshot_removed(self):
+        helper = self.helper(); before = self.inventory(); destination=Path(self.tmp.name)/"snapshot"
+        actual_copy = helper.shutil.copytree
+        def corrupt(source, target, **kwargs):
+            actual_copy(source,target,**kwargs)
+            p=target/"transport/desktop_launch.py";p.chmod(0o600);p.write_bytes(b"tampered");p.chmod(0o400)
+        with patch.object(helper,"shutil",wraps=helper.shutil) as copying:
+            copying.copytree.side_effect=corrupt
+            with self.assertRaises(launch.LaunchError): helper.snapshot_installed(self.root,self.pin,destination,launch)
+        self.assertFalse(destination.exists());self.assertEqual(before,self.inventory())
+
+    def test_installed_arguments_must_be_paired_before_any_build(self):
+        helper=self.helper()
+        with patch.object(helper,"build",side_effect=AssertionError("build forbidden")):
+            with self.assertRaises(ValueError): helper.run(self.root,None)
+            with self.assertRaises(ValueError): helper.run(None,self.pin)
 
 
 if __name__ == "__main__": unittest.main()
