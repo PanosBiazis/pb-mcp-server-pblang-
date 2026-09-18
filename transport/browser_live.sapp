@@ -29,16 +29,20 @@ def arguments(value,origins):
 
 
 class LiveScope(B.BrowserScope):
-    def __init__(self,root,engine,version,args,deadline,*,approved_origins):
+    def __init__(self,root,engine,version,args,deadline,*,approved_origins,retain=False):
         self.live=arguments(args,approved_origins)
         initial={k:v for k,v in self.live.items() if k!='url'}
-        super().__init__(root,engine,version,initial,deadline)
+        super().__init__(root,engine,version,initial,deadline,retain=retain)
         self.resources=H.ResourceOwner(approved_origins)
-        self.methods=B.METHODS[:7]+['Page.enable','Page.setLifecycleEventsEnabled','Fetch.enable','Page.navigate']+B.METHODS[8:-1]+(['Page.captureScreenshot'] if self.args['screenshot'] else [])+['PB.network.summary','Target.closeTarget']
+        self.methods=B.METHODS[:7]+['Page.enable','Page.setLifecycleEventsEnabled','Fetch.enable','Page.navigate']+B.METHODS[8:-1]+(['Page.captureScreenshot'] if self.args['screenshot'] else [])+['PB.network.summary']+([] if retain else ['Target.closeTarget'])
         self.acks=set();self.request_ids=set();self.loads=set()
         self.summary={'requests':0,'fulfilled':0,'refused':0,'body_bytes':0}
         self.charged_bytes=0
         self.next_internal=1000000;self.navigation_loaded=False
+
+    def begin_step(self,value):
+        super().begin_step(value)
+        self.methods.append('PB.network.summary')
 
     def _stop(self):
         # Revocation closes a live fetch before waiting for Chromium cleanup.

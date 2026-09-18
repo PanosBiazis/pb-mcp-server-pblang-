@@ -16,11 +16,12 @@ Open with the existing HTML/viewport/script arguments, then use the returned
 Use the newly returned revision for the next step. A failed operation may have
 already affected the page; never automatically replay it. Close with
 `{"session_id":"<returned identifier>"}`. No raw CDP command or caller URL is
-accepted. All page content is untrusted data.
+accepted by the HTML opening tool. The separately granted URL opening tool is described below. All page content is untrusted data.
 
 ## Controller contract
 
-`new(exchange)` returns `open`, `step`, `close`, `active` and `abort`.
+`new(exchange, live = nil)` returns `open`, `open_url`, `step`, `close`, `active` and `abort`.
+`open_url` is available only with the trusted live driver supplied by the granted worker.
 The exchange callback is supplied by the trusted connection owner. It must not
 come from tool arguments or untrusted page content.
 
@@ -40,7 +41,7 @@ come from tool arguments or untrusted page content.
   requires a new connection. Dropping an in-memory reference is not reported
   as confirmed cleanup. Errors after an action acknowledge possible effects.
 
-Internal `PB.session.open/resume/commit/close/end/abort` messages are consumed by
+Internal `PB.session.open/open_url/resume/commit/close/end/abort` messages are consumed by
 the connection owner in `transport/browser_guard.sapp`. They are not public MCP
 methods. The owner independently checks original arguments, session identity,
 revision, complete CDP plans and final response state. IDs come from the OS
@@ -118,13 +119,81 @@ This is functional Linux evidence,
 not a claim of speedup, zero overhead, universal compatibility or completion of
 the overall PB-MCP project.
 
+## Retained HTTPS pages
+
+With explicit operator origin grants, the profile also exposes
+`browser_session_open_url`. It accepts the same URL, viewport, JavaScript and
+screenshot options as `browser_visit_url`. It returns a session identity and
+revision; use the existing step and close tools afterwards. It shares the
+one-session-per-connection rule with HTML sessions. Without grants the catalog
+remains the four HTML tools. The granted catalog has six tools.
+
+`transport/browser_live_session.sapp` provides one persistent CDP reader per
+live session. It handles background resource events even between MCP calls,
+serializes commands, and keeps the resource child owner thread alive. Commands
+have a bounded queue; cancellation and teardown bypass that queue. The guard
+revokes the session on idle-reader failure, worker loss or expiry without
+waiting for a new client request. A closed target with unread events waits for
+owner teardown instead of spinning on its abandoned buffer.
+
+Background requests and subsequent steps share the original exact HTTPS origin
+policy and cumulative budgets: 64 resource events, 8 MiB body allowance plus
+one overflow probe, bounded CDP events/bytes and the original 5-minute absolute
+lifetime. They do not reset the 30-second client-idle timer. Each resource has
+at most 15 seconds and each MCP operation at most 20 seconds. No personal
+browser, cookies, authentication, POST, uploads or raw CDP authority is added.
+These are limits of this isolated MCP profile, not language/compiler limits.
+
+The network summary is cumulative. `load_observed` refers to the initial URL
+load; a later click can navigate, and observations do not assert that its
+resulting application has settled. Actions are not retried after uncertain
+results. A graceful close may wait for an already active resource operation;
+MCP cancellation or disconnect interrupts the resource owner immediately.
+
+The persistent browser consumes resources between calls. This implementation
+uses blocking I/O/wakeup pipes rather than polling the page continuously. No
+CPU, RAM, executable-size or universal-platform improvement is claimed.
+
+## Retained HTTPS delivery evidence, 2026-09-18
+
+The final 24-file artifact is 33,626,096 bytes, 10,117 bytes larger than the
+preceding HTTPS-visit artifact; the browser engine is unchanged. The operator
+installation preserves all existing origin grants and other MCP profiles.
+The prior release and a private configuration backup remain available locally.
+
+- The final transport/packaging run passed all 198 declared tests. New checks
+  cover persistent reader ownership, nonblocking step admission, deadlines,
+  unexpected failures, cleanup, exact origin admission, idle failure revocation
+  and blocking after target close with buffered events. Twelve touched sources
+  passed lint with analyzer warnings.
+- Thirty real Chromium cases passed on the candidate before the final
+  closed-target idle-wait correction. All nine live cases then passed against
+  the final artifact. They include real TLS background work with no MCP call,
+  persistent clicks, stale revisions, close/repeated close, cancellation during
+  an infinite event handler, EOF during a background fetch, and idle/absolute
+  expiry. Test-owned browser cgroups and observed processes were checked empty.
+- The exact installed Codex command discovered six tools, opened `example.org`
+  with public DNS/system TLS, stepped the retained page, closed it, then opened
+  and closed an HTML session. It exited cleanly on client EOF. No API key or
+  public server was needed. Model-issued tool invocation remains unverified;
+  the current model tool inventory did not expose PB-MCP.
+- Fresh official Chrome-for-Testing Stable metadata matched the installed
+  engine version 153.0.8010.52. This is a freshness observation, not a claim that
+  no browser vulnerabilities exist.
+
+Self-review checked connection ownership, exact grants, cumulative quotas,
+command/revision ordering, background teardown and absence of automatic action
+replay. No private desktop content or credential was used. All 18 unrelated
+PB-MCP files and 212 unrelated PBLang files remained unchanged by content hash.
+No EnterpriseOrg server or `sw` source was used. These tests do not establish
+all-platform support or full PB-MCP readiness.
+
 ## Remaining scope
 
-Live URL navigation and authenticated external browsing are not implemented by
-these HTML session tools. The separate [HTTPS visit tool](BROWSER_NETWORK.md)
-implements fresh live-page visits on operator-granted origins; retained live
-interactions and authenticated browsing remain open. Service accounts, real desktop operations from the
-Codex client, other operating systems and the wider requested tool/product
-integration remain unfinished. No claim of complete security is made by these
-bounded acceptance cases. Engine freshness must still be checked before using
-untrusted pages; see [BROWSER_PROFILE.md](BROWSER_PROFILE.md).
+Authenticated browsing and broader HTTP/header/protocol compatibility remain
+unfinished. Service accounts, real desktop operations from the Codex client,
+other operating systems and the wider requested tool/product integration also
+remain unfinished. Direct configured-launcher acceptance does not prove actual
+model-issued tool discovery. No claim of complete security is made by bounded
+acceptance cases. Engine freshness must still be checked before using untrusted
+pages; see [BROWSER_PROFILE.md](BROWSER_PROFILE.md).

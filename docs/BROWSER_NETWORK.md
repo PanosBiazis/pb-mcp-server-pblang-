@@ -97,7 +97,7 @@ input fields, credentials or local paths. The private process entry requires
 the actual parent; it does not confer a new OS privilege or expose an MCP tool.
 
 The pinned browser artifact closure includes this source, the live scope,
-PBLang visitor/worker and `documentation_child.sapp`. It has 23 files. The
+PBLang visitor/worker and `documentation_child.sapp`. It has 24 files, including the retained-session coordinator. The
 standalone direct `fetch` API has socket deadlines; production uses
 `ResourceOwner` to cover a stalled DNS resolver.
 
@@ -177,8 +177,11 @@ its AST graph without semantic `.sapp` coverage. The 18 unrelated PB-MCP files
 and 212 PBLang files were preserved by content hash. The extra release occupies
 local rollback space; no CPU, RAM or disk saving is claimed.
 
-Still required: actual model-issued Codex tool calls, retained live-page
-interactions, authenticated browsing, broader HTTP/header/protocol compatibility,
+[Retained live-page sessions](BROWSER_SESSIONS.md#retained-https-pages) now use
+the same mediator and cumulative resource policy across calls.
+
+Still required: actual model-issued Codex tool calls, authenticated browsing,
+broader HTTP/header/protocol compatibility,
 other operating systems, desktop client acceptance, provider accounts and the
 broader PB-MCP migration. Fresh visits do not silently upgrade existing HTML
 sessions to network-enabled sessions. No performance improvement or

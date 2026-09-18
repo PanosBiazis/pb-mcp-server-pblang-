@@ -27,7 +27,7 @@ fn _identifier(value) {
     if type(value) != "string" or len(value) < 1 or len(value) > 128 { throw "invalid internal browser identifier"; }
     return value;
 }
-fn new(exchange) {
+fn new(exchange, live = nil) {
     // Callbacks belong to the trusted pipe owner, never to MCP tool arguments.
     let state = map{ current: nil, last_closed: nil, last_issued: nil, blocked: false };
     fn control(method, params) { return K._call(exchange, "PB.session." + method, params); }
@@ -58,15 +58,19 @@ fn new(exchange) {
             if (try version.protocolVersion catch nil) != "1.3" { throw "unsupported browser protocol"; }
             state.current.product = _identifier(try version.product catch nil);
             state.current.target = _identifier(try K._call(exchange, "Target.createTarget", map{ url: "about:blank" }).targetId catch nil);
-            let opened = K._open_target(input, exchange, state.current.product, state.current.target);
+            let driver = state.current.driver;
+            let opened = driver._open_target(input, exchange, state.current.product, state.current.target);
             state.current.session = opened.session;
-            return finish(K._observe(input, exchange, state.current.product, state.current.session));
+            let observer = state.current.driver;
+            return finish(observer._observe(input, exchange, state.current.product, state.current.session));
     }
-    fn open(args) {
+    fn open_admitted(args, is_live) {
         require_usable();
         if state.current != nil { throw "a browser session is already open"; }
-        let input = K.validate(args);
-        let lease = try control("open", input) catch nil;
+        if is_live and live == nil { throw "live browser sessions are unavailable"; }
+        let input = nil; let admission_args = args; let admission_method = "open_url"; let driver = live;
+        if not is_live { input = K.validate(args); admission_args = input; admission_method = "open"; driver = K; }
+        let lease = try control(admission_method, admission_args) catch nil;
         let id = try _session_id(lease.session_id) catch nil;
         if id == nil or id == state.last_issued {
             let ended = try control("abort", map{}) catch nil;
@@ -75,7 +79,8 @@ fn new(exchange) {
         }
         // The owner must issue a fresh random ID for every admitted session.
         state.last_issued = id;
-        state.current = map{ id: id, revision: 0, input: input, target: nil, session: nil, product: nil };
+        state.current = map{ id: id, revision: 0, input: input, target: nil, session: nil, product: nil, driver: driver };
+        if is_live { input = try live.validate(args, lease.origins) catch nil; state.current.input = input; }
         let result = try open_ready(input) catch nil;
         if result == nil {
             let confirmed = abort_session();
@@ -84,12 +89,15 @@ fn new(exchange) {
         }
         return result;
     }
+    fn open(args) { return open_admitted(args, false); }
+    fn open_url(args) { return open_admitted(args, true); }
     fn step_ready(input, id, revision, actions, screenshot) {
             let ready = control("resume", map{ session_id: id, revision: revision, actions: actions, screenshot: screenshot });
             if (try ready.ready catch false) != true { throw "browser session resume refused"; }
             // Advance before effects. Any later failure closes the session.
             state.current.revision = revision + 1;
-            return finish(K._observe(input, exchange, state.current.product, state.current.session));
+            let observer = state.current.driver;
+            return finish(observer._observe(input, exchange, state.current.product, state.current.session));
     }
     fn step(args) {
         require_usable();
@@ -138,7 +146,7 @@ fn new(exchange) {
         return map{ session_id: id, session_closed: true, already_closed: false };
     }
     fn active() { return state.current != nil; }
-    return map{ open: open, step: step, close: close, active: active, abort: abort_session };
+    return map{ open: open, open_url: open_url, step: step, close: close, active: active, abort: abort_session };
 }
 fn catalog_entries() {
     let opening = K.catalog_entries()[0];

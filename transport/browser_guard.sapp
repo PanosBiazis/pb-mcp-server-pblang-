@@ -27,16 +27,17 @@ G = load("stdio_guard")
 S = load("browser_scope")
 E = load("browser_engine")
 L = load("browser_live")
+C = load("browser_live_session")
 G.REQUEST_SECONDS = 20
 G.OUTPUT_BYTES = 4194304
 FILES = {"pblang", "pblang.toml", "pblang.lock", "src/browser_inspection.sapp", "src/browser_protocol.sapp", "src/browser_session.sapp",
     "src/browser_image.sapp", "src/desktop_png.sapp", "stdlib/flate.sapp",
     "tools/browser_stdio.sapp", "transport/stdio_guard.py", "transport/browser_guard.py", "transport/browser_scope.py",
     "transport/browser_engine.py", "transport/browser_frontend.py", "transport/browser_bootstrap.py",
-    "transport/browser_worker.py", "transport/documentation_child.py", "transport/browser_live.py", "transport/browser_https.py",
+    "transport/browser_worker.py", "transport/documentation_child.py", "transport/browser_live.py", "transport/browser_live_session.py", "transport/browser_https.py",
     "src/browser_visit.sapp", "src/browser_navigation.sapp", "tools/browser_live_stdio.sapp"}
 
-SESSION_TOOLS = {"browser_session_open", "browser_session_step", "browser_session_close"}
+SESSION_TOOLS = {"browser_session_open_url", "browser_session_open", "browser_session_step", "browser_session_close"}
 SESSION_SECONDS = 300
 IDLE_SECONDS = 30
 
@@ -79,6 +80,7 @@ class Sessions:
             with self.lock:
                 expired = (self.owner is not None and self.owner.poll() is not None) or (self.scope is not None and time.monotonic() >= self.expires) or (
                     self.owner is not None and not self.busy and time.monotonic() - self.touched >= IDLE_SECONDS)
+                if self.scope is not None and getattr(self.scope, "failed", False) is True: expired = True
                 if expired:
                     try: self.close()
                     except (OSError, ValueError, subprocess.SubprocessError): self.broken = True
@@ -93,6 +95,13 @@ class Sessions:
             if self.broken or job.cancelled or job.process is not self.owner: raise G.FrameError()
             if set(command) != {"method", "params"} or type(command["params"]) is not dict: raise G.FrameError()
             method = command["method"]; params = command["params"]
+            if method == "PB.session.open_url":
+                if job.tool != "browser_session_open_url" or not job.origins or job.phase is not None or self.scope is not None: raise G.FrameError()
+                if not S.same_json(params, original): raise G.FrameError()
+                self.expires = time.monotonic() + SESSION_SECONDS
+                self.scope = C.LiveSessionScope(job.root, job.engine, job.version, original, min(job.deadline, self.expires), approved_origins=list(job.origins), absolute_deadline=self.expires)
+                self.identifier = secrets.token_hex(16); self.revision = 0; job.phase = "opening"
+                return {"session_id": self.identifier, "origins": list(job.origins)}
             if method == "PB.session.open":
                 if job.tool != "browser_session_open" or job.phase is not None or self.scope is not None: raise G.FrameError()
                 if not S.same_json(S.arguments(params), S.arguments(original)): raise G.FrameError()
@@ -101,7 +110,7 @@ class Sessions:
                 self.identifier = secrets.token_hex(16); self.revision = 0; job.phase = "opening"
                 return {"session_id": self.identifier}
             if method == "PB.session.abort":
-                if job.tool != "browser_session_open" or job.phase not in (None, "opening"): raise G.FrameError()
+                if job.tool not in ("browser_session_open", "browser_session_open_url") or job.phase not in (None, "opening"): raise G.FrameError()
                 if self.scope is not None and job.phase != "opening": raise G.FrameError()
                 if params: raise G.FrameError()
                 return self.end(job)
