@@ -1,5 +1,7 @@
 # Local desktop operator
 
+For generated Python commands below, first [prepare the PBLang maintenance helpers](POLYGLOT_MAINTENANCE.md). Run them from the source checkout.
+
 Status: PBLang presentation, approval logic and native GTK4 renderer pass tests on
 a private Linux x86_64 Xvfb display with a synthetic worker. A local desktop
 registration is installed but disabled. The seven offline Codex tools are unchanged.
@@ -57,8 +59,8 @@ session, not general PBLang compiler/program limits.
 ## Reproduce
 
 ```sh
-python3 tools/verify_desktop_transport.py --operator-ui
-python3 tools/verify_desktop_transport.py
+python3 "$PB_MCP_MAINTENANCE_DIR/verify_desktop_transport.py" --operator-ui
+python3 "$PB_MCP_MAINTENANCE_DIR/verify_desktop_transport.py"
 python3 -m unittest discover -s tests/transport -p 'test_desktop_guard.py'
 ```
 

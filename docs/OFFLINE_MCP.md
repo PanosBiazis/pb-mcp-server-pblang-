@@ -1,5 +1,7 @@
 # Offline MCP preview
 
+For generated Python commands below, first [prepare the PBLang maintenance helpers](POLYGLOT_MAINTENANCE.md). Run them from the source checkout.
+
 The guarded local deployment and cancellation contract are documented in
 [GUARDED_STDIO.md](GUARDED_STDIO.md). Neural preprocessing is now included;
 see [NEURAL_PREPROCESS.md](NEURAL_PREPROCESS.md).
@@ -51,7 +53,7 @@ text grants permissions or overrides client instructions.
 
 The historical direct profile used three modules, an entrypoint and the retained
 runtime without package dependencies. The current eight-tool release uses
-`tools/build_offline_release.py`, including a fixed compiler dependency and
+`tools/build_offline_release.sapp`, including a fixed compiler dependency and
 portable lock; see GUARDED_STDIO.md.
 It runs PBLang source on the retained host; it is not a Rust-free runtime.
 

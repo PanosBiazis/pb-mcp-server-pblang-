@@ -1,5 +1,7 @@
 # Isolated local browser MCP profile
 
+For generated Python commands below, first [prepare the PBLang maintenance helpers](POLYGLOT_MAINTENANCE.md). Run them from the source checkout.
+
 The `browser_inspect_html` tool now renders caller-provided HTML in a fresh
 Chrome Headless Shell instance and returns the real accessibility tree and
 selected performance metrics. The PBLang core validates requests, drives the
@@ -74,7 +76,7 @@ inspection contract rather than silently removing containment.
 
 ## Engine and code admission
 
-`tools/install_browser_engine.py NEW_DIRECTORY` stages the official current
+`"$PB_MCP_MAINTENANCE_DIR/install_browser_engine.py" NEW_DIRECTORY` stages the official current
 Stable Linux64 Chrome Headless Shell. It uses fresh fixed-origin metadata,
 verified HTTPS, no redirects or environment proxy, and the exact versioned
 Google artifact URL. It never executes the downloaded engine. The installer
@@ -102,8 +104,8 @@ must be checked before continued use of untrusted pages.
 Code packaging is separate:
 
 ```sh
-python3 -I -B tools/build_browser_release.py NEW_CODE_DIRECTORY
-python3 -I -B tools/verify_browser_mcp.py CODE_DIRECTORY ENGINE_DIRECTORY
+python3 -I -B "$PB_MCP_MAINTENANCE_DIR/build_browser_release.py" NEW_CODE_DIRECTORY
+python3 -I -B "$PB_MCP_MAINTENANCE_DIR/verify_browser_mcp.py" CODE_DIRECTORY ENGINE_DIRECTORY
 ```
 
 These commands do not modify Codex configuration. The installed config has a

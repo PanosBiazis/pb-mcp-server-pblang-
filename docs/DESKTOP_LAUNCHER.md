@@ -1,5 +1,7 @@
 # Verified local desktop launcher
 
+For generated Python commands below, first [prepare the PBLang maintenance helpers](POLYGLOT_MAINTENANCE.md). Run them from the source checkout.
+
 Status: release assembly, external inventory pinning and a fixed Linux x86_64
 launcher are implemented. Whole-process tests use real PBLang/GTK/PBRemote on a
 private authenticated Xvfb display. [Local enrollment](DESKTOP_ENROLLMENT.md) now
@@ -8,7 +10,7 @@ tunnel, EnterpriseOrg server or external deployment is involved.
 
 ## Release and process boundary
 
-`tools/build_desktop_release.py` is temporary OS release tooling. It copies the
+`tools/build_desktop_release.sapp` is temporary OS release tooling. It copies the
 literal import closure of the PBLang desktop worker/operator, builds the fixed
 GTK C ABI adapter and invokes PBLang's `tools/pblock.sapp` after each bootstrap
 build. Computed imports require explicit support and are rejected. Sources are
@@ -74,9 +76,9 @@ namespaces and bounded temporary mounts; consult its tested scope and limits.
 ## Reproduce
 
 ```sh
-python3 -B tools/build_desktop_release.py /absolute/new/release-directory
+python3 -B "$PB_MCP_MAINTENANCE_DIR/build_desktop_release.py" /absolute/new/release-directory
 python3 -B -m unittest discover -s tests/transport -p 'test_*.py'
-python3 -B tools/verify_desktop_launch.py
+python3 -B "$PB_MCP_MAINTENANCE_DIR/verify_desktop_launch.py"
 ```
 
 The build returns inventory hash, file count and total bytes. An embedding
@@ -108,7 +110,7 @@ verification checkout.
 
 ## Buffered versus streaming verification
 
-`tools/benchmark_desktop_verify.py <release> <external-pin>` restores the previous
+`"$PB_MCP_MAINTENANCE_DIR/benchmark_desktop_verify.py" <release> <external-pin>` restores the previous
 buffered-read algorithm only inside fresh benchmark processes. Both profiles
 verify exactly the same frozen inventory, sizes and digests. Two warmups per
 profile precede five alternating measured samples. The measured input comprised

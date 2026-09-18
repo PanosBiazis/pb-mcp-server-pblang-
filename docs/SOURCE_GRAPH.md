@@ -1,5 +1,7 @@
 # PBLang source structure graphs
 
+For generated Python commands below, first [prepare the PBLang maintenance helpers](POLYGLOT_MAINTENANCE.md). Run them from the source checkout.
+
 `pblang_source_graph` is an offline PBLang tool that parses explicitly supplied
 source modules using the self-hosted compiler's tokenizer and parser. It is the
 eighth tool in the local offline MCP profile and is also available through the
@@ -15,7 +17,7 @@ The result's `graph` member uses Graphify's directed node/link container:
 `nodes:[{id,label,kind,...}]`, `links:[{source,target,relation,...}]`.
 Save that member, rather than the entire MCP result, as a Graphify input when
 explicitly choosing to persist the graph. A real `graphify query outer` against
-a synthetic exported graph is part of `tools/verify_source_graph.py`.
+a synthetic exported graph is part of `tools/verify_source_graph.sapp`.
 Graphify's built-in analyzer still does not parse `.sapp` automatically.
 
 ## What the graph means
@@ -67,7 +69,7 @@ partial graph is returned as success.
 
 ## Build and validation
 
-`python3 -B tools/build_offline_release.py <new-release-directory>` constructs
+`python3 -B "$PB_MCP_MAINTENANCE_DIR/build_offline_release.py" <new-release-directory>` constructs
 an owner-only eleven-file closure plus a SHA-256 manifest. It contains the
 retained runtime, four tool/protocol modules, entrypoint, guard, manifest,
 portable dependency lock and two fixed compiler modules. Build-only lock
@@ -75,7 +77,7 @@ publisher dependencies are excluded from the release. This changes no client
 configuration and opens no listener. The runtime is still retained native
 bootstrap code, not a completely PBLang-native OS runtime.
 
-`python3 -B tools/verify_source_graph.py` checks the frozen closure, three
+`python3 -B "$PB_MCP_MAINTENANCE_DIR/verify_source_graph.py"` checks the frozen closure, three
 PBLang suites, 25 independently generated source cases, actual eight-tool MCP
 discovery, graph/path interoperability, fixed failure messages, source inertness,
 parser reuse after failure and Graphify query interoperability. An actual
@@ -118,7 +120,7 @@ graph. Five samples provide weak tail estimates; p95 here is the largest of
 five. CPU resolution is 10 ms on the test host. This is a new capability, not
 evidence of acceleration or zero overhead.
 
-Reproduce with `python3 -B tools/benchmark_offline_graph.py <previous> <current>`.
+Reproduce with `python3 -B "$PB_MCP_MAINTENANCE_DIR/benchmark_offline_graph.py" <previous> <current>`.
 The script emits individual samples, medians, p95 and identical-result hashes.
 These measurements do not cover GPU/NPU, other operating systems, large-project
 indexing, a long-lived source history or resolved call graphs.

@@ -1,5 +1,7 @@
 # Contained local desktop service
 
+For generated Python commands below, first [prepare the PBLang maintenance helpers](POLYGLOT_MAINTENANCE.md). Run them from the source checkout.
+
 The Linux x86_64 desktop profile has a fixed local user-service entry,
 `transport/desktop_service.sapp`. Product tools, approval and UI remain PBLang;
 Python/systemd provide the temporary OS boundary. No listener, API key, remote
@@ -42,7 +44,7 @@ to its journal by this entry.
 
 ## Evidence and limits
 
-`python3 -B tools/verify_desktop_launch.py` builds a fresh pinned package and uses
+`python3 -B "$PB_MCP_MAINTENANCE_DIR/verify_desktop_launch.py"` builds a fresh pinned package and uses
 an authenticated disposable Xvfb display. It verifies approved keyboard events,
 the one-event quota, PNG capture, duplicate-session rejection, shared cgroup
 membership, main-process SIGKILL cleanup and unchanged inventory. A trusted

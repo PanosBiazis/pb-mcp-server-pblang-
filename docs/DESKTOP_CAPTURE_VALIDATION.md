@@ -1,5 +1,7 @@
 # Desktop image validation and resource evidence
 
+For generated Python commands below, first [prepare the PBLang maintenance helpers](POLYGLOT_MAINTENANCE.md). Run them from the source checkout.
+
 The bridge now validates and sanitizes each new PNG before publishing an MCP
 image. `src/desktop_png.sapp` is an independent PBLang implementation based on
 the [W3C PNG specification](https://www.w3.org/TR/png-3/). It reuses the PBLang
@@ -46,11 +48,11 @@ they are responsible for their own pre-return allocations.
 ## Verification
 
 ```sh
-python3 tools/verify_desktop_bridge.py --x11
-python3 tools/verify_desktop_bridge.py --only png
-python3 tools/verify_desktop_bridge.py --only capture-file
-python3 tools/verify_desktop_bridge.py --png-benchmark-only
-python3 tools/verify_desktop_bridge.py --png-benchmark-only --png-benchmark-case palette1
+python3 "$PB_MCP_MAINTENANCE_DIR/verify_desktop_bridge.py" --x11
+python3 "$PB_MCP_MAINTENANCE_DIR/verify_desktop_bridge.py" --only png
+python3 "$PB_MCP_MAINTENANCE_DIR/verify_desktop_bridge.py" --only capture-file
+python3 "$PB_MCP_MAINTENANCE_DIR/verify_desktop_bridge.py" --png-benchmark-only
+python3 "$PB_MCP_MAINTENANCE_DIR/verify_desktop_bridge.py" --png-benchmark-only --png-benchmark-case palette1
 ```
 
 The test supervisor requires Pillow for independent pixel comparison, plus the

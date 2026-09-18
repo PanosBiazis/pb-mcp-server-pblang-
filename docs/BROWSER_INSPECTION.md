@@ -1,5 +1,7 @@
 # PBLang browser inspection core
 
+For generated Python commands below, first [prepare the PBLang maintenance helpers](POLYGLOT_MAINTENANCE.md). Run them from the source checkout.
+
 `src/browser_inspection.sapp` now drives an owned browser through an injected
 Chrome DevTools Protocol transport. It opens a blank target, sets a viewport and
 script policy, supplies HTML, reads the real accessibility tree and performance
@@ -50,7 +52,7 @@ Run the test-owned fixture with a locally reviewed Chrome Headless Shell
 installation:
 
 ```sh
-python3 -I -B tools/verify_browser_inspection.py CHROME_HEADLESS_SHELL_DIRECTORY
+python3 -I -B "$PB_MCP_MAINTENANCE_DIR/verify_browser_inspection.py" CHROME_HEADLESS_SHELL_DIRECTORY
 ```
 
 The harness accepts an engine directory, not caller HTML, browser URLs, profile
