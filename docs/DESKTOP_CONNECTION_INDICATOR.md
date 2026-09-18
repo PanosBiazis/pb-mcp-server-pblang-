@@ -17,10 +17,11 @@ replace the accepted identity. Snapshots are detached copies. Nothing is saved
 to an identity log, and identity never grants capture or input authority.
 
 The current Linux X11 scope is the desktop, **not one selected application**.
-The indicator states that limitation explicitly. It does not identify individual
-physical monitors, display the active application, attribute the local person's
-input, or prove which remote model produced an action. Those remain separate
-features. This is an on-screen status window, not a continuous video stream or
+The indicator states that limitation explicitly. The new
+[desktop context observation](DESKTOP_CONTEXT.md) displays reported monitor
+geometry and the focused application's unverified class. It does not attribute
+the local person's input or prove which remote model produced an action.
+This is an on-screen status window, not a continuous video stream or
 a persistent overlay on every monitor. Hiding/closing the window terminates the
 session under the existing visibility/heartbeat policy.
 

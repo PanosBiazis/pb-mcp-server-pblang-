@@ -78,12 +78,12 @@ def build(destination, products=None):
             for command in (("build",), ("run", "tools/pblock.sapp", "--allow-all")):
                 subprocess.run([str(binary), *command], cwd=project, env=env, check=True,
                                stdout=subprocess.DEVNULL, timeout=60)
-        native = stage / "pb-mcp-server/transport/operator_gtk_abi.so"; native.parent.mkdir()
-        native_source = Path(temporary) / "operator_gtk_abi.c"
-        native_source.write_text(POLY.extract_boundaries(products, "desktop_abi")["operator_gtk_abi"])
-        subprocess.run(["/usr/bin/cc", "-shared", "-fPIC", "-O2", "-Wall", "-Wextra", "-Werror",
-            "-Wl,-z,relro,-z,now", str(native_source),
-            "-Wl,--no-as-needed", "-l:libgtk-4.so.1", "-o", str(native)], env=env, check=True, timeout=30)
+        native = stage / "pb-mcp-server/transport"; native.mkdir()
+        boundaries=POLY.extract_boundaries(products,"desktop_abi")
+        for name,libraries in (("operator_gtk_abi",["-l:libgtk-4.so.1"]),("desktop_context_abi",["-l:libX11.so.6","-l:libXrandr.so.2"])):
+            native_source=Path(temporary)/(name+".c");native_source.write_text(boundaries[name])
+            subprocess.run(["/usr/bin/cc","-shared","-fPIC","-O2","-Wall","-Wextra","-Werror","-Wl,-z,relro,-z,now",str(native_source),
+                "-Wl,--no-as-needed",*libraries,"-o",str(native/(name+".so"))],env=env,check=True,timeout=30)
         (stage / "transport").mkdir()
         for name, source in POLY.extract_boundaries(products, "desktop").items():
             (stage / "transport" / (name + ".py")).write_text(source)

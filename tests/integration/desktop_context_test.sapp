@@ -1,0 +1,42 @@
+let C = import("src/desktop_context.sapp");
+let O = import("src/desktop_operator.sapp");
+fn check(ok, why) { if not ok { throw "desktop context: " + why; } }
+fn raw() {
+    return map{ root_width: 1600, root_height: 600, monitor_source: "randr",
+        monitors: [map{ id: 1, x: 0, y: 0, width: 800, height: 600, primary: true },
+            map{ id: 2, x: 800, y: 0, width: 800, height: 600, primary: false }],
+        focus_window: 17, application_window: 16, application_hex: "46697874757265" };
+}
+let original = raw(); let context = C.normalize(original, num_floor(now_ms()));
+check(C.valid(context) and context.application == "Fixture", "application bytes and multi-monitor geometry");
+check(not context.application_identity_verified and not context.target_restriction, "metadata never becomes identity or confinement");
+original.monitors[0].width = 1;
+check(context.monitors[0].width == 800, "geometry detached from native provider");
+for invalid in [nil, 1, map{}, map{ root_width: 5 }] { check(try { C.normalize(invalid, 1); false } catch true, "malformed object refused"); }
+for bad in [-1, 0, 32769, true, 1.5] {
+    let r = raw(); r.root_width = bad;
+    check(try { C.normalize(r, 1); false } catch true, "invalid root geometry refused");
+}
+for hex in ["z0", "0", str_repeat("ff", 81), true] {
+    let r = raw(); r.application_hex = hex;
+    check(try { C.normalize(r, 1); false } catch true, "invalid encoded label refused");
+}
+for hex in ["1b5b33316d", "e280ae", "00", "0a"] {
+    let r = raw(); r.application_hex = hex;
+    check(C.normalize(r, 1).application == "Unsupported application label", "control and direction markers suppressed");
+}
+let duplicate = raw(); duplicate.monitors[1].id = 1;
+check(try { C.normalize(duplicate, 1); false } catch true, "duplicate monitor identity refused");
+let many = raw(); many.monitors = []; for i 17 { array_push(many.monitors, map{ id: i, x: 0, y: 0, width: 1, height: 1, primary: false }); }
+check(try { C.normalize(many, 1); false } catch true, "monitor count bounded");
+let virtual = raw(); virtual.monitor_source = "root";
+check(try { C.normalize(virtual, 1); false } catch true, "physical monitors cannot masquerade as virtual root");
+let view = map{ stopped: false, busy: false, capture_enabled: false, input_enabled: true,
+    active_control: 0, pending_control: 0, review_token: "", control: nil, desktop_context: context };
+let ui = O.new(fn(message) {}); ui.receive(map{ event: "view", view: view });
+check(str_contains(ui.snapshot().context, "Fixture") and str_contains(ui.snapshot().context, "Displays: 2"), "local indicator describes observed environment");
+view.desktop_context.observed_at_ms = now_ms() - 4000; ui.receive(map{ event: "view", view: view });
+check(not str_contains(ui.snapshot().context, "Fixture"), "stale application is not displayed as current");
+view.desktop_context.observed_at_ms = now_ms() + 4000; ui.receive(map{ event: "view", view: view });
+check(not str_contains(ui.snapshot().context, "Fixture"), "future observation cannot imply freshness");
+print "desktop_context_pass";

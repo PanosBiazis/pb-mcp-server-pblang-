@@ -16,6 +16,8 @@ No unit name, command or service property is accepted over MCP.
 The operator window includes a [connection indicator](DESKTOP_CONNECTION_INDICATOR.md)
 with declared client/model identity, explicit desktop scope and current grant
 state. These labels grant no authority and are not verified model identity.
+Its [context capability](DESKTOP_CONTEXT.md) adds sampled display/application
+information, with local-only display and consent-gated public access.
 
 The desktop guard canonicalizes only MCP envelope IDs/error codes for strict
 integer clients. The installed profile passed [Codex client catalog discovery](CODEX_MCP_INTEROPERABILITY.md).

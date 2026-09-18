@@ -1,15 +1,27 @@
 // Run in the isolated integration workspace assembled by the validation tool.
 let Desktop = import("pbremote:core/desktop_service.sapp");
 let Bridge = import("src/pbremote_desktop_bridge.sapp");
+let Context = import("src/desktop_context.sapp");
 fn check(ok, message) { if not ok { throw "desktop bridge: " + message; } }
 let home = env_get("PB_MASTER_CONTROL_HOME");
 fs_write(home + "/.pb_master_control_unlock", "bridge-test-nonce\n");
 let counters = map{ captured: 0, effects: 0, fail: false, stop: false, bridge: nil,
-    withdraw: false, regrant: false };
+    withdraw: false, regrant: false, context_reads: 0, context_revoke: false, context_stop: false };
 // Small complete RGBA PNG, containing only synthetic pixels.
 let png = base64_decode_bytes("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNgaPj/HwAEggJ/59habAAAAABJRU5ErkJggg==");
 fn make() {
     let b = Bridge.new(Desktop, map{
+        context_provider: fn() {
+            counters.context_reads = counters.context_reads + 1;
+            if counters.context_revoke {
+                counters.bridge.local.share(false);
+                counters.bridge.local.share(true, map{ source: "local_ui", foreground: true, at_ms: num_floor(now_ms()) });
+            }
+            if counters.context_stop { counters.bridge.local.stop(); }
+            return Context.normalize(map{ root_width: 800, root_height: 600, monitor_source: "root",
+                monitors: [map{ id: 0, x: 0, y: 0, width: 800, height: 600, primary: false }],
+                focus_window: 20, application_window: 20, application_hex: "46697874757265" }, num_floor(now_ms()));
+        },
         capture_provider: fn() {
             counters.captured = counters.captured + 1;
             if counters.stop { counters.bridge.local.stop(); }
@@ -36,9 +48,11 @@ fn request(b, count = 4) {
 }
 fn key(b) { return b.call("pbremote_desktop_input", map{ kind: "key", payload: map{ text: "hello" } }); }
 let b = make();
-check(len(b.catalog()) == 6, "six explicit tools");
+check(len(b.catalog()) == 7, "seven explicit tools");
 check(not b.call("approve_control", map{ nonce: "bridge-test-nonce" }).ok, "no remote approval method");
 check(not b.call("pbremote_desktop_capture").ok and counters.captured == 0, "capture denied by default");
+check(not b.call("pbremote_desktop_context").ok and counters.context_reads == 0, "context denied before consent without native access");
+check(not map_has(b.call("pbremote_desktop_status"), "desktop_context"), "public status contains no environment metadata");
 check(not key(b).ok and counters.effects == 0, "input denied before request");
 check(request(b).state == "pending_local_approval", "request is pending");
 check(not request(b).ok, "duplicate request rejected");
@@ -145,4 +159,23 @@ check(b.local.approve_review(new_review.review_token, "bridge-test-nonce").ok,
 check(not b.local.approve_review(new_review.review_token, "bridge-test-nonce").ok,
     "review approval cannot replay");
 b.local.stop();
+let context_bridge = make();
+context_bridge.local.refresh_context();
+check(context_bridge.local.review().desktop_context.application == "Fixture", "local display can review context privately");
+check(not context_bridge.call("pbremote_desktop_context").ok, "local sampling does not grant public access");
+context_bridge.local.share(true, map{ source: "local_ui", foreground: true, at_ms: num_floor(now_ms()) });
+let public_context = context_bridge.call("pbremote_desktop_context");
+check(public_context.ok and public_context.context.application == "Fixture", "approved context is available");
+let sampled = counters.context_reads;
+public_context.context.monitors[0].width = 1;
+check(context_bridge.call("pbremote_desktop_context").context.monitors[0].width == 800 and counters.context_reads == sampled, "context cache detached and repeated queries coalesced");
+context_bridge.local.share(false);
+check(not context_bridge.call("pbremote_desktop_context").ok and counters.context_reads == sampled, "revocation prevents public read");
+context_bridge.local.share(true, map{ source: "local_ui", foreground: true, at_ms: num_floor(now_ms()) });
+counters.context_revoke = true;
+check(not context_bridge.call("pbremote_desktop_context").ok, "revoke and regrant during observation suppresses result");
+counters.context_revoke = false; context_bridge.local.stop();
+context_bridge = make(); context_bridge.local.share(true, map{ source: "local_ui", foreground: true, at_ms: num_floor(now_ms()) });
+counters.context_stop = true;
+check(not context_bridge.call("pbremote_desktop_context").ok and context_bridge.local.review().desktop_context == nil, "Stop suppresses context and clears cache");
 print "pbremote_desktop_bridge_pass";

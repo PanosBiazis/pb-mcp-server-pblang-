@@ -1,0 +1,87 @@
+// PBLang polyglot X11 metadata ABI; no GUI library or input mutation.
+let boundary_language = "c";
+export boundary_language;
+@c {
+#include <stddef.h>
+#include <string.h>
+#include <stdio.h>
+#include <stdarg.h>
+#include <X11/Xlib.h>
+#include <X11/Xatom.h>
+#include <X11/extensions/Xrandr.h>
+
+/* Read-only worker boundary, never called on the GTK event-loop thread.
+ * The desktop supervisor owns its deadline and terminates the worker on Stop.
+ * Names are returned as bounded bytes; PBLang owns text and geometry policy.
+ */
+static int context_xerror;
+static int context_error(Display *display, XErrorEvent *event) {
+    (void)display; (void)event; context_xerror = 1; return 0;
+}
+static int context_append(char *out, size_t *used, const char *format, ...) {
+    va_list args; va_start(args, format);
+    int n = vsnprintf(out + *used, 4096 - *used, format, args);
+    va_end(args);
+    if (n < 0 || (size_t)n >= 4096 - *used) return 0;
+    *used += (size_t)n; return 1;
+}
+const char *pbdesktop_context(void) {
+    static char out[4096];
+    Display *d = XOpenDisplay(NULL);
+    if (!d) return "{}";
+    context_xerror = 0;
+    XErrorHandler previous = XSetErrorHandler(context_error);
+    Window root = DefaultRootWindow(d), geometry_root, focus = None, app = None;
+    int x, y, revert; unsigned int width, height, border, depth;
+    int count = 0, major = 0, minor = 0, ok = 1;
+    XRRMonitorInfo *monitors = NULL;
+    size_t used = 0; char application[161] = "";
+    if (!XGetGeometry(d, root, &geometry_root, &x, &y, &width, &height, &border, &depth)) ok = 0;
+    if (ok && XRRQueryVersion(d, &major, &minor) && (major > 1 || (major == 1 && minor >= 5)))
+        monitors = XRRGetMonitors(d, root, True, &count);
+    if (count < 0 || count > 16 || (count > 0 && !monitors)) ok = 0;
+    if (ok) ok = context_append(out, &used, "{\"root_width\":%u,\"root_height\":%u,\"monitor_source\":\"%s\",\"monitors\":[", width, height, count ? "randr" : "root");
+    for (int i = 0; ok && i < count; i++) {
+        XRRMonitorInfo *m = &monitors[i];
+        ok = context_append(out, &used, "%s{\"id\":%lu,\"x\":%d,\"y\":%d,\"width\":%d,\"height\":%d,\"primary\":%s}",
+            i ? "," : "", m->name, m->x, m->y, m->width, m->height, m->primary ? "true" : "false");
+    }
+    if (ok && !count) ok = context_append(out, &used, "{\"id\":0,\"x\":0,\"y\":0,\"width\":%u,\"height\":%u,\"primary\":false}", width, height);
+    if (monitors) XRRFreeMonitors(monitors);
+    if (ok) XGetInputFocus(d, &focus, &revert);
+    Window current = focus;
+    for (int level = 0; ok && current != None && current != PointerRoot && current != root && level < 16; level++) {
+        Window current_root; int wx, wy; unsigned int ww, wh, wb, wd;
+        if (!XGetGeometry(d, current, &current_root, &wx, &wy, &ww, &wh, &wb, &wd)) break;
+        if (current_root != root) { focus = None; break; }
+        Atom type = None; int format = 0; unsigned long n = 0, remaining = 0; unsigned char *bytes = NULL;
+        int result = XGetWindowProperty(d, current, XA_WM_CLASS, 0, 64, False, XA_STRING, &type, &format, &n, &remaining, &bytes);
+        if (result == Success && type == XA_STRING && format == 8 && !remaining && n >= 3 && n <= 256 && bytes) {
+            size_t instance = strnlen((char *)bytes, n);
+            size_t start = instance + 1;
+            if (start < n) {
+                size_t length = strnlen((char *)bytes + start, n - start);
+                if (length > 0 && length <= 80 && start + length + 1 == n) {
+                    static const char hex[] = "0123456789abcdef";
+                    for (size_t j = 0; j < length; j++) {
+                        application[j * 2] = hex[bytes[start + j] >> 4];
+                        application[j * 2 + 1] = hex[bytes[start + j] & 15];
+                    }
+                    application[length * 2] = 0; app = current;
+                }
+            }
+        }
+        if (bytes) XFree(bytes);
+        if (app != None || context_xerror) break;
+        Window parent, tree_root, *children = NULL; unsigned int children_count = 0;
+        Status found = XQueryTree(d, current, &tree_root, &parent, &children, &children_count);
+        if (children) XFree(children);
+        if (!found || parent == current || tree_root != root) break;
+        current = parent;
+    }
+    if (ok) ok = context_append(out, &used, "],\"focus_window\":%lu,\"application_window\":%lu,\"application_hex\":\"%s\"}", focus, app, application);
+    XSync(d, False); XCloseDisplay(d); XSetErrorHandler(previous);
+    if (!ok || context_xerror) return "{}";
+    return out;
+}
+}

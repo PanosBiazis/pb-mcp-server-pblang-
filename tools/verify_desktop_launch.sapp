@@ -22,6 +22,47 @@ from build_desktop_release import build, POLY
 from verify_desktop_operator import command, kill
 
 
+def fixture_class(env, window, value):
+    # Only called with the freshly allocated authenticated Xvfb environment.
+    script = '''import ctypes as c,sys
+x=c.CDLL('libX11.so.6');x.XOpenDisplay.argtypes=[c.c_char_p];x.XOpenDisplay.restype=c.c_void_p
+x.XInternAtom.argtypes=[c.c_void_p,c.c_char_p,c.c_int];x.XInternAtom.restype=c.c_ulong
+x.XChangeProperty.argtypes=[c.c_void_p,c.c_ulong,c.c_ulong,c.c_ulong,c.c_int,c.c_int,c.c_void_p,c.c_int]
+x.XSync.argtypes=[c.c_void_p,c.c_int];x.XCloseDisplay.argtypes=[c.c_void_p]
+d=x.XOpenDisplay(sys.argv[1].encode());assert d
+raw=bytes.fromhex(sys.argv[3]);buffer=c.create_string_buffer(raw)
+x.XChangeProperty(d,int(sys.argv[2]),x.XInternAtom(d,b'WM_CLASS',0),x.XInternAtom(d,b'STRING',0),8,0,buffer,len(raw))
+x.XSync(d,0);x.XCloseDisplay(d)
+'''
+    command(['/usr/bin/python3','-I','-B','-c',script,env['DISPLAY'],window,value.hex()],env)
+
+
+@contextlib.contextmanager
+def focused_fixture_child(env, parent=0):
+    script = '''import ctypes as c,sys
+x=c.CDLL('libX11.so.6');x.XOpenDisplay.argtypes=[c.c_char_p];x.XOpenDisplay.restype=c.c_void_p
+x.XDefaultRootWindow.argtypes=[c.c_void_p];x.XDefaultRootWindow.restype=c.c_ulong
+x.XCreateSimpleWindow.argtypes=[c.c_void_p,c.c_ulong,c.c_int,c.c_int,c.c_uint,c.c_uint,c.c_uint,c.c_ulong,c.c_ulong];x.XCreateSimpleWindow.restype=c.c_ulong
+x.XMapWindow.argtypes=[c.c_void_p,c.c_ulong];x.XSetInputFocus.argtypes=[c.c_void_p,c.c_ulong,c.c_int,c.c_ulong]
+x.XSync.argtypes=[c.c_void_p,c.c_int];x.XCloseDisplay.argtypes=[c.c_void_p]
+d=x.XOpenDisplay(sys.argv[1].encode());assert d
+parent=int(sys.argv[2]) or x.XDefaultRootWindow(d)
+w=x.XCreateSimpleWindow(d,parent,1,1,40,40,0,0,0);x.XMapWindow(d,w);x.XSync(d,0)
+x.XSetInputFocus(d,w,0,0);x.XSync(d,0);print(w,flush=True)
+sys.stdin.buffer.read(1);x.XCloseDisplay(d)
+'''
+    child=subprocess.Popen(['/usr/bin/python3','-I','-B','-c',script,env['DISPLAY'],str(parent)],env=env,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,start_new_session=True)
+    try:
+        assert select.select([child.stdout],[],[],5)[0]
+        window=child.stdout.readline(32).strip();assert window.isdigit()
+        yield int(window)
+    finally:
+        child.stdin.close()
+        try:child.wait(timeout=3)
+        except subprocess.TimeoutExpired:kill(child)
+        child.stdout.close()
+
+
 class Client:
     def __init__(self, process): self.process = process; self.pending = b""
     def send(self, value):
@@ -104,7 +145,7 @@ def run(installed_release=None, manifest_pin=None):
         rd,wr=os.pipe();server=launcher=target=None
         with (stage/"diagnostics").open("wb") as log, (stage/"events").open("wb") as events:
             try:
-                server=subprocess.Popen(["/usr/bin/Xvfb","-displayfd",str(wr),"-screen","0","800x600x24","-nolisten","tcp","-auth",str(auth)],env=env,pass_fds=(wr,),stdout=log,stderr=log,start_new_session=True)
+                server=subprocess.Popen(["/usr/bin/Xvfb","-displayfd",str(wr),"-screen","0","800x600x24","-screen","1","640x480x24","-nolisten","tcp","-auth",str(auth)],env=env,pass_fds=(wr,),stdout=log,stderr=log,start_new_session=True)
                 os.close(wr);wr=None;assert select.select([rd],[],[],10)[0]
                 number=os.read(rd,32).strip();assert number.isdigit() and number!=b"0"
                 display=":"+number.decode();cookie=command(["/usr/bin/xauth","-f",str(auth),"list"],env).split()[-1]
@@ -114,14 +155,16 @@ def run(installed_release=None, manifest_pin=None):
                 verify_desktop_enrollment.run(release,report["manifest_sha256"],stage,env,owned_children)
                 target=subprocess.Popen(["/usr/bin/stdbuf","-oL","/usr/bin/xev","-event","keyboard","-name","PB-MCP Synthetic Target","-geometry","200x150+550+420"],env=env,stdout=events,stderr=log,start_new_session=True)
                 target_window=command(["/usr/bin/xdotool","search","--sync","--name","^PB-MCP Synthetic Target$"],env).splitlines()[0]
+                fixture_class(env,target_window,b'fixture\0PBFixture\0')
                 argv=["/usr/bin/python3","-I","-B",str(release/"transport/desktop_launch.py"),report["manifest_sha256"],str(control)]
                 launcher=subprocess.Popen(argv,env=env,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=log,start_new_session=True)
                 client=Client(launcher)
                 assert client.rpc(1,"initialize",{"protocolVersion":"2025-06-18"})["result"]
                 client.send({"jsonrpc":"2.0","method":"notifications/initialized"})
-                assert len(client.rpc(2,"tools/list")["result"]["tools"])==6
+                assert len(client.rpc(2,"tools/list")["result"]["tools"])==7
                 window=command(["/usr/bin/xdotool","search","--sync","--name","^PB-MCP Local Control$"],env).splitlines()[0]
                 assert client.call(3,"pbremote_desktop_capture")["isError"] is True
+                assert client.call(30,"pbremote_desktop_context")["isError"] is True
                 assert not client.call(4,"pbremote_control_request",{"scopes":["keyboard"],"max_events":1})["isError"]
                 command(["/usr/bin/xdotool","windowfocus","--sync",window],env);time.sleep(.3)
                 command(["/usr/bin/xdotool","mousemove","--window",window,"250","166","click","1","type","--clearmodifiers","launcher-synthetic-nonce"],env)
@@ -149,6 +192,30 @@ def run(installed_release=None, manifest_pin=None):
                 command(["/usr/bin/xdotool","mousemove","--window",window,"250","212","click","1"],env);time.sleep(.3)
                 image=client.call(8,"pbremote_desktop_capture")
                 assert not image["isError"] and any(c.get("type")=="image" for c in image["content"]),image
+                command(["/usr/bin/xdotool","windowfocus","--sync",target_window],env);time.sleep(1.1)
+                context=client.call(31,"pbremote_desktop_context")
+                assert not context["isError"],context
+                observed=context["structuredContent"]["context"]
+                assert observed["root_width"]==800 and observed["root_height"]==600 and observed["monitors"],observed
+                assert observed["application"]=="PBFixture" and observed["focus_window"]==int(target_window),observed
+                assert not observed["application_identity_verified"] and not observed["target_restriction"]
+                assert "PB-MCP Synthetic Target" not in json.dumps(observed),"document/window titles are not collected"
+                with focused_fixture_child(env,int(target_window)) as child:
+                    time.sleep(1.1)
+                    nested=client.call(34,"pbremote_desktop_context")["structuredContent"]["context"]
+                    assert nested["focus_window"]==child and nested["application_window"]==int(target_window) and nested["application"]=="PBFixture",nested
+                with focused_fixture_child(dict(env,DISPLAY=display+'.1')):
+                    time.sleep(1.1)
+                    other=client.call(35,"pbremote_desktop_context")["structuredContent"]["context"]
+                    assert other["focus_window"]==0 and other["application"]=="Unknown application",other
+                command(["/usr/bin/xdotool","windowfocus","--sync",target_window],env)
+                fixture_class(env,target_window,b'fixture\0spoof\nlabel\0');time.sleep(1.1)
+                invalid=client.call(32,"pbremote_desktop_context")["structuredContent"]["context"]
+                assert invalid["application"]=="Unsupported application label",invalid
+                fixture_class(env,target_window,b'fixture\0'+b'x'*300+b'\0');time.sleep(1.1)
+                oversized=client.call(33,"pbremote_desktop_context")["structuredContent"]["context"]
+                assert oversized["application"]=="Unknown application",oversized
+                command(["/usr/bin/xdotool","windowfocus","--sync",window],env);time.sleep(.3)
                 start=time.monotonic()
                 command(["/usr/bin/xdotool","mousemove","--window",window,"250","350","click","1"],env)
                 assert launcher.wait(timeout=5)==0
