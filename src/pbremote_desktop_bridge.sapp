@@ -3,9 +3,11 @@
 let FORMAT = "pb_mcp.pbremote_desktop.v1";
 let DesktopPNG = import("src/desktop_png.sapp");
 let Context = import("src/desktop_context.sapp");
+let Streams = import("src/desktop_stream.sapp");
 let NAMES = ["pbremote_desktop_status", "pbremote_desktop_capture",
     "pbremote_control_request", "pbremote_control_status",
-    "pbremote_desktop_input", "pbremote_desktop_stop", "pbremote_desktop_context"];
+    "pbremote_desktop_input", "pbremote_desktop_stop", "pbremote_desktop_context",
+    "pbremote_stream_open", "pbremote_stream_next", "pbremote_stream_feedback", "pbremote_stream_close"];
 
 fn _contains(values, value) {
     for i len(values) { if values[i] == value { return true; } }
@@ -51,7 +53,15 @@ fn catalog() {
                 button: map{ type: "integer", minimum: 1, maximum: 3 }
             }, additionalProperties: false }
         }, ["kind", "payload"]),
-        _schema(map{}), _schema(map{})
+        _schema(map{}), _schema(map{}),
+        _schema(map{ fps: map{ type: "integer", minimum: 1, maximum: 10 },
+            max_frames: map{ type: "integer", minimum: 1, maximum: 3600 } }),
+        _schema(map{}),
+        _schema(map{ decode_ms: map{ type: "integer", minimum: 0, maximum: 60000 },
+            network_ms: map{ type: "integer", minimum: 0, maximum: 60000 },
+            dropped_frames: map{ type: "integer", minimum: 0, maximum: 10000 },
+            queue_depth: map{ type: "integer", minimum: 0, maximum: 1024 },
+            power_save: map{ type: "boolean" } }), _schema(map{})
     ];
     let descriptions = [
         "Read this bridge's consent and lease state without paths, credentials or screen content.",
@@ -60,14 +70,18 @@ fn catalog() {
         "Read the state of this bridge's own input lease.",
         "Execute one validated input operation under this bridge's exact active PBRemote lease.",
         "Latch this bridge closed, revoke screen sharing and pending/active input authority. No automatic restart.",
-        "Read sampled monitor geometry and the focused application's declared class after local screen-sharing consent. This does not restrict input to an application or authenticate its identity."
+        "Read sampled monitor geometry and the focused application's declared class after local screen-sharing consent. This does not restrict input to an application or authenticate its identity.",
+        "Open one consent-gated pull stream. No frame is captured until next is called. Defaults: 2 fps, 120 frames; no input authority.",
+        "Poll one stream frame. Obey retry_after_ms/next_frame_in_ms; unchanged means the previous image still applies. No capture queue or background recorder.",
+        "Report bounded client playback pressure; PBRemote may reduce quality/rate and recover within the originally requested limits.",
+        "Close this connection's stream and discard its cached frame without revoking separately approved input."
     ];
     for i len(NAMES) {
         array_push(entries, map{ name: NAMES[i], description: descriptions[i],
             inputSchema: schemas[i], annotations: map{
-                readOnlyHint: i == 0 or i == 1 or i == 3 or i == 6,
-                destructiveHint: i == 4, openWorldHint: i == 1 or i == 4 or i == 6,
-                idempotentHint: i == 0 or i == 3 or i == 5 or i == 6
+                readOnlyHint: i == 0 or i == 1 or i == 3 or i == 6 or i == 8,
+                destructiveHint: i == 4, openWorldHint: i == 1 or i == 4 or i == 6 or i == 8,
+                idempotentHint: i == 0 or i == 3 or i == 5 or i == 6 or i == 10
             } });
     }
     return entries;
@@ -104,8 +118,9 @@ fn new(desktop, options = nil) {
     let required = try [desktop.new, desktop.status, desktop.request_control,
         desktop.control_status, desktop.input_leased, desktop.capture_preview,
         desktop.set_capture_enabled, desktop.lock_local, desktop.approve_control,
-        desktop.close_control, desktop.png_dimensions] catch [];
-    if len(required) != 11 { throw "PBRemote desktop API is incomplete"; }
+        desktop.close_control, desktop.png_dimensions, desktop.stream_open, desktop.stream_next,
+        desktop.stream_feedback, desktop.stream_close] catch [];
+    if len(required) != 15 { throw "PBRemote desktop API is incomplete"; }
     for i len(required) {
         let kind = type(required[i]);
         if kind != "closure" and kind != "function" and kind != "builtin" {
@@ -121,6 +136,7 @@ fn new(desktop, options = nil) {
     let context_provider = try options.context_provider catch Context.read;
     let service = desktop.new(config);
     let owner = base64_encode_bytes(random_bytes(32));
+    let stream = Streams.new(desktop, service, owner);
     let state = map{ stopped: false, busy: false, lease_id: "", cleanup_ok: true,
         frame_key: "", frame: nil, frame_size: 0, review: "", requested_ttl: 0,
         context: nil, context_attempt_ms: -1000 };
@@ -146,6 +162,7 @@ fn new(desktop, options = nil) {
     fn stop() {
         state.stopped = true;
         state.context = nil;
+        stream.reset();
         clear_frame();
         // Deny new admission before backend cleanup, including re-entrant calls.
         service.input_enabled = false;
@@ -160,11 +177,12 @@ fn new(desktop, options = nil) {
     }
     fn status() {
         let s = desktop.status(service);
+        if s.active_streams == 0 { stream.reset(); }
         return map{ ok: true, format: FORMAT, stopped: state.stopped,
             busy: state.busy, capture_enabled: s.capture_enabled,
             local_capture_consent: s.capture_local_consent_active,
             input_enabled: s.input_enabled, pending_control: s.pending_control_leases,
-            active_control: s.active_control_leases, cleanup_confirmed: state.cleanup_ok };
+            active_control: s.active_control_leases, active_streams: s.active_streams, cleanup_confirmed: state.cleanup_ok };
     }
     fn lease_status() {
         if state.lease_id == "" { return _failure("No control request belongs to this bridge"); }
@@ -175,7 +193,59 @@ fn new(desktop, options = nil) {
             expires_at: out.expires_at, remaining_events: out.remaining_events,
             scopes: out.scopes };
     }
+    fn image_result(frame, consent_revision) {
+        if frame.encoding != "png" or type(frame.data_b64) != "string"
+            or len(frame.data_b64) > 131072 { throw "invalid frame"; }
+        _integer(frame.size, 24, 98304);
+        let identity = sha256(frame.data_b64);
+        if identity != frame.sha256 {
+            throw "invalid frame identity";
+        }
+        let sanitized = state.frame;
+        if state.frame_key != identity or state.frame_size != frame.size or sanitized == nil {
+            let bytes = base64_decode_bytes(frame.data_b64);
+            if len(bytes) != frame.size { throw "invalid frame size"; }
+            let checked = DesktopPNG.sanitize(bytes);
+            if not checked.ok { throw "invalid desktop PNG"; }
+            sanitized = map{ data: base64_encode_bytes(checked.bytes),
+                width: checked.width, height: checked.height,
+                color_profile_removed: checked.color_profile_removed };
+        }
+        // Consent changes during capture/validation invalidate the result,
+        // including a revoke followed by a new approval before completion.
+        if state.stopped or not service.capture_enabled
+            or service.capture_consent_revision != consent_revision {
+            clear_frame(); throw "capture consent changed";
+        }
+        state.frame_key = identity; state.frame_size = frame.size; state.frame = sanitized;
+        return map{ ok: true, format: FORMAT, content_captured: true,
+            mime_type: "image/png", data_b64: sanitized.data,
+            color_profile_removed: sanitized.color_profile_removed,
+            width: sanitized.width, height: sanitized.height };
+    }
     fn dispatch(name, args) {
+        if name == "pbremote_stream_close" {
+            _strict(args, []); let closed = stream.close(); clear_frame(); return closed;
+        }
+        if name == "pbremote_stream_open" or name == "pbremote_stream_next" or name == "pbremote_stream_feedback" {
+            let revision = service.capture_consent_revision;
+            if not service.capture_enabled or not status().local_capture_consent { return _failure("Local screen-sharing consent is required"); }
+            let result = nil;
+            if name == "pbremote_stream_open" { result = stream.open(args); }
+            elif name == "pbremote_stream_feedback" { result = stream.feedback(args); }
+            else { result = stream.next(args); }
+            if state.stopped or not service.capture_enabled or service.capture_consent_revision != revision {
+                stream.reset(); clear_frame(); throw "stream consent changed";
+            }
+            if not result.ok { return _failure("Desktop stream is unavailable or request was rejected"); }
+            if map_has(result, "frame") {
+                let image = image_result(result.frame, revision);
+                if result.metadata.remaining_frames == 0 { clear_frame(); }
+                image.stream = result.metadata; return image;
+            }
+            if (try result.remaining_frames catch -1) == 0 { clear_frame(); }
+            return result;
+        }
         if name == "pbremote_desktop_context" {
             _strict(args, []);
             let consent_revision = service.capture_consent_revision;
@@ -222,34 +292,7 @@ fn new(desktop, options = nil) {
             let frame = desktop.capture_preview(service, map{
                 encoding: "png", max_width: 1280, max_height: 720, max_bytes: 98304 });
             if not frame.ok { return _failure("PBRemote capture is unavailable or not locally approved"); }
-            if frame.encoding != "png" or type(frame.data_b64) != "string"
-                or len(frame.data_b64) > 131072 { throw "invalid frame"; }
-            _integer(frame.size, 24, 98304);
-            let identity = sha256(frame.data_b64);
-            if identity != frame.sha256 {
-                throw "invalid frame identity";
-            }
-            let sanitized = state.frame;
-            if state.frame_key != identity or state.frame_size != frame.size or sanitized == nil {
-                let bytes = base64_decode_bytes(frame.data_b64);
-                if len(bytes) != frame.size { throw "invalid frame size"; }
-                let checked = DesktopPNG.sanitize(bytes);
-                if not checked.ok { throw "invalid desktop PNG"; }
-                sanitized = map{ data: base64_encode_bytes(checked.bytes),
-                    width: checked.width, height: checked.height,
-                    color_profile_removed: checked.color_profile_removed };
-            }
-            // Consent changes during capture/validation invalidate the result,
-            // including a revoke followed by a new approval before completion.
-            if state.stopped or not service.capture_enabled
-                or service.capture_consent_revision != consent_revision {
-                clear_frame(); throw "capture consent changed";
-            }
-            state.frame_key = identity; state.frame_size = frame.size; state.frame = sanitized;
-            return map{ ok: true, format: FORMAT, content_captured: true,
-                mime_type: "image/png", data_b64: sanitized.data,
-                color_profile_removed: sanitized.color_profile_removed,
-                width: sanitized.width, height: sanitized.height };
+            return image_result(frame, consent_revision);
         }
         return _failure("Unknown desktop tool");
     }
@@ -281,6 +324,7 @@ fn new(desktop, options = nil) {
     fn share(enabled, context = nil) {
         clear_frame();
         state.context = nil; state.context_attempt_ms = -1000;
+        stream.close();
         if state.stopped { return _failure("Desktop bridge is stopped"); }
         return desktop.set_capture_enabled(service, enabled, context);
     }

@@ -2,10 +2,14 @@
 
 For generated Python commands below, first [prepare the PBLang maintenance helpers](POLYGLOT_MAINTENANCE.md). Run them from the source checkout.
 
-Status: implemented PBLang composition, validated PNG publication and MCP session handler; independently
-verified on an authenticated disposable Linux X11 desktop. **Not yet installed as
-desktop tools in Codex.** The existing seven-tool offline installation is unchanged
-and requires no OpenAI API key. ChatGPT tunnel setup remains inactive by choice.
+Current status: the contained Linux desktop profile is installed locally and its
+catalog is discoverable by Codex. See the [service](DESKTOP_SERVICE.md),
+[context indicator](DESKTOP_CONTEXT.md) and [pull streaming](DESKTOP_STREAMING.md)
+for current functionality and acceptance limits. Personal-desktop model-issued
+control and other operating systems remain unverified. The independent offline
+profile requires no OpenAI API key; ChatGPT tunnel setup remains inactive by choice.
+
+The following original bridge validation describes the earlier baseline.
 The strict PBRemote API is committed as `515e5fb`; its portable stdlib lock matches
 PBLang `0bd3767`. Tests also passed against clean tracked sibling sources with
 only the bridge changes overlaid. Lint reported no errors; its existing parser
@@ -26,6 +30,11 @@ and its fixed catalog belong to the MCP surface:
 - `pbremote_control_status`
 - `pbremote_desktop_input`
 - `pbremote_desktop_stop`
+- `pbremote_desktop_context`
+- `pbremote_stream_open`
+- `pbremote_stream_next`
+- `pbremote_stream_feedback`
+- `pbremote_stream_close`
 
 Requests never carry approval credentials. Input requires the bridge's exact
 owner-bound PBRemote lease. Deny closes pending or active authority. Capture needs
@@ -102,23 +111,23 @@ cross-platform performance results.
 - A visible local operator window, foreground lifecycle and a Stop control that
   stays responsive while an OS driver blocks now pass isolated Linux tests;
   see [operator evidence](DESKTOP_OPERATOR.md). The [verified launcher](DESKTOP_LAUNCHER.md)
-  also passes whole-process tests; local enrollment and installation remain incomplete.
+  also passes whole-process tests; see the current local installation evidence above.
 - A dedicated bounded transport/supervisor for stateful effects, with independently
   delivered cancellation, deadlines, process-group cleanup and no automatic replay,
-  is now implemented and tested on Linux; it still needs local enrollment and
-  client installation. See [stateful transport](STATEFUL_DESKTOP_TRANSPORT.md).
+  is implemented, tested and installed locally on Linux; personal-desktop
+  model-issued acceptance remains open. See [stateful transport](STATEFUL_DESKTOP_TRANSPORT.md).
 - PNG validation, metadata removal, bounded native file reads and consent-bound
   last-frame reuse are implemented; see [capture evidence](DESKTOP_CAPTURE_VALIDATION.md).
   Large new images still have significant validation CPU/RAM cost. The stateful
-  supervisor adds operation deadlines and inherited per-file limits; aggregate
-  disk quotas and bounds for other direct callers remain open.
+  supervisor adds operation deadlines and inherited per-file limits; the contained service adds aggregate temporary-filesystem quotas. Bounds for
+  other direct callers remain open.
 - Exact lease checks do not make every permitted GUI action safe. The local
   operator must see what is being approved; pattern filtering is not a sandbox.
 - A Stop cannot undo an event already delivered. Direct in-process cancellation
   relies on serialized/reentrant delivery. The separately tested Linux supervisor
   terminates blocked workers through its independent channel; this does not prove
   the safety of arbitrary direct or cross-thread callers.
-- Actual Codex desktop-tool activation, additional operating
+- Actual model-issued Codex desktop operation, additional operating
   systems, browser/docs/service adapters, further AI/Graphify integration and the
   rest of the original PB-MCP scope remain open.
 

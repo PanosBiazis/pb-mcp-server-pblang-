@@ -110,7 +110,7 @@ class Harness:
         # Exercise a real client’s initialized + list pipeline in one write.
         os.write(self.in_write, guard.encode({"jsonrpc": "2.0", "method": "notifications/initialized"}) +
                  guard.encode({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}))
-        assert len(self.read(self.out_read)["result"]["tools"]) == 7
+        assert len(self.read(self.out_read)["result"]["tools"]) == 11
         self.view(); self.view()
 
     def approve(self):
@@ -160,7 +160,7 @@ def harness(stage, mode="normal", timeout=10):
 def checks(stage):
     with tempfile.TemporaryDirectory(prefix="context-policy-",dir=stage) as private:
         env={"PATH":"/usr/bin:/bin","HOME":private,"PB_MASTER_CONTROL_HOME":private,"PB_MASTER_CONTROL":"1","PB_MASTER_CONTROL_AUDIT":"events"}
-        for name in ("desktop_context_test.sapp","desktop_identity_test.sapp","desktop_operator_test.sapp","pbremote_desktop_bridge_test.sapp"):
+        for name in ("desktop_stream_test.sapp","desktop_context_test.sapp","desktop_identity_test.sapp","desktop_operator_test.sapp","pbremote_desktop_bridge_test.sapp"):
             subprocess.run([str(stage/"pblang/target/release/pblang"),"run","tests/integration/"+name,"--allow-all"],cwd=stage/"pb-mcp-server",env=env,umask=0o077,check=True,timeout=20)
     h=Harness(stage,await_ready=False)
     try:
@@ -200,12 +200,17 @@ def checks(stage):
         ("capture-hang", "withdraw", "local_revocation"),
         ("context-hang", "stop", "local_stop"),
         ("context-hang", "withdraw", "local_revocation"),
+        ("stream-hang", "stop", "local_stop"),
+        ("stream-hang", "withdraw", "local_revocation"),
     ):
         with harness(stage, mode) as h:
             h.initialize()
-            if mode in ("capture-hang","context-hang"):
+            if mode in ("capture-hang","context-hang","stream-hang"):
                 h.local({"action": "share", "enabled": True, "foreground": True}); h.view()
                 name="pbremote_desktop_capture" if mode=="capture-hang" else "pbremote_desktop_context"
+                if mode=="stream-hang":
+                    assert not h.rpc(3,"tools/call",{"name":"pbremote_stream_open","arguments":{"fps":10}})["result"]["isError"]
+                    time.sleep(.12);name="pbremote_stream_next"
                 h.send({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": name, "arguments": {}}})
                 h.wait_file("fixture-started")
             else:
@@ -226,7 +231,7 @@ def checks(stage):
             if mode == "file-hang":
                 temporary = Path((h.root / "fixture-temp").read_text())
                 assert not temporary.exists() and not temporary.parent.exists(), "partial capture file survived Stop"
-            if mode not in ("capture-hang","context-hang"): assert (h.root / "fixture-effects").read_text() == "one\n"
+            if mode not in ("capture-hang","context-hang","stream-hang"): assert (h.root / "fixture-effects").read_text() == "one\n"
             else: assert not (h.root / "fixture-effects").exists(),"read-only operation produced input"
             print(f"PASS {mode}/{action}: independent termination {elapsed*1000:.1f} ms, no replay/late result", flush=True)
 
@@ -279,15 +284,60 @@ def idle_measurements(stage):
             "scope": "supervisor thread only; heartbeat every 200 ms; excludes UI and worker; no RAM comparison"}}), flush=True)
 
 
+
+def stream_measurements(stage):
+    """Synthetic identical pixels, same cadence; no personal desktop or inputs."""
+    samples={"captures":[],"stream":[]};tick_ms=1000/os.sysconf("SC_CLK_TCK")
+    def worker(h):
+        matches=[]
+        for entry in Path("/proc").iterdir():
+            if not entry.name.isdigit(): continue
+            try:
+                args=(entry/"cmdline").read_bytes().split(b"\0")
+                if b"tests/integration/desktop_worker_fixture.sapp" in args and (entry/"cwd").resolve()==h.root.resolve(): matches.append(entry)
+            except OSError: pass
+        assert len(matches)==1
+        return matches[0]
+    def usage(root):
+        fields=(root/"stat").read_text().rsplit(")",1)[1].split()
+        rss=int(next(line.split()[1] for line in (root/"status").read_text().splitlines() if line.startswith("VmRSS:")))
+        return int(fields[11])+int(fields[12]),rss
+    for iteration in range(7):
+        for mode in (["captures","stream"] if iteration%2==0 else ["stream","captures"]):
+            with harness(stage) as h:
+                h.initialize();h.local({"action":"share","enabled":True,"foreground":True});h.view()
+                if mode=="stream": assert not h.rpc(3,"tools/call",{"name":"pbremote_stream_open","arguments":{"fps":5,"max_frames":6}})["result"]["isError"]
+                pid=worker(h);cpu,_=usage(pid);began=time.monotonic();encoded=images=0
+                for i in range(6):
+                    time.sleep(.21)
+                    name="pbremote_desktop_capture" if mode=="captures" else "pbremote_stream_next"
+                    reply=h.rpc(10+i,"tools/call",{"name":name,"arguments":{}})
+                    assert not reply["result"]["isError"],reply
+                    if mode=="stream": assert reply["result"]["structuredContent"]["frame_index"]==i+1
+                    encoded+=len(guard.encode(reply));images+=sum(c.get("type")=="image" for c in reply["result"]["content"])
+                end,rss=usage(pid)
+                value={"cpu_ms":(end-cpu)*tick_ms,"rss_kib":rss,"response_bytes":encoded,"image_blocks":images,"wall_seconds":time.monotonic()-began}
+                assert images==(6 if mode=="captures" else 1)
+                if iteration>=2:samples[mode].append(value)
+    report={"warmups_per_mode":2,"frames_per_sample":6,"cadence_seconds":.21,"samples":samples,"tick_resolution_ms":tick_ms,
+        "scope":"synthetic identical 1x1 PNG; worker CPU/RSS only; excludes GTK, native capture and host/transport CPU; includes response JSON framing; setup excluded"}
+    report["median"]={mode:{key:statistics.median(row[key] for row in rows) for key in rows[0]} for mode,rows in samples.items()}
+    report["p95_nearest_rank"]={mode:{key:max(row[key] for row in rows) for key in rows[0]} for mode,rows in samples.items()}
+    print("STREAM_MEASUREMENTS="+json.dumps(report,sort_keys=True),flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--stage", help="reuse a trusted synthetic test workspace")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--idle-measurements", action="store_true")
     mode.add_argument("--operator-ui", action="store_true")
+    mode.add_argument("--stream-measurements", action="store_true")
     args = parser.parse_args()
     def verify(stage):
-        if args.operator_ui:
+        if args.stream_measurements:
+            stream_measurements(stage)
+        elif args.operator_ui:
             import verify_desktop_operator
             verify_desktop_operator.run(stage)
         else:

@@ -1,6 +1,7 @@
 # Observed displays and focused application
 
-The local desktop profile has seven tools. The additional
+The local desktop profile now has eleven tools, including the
+[pull stream tools](DESKTOP_STREAMING.md). The
 `pbremote_desktop_context` takes an empty object and returns sampled monitor
 geometry, the focused window identifier, and its application-class label.
 It requires active local screen-sharing consent, like screen capture. The
@@ -96,7 +97,7 @@ and contain no GTK library.
 
 This observes a changing environment; it does not restrict input or capture to
 a chosen monitor/application. Actual target selection and per-action enforcement,
-continuous viewing, verified model identity, personal-desktop/model-issued tool
+continuous viewer integration, verified model identity, personal-desktop/model-issued tool
 acceptance and non-Linux implementations remain separate unfinished work. The
 context tool never grants itself input or changes focus. The broader final
 PB-MCP security review remains open until all remaining functionality is done.

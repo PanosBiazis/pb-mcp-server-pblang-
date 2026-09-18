@@ -161,7 +161,7 @@ def run(installed_release=None, manifest_pin=None):
                 client=Client(launcher)
                 assert client.rpc(1,"initialize",{"protocolVersion":"2025-06-18"})["result"]
                 client.send({"jsonrpc":"2.0","method":"notifications/initialized"})
-                assert len(client.rpc(2,"tools/list")["result"]["tools"])==7
+                assert len(client.rpc(2,"tools/list")["result"]["tools"])==11
                 window=command(["/usr/bin/xdotool","search","--sync","--name","^PB-MCP Local Control$"],env).splitlines()[0]
                 assert client.call(3,"pbremote_desktop_capture")["isError"] is True
                 assert client.call(30,"pbremote_desktop_context")["isError"] is True
@@ -193,6 +193,17 @@ def run(installed_release=None, manifest_pin=None):
                 image=client.call(8,"pbremote_desktop_capture")
                 assert not image["isError"] and any(c.get("type")=="image" for c in image["content"]),image
                 command(["/usr/bin/xdotool","windowfocus","--sync",target_window],env);time.sleep(1.1)
+                assert not client.call(40,"pbremote_stream_open",{"fps":10,"max_frames":2})["isError"]
+                time.sleep(.12)
+                streamed=client.call(41,"pbremote_stream_next")
+                assert not streamed["isError"] and streamed["structuredContent"]["frame_index"]==1 and streamed["content"][1]["type"]=="image",streamed
+                assert not client.call(42,"pbremote_stream_feedback",{"queue_depth":8})["isError"]
+                time.sleep(1.05)
+                streamed_again=client.call(43,"pbremote_stream_next")
+                assert not streamed_again["isError"] and streamed_again["structuredContent"]["frame_index"]==2,streamed_again
+                assert client.call(44,"pbremote_stream_next")["isError"]
+                assert not client.call(45,"pbremote_stream_close")["isError"]
+                print("PASS real X11 MCP stream: frames, adaptive pressure, frame budget, close",flush=True)
                 context=client.call(31,"pbremote_desktop_context")
                 assert not context["isError"],context
                 observed=context["structuredContent"]["context"]
