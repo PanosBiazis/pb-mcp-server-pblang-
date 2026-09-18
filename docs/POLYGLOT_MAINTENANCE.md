@@ -17,8 +17,7 @@ temporary PBLang package and invokes the PBLang exporter.
 PB_BOOTSTRAP_DIR=$(mktemp -d)
 export PB_MCP_MAINTENANCE_DIR="$PB_BOOTSTRAP_DIR/helpers"
 env -i PATH=/usr/bin:/bin ../pblang/target/release/pblang build-polyglot maintenance/bootstrap.sapp --out-dir "$PB_BOOTSTRAP_DIR"
-python3 -I -B "$PB_BOOTSTRAP_DIR/bootstrap_unnamed.py" "$PB_MCP_MAINTENANCE_DIR" --check
-python3 -B -m unittest discover -s tests/transport -v
+python3 -I -B "$PB_BOOTSTRAP_DIR/bootstrap_unnamed.py" "$PB_MCP_MAINTENANCE_DIR" --check --test
 ```
 
 The helper directory must not already exist. Keep it available while running
@@ -29,11 +28,19 @@ python3 -B "$PB_MCP_MAINTENANCE_DIR/build_offline_release.py" /absolute/new/rele
 python3 -B "$PB_MCP_MAINTENANCE_DIR/verify_source_graph.py"
 ```
 
-The original `python3 -B -m unittest discover -s tests/transport -v` command also
-continues to work without the environment variable: tests automatically prepare
-one private temporary helper set through the same PBLang bootstrap and remove
-it when the test process exits. A supplied invalid artifact directory is refused;
-it does not silently fall back to another source.
+The fourteen transport test modules are now `.sapp` sources as well.
+`--test` exports them and runs the complete declared suite. Use `--tests` to
+export without running, or `--run-tests` to verify and rerun an existing snapshot:
+
+```sh
+python3 -I -B "$PB_BOOTSTRAP_DIR/bootstrap_unnamed.py" "$PB_MCP_MAINTENANCE_DIR" --run-tests
+```
+
+After changing source, export to a fresh directory. A rerun checks the existing
+snapshot, not subsequently edited source. Direct Python discovery against
+`tests/transport` is no longer the entry point: Python skips `.sapp` files and
+can report zero tests. The checked runner refuses empty or incomplete discovery.
+See [the transport test migration](POLYGLOT_TESTS.md) for the exact contract.
 
 Helpers use the current working directory for the source checkout, and their
 own artifact directory for sibling helper imports. Run them from the checkout,
@@ -82,7 +89,7 @@ PBLang lock publisher. The unrelated source-checkout lock remains untouched.
 - Eighteen independent Python AST comparisons confirm that helper executable
   syntax changed only for source-root and sibling-artifact lookup. Apostrophes
   in Python comments were normalized for the retained native polyglot masker.
-- All eighteen helper sources and five maintenance sources pass native PBLang
+- All eighteen helper sources and six maintenance sources pass native PBLang
   lint. Foreign syntax is checked separately during export.
 - 112 transport/packaging tests pass using the generated helpers, including a
   full native bootstrap round trip and artifact tampering/refusal checks.
@@ -106,7 +113,7 @@ not include a before/after performance benchmark or a zero-overhead claim.
 The emitted installed runtime packages are unchanged.
 
 These checks establish this Linux maintenance path, not universal OS support,
-an overall speedup, or completion of PB-MCP. Fourteen standalone Python transport
-test modules still need migration. Live browser navigation/actions, service
+an overall speedup, or completion of PB-MCP. The transport test modules have since moved to PBLang polyglot sources;
+two `.py` files under `tests/fixtures/` remain passive parser-input samples. Live browser navigation/actions, service
 account integrations, broader platform acceptance and other roadmap items
 remain open. No Specisoft server or protected reference project was used.

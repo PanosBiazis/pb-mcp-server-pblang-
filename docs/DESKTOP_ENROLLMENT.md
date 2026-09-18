@@ -64,7 +64,7 @@ The bootstrap trusts Python and the installed launcher/enrollment scripts, then
 validates the complete runtime/guard/UI/native inventory. This has the same
 owning-account and system-library trust limits as the desktop launcher.
 
-`python3 -B -m unittest discover -s tests/transport -p 'test_*.py'` covers private
+`python3 -I -B "$PB_BOOTSTRAP_DIR/bootstrap_unnamed.py" "$PB_MCP_MAINTENANCE_DIR" --run-tests` covers private
 file permissions, UTF-8/size/control bounds, no replacement, concurrent saves,
 failed writes/syncs, expiry/cancellation and malformed/oversized private frames.
 `python3 -B "$PB_MCP_MAINTENANCE_DIR/verify_desktop_launch.py"` additionally exercises the actual

@@ -108,7 +108,7 @@ generated lock using PBLang's `tools/pblock.sapp`. The focused suites are:
   fetch visibility, argument schema and permission classification.
 - `tests/semantics/pb_mcp_documentation_default_deny_test.sapp`: separate child
   processes with missing, disabled, invalid, public and restricted capabilities.
-- `tests/transport/test_documentation_https.py`: test-owned local TLS sockets,
+- `tests/transport/test_documentation_https.sapp`: test-owned local TLS sockets,
   valid/invalid CA and hostname checks, exact GET, no cookies/credentials,
   redirects, response bounds, truncation, encoding and DNS policy.
 

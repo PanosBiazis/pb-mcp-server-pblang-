@@ -4,6 +4,7 @@ export boundary_language;
 @python {
 """Prepare a clean PBLang exporter package from the reviewed local checkout."""
 import argparse
+import ast
 import hashlib
 import stat
 import json
@@ -13,6 +14,85 @@ import re
 import shutil
 import subprocess
 import tempfile
+import sys
+
+
+def extract_tests(root, binary, stage):
+    catalog = read_source(root / "maintenance/test_catalog.sapp", 16384)
+    match = re.fullmatch(r"let NAMES = (\[[^\n]+\]);\nexport NAMES;\n", catalog)
+    if match is None: raise ValueError("invalid test source catalog")
+    names = json.loads(match[1])
+    if type(names) is not list or len(names) != 14 or any(type(n) is not str or not re.fullmatch(r"test_[a-z_]{1,80}", n) for n in names) or len(set(names)) != 14:
+        raise ValueError("invalid test source names")
+    artifacts = {}; identities = []
+    for name in names:
+        source = read_source(root / "tests/transport" / (name + ".sapp"), 262144)
+        snapshot = stage / (name + ".sapp")
+        snapshot.write_text("print json_stringify(__polyglot_blocks);\n" + source)
+        # Run only the PBLang metadata wrapper, with every effect denied.
+        # No Python compiler or foreign block is run by this worker.
+        flags = ["--deny-" + n for n in ("exec", "ffi", "fs", "env", "net", "http", "sqlite", "spawn", "gfx", "import")]
+        result = subprocess.run(["/usr/bin/prlimit", "--as=536870912", "--cpu=10", "--core=0", "--nofile=64", "--",
+                                 str(binary), "run", str(snapshot), *flags], cwd=stage, env={},
+                                capture_output=True, check=True, timeout=15)
+        if len(result.stdout) > 524288: raise ValueError("test metadata output exceeded")
+        blocks = json.loads(result.stdout)
+        if type(blocks) is not list or len(blocks) != 1 or type(blocks[0]) is not dict or blocks[0].get("lang") != "python":
+            raise ValueError("one Python test block required")
+        code = blocks[0].get("code")
+        if type(code) is not str or len(code.encode()) > 262144: raise ValueError("invalid test block")
+        tree = ast.parse(code, filename=name + ".py")
+        compile(tree, name + ".py", "exec")  # Syntax only, not test execution.
+        for node in tree.body:
+            if isinstance(node, ast.ClassDef):
+                for method in node.body:
+                    if isinstance(method, ast.FunctionDef) and method.name.startswith("test_"):
+                        identities.append(name + "." + node.name + "." + method.name)
+        artifacts[name + ".py"] = code
+    if not identities or len(set(identities)) != len(identities): raise ValueError("invalid declared test identities")
+    return artifacts, {"format": "pb_mcp.transport-test-artifacts.v1", "test_ids": sorted(identities),
+        "files": {n: hashlib.sha256(c.encode()).hexdigest() for n, c in artifacts.items()}, "tests_executed": False}
+
+
+def run_tests(directory):
+    tests = Path(directory) / "tests"
+    if not tests.is_absolute() or tests.resolve() != tests:
+        raise ValueError("unlinked private test directory required")
+    info = tests.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o700:
+        raise ValueError("private test directory ownership required")
+    manifest = json.loads(read_source(tests / "SHA256.json", 65536))
+    if manifest.get("format") != "pb_mcp.transport-test-artifacts.v1" or manifest.get("tests_executed") is not False:
+        raise ValueError("invalid test artifact manifest")
+    if type(manifest.get("files")) is not dict or len(manifest["files"]) != 14:
+        raise ValueError("invalid test artifact inventory")
+    if {p.name for p in tests.iterdir()} != set(manifest["files"]) | {"SHA256.json"}:
+        raise ValueError("unlisted test artifact refused before discovery")
+    for name, digest in manifest["files"].items():
+        if not re.fullmatch(r"test_[a-z_]+\.py", name): raise ValueError("invalid test artifact name")
+        if hashlib.sha256(read_source(tests / name, 262144).encode()).hexdigest() != digest:
+            raise ValueError("test artifact digest mismatch")
+    identities = manifest.get("test_ids")
+    if type(identities) is not list or not identities or any(
+            type(n) is not str or not re.fullmatch(r"test_[a-z_]+\.[A-Za-z_][A-Za-z_0-9]*\.test_[a-z_0-9]+", n) for n in identities) or len(set(identities)) != len(identities):
+        raise ValueError("invalid or empty test declaration")
+    runner = '''import json,sys,unittest
+directory=sys.argv[1]
+expected=json.loads(sys.argv[2])
+suite=unittest.defaultTestLoader.discover(directory)
+def ids(value):
+    if isinstance(value,unittest.TestSuite):
+        return [identifier for entry in value for identifier in ids(entry)]
+    return [value.id()]
+actual=sorted(ids(suite))
+if actual!=expected or not actual:
+    raise SystemExit("Transport test discovery differs from declared source; refusing incomplete success")
+result=unittest.TextTestRunner(verbosity=2).run(suite)
+raise SystemExit(0 if result.wasSuccessful() else 1)
+'''
+    result = subprocess.run([sys.executable, "-I", "-B", "-c", runner, str(tests), json.dumps(identities)],
+        cwd=Path.cwd(), env={"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8", "PB_MCP_MAINTENANCE_DIR": str(directory)}, timeout=180)
+    if result.returncode != 0: raise ValueError("transport tests failed")
 
 
 def read_source(path, limit):
@@ -26,7 +106,7 @@ def read_source(path, limit):
         return raw.decode("utf-8")
 
 
-def prepare(destination, verify=False):
+def prepare(destination, verify=False, include_tests=False):
     root = Path.cwd().resolve()
     if not (root / "src/transport_polyglot.sapp").is_file():
         raise ValueError("run from the PB-MCP source checkout")
@@ -39,7 +119,7 @@ def prepare(destination, verify=False):
     match = re.fullmatch(r"let NAMES = (\[[^\n]+\]);\nexport NAMES;\n", catalog)
     if match is None: raise ValueError("invalid fixed helper catalog")
     names = json.loads(match[1])
-    if type(names) is not list or len(names) != 18 or len(set(names)) != 18 or any(type(n) is not str or not re.fullmatch(r"[a-z_]{1,80}", n) for n in names):
+    if type(names) is not list or len(names) != 18 or any(type(n) is not str or not re.fullmatch(r"[a-z_]{1,80}", n) for n in names) or len(set(names)) != 18:
         raise ValueError("invalid fixed helper names")
     sources = {}
     for name in names:
@@ -93,6 +173,7 @@ def prepare(destination, verify=False):
             if type(code) is not str or len(code.encode()) > 262144 or hashlib.sha256(code.encode()).hexdigest() != manifest["files"][name]:
                 raise ValueError("invalid exported artifact")
             compile(code, name, "exec")  # Syntax only; never execute a helper.
+        test_artifacts, test_manifest = extract_tests(root, binary, stage) if include_tests else ({}, None)
         if manifest.get("foreign_code_executed") is not False or manifest.get("source_paths_persisted") is not False:
             raise ValueError("invalid export provenance")
         # New private directory and descriptor-relative exclusive writes. The
@@ -103,11 +184,19 @@ def prepare(destination, verify=False):
             info = os.fstat(directory)
             if info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o700:
                 raise ValueError("private output ownership required")
-            def write(name, data):
-                fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=directory)
+            def write(name, data, parent=directory):
+                fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=parent)
                 with os.fdopen(fd, "wb") as stream:
                     stream.write(data); stream.flush(); os.fsync(stream.fileno())
             for name in sorted(artifacts): write(name, artifacts[name].encode())
+            if include_tests:
+                os.mkdir("tests", mode=0o700, dir_fd=directory)
+                test_directory = os.open("tests", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=directory)
+                try:
+                    for name, code in test_artifacts.items(): write(name, code.encode(), test_directory)
+                    write("SHA256.json", json.dumps(test_manifest, sort_keys=True, separators=(",", ":")).encode(), test_directory)
+                    os.fsync(test_directory)
+                finally: os.close(test_directory)
             write("SHA256.json", json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode())
             os.fsync(directory)
         finally: os.close(directory)
@@ -118,6 +207,14 @@ def prepare(destination, verify=False):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(); parser.add_argument("destination")
     parser.add_argument("--check", action="store_true", help="also run the pure PBLang exporter contracts")
+    parser.add_argument("--tests", action="store_true", help="export the fixed transport tests without running them")
+    parser.add_argument("--test", action="store_true", help="export and run every declared transport test")
+    parser.add_argument("--run-tests", action="store_true", help="verify and run an existing exported test snapshot")
     args = parser.parse_args()
-    print(json.dumps(prepare(args.destination, args.check), sort_keys=True))
+    if args.run_tests:
+        if args.check or args.tests or args.test: parser.error("--run-tests cannot be combined with export options")
+        run_tests(Path(args.destination).absolute())
+    else:
+        print(json.dumps(prepare(args.destination, args.check, args.tests or args.test), sort_keys=True), flush=True)
+        if args.test: run_tests(Path(args.destination).absolute())
 }
