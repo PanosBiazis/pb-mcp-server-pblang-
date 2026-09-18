@@ -86,9 +86,7 @@ tests.
 
 The eighteen build/provisioning/verification helpers have since moved to
 PBLang polyglot sources with a tested bootstrap and exporter; see
-[maintenance preparation](POLYGLOT_MAINTENANCE.md). Fourteen Python test modules
-in `tests/transport/` remain standalone foreign sources. Their migration is
-still open.
+[maintenance preparation](POLYGLOT_MAINTENANCE.md). The fourteen test modules now also use [PBLang polyglot extraction](POLYGLOT_TESTS.md).
 
 Live browser navigation/actions, provider-account adapters, desktop enrollment
 and actual-client acceptance, broader native/platform testing and other PB-MCP

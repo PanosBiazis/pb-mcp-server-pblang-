@@ -61,7 +61,7 @@ session, not general PBLang compiler/program limits.
 ```sh
 python3 "$PB_MCP_MAINTENANCE_DIR/verify_desktop_transport.py" --operator-ui
 python3 "$PB_MCP_MAINTENANCE_DIR/verify_desktop_transport.py"
-python3 -m unittest discover -s tests/transport -p 'test_desktop_guard.py'
+python3 -B -m unittest discover -s "$PB_MCP_MAINTENANCE_DIR/tests" -p 'test_desktop_guard.py'
 ```
 
 The test constructs portable temporary dependency bundles and a cookie-protected

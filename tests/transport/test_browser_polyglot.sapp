@@ -1,3 +1,7 @@
+// PBLang polyglot test source; execute through maintenance/bootstrap.sapp.
+let boundary_language = "python";
+export boundary_language;
+@python {
 """Actual PBLang extraction, inert fixtures and explicit refusal cases."""
 import importlib.util
 import hashlib
@@ -12,7 +16,7 @@ import subprocess
 import tempfile
 import unittest
 
-ROOT = Path(__file__).resolve().parents[2]
+ROOT = Path.cwd().resolve()
 _AUTOMATIC_HELPERS = None
 
 
@@ -109,6 +113,31 @@ class BrowserPolyglotTests(unittest.TestCase):
                 with self.assertRaises(ValueError): bootstrap.read_source(fifo, 262144)
                 large = fixture / 'large.sapp'; large.write_bytes(b'x' * 33)
                 with self.assertRaises(ValueError): bootstrap.read_source(large, 32)
+                # Unknown test modules must be refused before Python imports.
+                from unittest.mock import patch
+                shutil.copytree(Path(__file__).parent, output / 'tests')
+                (output / 'tests').chmod(0o700)
+                unexpected = output / 'tests/test_unlisted.py'
+                unexpected.write_text('raise RuntimeError("unlisted code must not execute")\n')
+                with patch.object(bootstrap.subprocess, 'run') as child:
+                    with self.assertRaises(ValueError): bootstrap.run_tests(output)
+                    child.assert_not_called()
+                unexpected.unlink()
+                test_manifest = output / 'tests/SHA256.json'
+                declaration = json.loads(test_manifest.read_text())
+                declaration['test_ids'] = declaration['test_ids'][1:]
+                test_manifest.write_text(json.dumps(declaration))
+                actual_run = bootstrap.subprocess.run
+                def captured(args, **kwargs):
+                    return actual_run(args, capture_output=True, **kwargs)
+                with patch.object(bootstrap.subprocess, 'run', side_effect=captured) as child:
+                    with self.assertRaises(ValueError): bootstrap.run_tests(output)
+                    self.assertEqual(child.call_count, 1)
+                declaration['test_ids'] = []
+                test_manifest.write_text(json.dumps(declaration))
+                with patch.object(bootstrap.subprocess, 'run') as child:
+                    with self.assertRaises(ValueError): bootstrap.run_tests(output)
+                    child.assert_not_called()
 
     def test_maintenance_artifact_tampering_is_refused(self):
         from unittest.mock import patch
@@ -174,3 +203,4 @@ class BrowserPolyglotTests(unittest.TestCase):
 
 
 if __name__ == '__main__': unittest.main()
+}

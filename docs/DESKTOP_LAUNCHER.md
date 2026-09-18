@@ -77,7 +77,7 @@ namespaces and bounded temporary mounts; consult its tested scope and limits.
 
 ```sh
 python3 -B "$PB_MCP_MAINTENANCE_DIR/build_desktop_release.py" /absolute/new/release-directory
-python3 -B -m unittest discover -s tests/transport -p 'test_*.py'
+python3 -I -B "$PB_BOOTSTRAP_DIR/bootstrap_unnamed.py" "$PB_MCP_MAINTENANCE_DIR" --run-tests
 python3 -B "$PB_MCP_MAINTENANCE_DIR/verify_desktop_launch.py"
 ```
 

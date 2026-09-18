@@ -74,8 +74,7 @@ validation; Python remains the temporary OS/runtime boundary.
 The shared stdio/documentation and desktop boundaries have since moved to
 PBLang polyglot blocks as well; see [the complete transport migration](POLYGLOT_TRANSPORT.md).
 Provisioning/build scripts and verification tools now also use
-[PBLang polyglot preparation](POLYGLOT_MAINTENANCE.md). Fourteen standalone
-Python transport test modules remain to migrate.
+[PBLang polyglot preparation](POLYGLOT_MAINTENANCE.md). The fourteen transport test modules also use [PBLang polyglot extraction](POLYGLOT_TESTS.md).
 The finite `polyglot.run_block` capture interface is not silently substituted for
 the live MCP connection.
 
