@@ -1,0 +1,98 @@
+// Paired operator benchmark on an authenticated disposable X11 server only.
+let boundary_language = "python";
+export boundary_language;
+@python {
+import argparse
+import contextlib
+import hashlib
+import json
+import os
+from pathlib import Path
+import secrets
+import select
+import statistics
+import subprocess
+import sys
+import tempfile
+import time
+
+
+def counters(pid):
+    root=Path('/proc')/str(pid)
+    fields=(root/'stat').read_text().rsplit(')',1)[1].split()
+    ticks=int(fields[11])+int(fields[12])
+    rss=int(next(line.split()[1] for line in (root/'status').read_text().splitlines() if line.startswith('VmRSS:')))
+    io={line.split(':')[0]:int(line.split(':')[1]) for line in (root/'io').read_text().splitlines()}
+    return ticks,rss,io['read_bytes'],io['write_bytes']
+
+
+def run(before,after,helpers):
+    sys.path.insert(0,str(helpers))
+    from verify_desktop_launch import Client,owned_children,fixture_class
+    from verify_desktop_operator import command,kill
+    releases=[Path(before).resolve(),Path(after).resolve()]
+    # These are explicitly selected local trusted build artifacts. Their fixed
+    # launchers verify the full inventory against the separately supplied pin.
+    pins=[hashlib.sha256((p/'SHA256.json').read_bytes()).hexdigest() for p in releases]
+    results={'before':[],'after':[]};tick_ms=1000/os.sysconf('SC_CLK_TCK')
+    with tempfile.TemporaryDirectory(prefix='pb-context-benchmark-') as temporary:
+        root=Path(temporary);control=root/'control';control.mkdir(mode=0o700)
+        code=control/'.pb_master_control_unlock';code.write_text('synthetic-context-benchmark');code.chmod(0o600)
+        auth=root/'display.auth';auth.touch(mode=0o600)
+        env={'PATH':'/usr/bin:/bin','HOME':str(root),'LANG':'C.UTF-8'}
+        command(['/usr/bin/xauth','-f',str(auth),'add',':9999','.',secrets.token_hex(16)],env)
+        rd,wr=os.pipe();server=target=None
+        try:
+            server=subprocess.Popen(['/usr/bin/Xvfb','-displayfd',str(wr),'-screen','0','1280x1200x24','-nolisten','tcp','-auth',str(auth)],env=env,pass_fds=(wr,),stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,start_new_session=True)
+            os.close(wr);wr=None;assert select.select([rd],[],[],5)[0]
+            number=os.read(rd,32).strip();assert number.isdigit() and number!=b'0'
+            display=':'+number.decode();cookie=command(['/usr/bin/xauth','-f',str(auth),'list'],env).split()[-1]
+            command(['/usr/bin/xauth','-f',str(auth),'add',display,'.',cookie],env)
+            env.update(DISPLAY=display,XAUTHORITY=str(auth),PB_DESKTOP_SHARING_STARTUP='1')
+            target=subprocess.Popen(['/usr/bin/xev','-name','PB context benchmark','-geometry','100x100+650+20'],env=env,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,start_new_session=True)
+            window=command(['/usr/bin/xdotool','search','--sync','--name','^PB context benchmark$'],env).splitlines()[0]
+            fixture_class(env,window,b'fixture\0PBFixture\0')
+            for iteration in range(7):
+                for index in ([0,1] if iteration%2==0 else [1,0]):
+                    release=releases[index];label=('before','after')[index]
+                    process=subprocess.Popen(['/usr/bin/python3','-I','-B',str(release/'transport/desktop_launch.py'),pins[index],str(control)],env=env,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,start_new_session=True)
+                    try:
+                        client=Client(process);assert client.rpc(1,'initialize',{'protocolVersion':'2025-06-18','clientInfo':{'name':'Fixture','version':'1'}})['result']
+                        client.send({'jsonrpc':'2.0','method':'notifications/initialized'})
+                        assert len(client.rpc(2,'tools/list')['result']['tools'])==11
+                        operator=command(['/usr/bin/xdotool','search','--sync','--name','^PB-MCP Local Control$'],env).splitlines()[0]
+                        command(['/usr/bin/xdotool','windowfocus','--sync',operator],env)
+                        # Wait for the requested sharing state before measuring;
+                        # a fixed startup sleep can sample an unready connection.
+                        ready=False
+                        for attempt in range(20):
+                            time.sleep(.25)
+                            reply=client.rpc(3+attempt,'tools/call',{'name':'pbremote_desktop_status','arguments':{}})
+                            result=reply.get('result',{}).get('structuredContent',{})
+                            if result.get('local_capture_consent'):
+                                ready=True;break
+                        assert ready, (label,iteration,'sharing did not become ready')
+                        time.sleep(1.2)
+                        pids=owned_children(release);assert len(pids)==2
+                        a={p:counters(p) for p in pids};x_before=counters(server.pid);start=time.monotonic();time.sleep(2)
+                        b={p:counters(p) for p in pids};elapsed=time.monotonic()-start
+                        if iteration>=2:results[label].append({'cpu_ms':sum(b[p][0]-a[p][0] for p in pids)*tick_ms,'wall_seconds':elapsed,'summed_rss_kib':sum(v[1] for v in b.values()),'read_bytes':sum(b[p][2]-a[p][2] for p in pids),'write_bytes':sum(b[p][3]-a[p][3] for p in pids),'display_cpu_ms':(counters(server.pid)[0]-x_before[0])*tick_ms})
+                    finally:
+                        process.stdin.close()
+                        try:process.wait(timeout=5)
+                        except subprocess.TimeoutExpired:kill(process)
+                        process.stdout.close();assert not owned_children(release)
+        finally:
+            kill(target);kill(server);os.close(rd)
+            if wr is not None:os.close(wr)
+    return {'samples':results,'warmups_per_profile':2,'measurement_seconds':2,'tick_resolution_ms':tick_ms,
+        'median':{name:{key:statistics.median(s[key] for s in samples) for key in samples[0]} for name,samples in results.items()},
+        'p95_nearest_rank':{name:{key:max(s[key] for s in samples) for key in samples[0]} for name,samples in results.items()},
+        'scope':'UI and worker; two-second samples with sharing indicator animated; no frame capture/input; RSS includes shared pages; Xvfb CPU separate; disk counters exclude cached reads and startup; no GPU/compositor/NPU or peripheral measurements',
+        'pins':dict(zip(('before','after'),pins))}
+
+
+if __name__=='__main__':
+    parser=argparse.ArgumentParser();parser.add_argument('before');parser.add_argument('after');parser.add_argument('helpers');args=parser.parse_args()
+    print(json.dumps(run(args.before,args.after,Path(args.helpers)),sort_keys=True))
+}

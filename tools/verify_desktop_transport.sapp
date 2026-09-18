@@ -186,7 +186,10 @@ def checks(stage):
     print("PASS initialize queued safely during worker startup",flush=True)
     with harness(stage) as h:
         h.initialize(); h.approve(); h.effect()
-        response = h.read(h.out_read); h.view()
+        response = h.read(h.out_read); observed = h.view()["activity"]
+        assert observed["operation"] == "pbremote_desktop_input" and observed["phase"] == "completed"
+        assert observed["completed"] == 4 and observed["failed"] == 0 and observed["elapsed_ms"] >= 0
+        assert "synthetic" not in json.dumps(observed), "activity exposed input content"
         assert response["result"]["structuredContent"]["effect_performed"]
         h.effect()  # Duplicate ID is rejected at the transport before the worker.
         assert h.read(h.out_read)["error"]["code"] == -32600
@@ -237,6 +240,10 @@ def checks(stage):
             native_pid=None
             if mode in ("native-hang","cleanup-native-hang"):
                 native_pid=h.wait_native()
+            h.local({"action": "review"})
+            observed = h.read(h.operator.fileno())
+            assert observed["event"] == "busy" and observed["activity"]["phase"] == "running"
+            assert observed["activity"]["elapsed_ms"] >= 0 and "synthetic" not in json.dumps(observed["activity"])
             start = time.monotonic()
             if action == "cancel": h.send({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 4}})
             elif action == "remote-stop": h.send({"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "pbremote_desktop_stop"}})

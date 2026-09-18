@@ -324,14 +324,38 @@ def run(stage):
                 if iteration>=2:samples.append({"cpu_ms":(after-before)*1000/os.sysconf("SC_CLK_TCK"),"wall_s":time.monotonic()-start})
             memory={line.split(':',1)[0]:line.split(':',1)[1].strip() for line in Path(f"/proc/{ui.pid}/status").read_text().splitlines() if line.startswith(('VmRSS:','VmHWM:','VmSize:'))}
             print(json.dumps({"operator_idle":samples,"median_cpu_ms":statistics.median(s['cpu_ms'] for s in samples),"p95_cpu_ms":max(s['cpu_ms'] for s in samples),"memory":memory}),flush=True)
+            geometry=dict(line.split('=',1) for line in command(['/usr/bin/xdotool','getwindowgeometry','--shell',window],env).splitlines() if '=' in line)
+            command(['/usr/bin/xdotool','mousemove','--window',window,'30',str(int(geometry['HEIGHT'])-79),'click','1'],env)
+            time.sleep(.2)
+            badge=command(['/usr/bin/xdotool','search','--name','^PB-MCP Activity Indicator$'],env).splitlines()[0]
+            opacity=command(['/usr/bin/xprop','-id',badge,'_NET_WM_WINDOW_OPACITY'],env)
+            time.sleep(.4)
+            assert opacity==command(['/usr/bin/xprop','-id',badge,'_NET_WM_WINDOW_OPACITY'],env), 'steady mode must stop opacity animation'
+            assert 'IsViewable' in command(['/usr/bin/xwininfo','-id',badge,'-stats'],env), 'steady indicator must remain visible'
+            command(['/usr/bin/xdotool','mousemove','--window',window,'250',str(int(geometry['HEIGHT'])-36),'click','1'],env)
+            dashboard=command(['/usr/bin/xdotool','search','--sync','--name','^PB-MCP Dashboard$'],env).splitlines()[0]
+            # All six views use the same observed connection, without demo data.
+            for x in (55,145,220,300,390,485):
+                command(['/usr/bin/xdotool','mousemove','--window',dashboard,str(x),'35','click','1'],env)
+                time.sleep(.05)
+                assert ui.poll() is None and not h.done.is_set()
+            if os.environ.get('PB_DASHBOARD_TEST_IMAGE'):
+                command(['/usr/bin/import','-display',display,'-window',dashboard,os.environ['PB_DASHBOARD_TEST_IMAGE']],env)
+            request_window_close(display,str(auth),dashboard);time.sleep(.1)
+            assert ui.poll() is None and not h.done.is_set(), 'closing read-only dashboard must preserve session'
+            command(['/usr/bin/xdotool','windowfocus','--sync',window],env)
+            print('PASS steady visible indicator; dashboard open, tabs and close without disconnect',flush=True)
             h.effect(6);h.wait_file("fixture-effects")
             start=time.monotonic()
-            command(["/usr/bin/xdotool","mousemove","--window",window,"250","350","click","1"],env)
+            command(['/usr/bin/xdotool','mousemove','--window',window,'250',str(int(geometry['HEIGHT'])-36),'click','1'],env)
+            time.sleep(.1)
+            dashboard_geometry=dict(line.split('=',1) for line in command(['/usr/bin/xdotool','getwindowgeometry','--shell',dashboard],env).splitlines() if '=' in line)
+            command(['/usr/bin/xdotool','mousemove','--window',dashboard,'250',str(int(dashboard_geometry['HEIGHT'])-34),'click','1'],env)
             h.terminal("local_stop",3)
             elapsed=time.monotonic()-start
             assert (h.root/"fixture-effects").read_text()=="one\n"
             assert ui.wait(timeout=3)==0, "operator did not exit cleanly after Stop"
-            print(f"PASS real GTK approval and Stop during blocked input: {elapsed*1000:.1f} ms",flush=True)
+            print(f"PASS real GTK approval and dashboard Stop during blocked input: {elapsed*1000:.1f} ms",flush=True)
             h.close();h=None;ui=None
             for operation in ("windowunmap","wm-delete","windowclose"):
                 h=Harness(stage)
