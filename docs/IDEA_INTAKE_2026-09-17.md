@@ -61,3 +61,21 @@ Desktop/master control now has a separate contained implementation, synthetic
 tests and an installed but disabled client entry; personal enrollment has not
 completed. ChatGPT integration is deferred in favor of local Codex without an
 OpenAI API key. These updates supersede older status observations above.
+
+
+## 2026-09-18: live text documentation retrieval
+
+`documentation_sources` and `documentation_fetch` now provide a fixed official
+source catalog and real authenticated/capability-gated retrieval in the normal
+PB-MCP router. Five real HTTPS sources were verified, including MCP, Supabase
+and Vercel documentation; digest-bound continuation was checked against Python
+documentation. This converts the earlier documentation-fetch idea into working
+PBLang behavior, with a narrow Python HTTPS boundary and no copied provider code.
+See [DOCUMENTATION_RETRIEVAL.md](DOCUMENTATION_RETRIEVAL.md).
+
+The general network adapter's current FFI availability gate remains closed. It
+was not relaxed. The new read-only adapter does not connect provider accounts,
+query databases, deploy projects or attach a browser. Network-enabled Codex
+installation with independently verified cancellation is still open; the
+eight-tool offline deployment remains unchanged. No additional disk inventory
+was performed in this slice.

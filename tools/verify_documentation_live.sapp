@@ -1,0 +1,23 @@
+// Explicit local acceptance probe: five fixed public GETs, no account access.
+// Use PB_NETWORK_PROFILE=local and PB_DOCUMENTATION_FETCH_ENABLE=1.
+let D = import("src/documentation_tools.sapp");
+let P = import("src/mcp_protocol.sapp");
+let failures = 0;let identifier = 1;
+for source in D.documentation_sources(map{}).sources {
+    let called = P.handle_as(map{ jsonrpc: "2.0", id: identifier, method: "tools/call",
+        params: map{ name: "documentation_fetch", arguments: map{ source_id: source.id, max_chars: 1024 } } },
+        map{ id: "synthetic-local-acceptance" });
+    let result = try called.value.result.structuredContent catch nil;
+    if result == nil {
+        failures = failures + 1;
+        print json_stringify(map{ source_id: source.id, ok: false });
+    } else {
+        if not result.network_used or result.response_bytes < 100 or len(result.document.text) < 100 { throw "live document incomplete"; }
+        print json_stringify(map{ source_id: source.id, ok: true, sha256: result.sha256,
+            response_bytes: result.response_bytes, chars_returned: len(result.document.text),
+            next_offset: result.next_offset, version_policy: result.version_policy });
+    }
+    identifier = identifier + 1;
+}
+if failures > 0 { throw "one or more fixed documentation sources could not be verified"; }
+print "pb_mcp_documentation_live_pass";

@@ -1,0 +1,25 @@
+let D = import("src/documentation_tools.sapp");
+let C = import("src/catalog.sapp");
+let R = import("src/router.sapp");
+let F = import("src/functional_registry.sapp");
+let P = import("src/mcp_protocol.sapp");
+fn expect(value, message) { if not value { throw message; } }
+for entry in D.catalog_entries() {
+    let catalog = C.find_tool(entry.name);
+    expect(catalog != nil and catalog.functional_status == "complete", "registered tool");
+    expect(catalog.open_world == (entry.name == "documentation_fetch"), "network annotation");
+    expect(F.validate_arguments(entry.name, if entry.name == "documentation_fetch" { map{ source_id: "python-3.12-json" } } else { map{} }).ok, "valid schema");
+    expect(not F.validate_arguments(entry.name, map{ url: "https://invalid.example" }).ok, "schema rejects arbitrary target");
+}
+expect(R.required_permission("documentation_fetch") == "tools.execute", "network requires execute permission");
+expect(R.required_permission("documentation_sources") == "tools.read", "source listing is pure");
+let public = P.handle(map{ jsonrpc: "2.0", id: 1, method: "tools/call", params: map{ name: "documentation_sources", arguments: map{} } });
+expect(not public.value.result.isError and len(public.value.result.structuredContent.sources) == 5, "public source catalog");
+let request = map{ jsonrpc: "2.0", id: 2, method: "tools/call", params: map{ name: "documentation_fetch", arguments: map{ source_id: "python-3.12-json" } } };
+expect(P.handle(request).value.error.code == -32001, "public fetch refused before execution");
+let local = P.handle_as(request, map{ id: "synthetic-principal" });
+expect(local.value.result.isError, "principal alone cannot enable network capability");
+expect(not R.call("documentation_fetch", map{ source_id: "python-3.12-json" }).ok, "default in-process fetch denied");
+expect(not F.validate_arguments("documentation_fetch", map{ source_id: "unknown" }).ok, "source enum");
+expect(not F.validate_arguments("documentation_fetch", map{ source_id: "python-3.12-json", expected_sha256: "" }).ok, "digest schema");
+print "pb_mcp_documentation_registry_pass";

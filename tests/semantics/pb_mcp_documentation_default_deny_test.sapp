@@ -1,0 +1,18 @@
+let D = import("src/documentation_tools.sapp");
+if (try env_get("PBDOC_DENY_CHILD") catch "") == "1" {
+    let denied = try { D.documentation_fetch(map{ source_id: "python-3.12-json" }); false } catch true;
+    if not denied { throw "documentation capability unexpectedly admitted"; }
+    print "pb_mcp_documentation_deny_child_pass";
+} else {
+    for fields in [[], ["PB_NETWORK_PROFILE=local"], ["PB_NETWORK_PROFILE=local", "PB_DOCUMENTATION_FETCH_ENABLE=0"],
+        ["PB_NETWORK_PROFILE=public", "PB_DOCUMENTATION_FETCH_ENABLE=1"],
+        ["PB_NETWORK_PROFILE=restricted", "PB_DOCUMENTATION_FETCH_ENABLE=1"],
+        ["PB_NETWORK_PROFILE=invalid", "PB_DOCUMENTATION_FETCH_ENABLE=1"]] {
+        let args = ["-i", "PBDOC_DENY_CHILD=1"];
+        for field in fields { array_push(args, field); }
+        for field in ["../pblang/target/release/pblang", "run", "tests/semantics/pb_mcp_documentation_default_deny_test.sapp", "--allow-all"] { array_push(args, field); }
+        let result = proc_spawn_wait("/usr/bin/env", args);
+        if result.exit_code != 0 or not str_contains(result.stdout, "pb_mcp_documentation_deny_child_pass") { throw "default denial contract failed"; }
+    }
+    print "pb_mcp_documentation_default_deny_pass";
+}
