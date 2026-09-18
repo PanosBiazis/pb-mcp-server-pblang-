@@ -121,7 +121,7 @@ def trust_ui_checks(stage,env,log):
     root=stage/'pb-mcp-server';binary=stage/'pblang/target/release/pblang'
     profile=stage/'synthetic-profile';profile.mkdir(mode=0o700)
     key=stage/'synthetic-local-key';key.write_text('transport-synthetic-nonce');key.chmod(0o600)
-    trusted=dict(env,PB_DESKTOP_PROFILE='fixture-ai',PB_DESKTOP_PROFILE_DIR=str(profile),PB_LOCAL_CONTROL_FILE=str(key))
+    trusted=dict(env,PB_DESKTOP_SHARING_STARTUP='1',PB_DESKTOP_PROFILE='fixture-ai',PB_DESKTOP_PROFILE_DIR=str(profile),PB_LOCAL_CONTROL_FILE=str(key))
     program = r'''
 import ctypes as c,os,pathlib,sys
 lib=c.CDLL(sys.argv[1]);lib.pbt_key.restype=lib.pbt_read.restype=c.c_char_p
@@ -162,7 +162,12 @@ print('PASS private preference ABI: permissions, bounds, symlink rejection, atom
         h.send({'jsonrpc':'2.0','id':1,'method':'initialize','params':{'protocolVersion':'2025-06-18','clientInfo':{'name':'Synthetic AI','version':'1'}}})
         assert h.read(h.out_read)['result']
         h.send({'jsonrpc':'2.0','method':'notifications/initialized'})
-        w=window('PB-MCP Local Control');time.sleep(.35);return w
+        w=window('PB-MCP Local Control')
+        command(['/usr/bin/xdotool','windowfocus','--sync',w],env)
+        deadline=time.monotonic()+5
+        while not rpc('pbremote_desktop_status')['structuredContent']['capture_enabled']:
+            assert time.monotonic()<deadline,'startup sharing not enabled from local foreground';time.sleep(.1)
+        return w
     def end():
         nonlocal h,ui
         if h:
@@ -175,6 +180,8 @@ print('PASS private preference ABI: permissions, bounds, symlink rejection, atom
         for mode in ('each_connection','until_revoked'):
             (profile/'approval.json').unlink(missing_ok=True)
             w=begin()
+            click(w,250,212);time.sleep(1.1)
+            assert not rpc('pbremote_desktop_status')['structuredContent']['capture_enabled'], 'startup must not undo local OFF'
             assert not rpc('pbremote_control_request',{'scopes':['keyboard'],'max_events':2})['isError']
             time.sleep(.25)
             click(w,250,166)
@@ -215,6 +222,7 @@ print('PASS private preference ABI: permissions, bounds, symlink rejection, atom
                 command(['/usr/bin/xdotool','windowfocus','--sync',dialog,'key','space'],env)
                 time.sleep(.3)
                 assert not rpc('pbremote_desktop_status')['structuredContent']['remembered_input']
+                assert rpc('pbremote_desktop_status')['structuredContent']['capture_enabled'], 'Cancel input does not cancel separately configured sharing'
                 end();w=begin()
             if mode=='each_connection':
                 dialog=window('Confirm AI input access')

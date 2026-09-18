@@ -127,3 +127,27 @@ action where supported by the desktop menu. Both stop only the current-user
 indicators, without root or deleting remembered preferences. Closing Codex is
 not required. **Forget saved approval and STOP** additionally revokes future
 approval. A stopped connection must be restarted explicitly.
+
+
+## Screen-sharing startup preference
+
+The local launcher may set `PB_DESKTOP_SHARING_STARTUP=1` to request sharing ON
+once per new connection. Missing or `0` keeps the existing OFF default; all
+other values are rejected. This is a trusted local configuration preference,
+not an MCP argument, and is independent of saved input permissions. The
+operator displays a notice when enabled. The startup action waits for MCP
+initialization, a responsive private channel, the actual local window to be
+foreground and absence of active input authority. It uses the ordinary local
+sharing-consent path and never fabricates a foreground observation.
+
+The sharing attempt precedes remembered input admission, so automatic input
+cannot prevent the initial sharing switch. If the operating system does not
+focus the local window, the startup action waits until the user brings it
+forward. Canceling the separate input confirmation does not turn off sharing.
+Turning sharing OFF remains effective for that connection; a failed startup
+attempt is not retried. STOP closes both channels. To return future connections
+to OFF, remove the launcher variable or set it to `0` and reconnect.
+
+This preference was enabled for the requested Codex desktop connection. Other
+AI connection configurations and the standalone viewer retain their defaults.
+The installation does not read or modify local codes or saved input approvals.
