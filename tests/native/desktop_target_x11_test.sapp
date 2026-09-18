@@ -1,0 +1,161 @@
+// Explicit maintainer test boundary. Uses only a new authenticated Xvfb display.
+let boundary_language = "python";
+export boundary_language;
+@python {
+import argparse,contextlib,ctypes as c,hashlib,json,os,select,secrets,shutil,signal,subprocess,sys,tempfile,time
+from pathlib import Path
+
+
+def run(argv,env=None,cwd=None):
+    result=subprocess.run(argv,env=env,cwd=cwd,capture_output=True,text=True,timeout=30)
+    if result.returncode:
+        print(result.stdout[-4000:]+result.stderr[-4000:],flush=True)
+        raise RuntimeError("owned fixture command failed")
+    return result.stdout
+
+
+def worker(lib,package,binary,require_gtk=False):
+    x=c.CDLL('libX11.so.6')
+    def signature(name,args,result=c.c_int):
+        f=getattr(x,name);f.argtypes=args;f.restype=result;return f
+    ptr=c.c_void_p;ul=c.c_ulong;integer=c.c_int
+    signature('XOpenDisplay',[c.c_char_p],ptr);signature('XCloseDisplay',[ptr])
+    signature('XDefaultRootWindow',[ptr],ul)
+    signature('XCreateSimpleWindow',[ptr,ul,integer,integer,c.c_uint,c.c_uint,c.c_uint,ul,ul],ul)
+    signature('XMapWindow',[ptr,ul]);signature('XUnmapWindow',[ptr,ul]);signature('XDestroyWindow',[ptr,ul])
+    signature('XReparentWindow',[ptr,ul,ul,integer,integer]);signature('XSelectInput',[ptr,ul,c.c_long])
+    signature('XSetInputFocus',[ptr,ul,integer,ul]);signature('XSync',[ptr,integer]);signature('XPending',[ptr])
+    signature('XNextEvent',[ptr,ptr]);signature('XLookupString',[ptr,ptr,integer,ptr,ptr])
+    class Key(c.Structure):
+        _fields_=[('type',integer),('serial',ul),('send_event',integer),('display',ptr),('window',ul),('root',ul),('subwindow',ul),('time',ul),('x',integer),('y',integer),('x_root',integer),('y_root',integer),('state',c.c_uint),('keycode',c.c_uint),('same_screen',integer)]
+    class Event(c.Union):_fields_=[('key',Key),('pad',c.c_long*24)]
+    d=x.XOpenDisplay(None);assert d;root=x.XDefaultRootWindow(d)
+    def window(parent=None):
+        w=x.XCreateSimpleWindow(d,parent or root,10,10,200,150,0,0,0xffffff);assert w
+        x.XSelectInput(d,w,3);x.XMapWindow(d,w);x.XSync(d,0);return w
+    a=window();b=window();child=window(a)
+    def focus(w):x.XSetInputFocus(d,w,0,0);x.XSync(d,0)
+    def events():
+        x.XSync(d,0);out=[]
+        while x.XPending(d):
+            e=Event();x.XNextEvent(d,c.byref(e))
+            if e.key.type in (2,3):
+                buf=c.create_string_buffer(32);n=x.XLookupString(c.byref(e.key),buf,32,None,None)
+                out.append((int(e.key.window),int(e.key.type),buf.raw[:n],bool(e.key.send_event)))
+        return out
+    native=c.CDLL(lib)
+    for name,args in [('acquire',[]),('bind',[integer,ul]),('status',[integer]),('close',[integer]),('text',[integer,c.c_char_p]),('key',[integer,integer])]:
+        f=getattr(native,'pbtarget_'+name);f.argtypes=args;f.restype=integer
+    def bind(w):
+        owner=native.pbtarget_acquire();assert owner>0
+        assert native.pbtarget_bind(owner,w)==1;return owner
+    owner=bind(a);focus(child);events()
+    assert native.pbtarget_acquire()==0 and native.pbtarget_close(owner+1)==0 and native.pbtarget_status(owner)==1
+    assert native.pbtarget_text(owner,b'Ab 1!')==1
+    got=events();assert len(got)==10 and all(w==child and synthetic for w,t,s,synthetic in got)
+    assert b''.join(s for w,t,s,z in got if t==2)==b'Ab 1!'
+    assert native.pbtarget_key(owner,0)==1 and len(events())==2
+    for invalid in (b'',b'a\nb',b'x'*257,'α'.encode()):assert native.pbtarget_text(owner,invalid)==0
+    assert events()==[]
+    focus(b);assert native.pbtarget_text(owner,b'must-not-leak')==0 and native.pbtarget_status(owner)==0 and events()==[]
+    native.pbtarget_close(owner)
+    print('PASS directed descendant delivery, focus refusal, no global fallback, owner isolation',flush=True)
+    for operation in ('unmap','reparent','destroy'):
+        w=window();owner=bind(w);focus(w)
+        if operation=='unmap':x.XUnmapWindow(d,w);x.XMapWindow(d,w)
+        elif operation=='reparent':x.XReparentWindow(d,w,b,0,0);x.XReparentWindow(d,w,root,0,0)
+        else:x.XDestroyWindow(d,w)
+        x.XSync(d,0)
+        assert native.pbtarget_status(owner)==0 and native.pbtarget_text(owner,b'revoked')==0 and events()==[]
+        native.pbtarget_close(owner)
+        if operation!='destroy':x.XDestroyWindow(d,w)
+    print('PASS destruction, unmap/remap and reparent/back remain revoked',flush=True)
+    # Force real XID reuse by closing/reopening the owning fixture connection.
+    other=x.XOpenDisplay(None);assert other
+    reused=x.XCreateSimpleWindow(other,root,1,1,100,100,0,0,0);x.XMapWindow(other,reused);x.XSync(other,0)
+    owner=bind(reused);x.XCloseDisplay(other)
+    other=x.XOpenDisplay(None);assert other
+    replacement=x.XCreateSimpleWindow(other,root,1,1,100,100,0,0,0);x.XMapWindow(other,replacement);x.XSync(other,0)
+    assert replacement==reused,'fixture must establish actual identifier reuse'
+    assert native.pbtarget_status(owner)==0 and native.pbtarget_text(owner,b'reused')==0
+    native.pbtarget_close(owner);x.XCloseDisplay(other)
+    print('PASS actual destroyed-window ID reuse cannot reactivate binding',flush=True)
+    focus(child);events()
+    result=run([binary,'run','tests/integration/desktop_target_bridge_test.sapp','--allow-all'],env=dict(os.environ,PB_TARGET_FIXTURE_ID=str(a)),cwd=package)
+    assert 'desktop_target_bridge_pass' in result
+    got=events();assert len(got)==16 and all(w==child for w,t,s,z in got)
+    assert b''.join(s for w,t,s,z in got if t==2)==b'PBLang42'
+    print('PASS native PBLang -> MCP protocol -> approved PBRemote lease -> exact target events; denied and unsupported input absent',flush=True)
+    # Verify a real toolkit accepts directed events, not only an X event logger.
+    gtk_code = """import gi,json,sys
+ gi.require_version('Gtk','4.0')
+ from gi.repository import Gtk,GLib
+ Gtk.init();window=Gtk.Window(title='PB-MCP Target Entry Fixture');entry=Gtk.Entry()
+ window.set_child(entry);window.set_default_size(320,120)
+ entry.connect('changed',lambda widget: print(json.dumps(widget.get_text()),flush=True))
+ window.present();entry.grab_focus();GLib.MainLoop().run()
+""".replace('\n ','\n')
+    gui=subprocess.Popen(['/usr/bin/python3','-I','-B','-c',gtk_code],env=dict(os.environ,GDK_BACKEND='x11',GSK_RENDERER='cairo',GTK_A11Y='none',DBUS_SESSION_BUS_ADDRESS='unix:path=/nonexistent'),stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,start_new_session=True)
+    try:
+        wid=int(run(['/usr/bin/xdotool','search','--sync','--name','^PB-MCP Target Entry Fixture$']).splitlines()[0])
+        run(['/usr/bin/xdotool','windowfocus','--sync',str(wid)])
+        owner=bind(wid);assert native.pbtarget_text(owner,b'PBLang42')==1
+        deadline=time.monotonic()+3;pending=b'';actual=''
+        while time.monotonic()<deadline and actual!='PBLang42':
+            if not select.select([gui.stdout],[],[],.1)[0]:continue
+            pending+=os.read(gui.stdout.fileno(),4096);assert len(pending)<32768
+            while b'\n' in pending:
+                line,pending=pending.split(b'\n',1);actual=json.loads(line)
+        native.pbtarget_close(owner)
+        accepted=actual=='PBLang42'
+        print(json.dumps({'gtk4_text_consumed':accepted,'general_application_control_ready':False,'default_enabled':False}),flush=True)
+        if require_gtk:assert accepted,'GTK4 acceptance gate failed; keep backend disabled'
+        if accepted:print('PASS actual GTK4 text entry consumed the directed text',flush=True)
+        else:print('LIMIT GTK4 did not consume core X11 events; no global fallback was attempted',flush=True)
+    finally:
+        with contextlib.suppress(ProcessLookupError):os.killpg(gui.pid,signal.SIGKILL)
+        gui.wait(timeout=3);gui.stdout.close()
+    x.XCloseDisplay(d)
+
+
+def main():
+    parser=argparse.ArgumentParser();parser.add_argument('--worker',nargs=3);parser.add_argument('--base-release');parser.add_argument('--pin');parser.add_argument('--require-gtk',action='store_true');args=parser.parse_args()
+    if args.worker:worker(*args.worker,require_gtk=args.require_gtk);return
+    source=Path.cwd();base=Path(args.base_release).absolute();raw=(base/'SHA256.json').read_bytes();assert hashlib.sha256(raw).hexdigest()==args.pin
+    inventory=json.loads(raw)['files']
+    for name,entry in inventory.items():
+        p=base/name;assert p.resolve()==p and p.is_file() and len(p.read_bytes())==entry['bytes'] and hashlib.sha256(p.read_bytes()).hexdigest()==entry['sha256']
+    with tempfile.TemporaryDirectory(prefix='pb-window-target-') as temp:
+        stage=Path(temp);release=stage/'release';shutil.copytree(base,release)
+        for p in [release,*release.rglob('*')]:p.chmod(0o700 if p.is_dir() or p.name=='pblang' else 0o600)
+        binary=release/'pblang/target/release/pblang';package=release/'pb-mcp-server'
+        for relative in ('src/implementation_switch.sapp','src/desktop_target.sapp','tests/integration/desktop_target_test.sapp','tests/integration/desktop_target_bridge_test.sapp'):
+            p=package/relative;p.parent.mkdir(parents=True,exist_ok=True);shutil.copyfile(source/relative,p)
+        (stage/'control').mkdir(mode=0o700)
+        env={'PATH':'/usr/bin:/bin','HOME':str(stage),'LANG':'C.UTF-8','PB_MASTER_CONTROL_HOME':str(stage/'control'),'PB_MASTER_CONTROL':'1','PB_INPUT_CONTROL':'1','PB_INPUT_BACKEND':'x11'}
+        run([str(binary),'build-polyglot',str(source/'transport/desktop_target_abi.sapp'),'--out-dir',str(stage/'abi')],env,stage)
+        lib=package/'transport/desktop_target_abi.so'
+        run(['/usr/bin/cc','-shared','-fPIC','-O2','-Wall','-Wextra','-Werror','-Wl,-z,relro,-z,now',str(stage/'abi/desktop_target_abi_unnamed.c'),'-l:libX11.so.6','-o',str(lib)],env)
+        for command in (['build'],['run','tools/pblock.sapp','--allow-all']):run([str(binary),*command],env,package)
+        assert 'desktop_target_pass' in run([str(binary),'run','tests/integration/desktop_target_test.sapp','--allow-all'],env,package)
+        auth=stage/'fixture.auth';auth.touch(mode=0o600)
+        run(['/usr/bin/xauth','-f',str(auth),'add',':9999','.',secrets.token_hex(16)],env)
+        rd,wr=os.pipe();server=None
+        try:
+            server=subprocess.Popen(['/usr/bin/Xvfb','-displayfd',str(wr),'-screen','0','800x600x24','-nolisten','tcp','-auth',str(auth)],env=env,pass_fds=(wr,),stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,start_new_session=True)
+            os.close(wr);wr=None;assert select.select([rd],[],[],10)[0]
+            number=os.read(rd,32).strip();assert number.isdigit() and number!=b'0'
+            display=':'+number.decode();cookie=run(['/usr/bin/xauth','-f',str(auth),'list'],env).split()[-1]
+            run(['/usr/bin/xauth','-f',str(auth),'add',display,'.',cookie],env)
+            env.update(DISPLAY=display,XAUTHORITY=str(auth))
+            print(run(['/usr/bin/python3','-I','-B',str(Path(__file__).absolute()),'--worker',str(lib),str(package),str(binary)]+(['--require-gtk'] if args.require_gtk else []),env,source),end='')
+        finally:
+            if server is not None:
+                with contextlib.suppress(ProcessLookupError):os.killpg(server.pid,signal.SIGKILL)
+                server.wait(timeout=3)
+            os.close(rd)
+            if wr is not None:os.close(wr)
+        print('PASS synthetic display and test workspace removed; personal desktop not used')
+
+if __name__=='__main__':main()
+}

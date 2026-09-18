@@ -1,5 +1,9 @@
 # PBLang maintenance helpers
 
+The [retained implementation migration](IMPLEMENTATION_MIGRATION.md) records the
+explicit PBLang enable/disable/selection seam and the current dependency inventory.
+Existing helpers below remain polyglot; their replacements are not yet complete.
+
 All eighteen former Python helpers under `tools/` now live in `.sapp` files as
 reviewable `@python` blocks. Builders, verifiers, fixture generators and
 benchmarks are emitted as Python artifacts before use. They retain Python OS

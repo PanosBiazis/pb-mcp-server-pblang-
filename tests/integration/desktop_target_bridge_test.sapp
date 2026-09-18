@@ -1,0 +1,21 @@
+// Run only in the disposable X11 fixture with a fixture-only enrollment home.
+let Desktop=import("pbremote:core/desktop_service.sapp");
+let Bridge=import("src/pbremote_desktop_bridge.sapp");
+let Protocol=import("src/desktop_protocol.sapp");
+let Target=import("src/desktop_target.sapp");
+fn check(ok,note) { if not ok { throw "target bridge: "+note; } }
+check((try Target.open() catch nil)==nil and (try Target.open(false) catch nil)==nil,"inactive backend cannot open implicitly");
+let t=Target.open(true);check(t.bind(json_parse(env_get("PB_TARGET_FIXTURE_ID"))),"local bind");
+let duplicate=try Target.open(true) catch nil;check(duplicate==nil and t.status().bound,"second owner cannot close first");
+fs_write(env_get("PB_MASTER_CONTROL_HOME")+"/.pb_master_control_unlock","target-test-only-nonce\n");
+let b=Bridge.new(Desktop,map{ input_executor:t.execute });let s=Protocol.new(b);
+check(s.handle(map{jsonrpc:"2.0",id:1,method:"initialize",params:map{protocolVersion:"2025-06-18"}}).result.serverInfo.name=="pb-mcp-desktop-pblang","MCP initialization");
+s.handle(map{jsonrpc:"2.0",method:"notifications/initialized"});
+fn call(id,name,args) { return s.handle(map{jsonrpc:"2.0",id:id,method:"tools/call",params:map{name:name,arguments:args}}).result; }
+check(call(2,"pbremote_desktop_input",map{kind:"key",payload:map{text:"denied"}}).isError,"no input before approval");
+check(not call(3,"pbremote_control_request",map{scopes:["keyboard"],max_events:2}).isError,"lease pending");
+check(b.local.approve("target-test-only-nonce").ok,"fixture local approval");
+check(not call(4,"pbremote_desktop_input",map{kind:"key",payload:map{text:"PBLang42"}}).isError,"directed text through MCP lease");
+check(call(5,"pbremote_desktop_input",map{kind:"key",payload:map{text:"α"}}).isError,"unsupported input does not fall back");
+check(b.call("pbremote_desktop_status").stopped and t.status().closed,"failure revokes bridge and binding");
+s.disconnect();t.close();print "desktop_target_bridge_pass";

@@ -1,0 +1,30 @@
+let Target = import("src/desktop_target.sapp");
+fn check(ok,note) { if not ok { throw "window target: " + note; } }
+fn fake() {
+    let s=map{ alive:true,calls:[],closes:0 };
+    let t=Target.new(map{ bind:fn(w) { array_push(s.calls,["bind",w]);return true; },
+        status:fn() { return s.alive; },text:fn(v) { array_push(s.calls,["text",v]);return true; },
+        key:fn(v) { array_push(s.calls,["key",v]);return true; },close:fn() { s.closes=s.closes+1; } });
+    return map{ state:s,target:t };
+}
+let f=fake();check(not f.target.execute(map{format:"pblang.input.event.v1",kind:"type",text:"unbound"}).ok,"unbound input refused");
+check(f.state.closes==1 and len(f.state.calls)==0,"unbound input closes without native call");
+f=fake();for bad in [0,1,-1,1.5,4294967296,"2",nil] { check(not f.target.bind(bad),"invalid ID refused"); }
+check(len(f.state.calls)==0 and f.target.bind(42),"valid local binding");
+check(not f.target.bind(43) and len(f.state.calls)==1,"no silent target switch");
+check(f.target.execute(map{format:"pblang.input.event.v1",kind:"type",text:"Hello! 123"}).ok,"literal text submitted");
+check(f.target.execute(map{format:"pblang.input.event.v1",kind:"key",key:"Enter"}).ok,"supported named key");
+check(f.target.status().bound and not f.target.status().capture_restricted,"scope does not misreport capture restriction");
+f.state.alive=false;check(f.target.status().closed and f.state.closes==1,"destroyed target closes");
+check(not f.target.execute(map{format:"pblang.input.event.v1",kind:"type",text:"later"}).ok and f.state.closes==1,"no replay after close");
+for bad in [map{format:"pblang.input.event.v1",kind:"type",text:""},map{format:"pblang.input.event.v1",kind:"type",text:"α"},map{format:"pblang.input.event.v1",kind:"type",text:"a\nb"},
+ map{format:"pblang.input.event.v1",kind:"type",text:"valid",key:"Enter"},map{format:"pblang.input.event.v1",kind:"type",text:"valid",target:99},
+ map{format:"pblang.input.event.v1",kind:"key",key:"Ctrl+Alt+Delete"},map{format:"pblang.input.event.v1",kind:"pointer",x:1,y:2},nil] {
+ f=fake();f.target.bind(42);check(not f.target.execute(bad).ok,"unsupported action refused");
+ check(f.state.closes==1 and len(f.state.calls)==1,"unsupported action closes without any input");
+}
+let long="";for i 257 { long=long+"x"; }
+f=fake();f.target.bind(42);check(not f.target.execute(map{format:"pblang.input.event.v1",kind:"type",text:long}).ok and len(f.state.calls)==1,"bounded native text");
+let target=Target.new(map{bind:fn(w) { return 1; },close:fn() {} });
+check(not target.bind(42),"native result must be exact boolean");
+print "desktop_target_pass";
