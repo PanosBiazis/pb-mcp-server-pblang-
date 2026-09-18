@@ -1,0 +1,29 @@
+// Effect-denied live worker, selected only by the locally granted owner mode.
+let P = import("src/browser_protocol.sapp");
+let S = import("src/browser_session.sapp");
+let V = import("src/browser_visit.sapp");
+let context = map{ message: nil, seq: 0 };
+fn exchange(command) {
+    context.seq = context.seq + 1;
+    if context.seq > 144 { throw "browser command count bound"; }
+    print json_stringify(map{ kind: "pb_mcp.browser_cdp.v1", request_id: context.message.id, seq: context.seq, command: command });
+    let reply = read_line();
+    if reply == nil or len(reply) > 4194304 { throw "browser reply frame bound"; }
+    let decoded = json_parse(reply);
+    if decoded.seq != context.seq or (try decoded.ok catch false) != true { throw "browser protocol failed"; }
+    return decoded.result;
+}
+fn visit(args) {
+    let admission = exchange(map{ method: "PB.network.open", params: args });
+    return V.visit(args, admission.origins, exchange);
+}
+let session = S.new(exchange);
+loop {
+    let line = read_line();
+    if line == nil { break; }
+    if len(line) > 2097152 { throw "browser request frame bound"; }
+    let message = try json_parse(line) catch nil;
+    context.message = message; context.seq = 0;
+    let response = P.handle(message, exchange, session, visit);
+    if response != nil { print json_stringify(response); }
+}

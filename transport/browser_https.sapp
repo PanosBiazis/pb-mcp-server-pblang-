@@ -1,11 +1,11 @@
-// PBLang polyglot OS boundary; not installed or routed by the browser guard yet.
+// PBLang polyglot OS boundary for the explicitly granted live browser route.
 let boundary_language = "python";
 export boundary_language;
 @python {
 """Mediated public HTTPS resources. ResourceOwner is the trusted internal API.
 
-The browser guard does not route this module yet. The process entry is private
-owner plumbing, not an MCP tool or a caller-selected command.
+The browser guard owns this module through LiveScope. The process entry is
+private owner plumbing, not an MCP tool or a caller-selected command.
 """
 import base64
 import http.client
@@ -113,7 +113,8 @@ class Response(http.client.HTTPResponse):
         super().__init__(*args, **kwargs); self.fp = LimitedLines(self.fp)
 
 
-def fetch(url, method, approved_origins):
+def fetch(url, method, approved_origins, *, max_bytes=MAX_BYTES):
+    if type(max_bytes) is not int or not 1 <= max_bytes <= MAX_BYTES: raise ValueError('invalid resource budget')
     request = plan(url, method, approved_origins)  # Before DNS or socket creation.
     deadline = time.monotonic() + 15
     family, address = public_addresses(request['host'])[0]
@@ -141,7 +142,7 @@ def fetch(url, method, approved_origins):
         if len(sizes) > 1 or len(transfers) > 1 or (sizes and transfers): raise ValueError('ambiguous resource framing')
         has_body = method != 'HEAD' and response.status not in (204, 304)
         if sizes and (not sizes[0].isascii() or not sizes[0].isdigit()): raise ValueError('invalid resource length')
-        if has_body and sizes and int(sizes[0]) > MAX_BYTES: raise ValueError('resource size bound')
+        if has_body and sizes and int(sizes[0]) > max_bytes: raise ValueError('resource size bound')
         if transfers and transfers[0].strip().lower() != 'chunked': raise ValueError('unsupported resource transfer')
         headers = []
         for name, value in response.getheaders():
@@ -149,10 +150,10 @@ def fetch(url, method, approved_origins):
             if name.lower() in KEEP_HEADERS: headers.append({'name':name.lower(), 'value':value})
         body = bytearray()
         while not response.isclosed():
-            tls.settimeout(remaining()); chunk = response.read1(min(16384, MAX_BYTES + 1 - len(body)))
+            tls.settimeout(remaining()); chunk = response.read1(min(16384, max_bytes + 1 - len(body)))
             if not chunk: break
             body.extend(chunk)
-            if len(body) > MAX_BYTES: raise ValueError('resource size bound')
+            if len(body) > max_bytes: raise ValueError('resource size bound')
         if has_body and sizes and len(body) != int(sizes[0]): raise ValueError('incomplete resource')
         return {'status':response.status, 'headers':headers, 'body_base64':base64.b64encode(body).decode('ascii'),
             'body_bytes':len(body), 'tls_verification':True, 'dns_pinned':True, 'redirects_followed':False}
@@ -184,11 +185,12 @@ class ResourceOwner:
                 except ProcessLookupError: pass
         if process is not None: process.wait(timeout=2)
 
-    def fetch(self, url, method, deadline):
+    def fetch(self, url, method, deadline, *, max_bytes=MAX_BYTES):
+        if type(max_bytes) is not int or not 1 <= max_bytes <= MAX_BYTES: raise ValueError('invalid resource budget')
         if type(deadline) not in (int, float) or not time.monotonic() < deadline < float('inf'):
             raise ValueError('live resource deadline required')
         request = plan(url, method, list(self.origins))
-        data = json.dumps({'url':request['url'], 'method':method, 'origins':self.origins},
+        data = json.dumps({'url':request['url'], 'method':method, 'origins':self.origins, 'max_bytes':max_bytes},
                           ensure_ascii=True, separators=(',', ':')).encode() + b'\n'
         if len(data) > INPUT_BYTES: raise ValueError('resource request bound')
         if not self.busy.acquire(blocking=False): raise ValueError('resource already active')
@@ -252,8 +254,8 @@ def main():
         raw = sys.stdin.buffer.read(INPUT_BYTES+1)
         if len(raw) > INPUT_BYTES or not raw.endswith(b'\n'): raise ValueError('resource frame bound')
         request = json.loads(raw)
-        if type(request) is not dict or set(request) != {'url','method','origins'}: raise ValueError('invalid resource request')
-        result = {'ok':True,'resource':fetch(request['url'],request['method'],request['origins'])}
+        if type(request) is not dict or not {'url','method','origins'} <= set(request) <= {'url','method','origins','max_bytes'}: raise ValueError('invalid resource request')
+        result = {'ok':True,'resource':fetch(request['url'],request['method'],request['origins'],max_bytes=request.get('max_bytes',MAX_BYTES))}
     except (OSError,ValueError,TimeoutError,http.client.HTTPException,RecursionError):
         result = {'ok':False,'error':'resource unavailable or refused'}
     encoded = json.dumps(result,ensure_ascii=True,separators=(',',':')).encode()+b'\n'

@@ -17,6 +17,11 @@ import sys
 import time
 import tempfile
 import unittest
+import socket
+import socketserver
+import ssl
+import threading
+from unittest.mock import patch
 
 CONFIG = None
 
@@ -433,12 +438,214 @@ class BrowserMCPTests(unittest.TestCase):
         p.kill(); p.wait(timeout=8); self.empty(scope, pids)
 
 
+class LiveBrowserTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        root,pin,engine,epin=CONFIG
+        spec=importlib.util.spec_from_file_location('live_acceptance_guard',root/'transport/browser_guard.py')
+        guard=importlib.util.module_from_spec(spec);spec.loader.exec_module(guard)
+        guard.pinned_command(root,pin);cls.version=guard.E.verify(engine,epin)['version']
+        cls.temporary=tempfile.TemporaryDirectory(prefix='pb-live-browser-acceptance-')
+        cls.stage=Path(cls.temporary.name)/'package';shutil.copytree(root,cls.stage)
+        for path in [cls.stage,*[p for p in cls.stage.rglob('*') if p.is_dir()]]:path.chmod(0o700)
+        for path in cls.stage.rglob('*'):
+            if path.is_file():path.chmod(0o700 if path.name=='pblang' else 0o600)
+        source=Path.cwd()
+        for name in ['src/browser_visit.sapp','src/browser_navigation.sapp','tests/integration/browser_visit_fixture.sapp']:
+            path=cls.stage/name;path.parent.mkdir(parents=True,exist_ok=True);shutil.copy2(source/name,path)
+        for name in ['browser_https','browser_live']:
+            output=Path(cls.temporary.name)/name
+            subprocess.run([str(root/'pblang'),'build-polyglot',str(source/'transport'/(name+'.sapp')),'--out-dir',str(output)],env={},check=True,capture_output=True,timeout=15)
+            shutil.copy2(output/(name+'_unnamed.py'),cls.stage/'transport'/(name+'.py'))
+        spec=importlib.util.spec_from_file_location('live_acceptance_scope',cls.stage/'transport/browser_live.py')
+        cls.live=importlib.util.module_from_spec(spec);spec.loader.exec_module(cls.live)
+        cls.cert=Path(cls.temporary.name)/'cert.pem';key=Path(cls.temporary.name)/'key.pem'
+        subprocess.run(['/usr/bin/openssl','req','-x509','-newkey','rsa:2048','-nodes','-days','1','-subj','/CN=fixture.example','-addext','subjectAltName=DNS:fixture.example','-keyout',str(key),'-out',str(cls.cert)],check=True,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=10)
+        context=ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER);context.load_cert_chain(cls.cert,key)
+        cls.requests=[]
+        class Handler(socketserver.StreamRequestHandler):
+            def handle(self):
+                lines=[]
+                while True:
+                    line=self.rfile.readline(8193)
+                    if len(line)>8192:return
+                    lines.append(line)
+                    if line in (b'\r\n',b''):break
+                path=lines[0].split(b' ')[1].decode();cls.requests.append(b''.join(lines))
+                if path=='/redirect':status='302 Found';headers='Location: /page\r\n';body=b''
+                elif path=='/blocked':status='302 Found';headers='Location: https://unapproved.example/private\r\n';body=b''
+                elif path=='/style.css':status='200 OK';headers='Content-Type: text/css\r\n';body=b'p { color: green; }'
+                elif path=='/script.js':status='200 OK';headers='Content-Type: application/javascript\r\n';body=b"document.getElementById('result').textContent='loaded via HTTPS script';"
+                elif path=='/slow':
+                    time.sleep(2);status='200 OK';headers='Content-Type: text/html\r\n';body=b'<p>late</p>'
+                else:
+                    status='200 OK';headers='Content-Type: text/html\r\nSet-Cookie: PRIVATE_COOKIE=secret\r\n'
+                    body=b"<!doctype html><link rel='stylesheet' href='/style.css'><p id='result'>before script</p><script src='/script.js'></script><img alt='blocked external image' src='https://unapproved.example/image.png'>"
+                wire=('HTTP/1.1 '+status+'\r\n'+headers+'Content-Length: '+str(len(body))+'\r\nConnection: close\r\n\r\n').encode()+body
+                try:self.wfile.write(wire)
+                except (BrokenPipeError,ssl.SSLError):pass
+        class Server(socketserver.ThreadingTCPServer):
+            daemon_threads=True
+            def get_request(self):
+                sock,address=super().get_request();sock.settimeout(3)
+                try:return context.wrap_socket(sock,server_side=True),address
+                except Exception:sock.close();raise
+            def handle_error(self,request,client_address):pass
+        cls.server=Server(('127.0.0.1',0),Handler)
+        cls.server_thread=threading.Thread(target=cls.server.serve_forever);cls.server_thread.start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.shutdown();cls.server.server_close();cls.server_thread.join(3)
+        assert not cls.server_thread.is_alive()
+        cls.temporary.cleanup()
+
+    def visit(self,path='/page',javascript=True,cancel=False,screenshot=False):
+        root,pin,engine,epin=CONFIG
+        args={'url':'https://fixture.example'+path,'javascript':javascript,'width':320,'height':180,'screenshot':screenshot}
+        denied=['--deny-'+n for n in ['exec','ffi','net','http','fs','env','sqlite','spawn','gfx']]
+        worker=subprocess.Popen([str(root/'pblang'),'run','tests/integration/browser_visit_fixture.sapp',*denied,'--allow-import'],cwd=self.stage,env={},stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE)
+        scope=self.live.LiveScope(root,engine,self.version,args,time.monotonic()+20,approved_origins=['https://fixture.example'])
+        original=subprocess.Popen;children=[];timers=[];pids=set();failures=[];result=None
+        code="""import importlib.util,sys,socket,ssl
+spec=importlib.util.spec_from_file_location('fetch_boundary',sys.argv[1])
+h=importlib.util.module_from_spec(spec);spec.loader.exec_module(h)
+context=ssl.create_default_context(cafile=sys.argv[2]);endpoint=('127.0.0.1',int(sys.argv[3]))
+h.ssl.create_default_context=lambda:context
+def addresses(host):
+    if host!='fixture.example':raise ValueError('unexpected fixture DNS')
+    return [(socket.AF_INET,endpoint)]
+h.public_addresses=addresses
+sys.argv=[sys.argv[1],'--owned-fetch',sys.argv[4]]
+raise SystemExit(h.main())
+"""
+        def launch(command,**kwargs):
+            if '--owned-fetch' not in command:return original(command,**kwargs)
+            if cancel and not timers:
+                timer=threading.Timer(.2,scope.stop);timer.start();timers.append(timer)
+            child=original(['/usr/bin/python3','-I','-B','-c',code,self.live.H.__file__,str(self.cert),str(self.server.server_address[1]),str(os.getpid())],**kwargs)
+            children.append(child);return child
+        try:
+            worker.stdin.write(json.dumps({'args':args,'origins':['https://fixture.example']}).encode()+b'\n');worker.stdin.flush()
+            with patch.object(self.live.H.subprocess,'Popen',side_effect=launch):
+                while True:
+                    self.assertTrue(select.select([worker.stdout],[],[],max(0,scope.deadline-time.monotonic()))[0],'live fixture deadline')
+                    raw=worker.stdout.readline(4194305);self.assertTrue(raw.endswith(b'\n') and len(raw)<=4194304)
+                    message=json.loads(raw)
+                    if message.get('kind')=='done':result=message['result'];break
+                    self.assertEqual(message.get('kind'),'exchange')
+                    try:
+                        answer=scope.exchange(message['command'],scope.step+1);ok=True
+                        if scope.cgroup is not None:
+                            try:pids.update(int(p) for p in (scope.cgroup/'cgroup.procs').read_text().split())
+                            except FileNotFoundError:pass
+                    except (OSError,ValueError,TimeoutError) as error:
+                        failures.append((message['command']['method'],str(error)));answer={};ok=False
+                    worker.stdin.write(json.dumps({'number':message['number'],'ok':ok,'result':answer}).encode()+b'\n');worker.stdin.flush()
+            worker.stdin.close();worker.stdin=None;out,err=worker.communicate(timeout=3)
+            self.assertEqual((worker.returncode,out,err),(0,b'',b''))
+        finally:
+            scope.dispose()
+            if worker.poll() is None:worker.kill()
+            worker.communicate(timeout=3)
+            for timer in timers:timer.join(5);self.assertFalse(timer.is_alive())
+        self.assertTrue(scope.resources.closed and scope.stopped)
+        self.assertTrue(all(child.poll() is not None for child in children),'HTTPS child cleanup')
+        self.assertTrue(all(not active(pid) for pid in pids),'browser descendant cleanup')
+        if not cancel and path!='/blocked':self.assertFalse(failures,repr(failures))
+        return result,failures
+
+    def test_real_https_subresources_script_and_isolation(self):
+        self.requests.clear();result,errors=self.visit()
+        self.assertIsNotNone(result,repr(errors))
+        self.assertTrue(any(n['name']=='loaded via HTTPS script' for n in result['nodes']))
+        self.assertTrue(result['target_closed']);self.assertTrue(result['network']['load_observed'])
+        self.assertGreaterEqual(result['network']['fulfilled'],3);self.assertEqual(result['network']['refused'],1)
+        self.assertFalse(result['network']['credentials_forwarded'])
+        self.assertNotIn(b'Cookie:',b''.join(self.requests));self.assertNotIn(b'Authorization:',b''.join(self.requests))
+
+    def test_redirects_are_rechecked_and_default_scripts_disabled(self):
+        result,errors=self.visit('/redirect',javascript=False)
+        self.assertIsNotNone(result,repr(errors))
+        self.assertTrue(any(n['name']=='before script' for n in result['nodes']))
+        self.assertGreaterEqual(result['network']['fulfilled'],3)
+        blocked,errors=self.visit('/blocked')
+        self.assertIsNone(blocked);self.assertTrue(errors)
+
+    def test_live_viewport_image(self):
+        result,errors=self.visit(screenshot=True)
+        self.assertIsNotNone(result,repr(errors));self.assertIn('image_data',result)
+        self.assertEqual(result['screenshot']['width'],320);self.assertEqual(result['screenshot']['height'],180)
+
+    def test_cancel_during_https_terminates_both_boundaries(self):
+        result,errors=self.visit('/slow',cancel=True)
+        self.assertIsNone(result);self.assertTrue(errors)
+
+    def test_live_mcp_catalog_visit_refusal_and_recovery(self):
+        root,pin,engine,epin=CONFIG
+        resource_code="""import importlib.util,sys,socket,ssl
+spec=importlib.util.spec_from_file_location('fetch_boundary',sys.argv[1])
+h=importlib.util.module_from_spec(spec);spec.loader.exec_module(h)
+context=ssl.create_default_context(cafile=sys.argv[2]);endpoint=('127.0.0.1',int(sys.argv[3]))
+h.ssl.create_default_context=lambda:context
+def addresses(host):
+    if host!='fixture.example':raise ValueError('unexpected fixture DNS')
+    return [(socket.AF_INET,endpoint)]
+h.public_addresses=addresses
+sys.argv=[sys.argv[1],'--owned-fetch',sys.argv[4]]
+raise SystemExit(h.main())
+"""
+        guard_code="""import importlib.util,sys,subprocess,json
+spec=importlib.util.spec_from_file_location('live_guard',sys.argv[1])
+g=importlib.util.module_from_spec(spec);spec.loader.exec_module(g)
+original=subprocess.Popen;code=sys.argv[2];cert=sys.argv[3];port=sys.argv[4];args=json.loads(sys.argv[5])
+def launch(command,**kwargs):
+    if '--owned-fetch' in command:command=['/usr/bin/python3','-I','-B','-c',code,str(g.L.H.__file__),cert,port,command[-1]]
+    return original(command,**kwargs)
+g.L.H.subprocess.Popen=launch
+sys.argv=args
+raise SystemExit(g.main())
+"""
+        args=[str(root/'transport/browser_guard.py'),'--enable-isolated-browser',pin,str(engine),epin,'--origin=https://fixture.example']
+        process=subprocess.Popen(['/usr/bin/python3','-I','-B','-c',guard_code,args[0],resource_code,str(self.cert),str(self.server.server_address[1]),json.dumps(args)],cwd=root,env={},stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE)
+        def call(message):
+            process.stdin.write(json.dumps(message).encode()+b'\n');process.stdin.flush()
+            self.assertTrue(select.select([process.stdout],[],[],22)[0],'live MCP deadline')
+            raw=process.stdout.readline(4194305);self.assertTrue(raw.endswith(b'\n') and len(raw)<=4194304)
+            value=json.loads(raw);self.assertNotIn('kind',value);return value
+        def visit(identifier,arguments):
+            return call({'jsonrpc':'2.0','id':identifier,'method':'tools/call','params':{'name':'browser_visit_url','arguments':arguments}})
+        try:
+            call({'jsonrpc':'2.0','id':1,'method':'initialize','params':{'protocolVersion':'2025-06-18'}})
+            catalog=call({'jsonrpc':'2.0','id':2,'method':'tools/list'})['result']['tools']
+            self.assertEqual(len(catalog),5);self.assertEqual(catalog[-1]['name'],'browser_visit_url')
+            good=visit(3,{'url':'https://fixture.example/page','javascript':True,'width':320,'height':180,'screenshot':True})
+            self.assertFalse(good['result']['isError'],repr(good))
+            data=good['result']['structuredContent']
+            self.assertTrue(any(n['name']=='loaded via HTTPS script' for n in data['nodes']))
+            self.assertNotIn('image_data',data);self.assertEqual(good['result']['content'][1]['type'],'image')
+            self.assertNotIn('PRIVATE_COOKIE',json.dumps(good))
+            before=len(self.requests)
+            for identifier,arguments in [(4,{'url':'https://unapproved.example/'}),(5,{'url':'https://fixture.example','origins':['https://unapproved.example']})]:
+                bad=visit(identifier,arguments)
+                self.assertTrue('error' in bad or bad.get('result',{}).get('isError') is True)
+                self.assertEqual(len(self.requests),before)
+            again=visit(6,{'url':'https://fixture.example/redirect'})
+            self.assertFalse(again['result']['isError'],repr(again))
+            self.assertTrue(any(n['name']=='before script' for n in again['result']['structuredContent']['nodes']))
+        finally:
+            process.stdin.close();process.stdin=None
+            try:out,err=process.communicate(timeout=8)
+            except subprocess.TimeoutExpired:process.kill();out,err=process.communicate(timeout=3)
+        self.assertEqual((process.returncode,out,err),(0,b'',b''))
+
+
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(); parser.add_argument('release'); parser.add_argument('engine')
     args = parser.parse_args(); root = Path(args.release).absolute(); engine = Path(args.engine).absolute()
     CONFIG = (root, hashlib.sha256((root / 'SHA256.json').read_bytes()).hexdigest(), engine,
               hashlib.sha256((engine / 'ENGINE.json').read_bytes()).hexdigest())
-    suite = unittest.defaultTestLoader.loadTestsFromTestCase(BrowserMCPTests)
+    suite = unittest.TestSuite([unittest.defaultTestLoader.loadTestsFromTestCase(cls) for cls in [BrowserMCPTests,LiveBrowserTests]])
     result = unittest.TextTestRunner(verbosity=2).run(suite)
     sys.exit(0 if result.wasSuccessful() else 1)
 }

@@ -224,12 +224,19 @@ class BrowserResourceTLSTests(unittest.TestCase):
     setUpClass = classmethod(LocalTLSTests.setUpClass.__func__)
     tearDownClass = classmethod(LocalTLSTests.tearDownClass.__func__)
 
-    def run_fetch(self, wire, method='GET', trusted=True, host='fixture.example', path='/resource?q=%CE%B1#local'):
+    def run_fetch(self, wire, method='GET', trusted=True, host='fixture.example', path='/resource?q=%CE%B1#local', max_bytes=2097152):
         boundary=browser_https();type(self).payload=wire
         context=ssl.create_default_context(cafile=str(self.cert) if trusted else None)
         with patch.object(boundary,'public_addresses',return_value=[(socket.AF_INET,self.server.server_address)]), \
              patch.object(boundary.ssl,'create_default_context',return_value=context):
-            return boundary.fetch('https://'+host+path,method,['https://'+host])
+            return boundary.fetch('https://'+host+path,method,['https://'+host],max_bytes=max_bytes)
+
+    def test_remaining_page_budget_bounds_real_resource_reads(self):
+        for framed in [b'Content-Length: 4\r\n\r\nDATA',b'Transfer-Encoding: chunked\r\n\r\n4\r\nDATA\r\n0\r\n\r\n']:
+            wire=b'HTTP/1.1 200 OK\r\n'+framed
+            with self.assertRaises(ValueError):self.run_fetch(wire,max_bytes=3)
+            result=self.run_fetch(wire,max_bytes=4)
+            self.assertEqual(base64.b64decode(result['body_base64']),b'DATA')
 
     def test_request_target_spelling_is_preserved(self):
         for path in ['//double/path','///triple','/a%2fb?q=%CE%B1','/?','/a/../b','/%23encoded#fragment']:

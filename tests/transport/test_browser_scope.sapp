@@ -21,6 +21,104 @@ S = importlib.util.module_from_spec(spec); spec.loader.exec_module(S)
 spec = importlib.util.spec_from_file_location("session_guard", generated_transport() / "browser_guard.py")
 B = importlib.util.module_from_spec(spec); spec.loader.exec_module(B)
 
+_LIVE=None
+def live_boundary():
+    global _LIVE
+    if _LIVE is None:
+        spec=importlib.util.spec_from_file_location('live_scope',generated_transport()/'browser_live.py')
+        _LIVE=importlib.util.module_from_spec(spec);spec.loader.exec_module(_LIVE)
+    return _LIVE
+
+
+class LiveScopeTests(unittest.TestCase):
+    def test_operator_grants_are_exact_and_separate_from_tool_arguments(self):
+        self.assertEqual(B.origin_grants([]),())
+        self.assertEqual(B.origin_grants(['--origin=HTTPS://EXAMPLE.ORG:443']),('https://example.org',))
+        for values in [['https://example.org'],['--origin=http://example.org'],['--origin=https://example.org/path'],['--origin=https://example.org','--origin=https://EXAMPLE.ORG:443'],['--origin=https://127.0.0.1'],['--origin=https://example.org']*17]:
+            with self.assertRaises(ValueError):B.origin_grants(values)
+
+    def scope(self):
+        L=live_boundary();scope=L.LiveScope(ROOT,'/unused','fixture',{'url':'https://example.org/'},time.monotonic()+3,approved_origins=['https://example.org'])
+        self.addCleanup(scope.dispose)
+        scope.session='session';scope.frame='frame';scope.target='target';scope.send=Mock()
+        return L,scope
+
+    def paused(self,url='https://example.org/',method='GET',identifier='request'):
+        return {'method':'Fetch.requestPaused','sessionId':'session','params':{'requestId':identifier,'frameId':'frame','resourceType':'Document','request':{'url':url,'method':method}}}
+
+    def test_admission_and_command_scope_before_effects(self):
+        L,scope=self.scope()
+        with patch.object(L.H,'ResourceOwner') as owner:
+            for args in [{'url':'https://other.example'},{'url':'https://example.org','approved_origins':['https://other.example']},{'url':'https://example.org','actions':[]},{'url':'https://example.org','javascript':1}]:
+                with self.assertRaises(ValueError):L.LiveScope(ROOT,'/unused','fixture',args,time.monotonic()+2,approved_origins=['https://example.org'])
+            owner.assert_not_called()
+        for command in [{'method':'Page.navigate','params':{'url':'https://other.example'}}, {'method':'PB.network.summary','params':{}}, {'method':'Fetch.continueRequest','params':{}}]:
+            with self.assertRaises(ValueError):scope.exchange(command,1)
+        scope.send.assert_not_called()
+
+    def test_paused_origin_method_body_and_duplicate_refusal(self):
+        L,scope=self.scope()
+        with patch.object(scope.resources,'fetch') as fetch:
+            for index,event in enumerate([self.paused('https://other.example/'),self.paused(method='POST'),self.paused()]):
+                event['params']['requestId']=str(index)
+                if index==2:event['params']['request']['hasPostData']=True
+                scope.service(event)
+                self.assertEqual(scope.send.call_args.args[0]['method'],'Fetch.failRequest')
+            fetch.assert_not_called()
+        with self.assertRaises(ValueError):scope.service(event)
+        foreign=self.paused();foreign['sessionId']='foreign'
+        with self.assertRaises(ValueError):scope.service(foreign)
+        self.assertEqual(scope.summary,{'requests':3,'fulfilled':0,'refused':3,'body_bytes':0})
+
+    def test_response_bytes_and_aggregate_budget_are_bound(self):
+        L,scope=self.scope()
+        scope.summary['body_bytes']=L.PAGE_BYTES-1
+        scope.charged_bytes=L.PAGE_BYTES-1
+        with patch.object(scope.resources,'fetch',return_value={'body_base64':'eA==','body_bytes':1,'status':200,'headers':[]}) as fetch:
+            scope.service(self.paused())
+            self.assertEqual(fetch.call_args.kwargs,{'max_bytes':1})
+            self.assertEqual(scope.summary['body_bytes'],L.PAGE_BYTES)
+            with self.assertRaises(ValueError):scope.service(self.paused(identifier='next'))
+            self.assertEqual(fetch.call_count,1)
+        self.assertEqual(scope.send.call_args.args[0]['method'],'Fetch.fulfillRequest')
+        scope.summary['body_bytes']=0;scope.charged_bytes=0;scope.request_ids={str(n) for n in range(64)}
+        with self.assertRaises(ValueError):scope.service(self.paused(identifier='overflow'))
+
+    def test_failed_downloads_consume_aggregate_allowance(self):
+        L,scope=self.scope()
+        with patch.object(scope.resources,'fetch',side_effect=ValueError('truncated body')) as fetch:
+            for index in range(4):scope.service(self.paused(identifier=str(index)))
+            self.assertEqual(fetch.call_count,4)
+            self.assertEqual(scope.summary['body_bytes'],0)
+            self.assertGreaterEqual(scope.charged_bytes,L.PAGE_BYTES)
+            self.assertLessEqual(scope.charged_bytes,L.PAGE_BYTES+1)
+            with self.assertRaises(ValueError):scope.service(self.paused(identifier='new'))
+            self.assertEqual(fetch.call_count,4)
+
+    def test_load_and_command_reply_multiplex_with_last_resource_ack(self):
+        L,scope=self.scope();scope.step=10;scope.acks.add(1000001)
+        events=[{'id':11,'sessionId':'session','result':{'frameId':'frame','loaderId':'new'}},
+            {'method':'Page.lifecycleEvent','sessionId':'session','params':{'name':'load','frameId':'frame','loaderId':'old'}},
+            {'method':'Page.lifecycleEvent','sessionId':'session','params':{'name':'load','frameId':'frame','loaderId':'new'}},
+            {'id':1000001,'sessionId':'session','result':{}}]
+        with patch.object(L.B.BrowserScope,'receive',side_effect=events) as receive:
+            result=scope.exchange({'method':'Page.navigate','params':{'url':'https://example.org/','frameId':'frame'},'sessionId':'session'},11)
+        self.assertEqual(result,{'load_observed':True});self.assertEqual(receive.call_count,4)
+        self.assertTrue(scope.navigation_loaded);self.assertFalse(scope.acks)
+
+    def test_wrong_ack_and_navigation_failure_do_not_report_success(self):
+        L,scope=self.scope();scope.acks.add(1000001)
+        with patch.object(L.B.BrowserScope,'receive',return_value={'id':1000001,'sessionId':'foreign','result':{}}):
+            with self.assertRaises(ValueError):scope.receive()
+        scope.step=10
+        with patch.object(L.B.BrowserScope,'receive',return_value={'id':11,'sessionId':'session','result':{'frameId':'frame','errorText':'PRIVATE_MARKER'}}):
+            with self.assertRaisesRegex(ValueError,'^browser navigation failed$'):scope.exchange({'method':'Page.navigate','params':{'url':'https://example.org/','frameId':'frame'},'sessionId':'session'},11)
+
+    def test_cleanup_revokes_resource_owner_even_without_browser_launch(self):
+        L,scope=self.scope();scope.dispose()
+        self.assertTrue(scope.resources.closed and scope.stopped and scope.cancelled)
+        with self.assertRaises(ValueError):scope.resources.fetch('https://example.org','GET',time.monotonic()+2)
+
 
 class SessionOwnerTests(unittest.TestCase):
     def setup_owner(self):
