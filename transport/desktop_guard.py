@@ -103,7 +103,7 @@ def serve(command, root, environment, operator_fd, incoming=0, outgoing=1,
             raise ValueError("operator channel must be a local stream socket")
     allowed = {"PATH", "HOME", "LANG", "TMPDIR", "DISPLAY", "XAUTHORITY",
                "WAYLAND_DISPLAY", "XDG_RUNTIME_DIR", "PB_MASTER_CONTROL_HOME",
-               "PB_MASTER_CONTROL", "PB_INPUT_CONTROL", "PB_INPUT_BACKEND"}
+               "PB_MASTER_CONTROL", "PB_MASTER_CONTROL_AUDIT", "PB_INPUT_CONTROL", "PB_INPUT_BACKEND"}
     if set(environment) - allowed:
         raise ValueError("unexpected worker environment")
     reason = "transport_failure"

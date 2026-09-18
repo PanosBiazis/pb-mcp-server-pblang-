@@ -103,8 +103,9 @@ Five touched PBLang files passed lint with existing analyzer-style warnings
 builds republished portable locks before verification. Graphify completed its AST
 refresh, but does not establish semantic PBLang coverage.
 
-Remaining: verified release launcher, local credential enrollment and actual
-Codex desktop activation; stronger OS isolation and aggregate disk quotas;
+The [verified release launcher](DESKTOP_LAUNCHER.md) now passes whole-process
+tests with real X11 input/capture. Remaining: local credential enrollment and
+actual Codex desktop activation; stronger OS isolation and aggregate disk quotas;
 Windows/macOS/Android equivalents; production/runtime compatibility and resource
 optimization. Other original PB-MCP browser/docs/service, AI and Graphify scope
 also remains unfinished. No complete-implementation or absolute-security claim
