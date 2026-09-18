@@ -4,6 +4,8 @@ export boundary_language;
 @python {
 """Exact CDP admission policy tests; no browser is launched."""
 import importlib.util
+import shutil
+import subprocess
 from pathlib import Path
 import time
 import threading
@@ -18,6 +20,19 @@ S = importlib.util.module_from_spec(spec); spec.loader.exec_module(S)
 
 
 class BrowserPolicyTests(unittest.TestCase):
+    def test_native_pblang_session_regressions(self):
+        with tempfile.TemporaryDirectory(prefix="pb-browser-controller-test-") as temporary:
+            stage = Path(temporary)
+            for name in ("src/browser_session.sapp", "src/browser_inspection.sapp",
+                         "tests/semantics/pb_mcp_browser_session_test.sapp"):
+                target = stage / name; target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(ROOT / name, target)
+            flags = ['--deny-' + name for name in ('exec', 'ffi', 'net', 'fs', 'http', 'sqlite', 'spawn', 'gfx', 'env')]
+            result = subprocess.run(['/usr/bin/prlimit', '--as=536870912', '--cpu=10', '--core=0', '--nofile=64', '--',
+                str(ROOT.parent / 'pblang/target/release/pblang'), 'run', 'tests/semantics/pb_mcp_browser_session_test.sapp',
+                *flags, '--allow-import'], cwd=stage, env={}, capture_output=True, timeout=15)
+            self.assertEqual((result.returncode, result.stdout, result.stderr), (0, b'pb_mcp_browser_session_pass\n', b''))
+
     def test_strict_arguments(self):
         for args in (None, {}, {"html": "x", "url": "https://localhost"}, {"html": "x", "width": True},
                      {"html": "x", "width": 1}, {"html": "x", "height": 1081}, {"html": "x", "javascript": 1}, {"html": "x", "screenshot": 1},
@@ -67,8 +82,8 @@ class BrowserPolicyTests(unittest.TestCase):
         self.assertFalse(S.same_json({"mobile": 0}, {"mobile": False}))
         self.assertFalse(S.same_json({"mobile": False, "extra": 1}, {"mobile": False}))
 
-    def fake(self):
-        scope = S.BrowserScope(ROOT, "/unused", "fixture", {"html": "<p>fixture</p>"}, time.monotonic() + 3)
+    def fake(self, retain=False):
+        scope = S.BrowserScope(ROOT, "/unused", "fixture", {"html": "<p>fixture</p>"}, time.monotonic() + 3, retain=retain)
         scope.started = 0; scope.sent = None
         def start(): scope.started += 1
         scope.start = start
@@ -80,11 +95,67 @@ class BrowserPolicyTests(unittest.TestCase):
                       "Target.createTarget": {"targetId": "owned"}, "Target.attachToTarget": {"sessionId": "session"},
                       "Page.getFrameTree": {"frameTree": {"frame": {"id": "frame"}}},
                       "Target.closeTarget": {"success": True}}.get(method, {})
-            out = {"id": scope.step, "result": result}
+            out = {"id": scope.sent["id"], "result": result}
             if "sessionId" in scope.sent: out["sessionId"] = scope.sent["sessionId"]
             return out
         scope.receive = response
         return scope
+
+    def retained_ready(self):
+        scope = self.fake(retain=True)
+        scope.step = len(scope.methods)
+        scope.target = "owned"; scope.session = "session"; scope.frame = "frame"
+        return scope
+
+    def test_retained_steps_keep_target_policy_and_wire_identity(self):
+        scope = self.retained_ready(); deadline = scope.deadline
+        scope.begin_step({"actions": [{"type": "text", "text": "first"}]})
+        self.assertEqual(scope.methods, ["Input.insertText", "Accessibility.getFullAXTree", "Performance.getMetrics"])
+        scope.exchange({"method": "Input.insertText", "params": {"text": "first"}, "sessionId": "session"}, 1)
+        self.assertEqual(scope.sent["id"], 11)
+        for index, method in enumerate(scope.methods[1:], 2):
+            scope.exchange({"method": method, "params": {}, "sessionId": "session"}, index)
+        self.assertTrue(scope.inspection_complete())
+        scope.begin_step({})
+        scope.exchange({"method": "Accessibility.getFullAXTree", "params": {}, "sessionId": "session"}, 1)
+        self.assertEqual(scope.sent["id"], 14)
+        scope.exchange({"method": "Performance.getMetrics", "params": {}, "sessionId": "session"}, 2)
+        scope.exchange({"method": "Target.closeTarget", "params": {"targetId": "owned"}}, 3)
+        self.assertTrue(scope.closed)
+        self.assertEqual(scope.deadline, deadline)
+        self.assertEqual(scope.args["html"], "<p>fixture</p>")
+        self.assertFalse(scope.args["javascript"])
+        with self.assertRaises(ValueError): scope.begin_step({})
+
+    def test_retained_admission_preserves_state_on_invalid_input(self):
+        scope = self.retained_ready()
+        for value in (None, {"html": "replacement"}, {"javascript": True}, {"width": 50},
+                      {"sessionId": "foreign"}, {"screenshot": 1}, {"actions": [{"type": "click", "x": 1024, "y": 0}]}):
+            with self.assertRaises(ValueError): scope.begin_step(value)
+            self.assertTrue(scope.inspection_complete())
+            self.assertEqual(scope.wire_base, 0)
+        scope.begin_step({})
+        with self.assertRaises(ValueError): scope.begin_step({})
+        for command in ({"method": "Page.setDocumentContent", "params": {}},
+                        {"method": "Accessibility.getFullAXTree", "params": {}, "sessionId": "foreign"}):
+            with self.assertRaises(ValueError): scope.exchange(command, 1)
+        self.assertEqual(scope.started, 0)
+
+    def test_retention_is_explicit_and_never_extends_expiry(self):
+        with self.assertRaises(ValueError): self.fake(retain=1)
+        with self.assertRaises(ValueError): self.fake().begin_step({})
+        scope = self.retained_ready(); scope.deadline = time.monotonic() - 1
+        with self.assertRaises(ValueError): scope.begin_step({})
+        scope = self.retained_ready(); scope.cancelled = True
+        with self.assertRaises(ValueError): scope.begin_step({})
+        with self.assertRaises(ValueError): scope.exchange({"method": "Target.closeTarget", "params": {"targetId": "owned"}}, 11)
+        self.assertEqual(scope.started, 0)
+
+    def test_old_wire_response_cannot_satisfy_new_step(self):
+        scope = self.retained_ready(); scope.begin_step({})
+        scope.receive = lambda: {"id": 1, "sessionId": "session", "result": {}}
+        with self.assertRaisesRegex(ValueError, "response mismatch"):
+            scope.exchange({"method": "Accessibility.getFullAXTree", "params": {}, "sessionId": "session"}, 1)
 
     def test_unknown_or_out_of_order_command_never_starts(self):
         for command in ({"method": "Runtime.evaluate", "params": {"expression": "x"}},

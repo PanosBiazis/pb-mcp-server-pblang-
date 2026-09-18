@@ -5,14 +5,17 @@ export boundary_language;
 """Real local lifecycle acceptance for a pinned isolated-browser MCP package."""
 import argparse
 import hashlib
+import importlib.util
 import json
 import os
 from pathlib import Path
 import re
 import select
+import shutil
 import subprocess
 import sys
 import time
+import tempfile
 import unittest
 
 CONFIG = None
@@ -26,6 +29,73 @@ def active(pid):
 
 
 class BrowserMCPTests(unittest.TestCase):
+    def test_internal_pblang_controller_keeps_one_real_page(self):
+        # Preparatory internal acceptance, not a claim that MCP session tools
+        # are installed. The fixture owns every byte of HTML and every action.
+        root, pin, engine, epin = CONFIG
+        spec = importlib.util.spec_from_file_location("session_acceptance_guard", root / "transport/browser_guard.py")
+        guard = importlib.util.module_from_spec(spec); spec.loader.exec_module(guard)
+        guard.pinned_command(root, pin)
+        info = guard.E.verify(engine, epin)
+        with tempfile.TemporaryDirectory(prefix="pb-browser-retained-test-") as temporary:
+            stage = Path(temporary) / "fixture"
+            shutil.copytree(root, stage)
+            for path in stage.rglob('*'):
+                if path.is_dir(): path.chmod(0o700)
+            stage.chmod(0o700)
+            source = Path.cwd()
+            for name in ("src/browser_session.sapp", "tests/integration/browser_session_fixture.sapp"):
+                target = stage / name; target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(source / name, target)
+            denied = ['--deny-' + name for name in ('exec', 'ffi', 'net', 'fs', 'http', 'sqlite', 'spawn', 'gfx', 'env')]
+            worker = subprocess.Popen(['/usr/bin/prlimit', '--as=536870912', '--cpu=15', '--core=0', '--nofile=64', '--',
+                str(root / 'pblang'), 'run', 'tests/integration/browser_session_fixture.sapp', *denied, '--allow-import'],
+                cwd=stage, env={}, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            scope = None; session_id = 'a' * 32; revision = 0; number = 0; admission_count = 0; commits = 0
+            deadline = time.monotonic() + 20
+            try:
+                while True:
+                    self.assertTrue(select.select([worker.stdout], [], [], max(0, deadline - time.monotonic()))[0], 'retained fixture deadline')
+                    line = worker.stdout.readline(4194305)
+                    self.assertTrue(line.endswith(b'\n') and len(line) <= 4194304, 'bounded fixture frame')
+                    frame = json.loads(line)
+                    if frame.get('kind') == 'done':
+                        self.assertEqual(frame, {'kind': 'done', 'retained_clicks': 2, 'stale_replay_refused': True, 'closed': True})
+                        self.assertEqual(admission_count, 1); self.assertEqual(commits, 3)
+                        self.assertTrue(scope.stopped and scope.closed)
+                        break
+                    number += 1
+                    self.assertEqual(set(frame), {'kind', 'number', 'command'})
+                    self.assertEqual(frame['kind'], 'exchange'); self.assertEqual(frame['number'], number)
+                    command = frame['command']; method = command['method']; params = command['params']
+                    if method == 'PB.session.open':
+                        self.assertIsNone(scope); admission_count += 1
+                        scope = guard.S.BrowserScope(root, engine, info['version'], params, deadline, retain=True)
+                        answer = {'session_id': session_id}
+                    elif method == 'PB.session.resume':
+                        self.assertEqual(params['session_id'], session_id); self.assertEqual(params['revision'], revision)
+                        scope.begin_step({'actions': params['actions'], 'screenshot': params['screenshot']})
+                        revision += 1; answer = {'ready': True}
+                    elif method == 'PB.session.commit':
+                        self.assertEqual(params, {'session_id': session_id, 'revision': revision})
+                        self.assertTrue(scope.inspection_complete()); commits += 1; answer = {'kept': True}
+                    elif method == 'PB.session.close':
+                        self.assertEqual(params, {'session_id': session_id}); answer = {'closing': True}
+                    elif method == 'PB.session.end':
+                        self.assertEqual(params, {'session_id': session_id}); scope.dispose(); answer = {'closed': True}
+                    else:
+                        self.assertFalse(method.startswith('PB.'))
+                        answer = scope.exchange(command, scope.step + 1)
+                    worker.stdin.write(json.dumps({'number': number, 'ok': True, 'result': answer}).encode() + b'\n')
+                    worker.stdin.flush()
+                worker.stdin.close(); worker.stdin = None
+                out, err = worker.communicate(timeout=3)
+                self.assertEqual((worker.returncode, out, err), (0, b'', b''))
+            finally:
+                if worker.poll() is None: worker.kill()
+                worker.communicate(timeout=3)
+                if scope is not None: scope.dispose()
+
     def launch(self, deadline=None):
         root, pin, engine, epin = CONFIG
         args = [str(root / 'transport/browser_guard.py'), '--enable-isolated-browser', pin, str(engine), epin]

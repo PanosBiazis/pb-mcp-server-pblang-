@@ -1,0 +1,34 @@
+// Local acceptance fixture only; the production MCP profile does not load it.
+let S = import("src/browser_session.sapp");
+let number = 0;
+let controller = S.new(fn(command) {
+    number = number + 1;
+    print json_stringify(map{ kind: "exchange", number: number, command: command });
+    let line = read_line();
+    if line == nil or len(line) > 4194304 { throw "fixture response unavailable"; }
+    let response = json_parse(line);
+    if response.number != number or not response.ok { throw "fixture exchange failed"; }
+    return response.result;
+});
+fn expect(value, message) { if not value { throw message; } }
+fn button(result) {
+    for node in result.nodes { if node.role == "button" { return node.name; } }
+    throw "fixture button missing";
+}
+let opened = controller.open(map{ width: 320, height: 180, javascript: true,
+    html: "<button style='position:absolute;left:10px;top:10px;width:140px;height:60px' onclick='this.textContent=String(Number(this.textContent)+1)'>0</button>" });
+expect(button(opened) == "0" and opened.session_active, "initial page state");
+let action = map{ session_id: opened.session_id, revision: 0, actions: [map{ type: "click", x: 30, y: 30 }] };
+let first = controller.step(action);
+expect(button(first) == "1" and first.revision == 1, "first retained click");
+let before = number;
+let refused = try { controller.step(action); false } catch true;
+expect(refused and number == before, "stale revision never reached real browser");
+action.revision = 1;
+let second = controller.step(action);
+expect(button(second) == "2" and second.revision == 2, "same real page retains two clicks");
+let closed = controller.close(map{ session_id: opened.session_id });
+expect(closed.session_closed and not controller.active(), "owner confirms final cleanup");
+before = number;
+expect(controller.close(map{ session_id: opened.session_id }).already_closed and number == before, "confirmed close is local and idempotent");
+print json_stringify(map{ kind: "done", retained_clicks: 2, stale_replay_refused: true, closed: true });
