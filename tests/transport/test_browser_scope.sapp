@@ -76,13 +76,13 @@ class LiveScopeTests(unittest.TestCase):
         with self.assertRaises(ValueError):scope.service(event)
         foreign=self.paused();foreign['sessionId']='foreign'
         with self.assertRaises(ValueError):scope.service(foreign)
-        self.assertEqual(scope.summary,{'requests':3,'fulfilled':0,'refused':3,'body_bytes':0})
+        self.assertEqual(scope.summary,{'requests':3,'fulfilled':0,'refused':3,'body_bytes':0,'transfer_bytes':0})
 
     def test_response_bytes_and_aggregate_budget_are_bound(self):
         L,scope=self.scope()
         scope.summary['body_bytes']=L.PAGE_BYTES-1
         scope.charged_bytes=L.PAGE_BYTES-1
-        with patch.object(scope.resources,'fetch',return_value={'body_base64':'eA==','body_bytes':1,'status':200,'headers':[]}) as fetch:
+        with patch.object(scope.resources,'fetch',return_value={'body_base64':'eA==','body_bytes':1,'encoded_body_bytes':1,'status':200,'headers':[]}) as fetch:
             scope.service(self.paused())
             self.assertEqual(fetch.call_args.kwargs,{'max_bytes':1})
             self.assertEqual(scope.summary['body_bytes'],L.PAGE_BYTES)
@@ -91,6 +91,21 @@ class LiveScopeTests(unittest.TestCase):
         self.assertEqual(scope.send.call_args.args[0]['method'],'Fetch.fulfillRequest')
         scope.summary['body_bytes']=0;scope.charged_bytes=0;scope.request_ids={str(n) for n in range(64)}
         with self.assertRaises(ValueError):scope.service(self.paused(identifier='overflow'))
+
+    def test_encoded_and_decoded_bodies_share_cumulative_budget(self):
+        for decoded,encoded in [(1,7),(7,1)]:
+            L,scope=self.scope();scope.charged_bytes=L.PAGE_BYTES-7
+            resource={'body_base64':L.base64.b64encode(b'x'*decoded).decode(),'body_bytes':decoded,'encoded_body_bytes':encoded,'status':200,'headers':[]}
+            with patch.object(scope.resources,'fetch',return_value=resource):scope.service(self.paused())
+            self.assertEqual(scope.charged_bytes,L.PAGE_BYTES)
+            self.assertEqual(scope.summary['body_bytes'],decoded);self.assertEqual(scope.summary['transfer_bytes'],encoded)
+            with self.assertRaises(ValueError):scope.service(self.paused(identifier='overflow'))
+        for invalid in [None,True,-1,L.PAGE_BYTES,'7']:
+            L,scope=self.scope()
+            resource={'body_base64':'eA==','body_bytes':1,'encoded_body_bytes':invalid,'status':200,'headers':[]}
+            with patch.object(scope.resources,'fetch',return_value=resource):
+                with self.assertRaises(ValueError):scope.service(self.paused())
+            scope.send.assert_not_called()
 
     def test_failed_downloads_consume_aggregate_allowance(self):
         L,scope=self.scope()

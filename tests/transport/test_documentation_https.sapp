@@ -20,6 +20,9 @@ import threading
 import time
 import unittest
 import base64
+import gzip
+import zlib
+import random
 from unittest.mock import patch
 
 ROOT = Path.cwd().resolve()
@@ -220,6 +223,47 @@ class LocalTLSTests(unittest.TestCase):
         self.assertEqual(result["body_text"], "docs")
 
 
+class BrowserBodyDecoderTests(unittest.TestCase):
+    def decode(self,encoding,payload,limit=2097152,chunk=16384):
+        decoder=browser_https().BodyDecoder(encoding,limit)
+        for index in range(0,len(payload),chunk):decoder.feed(payload[index:index+chunk])
+        result=decoder.finish()
+        self.assertEqual(decoder.encoded,len(payload))
+        return bytes(result)
+
+    def test_standard_roundtrips_and_fragmented_members(self):
+        rng=random.Random(744)
+        for body in [b'',b'x',bytes(range(256)),b'x'*8192,rng.randbytes(8192)]:
+            for encoding,encoded in [('identity',body),('gzip',gzip.compress(body,mtime=0)),('deflate',zlib.compress(body))]:
+                for chunk in [1,13,16384]:
+                    self.assertEqual(self.decode(encoding,encoded,chunk=chunk),body)
+        members=gzip.compress(b'first',mtime=0)+gzip.compress(b'',mtime=0)+gzip.compress(b'last',mtime=0)
+        for encoding in ['gzip','x-gzip']:
+            for chunk in [1,7,len(members)]:self.assertEqual(self.decode(encoding,members,chunk=chunk),b'firstlast')
+
+    def test_decoded_and_encoded_bounds_and_no_unbounded_flush(self):
+        limit=browser_https().MAX_BYTES;body=b'x'*limit
+        for encoding,compress in [('gzip',gzip.compress),('deflate',zlib.compress)]:
+            self.assertEqual(len(self.decode(encoding,compress(body))),limit)
+            with self.assertRaisesRegex(ValueError,'decoded resource size bound'):self.decode(encoding,compress(body+b'x'))
+            # Even a member representing no bytes still consumes wire allowance.
+            with self.assertRaisesRegex(ValueError,'encoded resource size bound'):self.decode(encoding,compress(b''),limit=1)
+        with self.assertRaises(ValueError):self.decode('identity',b'ab',limit=1)
+        for limit in [0,True,-1,2097153,float('inf')]:
+            with self.assertRaises(ValueError):browser_https().BodyDecoder('gzip',limit)
+
+    def test_truncation_crc_trailing_bytes_and_raw_deflate_rejected(self):
+        body=b'PRIVATE_MARKER'*100;gz=gzip.compress(body,mtime=0);df=zlib.compress(body)
+        bad=[('gzip',gz[:cut]) for cut in range(len(gz))]
+        bad += [('deflate',df[:cut]) for cut in range(len(df))]
+        corrupted=bytearray(gz);corrupted[-8]^=1
+        bad += [('gzip',bytes(corrupted)),('gzip',gz+b'junk'),('gzip',gz+gz[:-1]),('deflate',df+b'x'),('deflate',df+df),('deflate',df[2:-4])]
+        for encoding,payload in bad:
+            with self.subTest(encoding=encoding,length=len(payload)):
+                with self.assertRaises(ValueError) as caught:self.decode(encoding,payload,chunk=7)
+                self.assertNotIn('PRIVATE_MARKER',str(caught.exception))
+
+
 class BrowserResourceTLSTests(unittest.TestCase):
     setUpClass = classmethod(LocalTLSTests.setUpClass.__func__)
     tearDownClass = classmethod(LocalTLSTests.tearDownClass.__func__)
@@ -230,6 +274,43 @@ class BrowserResourceTLSTests(unittest.TestCase):
         with patch.object(boundary,'public_addresses',return_value=[(socket.AF_INET,self.server.server_address)]), \
              patch.object(boundary.ssl,'create_default_context',return_value=context):
             return boundary.fetch('https://'+host+path,method,['https://'+host],max_bytes=max_bytes)
+
+    def compressed_wire(self,encoding,body,framing='length'):
+        head=b'HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Encoding: '+encoding.encode()+b'\r\n'
+        if framing=='length':return head+b'Content-Length: '+str(len(body)).encode()+b'\r\n\r\n'+body
+        if framing=='eof':return head+b'Connection: close\r\n\r\n'+body
+        chunks=[body[i:i+7] for i in range(0,len(body),7)]
+        return head+b'Transfer-Encoding: chunked\r\n\r\n'+b''.join(format(len(c),'x').encode()+b'\r\n'+c+b'\r\n' for c in chunks)+b'0\r\n\r\n'
+
+    def test_compressed_resource_tls_framing_and_header_projection(self):
+        body=b'compressed body '*4096
+        for encoding,compress in [('gzip',gzip.compress),('deflate',zlib.compress)]:
+            encoded=compress(body)
+            for framing in ['length','chunked','eof']:
+                result=self.run_fetch(self.compressed_wire(encoding,encoded,framing))
+                self.assertEqual(base64.b64decode(result['body_base64']),body)
+                self.assertEqual(result['body_bytes'],len(body));self.assertEqual(result['encoded_body_bytes'],len(encoded))
+                self.assertEqual(result['content_encoding'],encoding)
+                self.assertNotIn('content-encoding',[h['name'] for h in result['headers']])
+                self.assertNotIn('content-length',[h['name'] for h in result['headers']])
+                self.assertIn(b'accept-encoding: gzip, deflate, identity\r\n',self.requests[-1].lower())
+
+    def test_compressed_resource_tls_bombs_truncation_and_unsupported_codings(self):
+        for encoding,compress in [('gzip',gzip.compress),('deflate',zlib.compress)]:
+            valid=compress(b'x'*4096)
+            for wire in [self.compressed_wire(encoding,valid[:-1]),self.compressed_wire(encoding,valid+b'junk'),
+                         self.compressed_wire(encoding,compress(b'x'*(browser_https().MAX_BYTES+1)))]:
+                with self.assertRaises(ValueError):self.run_fetch(wire)
+            for coding in ['br','zstd','gzip, deflate']:
+                with self.assertRaises(ValueError):self.run_fetch(self.compressed_wire(coding,valid))
+        duplicate=b'HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Encoding: gzip\r\nContent-Length: 0\r\n\r\n'
+        with self.assertRaises(ValueError):self.run_fetch(duplicate)
+
+    def test_compressed_head_and_not_modified_have_no_decoding_requirement(self):
+        for status,method in [(200,'HEAD'),(304,'GET'),(204,'GET')]:
+            wire=b'HTTP/1.1 '+str(status).encode()+b' Status\r\nContent-Encoding: gzip\r\nContent-Length: 999999999\r\n\r\n'
+            result=self.run_fetch(wire,method)
+            self.assertEqual(result['body_bytes'],0);self.assertEqual(result['encoded_body_bytes'],0)
 
     def test_remaining_page_budget_bounds_real_resource_reads(self):
         for framed in [b'Content-Length: 4\r\n\r\nDATA',b'Transfer-Encoding: chunked\r\n\r\n4\r\nDATA\r\n0\r\n\r\n']:
