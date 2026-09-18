@@ -141,7 +141,9 @@ policy and cumulative budgets: 64 resource events, 8 MiB body allowance plus
 one overflow probe, bounded CDP events/bytes and the original 5-minute absolute
 lifetime. They do not reset the 30-second client-idle timer. Each resource has
 at most 15 seconds and each MCP operation at most 20 seconds. No personal
-browser, cookies, authentication, POST, uploads or raw CDP authority is added.
+browser, cookies, POST, uploads or raw CDP authority is added.
+Optional operator-only [bearer authentication](BROWSER_AUTHENTICATION.md) now
+applies to the same mediated resource boundary and original session lifetime.
 These are limits of this isolated MCP profile, not language/compiler limits.
 
 The network summary is cumulative. `body_bytes` counts decoded successful

@@ -136,7 +136,7 @@ class LocalTLSTests(unittest.TestCase):
         cls.cert = root / "fixture-cert.pem"
         key = root / "fixture-key.pem"
         subprocess.run(["/usr/bin/openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
-                        "-subj", "/CN=localhost", "-addext", "subjectAltName=DNS:localhost,DNS:fixture.example",
+                        "-subj", "/CN=localhost", "-addext", "subjectAltName=DNS:localhost,DNS:fixture.example,DNS:other.example",
                         "-keyout", str(key), "-out", str(cls.cert)], check=True, stdout=subprocess.DEVNULL,
                        stderr=subprocess.DEVNULL, timeout=10)
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
@@ -268,12 +268,41 @@ class BrowserResourceTLSTests(unittest.TestCase):
     setUpClass = classmethod(LocalTLSTests.setUpClass.__func__)
     tearDownClass = classmethod(LocalTLSTests.tearDownClass.__func__)
 
-    def run_fetch(self, wire, method='GET', trusted=True, host='fixture.example', path='/resource?q=%CE%B1#local', max_bytes=2097152):
+    def run_fetch(self, wire, method='GET', trusted=True, host='fixture.example', path='/resource?q=%CE%B1#local', max_bytes=2097152, account=None):
         boundary=browser_https();type(self).payload=wire
         context=ssl.create_default_context(cafile=str(self.cert) if trusted else None)
         with patch.object(boundary,'public_addresses',return_value=[(socket.AF_INET,self.server.server_address)]), \
              patch.object(boundary.ssl,'create_default_context',return_value=context):
-            return boundary.fetch('https://'+host+path,method,['https://'+host],max_bytes=max_bytes)
+            origins=['https://'+host]
+            if account is not None and 'https://fixture.example' not in origins:origins.append('https://fixture.example')
+            return boundary.fetch('https://'+host+path,method,origins,max_bytes=max_bytes,account=account,account_origin=None if account is None else 'https://fixture.example')
+
+    def test_real_bearer_tls_scope_rotation_and_reflection(self):
+        boundary=browser_https()
+        with tempfile.TemporaryDirectory(prefix='pb-browser-bearer-test-') as folder:
+            path=Path(folder)/'account.json';token='fixture_browser_bearer_not_a_real_token'
+            def save(value):
+                path.write_text(json.dumps({'format':'pb_mcp.browser-bearer.v1','origin':'https://fixture.example','token':value}));path.chmod(0o600)
+            save(token)
+            wire=b'HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nDATA'
+            result=self.run_fetch(wire,account=path)
+            self.assertTrue(result['credential_used']);self.assertNotIn(token,json.dumps(result))
+            self.assertIn(('Authorization: Bearer '+token+'\r\n').encode(),self.requests[-1])
+            result=self.run_fetch(wire,host='other.example',account=path)
+            self.assertFalse(result['credential_used']);self.assertNotIn(b'Authorization:',self.requests[-1])
+            save(token+'_rotated');self.run_fetch(wire,account=path)
+            self.assertIn((token+'_rotated').encode(),self.requests[-1]);save(token)
+            count=len(self.requests)
+            with self.assertRaises(ssl.SSLError):self.run_fetch(wire,trusted=False,account=path)
+            self.assertEqual(len(self.requests),count)
+            for reflected in [b'HTTP/1.1 200 OK\r\nX-Unknown: '+token.encode()+b'\r\nContent-Length: 0\r\n\r\n',self.compressed_wire('gzip',gzip.compress(token.encode()))]:
+                with self.assertRaises(ValueError):self.run_fetch(reflected,account=path)
+            redirect=b'HTTP/1.1 302 Found\r\nLocation: https://other.example/page\r\nContent-Length: 0\r\n\r\n'
+            result=self.run_fetch(redirect,account=path)
+            self.assertFalse(result['redirects_followed']);self.assertEqual(result['status'],302)
+            path.unlink();count=len(self.requests)
+            with self.assertRaises(OSError):self.run_fetch(wire,account=path)
+            self.assertEqual(len(self.requests),count)
 
     def compressed_wire(self,encoding,body,framing='length'):
         head=b'HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Encoding: '+encoding.encode()+b'\r\n'
@@ -415,6 +444,38 @@ raise SystemExit(b.main())
             self.assertEqual([p.returncode for p in children],[0])
             self.assertTrue(all(p.stdin.closed and p.stdout.closed for p in children))
         finally:owner.close()
+
+
+class BrowserCredentialTests(unittest.TestCase):
+    def test_private_file_contracts_and_origin_binding_before_network(self):
+        boundary=browser_https()
+        with tempfile.TemporaryDirectory(prefix='pb-browser-credential-') as folder:
+            path=Path(folder)/'account.json'
+            doc={'format':'pb_mcp.browser-bearer.v1','origin':'https://fixture.example','token':'fixture_browser_token_not_real'}
+            def save(value):path.write_text(json.dumps(value));path.chmod(0o600)
+            save(doc)
+            self.assertEqual(boundary.read_account(path,['https://fixture.example']),{'origin':doc['origin'],'token':doc['token']})
+            for key,value in [('format','unknown'),('token',True),('token','short'),('token','bad\nheader_token_fixture'),('origin','https://fixture.example/path'),('origin','https://other.example'),('extra',True)]:
+                save({**doc,key:value})
+                with self.assertRaises(ValueError):boundary.read_account(path,['https://fixture.example'])
+            save(doc);path.write_text(path.read_text()[:-1]+',"token":"second_fixture_token"}')
+            with self.assertRaises(ValueError):boundary.read_account(path,['https://fixture.example'])
+            save(doc);path.chmod(0o644)
+            with self.assertRaises(ValueError):boundary.read_account(path,['https://fixture.example'])
+            path.chmod(0o600);alias=Path(folder)/'alias';os.link(path,alias)
+            with self.assertRaises(ValueError):boundary.read_account(path,['https://fixture.example'])
+            alias.unlink();path.unlink();path.symlink_to(alias)
+            with self.assertRaises(OSError):boundary.read_account(path,['https://fixture.example'])
+            path.unlink();os.mkfifo(path,0o600)
+            with self.assertRaises(ValueError):boundary.read_account(path,['https://fixture.example'])
+            path.unlink();save(doc)
+            with patch.object(boundary,'public_addresses') as dns:
+                with self.assertRaises(ValueError):boundary.fetch('https://fixture.example/','GET',['https://fixture.example'],account=path,account_origin='https://other.example')
+                dns.assert_not_called()
+            alias.symlink_to(folder,target_is_directory=True)
+            with self.assertRaises(OSError):boundary.read_account(alias/'account.json',['https://fixture.example'])
+            path.write_bytes(b' ' * 8193)
+            with self.assertRaises(ValueError):boundary.read_account(path,['https://fixture.example'])
 
 
 class BrowserResourceOwnerTests(unittest.TestCase):

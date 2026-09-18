@@ -29,14 +29,15 @@ def arguments(value,origins):
 
 
 class LiveScope(B.BrowserScope):
-    def __init__(self,root,engine,version,args,deadline,*,approved_origins,retain=False):
+    def __init__(self,root,engine,version,args,deadline,*,approved_origins,retain=False,account=None,account_origin=None):
         self.live=arguments(args,approved_origins)
         initial={k:v for k,v in self.live.items() if k!='url'}
         super().__init__(root,engine,version,initial,deadline,retain=retain)
-        self.resources=H.ResourceOwner(approved_origins)
+        self.resources=H.ResourceOwner(approved_origins,account=account,account_origin=account_origin)
         self.methods=B.METHODS[:7]+['Page.enable','Page.setLifecycleEventsEnabled','Fetch.enable','Page.navigate']+B.METHODS[8:-1]+(['Page.captureScreenshot'] if self.args['screenshot'] else [])+['PB.network.summary']+([] if retain else ['Target.closeTarget'])
         self.acks=set();self.request_ids=set();self.loads=set()
         self.summary={'requests':0,'fulfilled':0,'refused':0,'body_bytes':0,'transfer_bytes':0}
+        if account is not None:self.summary.update(credentialed_attempts=0,credentialed_successes=0)
         self.charged_bytes=0
         self.next_internal=1000000;self.navigation_loaded=False
 
@@ -69,12 +70,17 @@ class LiveScope(B.BrowserScope):
             # Reserve it plus the one-byte overflow probe before any effect.
             # Only a successful, verified response can refund unused budget.
             reserved=allowance+1;self.charged_bytes+=reserved
+            credentialed=plan['origin']==self.resources.account_origin
+            if credentialed:self.summary['credentialed_attempts']+=1
             resource=self.resources.fetch(plan['url'],plan['method'],self.deadline,
                 max_bytes=allowance)
         except (ValueError,OSError,TimeoutError):
             method='Fetch.failRequest';reply={'requestId':identifier,'errorReason':'BlockedByClient'}
             self.summary['refused']+=1
         else:
+            used=resource.get('credential_used',False)
+            if type(used) is not bool or used!=credentialed:raise ValueError('browser credential use mismatch')
+            if used:self.summary['credentialed_successes']+=1
             body=base64.b64decode(resource['body_base64'],validate=True)
             if type(resource['body_bytes']) is not int or len(body)!=resource['body_bytes'] or len(body)>min(H.MAX_BYTES,PAGE_BYTES-self.summary['body_bytes']):
                 raise ValueError('invalid browser resource body')
