@@ -50,6 +50,189 @@ lib.XFlush(display);lib.XCloseDisplay(display)
     command(["/usr/bin/python3","-I","-B","-c",program,display,window],{"PATH":"/usr/bin:/bin","XAUTHORITY":auth})
 
 
+def overlay_checks(native,env,stage):
+    # Owned Xvfb only: exercise the real drawing ABI, never the personal desktop.
+    program = r'''
+import ctypes as c,json,os,subprocess,sys,time
+lib=c.CDLL(sys.argv[1]);lib.pbo_label.argtypes=[c.c_char_p]
+for name in ('layout','close','hide'):
+ getattr(lib,'pbo_'+name).restype=c.c_int64
+for name in ('tick','mode'):
+ getattr(lib,'pbo_'+name).argtypes=[c.c_int64];getattr(lib,'pbo_'+name).restype=c.c_int64
+x=c.CDLL('libX11.so.6');shape=c.CDLL('libXext.so.6')
+x.XOpenDisplay.argtypes=[c.c_char_p];x.XOpenDisplay.restype=c.c_void_p
+x.XCloseDisplay.argtypes=[c.c_void_p];x.XFree.argtypes=[c.c_void_p]
+x.XDefaultRootWindow.argtypes=[c.c_void_p];x.XDefaultRootWindow.restype=c.c_ulong
+x.XCreateSimpleWindow.argtypes=[c.c_void_p,c.c_ulong,c.c_int,c.c_int,c.c_uint,c.c_uint,c.c_uint,c.c_ulong,c.c_ulong];x.XCreateSimpleWindow.restype=c.c_ulong
+x.XMapWindow.argtypes=[c.c_void_p,c.c_ulong];x.XSetInputFocus.argtypes=[c.c_void_p,c.c_ulong,c.c_int,c.c_ulong]
+x.XGetInputFocus.argtypes=[c.c_void_p,c.POINTER(c.c_ulong),c.POINTER(c.c_int)]
+x.XSync.argtypes=[c.c_void_p,c.c_int]
+x.XQueryPointer.argtypes=[c.c_void_p,c.c_ulong,c.POINTER(c.c_ulong),c.POINTER(c.c_ulong),c.POINTER(c.c_int),c.POINTER(c.c_int),c.POINTER(c.c_int),c.POINTER(c.c_int),c.POINTER(c.c_uint)]
+shape.XShapeGetRectangles.argtypes=[c.c_void_p,c.c_ulong,c.c_int,c.POINTER(c.c_int),c.POINTER(c.c_int)];shape.XShapeGetRectangles.restype=c.c_void_p
+connection=x.XOpenDisplay(None);assert connection
+root=x.XDefaultRootWindow(connection)
+under=x.XCreateSimpleWindow(connection,root,0,0,800,600,0,0,0x202830)
+x.XMapWindow(connection,under);x.XSetInputFocus(connection,under,1,0);x.XSync(connection,0)
+def command(*args): return subprocess.check_output(args,env=os.environ,timeout=5).decode()
+def found(name):
+ try:return list(map(int,command('/usr/bin/xdotool','search','--name','^'+name+'$').split()))
+ except subprocess.CalledProcessError:return []
+try:
+ assert lib.pbo_layout()==1 and lib.pbo_mode(2)==1
+ assert lib.pbo_label(b'INPUT CONTROL | Client: Synthetic fixture | Model: Test model | identity unverified')==1
+ assert lib.pbo_tick(680)==1
+ borders=found('PB-MCP Sharing Border');badges=found('PB-MCP Activity Indicator')
+ assert len(borders)==4 and len(badges)==1,(borders,badges)
+ for w in borders+badges:
+  n=c.c_int();order=c.c_int();rects=shape.XShapeGetRectangles(connection,w,2,c.byref(n),c.byref(order))
+  assert n.value==0,'overlay intercepts input'
+  if rects:x.XFree(rects)
+ focus=c.c_ulong();revert=c.c_int();x.XGetInputFocus(connection,c.byref(focus),c.byref(revert));assert focus.value==under
+ command('/usr/bin/xdotool','mousemove','400','30')
+ rr=c.c_ulong();child=c.c_ulong();coords=[c.c_int() for _ in range(4)];mask=c.c_uint()
+ assert x.XQueryPointer(connection,root,c.byref(rr),c.byref(child),*(c.byref(v) for v in coords),c.byref(mask))
+ assert child.value==under,('badge caught pointer',child.value,under)
+ low=command('/usr/bin/xprop','-id',str(badges[0]),'_NET_WM_WINDOW_OPACITY')
+ assert lib.pbo_tick(880)==1
+ high=command('/usr/bin/xprop','-id',str(badges[0]),'_NET_WM_WINDOW_OPACITY');assert low!=high
+ command('/usr/bin/import','-window','root',sys.argv[2])
+ assert lib.pbo_label(b'x'*256)==0 and lib.pbo_label(b'bad\nlabel')==0
+ assert lib.pbo_tick(0)==0 and lib.pbo_mode(99)==0
+ assert lib.pbo_layout()==1 and found('PB-MCP Activity Indicator')==badges
+ assert lib.pbo_hide()==1
+ for w in borders+badges:assert 'IsUnMapped' in command('/usr/bin/xwininfo','-id',str(w),'-stats')
+ assert lib.pbo_layout()==1 and lib.pbo_tick(780)==1
+ assert lib.pbo_close()==1 and lib.pbo_close()==1
+ assert not found('PB-MCP Activity Indicator') and not found('PB-MCP Sharing Border')
+ print('PASS overlay: empty input shapes, pointer passthrough, focus preservation, opacity, bounds, hide and cleanup',flush=True)
+finally:
+ lib.pbo_close();x.XCloseDisplay(connection)
+'''
+    # The saved image contains only this synthetic display; no personal content.
+    result=command(['/usr/bin/python3','-I','-B','-c',program,str(native/'desktop_overlay_abi.so'),str(stage/'overlay.png')],env)
+    print(result.strip(),flush=True)
+    destination=os.environ.get('PB_OVERLAY_TEST_IMAGE')
+    if destination:
+        import shutil
+        shutil.copyfile(stage/'overlay.png',destination)
+
+
+def trust_ui_checks(stage,env,log):
+    root=stage/'pb-mcp-server';binary=stage/'pblang/target/release/pblang'
+    profile=stage/'synthetic-profile';profile.mkdir(mode=0o700)
+    key=stage/'synthetic-local-key';key.write_text('transport-synthetic-nonce');key.chmod(0o600)
+    trusted=dict(env,PB_DESKTOP_PROFILE='fixture-ai',PB_DESKTOP_PROFILE_DIR=str(profile),PB_LOCAL_CONTROL_FILE=str(key))
+    program = r'''
+import ctypes as c,os,pathlib,sys
+lib=c.CDLL(sys.argv[1]);lib.pbt_key.restype=lib.pbt_read.restype=c.c_char_p
+lib.pbt_write.argtypes=[c.c_char_p]
+root=pathlib.Path(os.environ['PB_DESKTOP_PROFILE_DIR']);key=pathlib.Path(os.environ['PB_LOCAL_CONTROL_FILE'])
+key.chmod(0o644);assert lib.pbt_open()==0;key.chmod(0o600)
+root.chmod(0o755);assert lib.pbt_open()==0;root.chmod(0o700)
+assert lib.pbt_open()==1 and lib.pbt_read()==b''
+assert lib.pbt_key()==b'transport-synthetic-nonce'
+assert lib.pbt_write(b'x'*2048)==0
+assert lib.pbt_write(b'fixture')==1 and lib.pbt_read()==b'fixture'
+record=root/'approval.json';assert record.stat().st_mode&0o777==0o600
+assert lib.pbt_forget()==1
+other=root/'unchanged';other.write_bytes(b'unchanged');other.chmod(0o600)
+record.symlink_to(other);assert lib.pbt_read()==b''
+assert lib.pbt_write(b'replacement')==1 and not record.is_symlink() and other.read_bytes()==b'unchanged'
+assert lib.pbt_forget()==1 and lib.pbt_close()==1 and lib.pbt_close()==1
+other.unlink()
+print('PASS private preference ABI: permissions, bounds, symlink rejection, atomic replacement and removal')
+'''
+    print(command(['/usr/bin/python3','-I','-B','-c',program,str(root/'transport/desktop_trust_abi.so')],trusted).strip(),flush=True)
+    h=ui=None
+    def window(name):return command(['/usr/bin/xdotool','search','--sync','--name','^'+name+'$'],env,timeout=8).splitlines()[0]
+    def click(w,x,y):
+        command(['/usr/bin/xdotool','windowfocus','--sync',w],env)
+        command(['/usr/bin/xdotool','mousemove','--window',w,str(x),str(y),'click','1'],env);time.sleep(.15)
+    def rpc(name,args=None):
+        rpc.serial+=1
+        h.send({'jsonrpc':'2.0','id':rpc.serial,'method':'tools/call','params':{'name':name,'arguments':args or {}}})
+        return h.read(h.out_read)['result']
+    rpc.serial=10
+    def begin(remove_before_initialize=False):
+        nonlocal h,ui
+        h=Harness(stage);h.heartbeats=False
+        ui=subprocess.Popen([str(binary),'run','tests/integration/desktop_operator_fixture.sapp','--allow-all'],cwd=root,env=trusted,stdin=h.operator.fileno(),stdout=log,stderr=log,start_new_session=True)
+        if remove_before_initialize:
+            window('PB-MCP Local Control');(profile/'approval.json').unlink()
+        h.send({'jsonrpc':'2.0','id':1,'method':'initialize','params':{'protocolVersion':'2025-06-18','clientInfo':{'name':'Synthetic AI','version':'1'}}})
+        assert h.read(h.out_read)['result']
+        h.send({'jsonrpc':'2.0','method':'notifications/initialized'})
+        w=window('PB-MCP Local Control');time.sleep(.35);return w
+    def end():
+        nonlocal h,ui
+        if h:
+            h.local({'action':'stop'});h.terminal('local_stop',4)
+        if ui:
+            assert ui.wait(timeout=4)==0
+        if h:h.close()
+        h=ui=None
+    try:
+        for mode in ('each_connection','until_revoked'):
+            (profile/'approval.json').unlink(missing_ok=True)
+            w=begin()
+            assert not rpc('pbremote_control_request',{'scopes':['keyboard'],'max_events':2})['isError']
+            time.sleep(.25)
+            click(w,250,166)
+            command(['/usr/bin/xdotool','type','--clearmodifiers','transport-synthetic-nonce'],env)
+            # Fixed coordinates belong only to this synthetic profile window.
+            click(w,30,580)
+            if mode=='until_revoked':click(w,30,618)
+            click(w,250,258)
+            dialog=window('Confirm remembered AI input access')
+            command(['/usr/bin/import','-window',dialog,str(stage/'trust-dialog.png')],env)
+            # Cancel initially has focus; activate confirmation with the keyboard.
+            command(['/usr/bin/xdotool','windowfocus','--sync',dialog,'key','--delay','150','Tab','space'],env)
+            deadline=time.monotonic()+5
+            while not (profile/'approval.json').exists():
+                assert time.monotonic()<deadline,'remembered preference not saved';time.sleep(.1)
+            record=json.loads((profile/'approval.json').read_text());assert json.loads(record['body'])['mode']==mode
+            assert 'transport-synthetic-nonce' not in (profile/'approval.json').read_text()
+            assert (profile/'approval.json').stat().st_mode&0o777==0o600
+            assert rpc('pbremote_desktop_status')['structuredContent']['remembered_input']
+            assert rpc('pbremote_desktop_input',{'kind':'click','payload':{'button':1}})['isError']
+            end()
+            if mode=='until_revoked':
+                saved_record=(profile/'approval.json').read_bytes()
+                begin(remove_before_initialize=True)
+                assert not rpc('pbremote_desktop_status')['structuredContent']['remembered_input']
+                end()
+                (profile/'approval.json').write_bytes(saved_record);(profile/'approval.json').chmod(0o600)
+            w=begin()
+            if mode=='each_connection':
+                dialog=window('Confirm remembered AI input access')
+                command(['/usr/bin/xdotool','windowfocus','--sync',dialog,'key','space'],env)
+                time.sleep(.3)
+                assert not rpc('pbremote_desktop_status')['structuredContent']['remembered_input']
+                end();w=begin()
+            if mode=='each_connection':
+                dialog=window('Confirm remembered AI input access')
+                assert not rpc('pbremote_desktop_status')['structuredContent']['remembered_input']
+                command(['/usr/bin/xdotool','windowfocus','--sync',dialog,'key','--delay','150','Tab','space'],env)
+            deadline=time.monotonic()+5
+            while not rpc('pbremote_desktop_status')['structuredContent']['remembered_input']:
+                assert time.monotonic()<deadline;time.sleep(.1)
+            # Removing the owner-private record revokes a live admitted connection.
+            if mode=='each_connection':click(w,250,662)
+            else:(profile/'approval.json').unlink()
+            h.terminal('local_stop',4);assert ui.wait(timeout=4)==0;h.close();h=ui=None
+            assert not (profile/'approval.json').exists()
+            print('PASS GTK remembered '+mode+': checkbox, warning, signed private save, reconnect, scope and live revocation',flush=True)
+    except BaseException:
+        if ui and ui.poll() is None:
+            command(['/usr/bin/import','-window','root','/tmp/pb-trust-synthetic.png'],env)
+        if (stage/'trust-dialog.png').exists():
+            import shutil;shutil.copyfile(stage/'trust-dialog.png','/tmp/pb-trust-dialog.png')
+        raise
+    finally:
+        if h:h.close()
+        kill(ui)
+
+
 def run(stage):
     binary = stage/"pblang/target/release/pblang"
     # No host session bus or autolaunched accessibility services in this fixture.
@@ -63,13 +246,20 @@ def run(stage):
     native_source.write_text(POLY.extract_boundaries(profile="desktop_abi")["operator_gtk_abi"])
     subprocess.run(["/usr/bin/cc","-shared","-fPIC","-O2","-Wall","-Wextra","-Werror","-Wl,-z,relro,-z,now",
         str(native_source),"-Wl,--no-as-needed","-l:libgtk-4.so.1","-o",str(native/"operator_gtk_abi.so")],env=env,check=True,timeout=20)
+    overlay_source = stage / "desktop_overlay_abi.c"
+    overlay_source.write_text(POLY.extract_boundaries(profile="desktop_abi")["desktop_overlay_abi"])
+    subprocess.run(["/usr/bin/cc","-shared","-fPIC","-O2","-Wall","-Wextra","-Werror",str(overlay_source),
+        "-l:libX11.so.6","-l:libXrandr.so.2","-l:libXext.so.6","-o",str(native/"desktop_overlay_abi.so")],env=env,check=True,timeout=20)
+    trust_source = stage / "desktop_trust_abi.c"
+    trust_source.write_text(POLY.extract_boundaries(profile="desktop_abi")["desktop_trust_abi"])
+    subprocess.run(["/usr/bin/cc","-shared","-fPIC","-O2","-Wall","-Wextra","-Werror",str(trust_source),"-o",str(native/"desktop_trust_abi.so")],env=env,check=True,timeout=20)
     subprocess.run([str(binary),"run","tests/integration/desktop_operator_test.sapp","--allow-all"],cwd=stage/"pb-mcp-server",env=env,check=True,timeout=20)
     auth = stage/"operator.auth"; auth.touch(mode=0o600)
     command(["/usr/bin/xauth","-f",str(auth),"add",":9999",".",secrets.token_hex(16)],env)
     read_fd, write_fd = os.pipe(); server = ui = None; h = None
     with (stage/"operator-errors").open("wb") as log:
         try:
-            server = subprocess.Popen(["/usr/bin/Xvfb","-displayfd",str(write_fd),"-screen","0","800x600x24","-nolisten","tcp","-auth",str(auth)],env=env,pass_fds=(write_fd,),stdout=log,stderr=log,start_new_session=True)
+            server = subprocess.Popen(["/usr/bin/Xvfb","-displayfd",str(write_fd),"-screen","0","800x900x24","-nolisten","tcp","-auth",str(auth)],env=env,pass_fds=(write_fd,),stdout=log,stderr=log,start_new_session=True)
             os.close(write_fd); write_fd = None
             assert select.select([read_fd],[],[],10)[0]
             display_number=os.read(read_fd,32).strip(); assert display_number.isdigit() and display_number!=b"0"
@@ -78,6 +268,8 @@ def run(stage):
             cookie=command(["/usr/bin/xauth","-f",str(auth),"list"],env).split()[-1]
             command(["/usr/bin/xauth","-f",str(auth),"add",display,".",cookie],env)
             env.update(DISPLAY=display,XAUTHORITY=str(auth))
+            overlay_checks(native,env,stage)
+            trust_ui_checks(stage,env,log)
             h=Harness(stage,"input-hang")
             ui=subprocess.Popen(["/usr/bin/prlimit","--as=1610612736","--core=0","--",str(binary),"run","tests/integration/desktop_operator_fixture.sapp","--allow-all"],cwd=h.root,env=env,stdin=h.operator.fileno(),stdout=log,stderr=log,start_new_session=True)
             h.heartbeats=False

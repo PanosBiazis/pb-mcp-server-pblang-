@@ -2,6 +2,7 @@
 // foreground/visibility observations; remote messages cannot call action().
 let Identity = import("src/desktop_identity.sapp");
 let Context = import("src/desktop_context.sapp");
+let Overlay = import("src/desktop_overlay.sapp");
 fn _integer(n, low, high) {
     return type(n) == "number" and n == num_floor(n) and n >= low and n <= high;
 }
@@ -9,6 +10,7 @@ fn _valid(view) {
     if type(view) != "map" { return false; }
     if map_has(view, "connection_identity") and not Identity.valid(view.connection_identity) { return false; }
     if (try view.desktop_context catch nil) != nil and not Context.valid(view.desktop_context) { return false; }
+    if map_has(view, "remembered_input") and type(view.remembered_input) != "bool" { return false; }
     if map_has(view, "active_streams") and not _integer(view.active_streams, 0, 1) { return false; }
     for key in ["stopped", "busy", "capture_enabled", "input_enabled"] {
         if type(try view[key] catch nil) != "bool" { return false; }
@@ -57,11 +59,15 @@ fn new(send) {
         let out = map{ stopped: state.stopped, status: state.note,
             context: "Displays: unavailable\nFocused application: unavailable\nObservation only; no target restriction",
             identity: "Client: Not supplied · Model: Not supplied\nClient declarations — identity not verified\nScope: X11 desktop; not restricted to one application\nActivity: waiting for connection",
+            overlay: Overlay.presentation(nil, now_ms()), remembered_input: false, scopes: [], connected: false,
             details: "No control request\n", review_token: "", sharing: false,
             can_share: false, can_approve: false, can_deny: false };
         if state.stopped { out.status = "Stopped — start a new local session to reconnect"; return out; }
         let v = state.view;
         if v == nil { return out; }
+        out.overlay = Overlay.presentation(v, now_ms());
+        out.remembered_input = try v.remembered_input catch false;
+        out.connected = map_has(v, "connection_identity");
         let context = try v.desktop_context catch nil;
         if context != nil and now_ms() >= context.observed_at_ms and now_ms() - context.observed_at_ms <= 3000 {
             out.context = "Displays: " + str(len(context.monitors)) + " · Desktop: " + str(context.root_width) + " × " + str(context.root_height);
@@ -80,11 +86,12 @@ fn new(send) {
         if (try v.active_streams catch 0) == 1 { out.identity = out.identity + " · Screen stream open"; }
         out.sharing = v.capture_enabled;
         out.status = if v.capture_enabled { "Screen sharing ON" } else { "Screen sharing OFF" };
-        out.status = out.status + if v.active_control == 1 { " · Input control ON" } else { " · Input control OFF" };
-        out.can_share = not state.waiting and not v.busy and v.active_control == 0;
-        out.can_deny = v.active_control == 1 or v.pending_control == 1;
+        out.status = out.status + if v.active_control == 1 or out.remembered_input { " · Input control ON" } else { " · Input control OFF" };
+        out.can_share = not state.waiting and not v.busy and v.active_control == 0 and not out.remembered_input;
+        out.can_deny = v.active_control == 1 or v.pending_control == 1 or out.remembered_input;
         if v.control != nil {
             let c = v.control;
+            out.scopes = json_parse(json_stringify(c.scopes));
             out.details = if c.state == "active" { "Active: " } else { "Requested: " };
             out.details = out.details + str_join(c.scopes, ", ") + "\nDuration: "
                 + str(c.requested_ttl_ms / 1000) + " s · Events remaining: " + str(c.remaining_events);
@@ -111,6 +118,12 @@ fn new(send) {
         if not (try deliver(message) catch false) { stop(); return false; }
         return true;
     }
-    return map{ receive: receive, snapshot: snapshot, action: action, stop: stop };
+    fn authorize_session(scopes, secret) {
+        if state.stopped { return false; }
+        state.waiting = true;
+        if not (try deliver(map{ action: "authorize_session", scopes: scopes, nonce: secret }) catch false) { stop(); return false; }
+        return true;
+    }
+    return map{ authorize_session: authorize_session, receive: receive, snapshot: snapshot, action: action, stop: stop };
 }
 export new;

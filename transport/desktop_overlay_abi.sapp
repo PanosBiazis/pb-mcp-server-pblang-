@@ -1,0 +1,165 @@
+// Fixed X11 drawing boundary. No input, capture, credentials or grants.
+let boundary_language = "c";
+export boundary_language;
+@c {
+#include <X11/Xlib.h>
+#include <X11/Xatom.h>
+#include <X11/Xutil.h>
+#include <X11/extensions/shape.h>
+#include <X11/extensions/Xrandr.h>
+#include <stdint.h>
+#include <string.h>
+
+#define LIMIT 16
+#define PARTS 5
+static Display *d;
+static Window root, windows[LIMIT][PARTS];
+static GC gc;
+static XFontStruct *font;
+static Atom opacity;
+static int count, shown, current_mode, dirty;
+static int geometry[LIMIT][4];
+static unsigned long blue, amber, white;
+static char caption[256];
+static long last_alpha = -1;
+
+int64_t pbo_close(void) {
+    if (d) {
+        for (int i=0;i<LIMIT;i++) for (int j=0;j<PARTS;j++)
+            if (windows[i][j]) XDestroyWindow(d,windows[i][j]);
+        if (font) XFreeFont(d,font);
+        if (gc) XFreeGC(d,gc);
+        XCloseDisplay(d);
+    }
+    d=NULL; gc=0; font=NULL; count=shown=current_mode=dirty=0;
+    memset(windows,0,sizeof(windows)); memset(geometry,0,sizeof(geometry));
+    caption[0]=0; last_alpha=-1;
+    return 1;
+}
+static int initialize(void) {
+    if (d) return 1;
+    d=XOpenDisplay(NULL);
+    if (!d) return 0;
+    int event,error,major,minor;
+    if (!XShapeQueryExtension(d,&event,&error) || !XShapeQueryVersion(d,&major,&minor)
+        || major<1 || (major==1 && minor<1)) { pbo_close(); return 0; }
+    root=DefaultRootWindow(d);
+    opacity=XInternAtom(d,"_NET_WM_WINDOW_OPACITY",False);
+    gc=XCreateGC(d,root,0,NULL);
+    font=XLoadQueryFont(d,"9x15");
+    if (!font) font=XLoadQueryFont(d,"fixed");
+    XColor color,exact;
+    Colormap cm=DefaultColormap(d,DefaultScreen(d));
+    if (!gc || !font || !XAllocNamedColor(d,cm,"#246fa8",&color,&exact)) { pbo_close(); return 0; }
+    blue=color.pixel;
+    if (!XAllocNamedColor(d,cm,"#a35608",&color,&exact)) { pbo_close(); return 0; }
+    amber=color.pixel; white=WhitePixel(d,DefaultScreen(d));
+    XSetFont(d,gc,font->fid);
+    return 1;
+}
+static Window make_window(int badge) {
+    XSetWindowAttributes a;
+    memset(&a,0,sizeof(a)); a.override_redirect=True;
+    a.background_pixel=blue; a.event_mask=ExposureMask;
+    Window w=XCreateWindow(d,root,0,0,1,1,0,CopyFromParent,InputOutput,CopyFromParent,
+        CWOverrideRedirect|CWBackPixel|CWEventMask,&a);
+    // Empty input region is established BEFORE mapping. No focus or grabs.
+    XShapeCombineRectangles(d,w,ShapeInput,0,0,NULL,0,ShapeSet,Unsorted);
+    XWMHints hints; memset(&hints,0,sizeof(hints)); hints.flags=InputHint; hints.input=False;
+    XSetWMHints(d,w,&hints);
+    XStoreName(d,w,badge?"PB-MCP Activity Indicator":"PB-MCP Sharing Border");
+    Atom type=XInternAtom(d,"_NET_WM_WINDOW_TYPE_NOTIFICATION",False);
+    XChangeProperty(d,w,XInternAtom(d,"_NET_WM_WINDOW_TYPE",False),XA_ATOM,32,PropModeReplace,(unsigned char*)&type,1);
+    return w;
+}
+int64_t pbo_hide(void) {
+    if (d && shown) {
+        for (int i=0;i<count;i++) for (int j=0;j<PARTS;j++) XUnmapWindow(d,windows[i][j]);
+        XSync(d,False);
+    }
+    shown=0; return 1;
+}
+int64_t pbo_layout(void) {
+    if (!initialize()) return 0;
+    XWindowAttributes attributes;
+    if (!XGetWindowAttributes(d,root,&attributes)) return 0;
+    int next[LIMIT][4], n=0,major=0,minor=0,event,error;
+    if (XRRQueryExtension(d,&event,&error) && XRRQueryVersion(d,&major,&minor)
+        && (major>1 || (major==1 && minor>=5))) {
+        int total=0; XRRMonitorInfo *monitors=XRRGetMonitors(d,root,True,&total);
+        if (total<0 || total>LIMIT) { if(monitors) XRRFreeMonitors(monitors); return 0; }
+        for(int i=0;monitors && i<total;i++) {
+            next[n][0]=monitors[i].x; next[n][1]=monitors[i].y;
+            next[n][2]=monitors[i].width; next[n][3]=monitors[i].height; n++;
+        }
+        if(monitors) XRRFreeMonitors(monitors);
+    }
+    if (!n) { next[0][0]=next[0][1]=0; next[0][2]=attributes.width; next[0][3]=attributes.height; n=1; }
+    for(int i=0;i<n;i++) {
+        int x=next[i][0],y=next[i][1],w=next[i][2],h=next[i][3];
+        if(x<0 || y<0 || w<240 || h<120 || x+w>attributes.width || y+h>attributes.height) return 0;
+    }
+    int changed=n!=count;
+    for(int i=0;i<n;i++) if(memcmp(next[i],geometry[i],sizeof(next[i]))) changed=1;
+    if(changed) {
+        for(int i=n;i<count;i++) for(int j=0;j<PARTS;j++) {
+            XDestroyWindow(d,windows[i][j]); windows[i][j]=0;
+        }
+        for(int i=0;i<n;i++) {
+            memcpy(geometry[i],next[i],sizeof(next[i]));
+            int x=next[i][0],y=next[i][1],w=next[i][2],h=next[i][3];
+            int bw=w-24; if(bw>940) bw=940;
+            int positions[5][4]={{x,y,w,4},{x,y+h-4,w,4},{x,y,4,h},{x+w-4,y,4,h},{x+(w-bw)/2,y+10,bw,48}};
+            for(int j=0;j<PARTS;j++) {
+                if(!windows[i][j]) windows[i][j]=make_window(j==4);
+                XMoveResizeWindow(d,windows[i][j],positions[j][0],positions[j][1],positions[j][2],positions[j][3]);
+            }
+        }
+        count=n; dirty=1; last_alpha=-1;
+    }
+    // Reassert visibility after other windows have been raised; never focus.
+    for(int i=0;i<count;i++) for(int j=0;j<PARTS;j++) XMapRaised(d,windows[i][j]);
+    shown=1; XSync(d,False); return 1;
+}
+int64_t pbo_label(const char *value) {
+    if(!value) return 0;
+    size_t n=strnlen(value,sizeof(caption));
+    if(n>=sizeof(caption)) return 0;
+    for(size_t i=0;i<n;i++) if((unsigned char)value[i]<32 || (unsigned char)value[i]>126) return 0;
+    memcpy(caption,value,n+1); dirty=1; return 1;
+}
+int64_t pbo_mode(int64_t mode) {
+    if(mode!=1 && mode!=2) return 0;
+    current_mode=(int)mode; dirty=1; return 1;
+}
+static void text_line(Window w,const char *text,int n,int y,int width) {
+    if(n>255) n=255;
+    int original=n;
+    char clipped[256]; memcpy(clipped,text,(size_t)n); clipped[n]=0;
+    while(n && XTextWidth(font,clipped,n)>width-24) { n--; clipped[n]=0; }
+    if(n<original && n>=3) { clipped[n-3]='.'; clipped[n-2]='.'; clipped[n-1]='.'; }
+    int x=(width-XTextWidth(font,clipped,n))/2;
+    XDrawString(d,w,gc,x,y,clipped,n);
+}
+int64_t pbo_tick(int64_t alpha) {
+    if(!d || !shown || alpha<600 || alpha>950 || !current_mode) return 0;
+    int events=0;
+    while(XPending(d) && events++<256) { XEvent e; XNextEvent(d,&e); if(e.type==Expose) dirty=1; }
+    unsigned long color=current_mode==2?amber:blue;
+    for(int i=0;i<count;i++) {
+        if(dirty) {
+            for(int j=0;j<PARTS;j++) { XSetWindowBackground(d,windows[i][j],color); XClearWindow(d,windows[i][j]); }
+            int bw=geometry[i][2]-24; if(bw>940) bw=940;
+            XSetForeground(d,gc,white);
+            const char *split=strstr(caption," | Model:");
+            if(split) { text_line(windows[i][4],caption,(int)(split-caption),19,bw); text_line(windows[i][4],split+3,(int)strlen(split+3),38,bw); }
+            else text_line(windows[i][4],caption,(int)strlen(caption),28,bw);
+        }
+        if(alpha!=last_alpha) {
+            unsigned long value=(unsigned long)((uint64_t)0xffffffffU*(uint64_t)alpha/1000U);
+            XChangeProperty(d,windows[i][4],opacity,XA_CARDINAL,32,PropModeReplace,(unsigned char*)&value,1);
+        }
+    }
+    dirty=0; last_alpha=(long)alpha; XFlush(d); return 1;
+}
+}
