@@ -32,7 +32,7 @@ class Harness:
     def __init__(self, stage, mode="normal", timeout=10, await_ready=True):
         self.root = stage / "pb-mcp-server"
         self.binary = stage / "pblang/target/release/pblang"
-        for name in ("fixture-effects", "fixture-started", "fixture-child", "fixture-temp"):
+        for name in ("fixture-effects", "fixture-started", "fixture-child", "fixture-temp", "fixture-native.json"):
             (self.root / name).unlink(missing_ok=True)
         (self.root / "worker-fixture.json").write_text(json.dumps({"mode": mode}))
         control = stage / "control"
@@ -135,6 +135,21 @@ class Harness:
             assert time.monotonic() < deadline and not self.done.is_set(), self.result
             time.sleep(.02)
 
+    def wait_native(self):
+        self.wait_file("fixture-native.json")
+        native_pid=int(json.loads((self.root/"fixture-native.json").read_text())["pid"])
+        proc=Path('/proc')/str(native_pid)
+        assert (proc/'cwd').resolve()==self.root.resolve(),'native fixture process identity'
+        deadline=time.monotonic()+2
+        while not any('pause' in (thread/'wchan').read_text() for thread in (proc/'task').iterdir()):
+            assert time.monotonic()<deadline and not self.done.is_set(),'native call did not block in kernel'
+            time.sleep(.005)
+        limits=(proc/'limits').read_text()
+        for label,value in [('Max address space','805306368'),('Max file size','8388608'),('Max core file size','0')]:
+            row=next(line for line in limits.splitlines() if line.startswith(label))
+            assert row.split()[-3:-1]==[value,value],'worker resource limits missing'
+        return native_pid
+
     def terminal(self, expected, ceiling=2):
         assert self.done.wait(ceiling), "independent termination did not complete"
         assert self.error is None, repr(self.error)
@@ -160,7 +175,7 @@ def harness(stage, mode="normal", timeout=10):
 def checks(stage):
     with tempfile.TemporaryDirectory(prefix="context-policy-",dir=stage) as private:
         env={"PATH":"/usr/bin:/bin","HOME":private,"PB_MASTER_CONTROL_HOME":private,"PB_MASTER_CONTROL":"1","PB_MASTER_CONTROL_AUDIT":"events"}
-        for name in ("desktop_viewer_test.sapp","desktop_stream_test.sapp","desktop_context_test.sapp","desktop_identity_test.sapp","desktop_operator_test.sapp","pbremote_desktop_bridge_test.sapp"):
+        for name in ("desktop_cleanup_test.sapp","desktop_viewer_test.sapp","desktop_stream_test.sapp","desktop_context_test.sapp","desktop_identity_test.sapp","desktop_operator_test.sapp","pbremote_desktop_bridge_test.sapp"):
             subprocess.run([str(stage/"pblang/target/release/pblang"),"run","tests/integration/"+name,"--allow-all"],cwd=stage/"pb-mcp-server",env=env,umask=0o077,check=True,timeout=20)
     h=Harness(stage,await_ready=False)
     try:
@@ -192,6 +207,10 @@ def checks(stage):
 
     for mode, action, reason in (
         ("input-hang", "stop", "local_stop"),
+        ("native-hang", "stop", "local_stop"),
+        ("native-hang", "cancel", "request_cancelled"),
+        ("cleanup-native-hang", "stop", "local_stop"),
+        ("cleanup-native-hang", "cancel", "request_cancelled"),
         ("child-hang", "stop", "local_stop"),
         ("file-hang", "stop", "local_stop"),
         ("input-hang", "cancel", "request_cancelled"),
@@ -215,6 +234,9 @@ def checks(stage):
                 h.wait_file("fixture-started")
             else:
                 h.approve(); h.effect(); h.wait_file("fixture-child" if mode == "child-hang" else "fixture-temp" if mode == "file-hang" else "fixture-effects")
+            native_pid=None
+            if mode in ("native-hang","cleanup-native-hang"):
+                native_pid=h.wait_native()
             start = time.monotonic()
             if action == "cancel": h.send({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 4}})
             elif action == "remote-stop": h.send({"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "pbremote_desktop_stop"}})
@@ -224,6 +246,8 @@ def checks(stage):
             elapsed = time.monotonic()-start
             assert elapsed < 2
             assert not select.select([h.out_read], [], [], .05)[0], "late response escaped after Stop"
+            if native_pid is not None:
+                assert not (Path('/proc')/str(native_pid)).exists(),'native worker not reaped'
             if mode == "child-hang":
                 pid = int((h.root / "fixture-child").read_text())
                 status = Path(f"/proc/{pid}/status")
@@ -234,6 +258,14 @@ def checks(stage):
             if mode not in ("capture-hang","context-hang","stream-hang"): assert (h.root / "fixture-effects").read_text() == "one\n"
             else: assert not (h.root / "fixture-effects").exists(),"read-only operation produced input"
             print(f"PASS {mode}/{action}: independent termination {elapsed*1000:.1f} ms, no replay/late result", flush=True)
+
+    for mode in ("native-hang","cleanup-native-hang"):
+        with harness(stage,mode,timeout=2) as h:
+            h.initialize();h.approve();h.effect();pid=h.wait_native()
+            h.terminal("request_timeout",4)
+            assert not (Path('/proc')/str(pid)).exists(),'timed-out native worker not reaped'
+            assert not select.select([h.out_read],[],[],.05)[0],'late native result after deadline'
+        print(f"PASS {mode}/deadline: native thread terminated and reaped without replay",flush=True)
 
     with harness(stage, "file-quota") as h:
         h.initialize(); h.approve(); h.effect()

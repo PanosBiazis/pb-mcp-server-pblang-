@@ -86,6 +86,7 @@ def worker(package,binary,diagnostic=False,baseline=None):
         fixture_env=dict(os.environ,AT_SPI_BUS_ADDRESS=address,DBUS_SESSION_BUS_ADDRESS='unix:path=/nonexistent',PB_TEXT_FIXTURE_PID=str(gui.pid),PB_TEXT_FIXTURE_PATH=json.dumps(path))
         unavailable=dict(fixture_env,AT_SPI_BUS_ADDRESS='unix:path=/nonexistent',DBUS_SESSION_BUS_ADDRESS=os.environ['DBUS_SESSION_BUS_ADDRESS'])
         assert 'desktop_text_bus_refusal_pass' in command([binary,'run','tests/integration/desktop_text_bus_test.sapp','--allow-all'],unavailable,package)
+        assert 'desktop_text_cleanup_pass' in command([binary,'run','tests/integration/desktop_text_cleanup_test.sapp','--allow-all'],fixture_env,package)
         result=command([binary,'run','tests/integration/desktop_text_bridge_test.sapp','--allow-all'],fixture_env,package)
         assert 'desktop_text_bridge_pass' in result,result
         value='PBLang α42'
@@ -116,9 +117,9 @@ def worker(package,binary,diagnostic=False,baseline=None):
                 assert ack and actual=='','benchmark reset failed'
                 metrics=Path(os.environ['HOME'])/'usage.txt'
                 before=resource.getrusage(resource.RUSAGE_CHILDREN);start=time.perf_counter()
-                result=command(['/usr/bin/time','-f','%M','-o',str(metrics),binary,'run','tests/integration/desktop_text_bridge_test.sapp','--allow-all'],fixture_env,where)
+                result=command(['/usr/bin/time','-f','%M','-o',str(metrics),binary,'run','tests/integration/desktop_text_roundtrip_benchmark.sapp','--allow-all'],fixture_env,where)
                 elapsed=(time.perf_counter()-start)*1000;after=resource.getrusage(resource.RUSAGE_CHILDREN)
-                assert 'desktop_text_bridge_pass' in result
+                assert 'desktop_text_roundtrip_pass' in result
                 peak=int(metrics.read_text().strip());metrics.unlink()
                 expected=value;deadline=time.monotonic()+3
                 while actual!=expected and time.monotonic()<deadline:
@@ -137,7 +138,7 @@ def worker(package,binary,diagnostic=False,baseline=None):
             report={}
             for label,rows in samples.items():
                 report[label]={key:{'median':statistics.median([r[key] for r in rows]),'p95':sorted(r[key] for r in rows)[-1]} for key in rows[0]}
-            print(json.dumps({'benchmark':'text-lease-process','warmups_each':3,'samples_each':7,'p95_method':'nearest-rank','exact_output_parity':True,'identical_empty_field_each_run':True,'measurements':report}),flush=True)
+            print(json.dumps({'benchmark':'text-lease-process','warmups_each':3,'samples_each':7,'p95_method':'nearest-rank','exact_output_parity':True,'identical_empty_field_each_run':True,'measurements':report,'raw_samples':samples}),flush=True)
         def change(mode):
             gui.stdin.write((mode+'\n').encode());gui.stdin.flush()
             deadline=time.monotonic()+3;raw=b''
@@ -190,6 +191,7 @@ def worker(package,binary,diagnostic=False,baseline=None):
         gui.wait(timeout=3);gui.stdin.close();gui.stdout.close();Atspi.exit()
 
 def main():
+    resource.setrlimit(resource.RLIMIT_CORE,(0,0))
     parser=argparse.ArgumentParser();parser.add_argument('--worker',nargs=2);parser.add_argument('--base-release');parser.add_argument('--pin');parser.add_argument('--diagnostic',action='store_true');parser.add_argument('--baseline-ref');parser.add_argument('--baseline-package');args=parser.parse_args()
     if args.worker:worker(*args.worker,diagnostic=args.diagnostic,baseline=args.baseline_package);return
     source=Path.cwd();base=Path(args.base_release).absolute();raw=(base/'SHA256.json').read_bytes()
@@ -205,7 +207,7 @@ def main():
         release=stage/'release';shutil.copytree(base,release)
         for p in [release,*release.rglob('*')]:p.chmod(0o700 if p.is_dir() or p.name=='pblang' else 0o600)
         binary=release/'pblang/target/release/pblang';package=release/'pb-mcp-server'
-        for name in ('src/implementation_switch.sapp','src/desktop_target_lifetime.sapp','src/desktop_text_target.sapp','tests/integration/desktop_target_lifetime_test.sapp','tests/integration/desktop_text_target_test.sapp','tests/integration/desktop_text_bridge_test.sapp','tests/integration/desktop_text_revocation_test.sapp','tests/integration/desktop_text_bus_test.sapp','tests/integration/desktop_text_event_overflow_test.sapp'):
+        for name in ('src/pbremote_desktop_bridge.sapp','src/implementation_switch.sapp','src/desktop_target_lifetime.sapp','src/desktop_text_target.sapp','tests/integration/desktop_target_lifetime_test.sapp','tests/integration/desktop_text_target_test.sapp','tests/integration/desktop_text_bridge_test.sapp','tests/integration/desktop_text_roundtrip_benchmark.sapp','tests/integration/desktop_text_cleanup_test.sapp','tests/integration/desktop_text_revocation_test.sapp','tests/integration/desktop_text_bus_test.sapp','tests/integration/desktop_text_event_overflow_test.sapp'):
             p=package/name;p.parent.mkdir(parents=True,exist_ok=True);shutil.copyfile(source/name,p)
         (stage/'control').mkdir(mode=0o700)
         env.update(PB_MASTER_CONTROL_HOME=str(stage/'control'),PB_MASTER_CONTROL='1',PB_INPUT_CONTROL='1',PB_INPUT_BACKEND='x11')

@@ -1,0 +1,15 @@
+// Private fixture bus only. No input effect, personal screen or unlock code.
+let Desktop=import("pbremote:core/desktop_service.sapp");
+let Bridge=import("src/pbremote_desktop_bridge.sapp");
+let Protocol=import("src/desktop_protocol.sapp");
+let Target=import("src/desktop_text_target.sapp");
+fn check(ok,note) { if not ok { throw "native cleanup: "+note; } }
+let target=Target.open(true);
+check(target.bind(json_parse(env_get("PB_TEXT_FIXTURE_PID")),json_parse(env_get("PB_TEXT_FIXTURE_PATH"))),"fixture binding");
+let b=Bridge.new(Desktop,map{input_executor:target.execute,input_cleanup:fn() { return target.close().ok; }});
+let p=Protocol.new(b);p.disconnect();p.disconnect();
+check(target.status().closed and target.status().cleanup_confirmed,"protocol disconnect closes native references");
+check(b.local.status().stopped and b.local.status().cleanup_confirmed,"bridge observes successful cleanup");
+check((try Target.open(true) catch nil)==nil,"new native session requires fresh worker");
+check(str_contains(fs_read("/proc/self/maps"),"/transport/desktop_text_abi.so"),"ABI mapping retained until worker exit");
+print "desktop_text_cleanup_pass";

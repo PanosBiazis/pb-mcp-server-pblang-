@@ -9,7 +9,7 @@ let target=Target.open(true);
 check(target.bind(json_parse(env_get("PB_TEXT_FIXTURE_PID")),json_parse(env_get("PB_TEXT_FIXTURE_PATH"))),"exact local field");
 check((try Target.open(true) catch nil)==nil and target.status().bound,"second owner cannot close active owner");
 fs_write(env_get("PB_MASTER_CONTROL_HOME")+"/.pb_master_control_unlock","text-fixture-only-nonce\n");
-let b=Bridge.new(Desktop,map{input_executor:target.execute});let s=Protocol.new(b);
+let b=Bridge.new(Desktop,map{input_executor:target.execute,input_cleanup:fn() { return target.close().ok; }});let s=Protocol.new(b);
 s.handle(map{jsonrpc:"2.0",id:1,method:"initialize",params:map{protocolVersion:"2025-06-18"}});
 s.handle(map{jsonrpc:"2.0",method:"notifications/initialized"});
 fn call(id,name,args) { return s.handle(map{jsonrpc:"2.0",id:id,method:"tools/call",params:map{name:name,arguments:args}}).result; }
@@ -19,4 +19,4 @@ check(b.local.approve("text-fixture-only-nonce").ok,"fixture local approval");
 check(not call(4,"pbremote_desktop_input",map{kind:"key",payload:map{text:"PBLang α42"}}).isError,"Unicode text through approved MCP lease");
 check(call(5,"pbremote_desktop_input",map{kind:"key",payload:map{key:"Enter"}}).isError,"unsupported key has no fallback");
 check(b.call("pbremote_desktop_status").stopped and target.status().closed and target.status().cleanup_confirmed,"failure revokes bridge and target and confirms native cleanup");
-s.disconnect();target.close();print "desktop_text_bridge_pass";
+s.disconnect();target.close();check((try Target.open(true) catch nil)==nil,"closed native backend cannot reopen in the same worker");print "desktop_text_bridge_pass";

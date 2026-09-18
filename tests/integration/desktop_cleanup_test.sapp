@@ -1,0 +1,71 @@
+// Real PBRemote lease policy with synthetic providers in an owned workspace.
+let Desktop=import("pbremote:core/desktop_service.sapp");
+let Bridge=import("src/pbremote_desktop_bridge.sapp");
+let Protocol=import("src/desktop_protocol.sapp");
+fn check(ok,note) { if not ok { throw "cleanup: "+note; } }
+fs_write(env_get("PB_MASTER_CONTROL_HOME")+"/.pb_master_control_unlock","cleanup-fixture-nonce\n");
+fn fixture(mode) {
+    let s=map{closes:0,effects:0,bridge:nil,nested:nil,attempt:nil};
+    let options=map{context_provider:fn() { return nil; },
+        input_executor:fn(event) {
+            s.effects=s.effects+1;
+            if mode=="effect-failure" { throw "PRIVATE-EFFECT"; }
+            if mode=="effect-stop" {
+                s.nested=s.bridge.local.stop();
+                check(not s.nested.cleanup_confirmed and s.closes==0,"live executor resources not freed on its stack");
+            }
+            return map{ok:true};
+        },
+        input_cleanup:fn() {
+            s.closes=s.closes+1;
+            check(s.bridge.local.status().stopped,"admission revoked before cleanup");
+            check(s.bridge.local.status().active_control==0 and s.bridge.local.status().pending_control==0,"leases revoked first");
+            if mode=="throw" { throw "PRIVATE-CLEANUP"; }
+            if mode=="false" { return false; }
+            if mode=="number" { return 1; }
+            if mode=="nil" { return nil; }
+            if mode=="map" { return map{ok:true}; }
+            if mode=="reenter" {
+                s.nested=s.bridge.local.stop();
+                s.attempt=s.bridge.call("pbremote_desktop_input",map{kind:"key",payload:map{text:"reentered"}});
+            }
+            return true;
+        }};
+    let b=Bridge.new(Desktop,options);s.bridge=b;
+    options.input_cleanup=fn() { throw "mutated constructor options"; };
+    return map{state:s,bridge:b};
+}
+fn approve(b) {
+    check(b.call("pbremote_control_request",map{scopes:["keyboard"],max_events:2}).ok,"pending lease");
+    check(b.local.approve("cleanup-fixture-nonce").ok,"local approval");
+}
+for mode in ["normal","throw","false","number","nil","map","reenter"] {
+    let f=fixture(mode);approve(f.bridge);
+    let out=f.bridge.local.stop();
+    let expected=mode=="normal" or mode=="reenter";
+    check(out.stopped and out.ok==expected and out.cleanup_confirmed==expected,"exact cleanup result");
+    check(f.bridge.local.stop().cleanup_confirmed==expected and f.state.closes==1,"single attempt with sticky result");
+    check(not f.bridge.call("pbremote_control_request",map{scopes:["keyboard"]}).ok,"closed session cannot restart");
+    check(not str_contains(json_stringify([out,f.bridge.local.review()]),"PRIVATE"),"private callback error omitted");
+    if mode=="reenter" {
+        check(f.state.nested.stopped and not f.state.nested.cleanup_confirmed,"nested Stop does not claim pending cleanup");
+        check(not f.state.attempt.ok and f.state.effects==0,"reentrant input refused");
+    }
+}
+let f=fixture("effect-failure");approve(f.bridge);
+let out=f.bridge.call("pbremote_desktop_input",map{kind:"key",payload:map{text:"once"}});
+check(not out.ok and f.state.effects==1 and f.state.closes==1,"failed effect closes backend");
+check(not f.bridge.call("pbremote_desktop_input",map{kind:"key",payload:map{text:"retry"}}).ok and f.state.effects==1,"no replay");
+f=fixture("effect-stop");approve(f.bridge);
+let interrupted=f.bridge.call("pbremote_desktop_input",map{kind:"key",payload:map{text:"once"}});
+check(not interrupted.ok and f.state.closes==1 and f.bridge.local.status().cleanup_confirmed,"cleanup deferred until executor returns");
+f=fixture("normal");let p=Protocol.new(f.bridge);p.disconnect();p.disconnect();
+check(f.state.closes==1 and f.bridge.local.status().cleanup_confirmed,"disconnect owns cleanup");
+f=fixture("normal");
+check(f.bridge.call("pbremote_desktop_stop").ok and f.state.closes==1,"public Stop owns cleanup");
+f=fixture("normal");
+check(not f.bridge.call("pbremote_control_request",map{scopes:["keyboard"],input_cleanup:"remote"}).ok and f.state.closes==1,"remote arguments cannot select cleanup");
+for invalid in [false,true,1,"close",map{},[]] {
+    check((try Bridge.new(Desktop,map{input_cleanup:invalid}) catch nil)==nil,"malformed local callback refused");
+}
+print "desktop_cleanup_pass";

@@ -2,6 +2,9 @@
 // Discovery uses a local PID and child indexes, without explicit label/text queries.
 let Implementations=import("src/implementation_switch.sapp");
 let Lifetime=import("src/desktop_target_lifetime.sapp");
+// GObject type registrations outlive a dlclose. Keep this one ABI mapping for
+// the worker lifetime and require a fresh worker after any native open attempt.
+let native_lifetime=map{attempted:false,library:nil};
 fn integer(v,low,high) { return type(v)=="number" and v>=low and v<=high and v==num_floor(v); }
 fn valid_bus_address(value) {
     if type(value)!="string" or len(value)<12 or len(value)>4096 or not str_starts_with(value,"unix:path=/") { return false; }
@@ -116,14 +119,17 @@ fn new(native) {
 fn open_native() {
     if platform()!="linux" { throw "text accessibility backend unavailable"; }
     if not valid_bus_address(env_get("AT_SPI_BUS_ADDRESS")) { throw "one explicit local accessibility bus required"; }
-    let lib=ffi_load(cwd()+"/transport/desktop_text_abi.so");let state=map{closed:false};
+    if native_lifetime.attempted { throw "text backend requires a fresh worker"; }
+    native_lifetime.attempted=true;
+    let lib=ffi_load(cwd()+"/transport/desktop_text_abi.so");native_lifetime.library=lib;
+    let state=map{closed:false};
     let owner=try ffi_call_typed(lib,"pbtext_open","->i64",[]) catch 0;
-    if owner==0 { ffi_close(lib);throw "explicit local accessibility bus unavailable or already owned"; }
+    if owner==0 { throw "explicit local accessibility bus unavailable or already owned"; }
     fn call(name,sig,args) { if state.closed { throw "text backend closed"; }return ffi_call_typed(lib,"pbtext_"+name,sig,args); }
     fn close() {
         if not state.closed {
             state.closed=true;let ok=try ffi_call_typed(lib,"pbtext_close","i64->i64",[owner]) catch 0;
-            ffi_close(lib);if ok!=1 { throw "native text cleanup unconfirmed"; }
+            if ok!=1 { throw "native text cleanup unconfirmed"; }
         }
     }
     return new(map{root:fn() { return call("root","->i64",[]); },count:fn(p) { return call("count","i64->i64",[p]); },

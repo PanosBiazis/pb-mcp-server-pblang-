@@ -4,7 +4,19 @@ let Bridge = import("src/pbremote_desktop_bridge.sapp");
 let Worker = import("src/desktop_worker.sapp");
 let mode = json_parse(fs_read("worker-fixture.json")).mode;
 let png = base64_decode_bytes("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNgaPj/HwAEggJ/59habAAAAABJRU5ErkJggg==");
+fn native_wait() {
+    let library=ffi_load("libc.so.6");
+    let pid=ffi_call_typed(library,"getpid","->i32",[]);
+    fs_write("fixture-native.json",json_stringify(map{pid:pid}));
+    ffi_call_typed(library,"pause","->i32",[]);
+    ffi_close(library);
+    throw "Native wait returned unexpectedly";
+}
 let bridge = Bridge.new(Desktop, map{
+    input_cleanup: fn() {
+        if mode=="cleanup-native-hang" { native_wait(); }
+        return true;
+    },
     context_provider: fn() {
         if mode == "context-hang" { fs_write("fixture-started", "context"); sleep_ms(60000); }
         return nil;
@@ -26,6 +38,8 @@ let bridge = Bridge.new(Desktop, map{
             fs_write("fixture-temp", env_get("TMPDIR") + "/quota");
         }
         if mode == "input-hang" { sleep_ms(60000); }
+        if mode == "native-hang" { native_wait(); }
+        if mode == "cleanup-native-hang" { return map{ok:false}; }
         if mode == "child-hang" {
             proc_spawn_wait("/usr/bin/python3", ["-I", "-B", "-c",
                 "import os,time,pathlib;pathlib.Path('fixture-child').write_text(str(os.getpid()));time.sleep(60)"]);

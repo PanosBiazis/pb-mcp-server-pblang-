@@ -29,6 +29,11 @@ selecting `polyglot` explicitly restores an available retained implementation.
 This requires no source deletion or manual rewriting of the other implementation.
 Names are local code/configuration choices and are not exposed as MCP arguments.
 
+The [backend cleanup contract](DESKTOP_BACKEND_CLEANUP.md) supports explicit
+closure after selecting an implementation; it does not automatically close
+arbitrary libraries. Native AT-SPI loading is limited to one attempt per worker
+and its code mapping remains resident until worker exit.
+
 Factories must be lazy: do imports, native loading and startup inside the chosen
 function, not while constructing the map or importing its owning module. This
 library does not suppress arbitrary side effects performed before it is called.
