@@ -1,0 +1,29 @@
+let Enrollment = import("src/desktop_enrollment.sapp");
+fn check(value, why) { if not value { throw "enrollment: " + why; } }
+check(Enrollment.validate("synthetic-local-code", "synthetic-local-code") == "", "valid code");
+check(Enrollment.validate("ελληνικόςκωδικός", "ελληνικόςκωδικός") == "", "UTF-8 code");
+for pair in [[nil, nil], ["short", "short"], ["synthetic-code", "different-code"],
+    [" padded-code", " padded-code"], ["line\ncode", "line\ncode"],
+    [str_repeat("α", 129), str_repeat("α", 129)]] {
+    check(Enrollment.validate(pair[0], pair[1]) != "", "invalid code rejected");
+}
+let messages = [];
+let ui = Enrollment.new(fn(message) { array_push(messages, message); });
+check(not ui.submit("synthetic-local-code", "synthetic-local-code", true), "not ready");
+ui.receive(map{ event: "ready" });
+check(not ui.submit("synthetic-local-code", "synthetic-local-code", false), "foreground required");
+check(not ui.submit("different-a", "different-b", true) and len(messages) == 0, "mismatch stays local");
+check(ui.submit("synthetic-local-code", "synthetic-local-code", true), "local save admitted");
+check(len(messages) == 1 and messages[0].action == "enroll", "one local message");
+check(not ui.submit("synthetic-local-code", "synthetic-local-code", true), "no duplicate submission");
+check(not str_contains(json_stringify(ui.snapshot()), "synthetic-local-code"), "no code in presentation");
+ui.receive(map{ event: "enrolled" });
+check(ui.snapshot().done, "acknowledged completion");
+ui.cancel(); check(len(messages) == 1, "no cancellation after saved acknowledgement");
+let other = Enrollment.new(fn(message) { array_push(messages, message); });
+other.receive(map{ event: "unexpected" });
+check(other.snapshot().stopped and messages[1].action == "cancel", "unknown message closes setup");
+let extra = Enrollment.new(fn(message) { array_push(messages, message); });
+extra.receive(map{ event: "ready", unexpected: true });
+check(extra.snapshot().stopped, "unexpected properties close setup");
+print "desktop_enrollment_pass";

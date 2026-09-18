@@ -48,7 +48,7 @@ def build(destination, products=None):
                 elif entry.startswith("pbremote:"): copy("pbremote", entry[9:])
                 elif ":" in entry: raise ValueError("undeclared dependency")
                 else: copy(package, entry)
-        for entry in ("tools/desktop_worker.sapp", "tools/desktop_operator.sapp"):
+        for entry in ("tools/desktop_worker.sapp", "tools/desktop_operator.sapp", "tools/desktop_enrollment.sapp"):
             copy("pb-mcp-server", entry)
         copy("pblang", "tools/pblock.sapp")
         binary = stage / "pblang/target/release/pblang"; binary.parent.mkdir(parents=True)
@@ -76,7 +76,7 @@ def build(destination, products=None):
             "-Wl,-z,relro,-z,now", str(products / "pb-mcp-server/transport/operator_gtk_abi.c"),
             "-Wl,--no-as-needed", "-l:libgtk-4.so.1", "-o", str(native)], env=env, check=True, timeout=30)
         (stage / "transport").mkdir()
-        for name in ("desktop_launch.py", "desktop_guard.py"):
+        for name in ("desktop_launch.py", "desktop_guard.py", "desktop_enroll.py"):
             shutil.copy2(products / "pb-mcp-server/transport" / name, stage / "transport" / name)
         # Build outputs other than the retained runtime are not launch inputs.
         for name in ("pbremote", "pb-mcp-server"):

@@ -2,8 +2,8 @@
 
 Status: release assembly, external inventory pinning and a fixed Linux x86_64
 launcher are implemented. Whole-process tests use real PBLang/GTK/PBRemote on a
-private authenticated Xvfb display. Local enrollment and Codex desktop activation
-are not yet installed. Existing offline tools are unchanged; no API key, listener,
+private authenticated Xvfb display. [Local enrollment](DESKTOP_ENROLLMENT.md) now
+passes integrated tests. Codex desktop activation remains pending. Existing offline tools are unchanged; no API key, listener,
 tunnel, EnterpriseOrg server or external deployment is involved.
 
 ## Release and process boundary
@@ -126,7 +126,8 @@ Buffered elapsed samples were 59.86, 59.37, 56.50, 58.68, 60.06 ms; streaming
 samples were 26.70, 27.05, 26.46, 26.63, 27.75 ms. Five samples do not establish
 reliable tail latency, cold-disk performance or behavior on other hardware.
 
-Remaining before installation: local enrollment UI, explicit client registration,
-current-host checks and end-to-end discovery from Codex. Other operating systems,
+An inactive local Codex registration is now installed. Remaining before activation:
+completed user enrollment, stronger containment, current-host checks and
+end-to-end discovery from Codex. Other operating systems,
 browser/docs/service integrations, further AI and Graphify features remain part
 of the original unfinished scope. No complete-implementation claim is made.

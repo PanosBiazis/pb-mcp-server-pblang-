@@ -52,7 +52,6 @@ def run():
     with tempfile.TemporaryDirectory(prefix="pb-launch-check-") as temporary:
         stage=Path(temporary);release=stage/"release";report=build(release)
         control=stage/"control";control.mkdir(mode=0o700)
-        token=control/".pb_master_control_unlock";token.write_text("launcher-synthetic-nonce\n");token.chmod(0o600)
         auth=stage/"x.auth";auth.touch(mode=0o600)
         env={"PATH":"/usr/bin:/bin","HOME":str(stage),"LANG":"C.UTF-8"}
         command(["/usr/bin/xauth","-f",str(auth),"add",":9999",".",secrets.token_hex(16)],env)
@@ -65,6 +64,8 @@ def run():
                 display=":"+number.decode();cookie=command(["/usr/bin/xauth","-f",str(auth),"list"],env).split()[-1]
                 command(["/usr/bin/xauth","-f",str(auth),"add",display,".",cookie],env)
                 env.update(DISPLAY=display,XAUTHORITY=str(auth))
+                import verify_desktop_enrollment
+                verify_desktop_enrollment.run(release,report["manifest_sha256"],stage,env,owned_children)
                 target=subprocess.Popen(["/usr/bin/stdbuf","-oL","/usr/bin/xev","-event","keyboard","-name","PB-MCP Synthetic Target","-geometry","200x150+550+420"],env=env,stdout=events,stderr=log,start_new_session=True)
                 target_window=command(["/usr/bin/xdotool","search","--sync","--name","^PB-MCP Synthetic Target$"],env).splitlines()[0]
                 argv=["/usr/bin/python3","-I","-B",str(release/"transport/desktop_launch.py"),report["manifest_sha256"],str(control)]

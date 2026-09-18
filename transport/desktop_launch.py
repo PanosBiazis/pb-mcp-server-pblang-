@@ -32,6 +32,9 @@ REQUIRED = {
     "pb-mcp-server/pblang.toml", "pb-mcp-server/pblang.lock",
     "pbremote/pblang.toml", "pbremote/pblang.lock",
     "pblang/stdlib/master_control.sapp",
+    "transport/desktop_enroll.py", "pb-mcp-server/tools/desktop_enrollment.sapp",
+    "pb-mcp-server/src/desktop_enrollment.sapp", "pb-mcp-server/src/desktop_enrollment_gtk.sapp",
+    "pb-mcp-server/src/desktop_gtk.sapp",
 }
 MAX_TOTAL = 256 * 1024 * 1024
 
@@ -153,6 +156,23 @@ def _display(environment):
     return {"DISPLAY": display, "XAUTHORITY": str(auth)}
 
 
+
+def ui_environment(private, display, environment):
+    ui_env = {"PATH": "/usr/bin:/bin", "HOME": str(private), "LANG": "C.UTF-8", **display,
+              "TMPDIR": str(private), "GDK_BACKEND": "x11", "GSK_RENDERER": "cairo", "LP_NUM_THREADS": "1"}
+    # Use only a local owner-private runtime directory. Never autolaunch a
+    # session bus, connect to TCP D-Bus, or inherit arbitrary GTK modules.
+    runtime = environment.get("XDG_RUNTIME_DIR", "")
+    if runtime:
+        runtime = Path(runtime)
+        if not runtime.is_absolute() or runtime != runtime.resolve(): raise LaunchError("invalid runtime directory")
+        _directory(runtime, 0o700)
+        ui_env["XDG_RUNTIME_DIR"] = str(runtime)
+        ui_env["DBUS_SESSION_BUS_ADDRESS"] = "unix:path=" + str(runtime / "bus")
+    else:
+        ui_env["DBUS_SESSION_BUS_ADDRESS"] = "unix:path=" + str(private / "no-bus")
+    return ui_env
+
 def run(root, expected, control, environment, incoming=0, outgoing=1):
     root = verify(root, expected)
     if not all(stat.S_ISFIFO(os.fstat(fd).st_mode) for fd in (incoming, outgoing)):
@@ -179,19 +199,7 @@ def run(root, expected, control, environment, incoming=0, outgoing=1):
         env = {"PATH": "/usr/bin:/bin", "HOME": str(private), "LANG": "C.UTF-8", **display,
                "PB_MASTER_CONTROL_HOME": str(session_control), "PB_MASTER_CONTROL": "1",
                "PB_MASTER_CONTROL_AUDIT": "events", "PB_INPUT_CONTROL": "1", "PB_INPUT_BACKEND": "x11"}
-        ui_env = {"PATH": "/usr/bin:/bin", "HOME": str(private), "LANG": "C.UTF-8", **display,
-                  "TMPDIR": str(private), "GDK_BACKEND": "x11", "GSK_RENDERER": "cairo", "LP_NUM_THREADS": "1"}
-        # Use only a local owner-private runtime directory. Never autolaunch a
-        # session bus, connect to TCP D-Bus, or inherit arbitrary GTK modules.
-        runtime = environment.get("XDG_RUNTIME_DIR", "")
-        if runtime:
-            runtime = Path(runtime)
-            if not runtime.is_absolute() or runtime != runtime.resolve(): raise LaunchError("invalid runtime directory")
-            _directory(runtime, 0o700)
-            ui_env["XDG_RUNTIME_DIR"] = str(runtime)
-            ui_env["DBUS_SESSION_BUS_ADDRESS"] = "unix:path=" + str(runtime / "bus")
-        else:
-            ui_env["DBUS_SESSION_BUS_ADDRESS"] = "unix:path=" + str(private / "no-bus")
+        ui_env = ui_environment(private, display, environment)
         binary = str(root / "pblang/target/release/pblang"); package = root / "pb-mcp-server"
         left, right = socket.socketpair()
         try:
@@ -208,9 +216,8 @@ def run(root, expected, control, environment, incoming=0, outgoing=1):
             if right is not None: right.close()
 
 
-def main():
-    # Two trusted local arguments only. No worker, module or tool selection.
-    if len(sys.argv) != 3: raise LaunchError("release pin and enrollment directory required")
+
+def configure_process():
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     # The supervisor's soft ceiling is 512 MiB. The hard ceiling leaves room for
     # the fixed GTK child profile; otherwise prlimit cannot start that child.
@@ -219,6 +226,12 @@ def main():
     def terminated(signum, frame): raise LaunchInterrupted()
     signal.signal(signal.SIGTERM, terminated); signal.signal(signal.SIGINT, terminated)
     signal.signal(signal.SIGHUP, terminated)
+
+
+def main():
+    # Two trusted local arguments only. No worker, module or tool selection.
+    if len(sys.argv) != 3: raise LaunchError("release pin and enrollment directory required")
+    configure_process()
     root = Path(__file__).absolute().parent.parent
     run(root, sys.argv[1], sys.argv[2], os.environ)
 

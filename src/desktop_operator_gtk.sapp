@@ -1,39 +1,12 @@
 // GTK4 renderer and temporary libc socket boundary. All policy is PBLang.
 // fd 0 must be the dedicated inherited operator socket, never MCP stdin.
 let Operator = import("src/desktop_operator.sapp");
-fn _library(name) {
-    for arch in ["x86_64-linux-gnu", "aarch64-linux-gnu"] {
-        for prefix in ["/usr/lib/", "/lib/"] {
-            let path = prefix + arch + "/" + name;
-            if fs_exists(path) { return ffi_load(path); }
-        }
-    }
-    throw "required system UI library is unavailable";
-}
+let GTK = import("src/desktop_gtk.sapp");
 fn run() {
-    if platform() != "linux" { throw "verified operator backend requires Linux"; }
-    let gtk = _library("libgtk-4.so.1"); let glib = _library("libglib-2.0.so.0");
-    let libc = _library("libc.so.6");
-    let abi = ffi_load(cwd() + "/transport/operator_gtk_abi.so");
-    fn g(name, signature, args) {
-        // GTK gboolean is a C int, not the C _Bool ABI used by the host's bool.
-        let native_args = [];
-        for arg in args {
-            if type(arg) == "bool" {
-                if arg { array_push(native_args, 1); } else { array_push(native_args, 0); }
-            } else { array_push(native_args, arg); }
-        }
-        let native_signature = str_replace_all(signature, "bool", "i32");
-        if str_ends_with(signature, "->void") {
-            return ffi_call_typed(abi, "pbui_" + name, str_replace_all(native_signature, "->void", "->i32"), native_args);
-        }
-        if str_ends_with(signature, "->bool") { return ffi_call_typed(gtk, name, native_signature, native_args) != 0; }
-        return ffi_call_typed(gtk, name, signature, args);
-    }
-    fn c(name, signature, args) { return ffi_call_typed(libc, name, signature, args); }
+    let native = GTK.open(); let g = native.g; let c = native.c;
     fn send(message) {
         let text = json_stringify(message) + "\n"; let size = len(str_to_bytes(text));
-        if size > 4096 or ffi_call_typed(abi, "pbui_send", "string->i64", [text]) != size {
+        if size > 4096 or native.send_bytes(text) != size {
             throw "operator pipe unavailable";
         }
     }
@@ -86,7 +59,7 @@ fn run() {
         while not model.snapshot().stopped {
             phase = "events";
             for iteration 16 {
-                if ffi_call_typed(glib, "g_main_context_iteration", "ptr,i32->i32", [0, 0]) == 0 { break; }
+                if native.iterate() == 0 { break; }
             }
             let visible = g("gtk_widget_get_visible", "ptr->bool", [window]);
             let surface = g("gtk_native_get_surface", "ptr->ptr", [window]);
@@ -99,11 +72,11 @@ fn run() {
             let foreground = shown and g("gtk_window_is_active", "ptr->bool", [window]);
             phase = "receive";
             c("memset", "ptr,i32,i64->ptr", [buffer, 0, 4097]);
-            let count = ffi_call_typed(abi, "pbui_receive", "ptr->i64", [buffer]);
+            let count = native.receive(buffer);
             if count == 0 { model.stop(); break; }
             if count > 0 {
                 if count > 4096 { throw "operator read overflow"; }
-                let chunk = ffi_call_typed(abi, "pbui_text", "ptr->string", [buffer]);
+                let chunk = native.text(buffer);
                 if len(str_to_bytes(chunk)) != count or len(pending) + len(chunk) > 16384 { throw "invalid operator frame"; }
                 pending = pending + chunk;
                 let newline = str_index_of(pending, "\n");
@@ -151,7 +124,7 @@ fn run() {
     model.stop();
     if resources.window != 0 { try g("gtk_window_destroy", "ptr->void", [resources.window]) catch nil; }
     if resources.buffer != 0 { try c("free", "ptr->void", [resources.buffer]) catch nil; }
-    ffi_close(abi); ffi_close(libc); ffi_close(glib); ffi_close(gtk);
+    native.close();
     if not ok { throw "local operator closed after a UI or channel failure: " + phase; }
 }
 export run;
