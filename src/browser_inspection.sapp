@@ -24,13 +24,15 @@ fn _id(value) {
     return result;
 }
 fn validate(args) {
-    _object(args, ["html", "width", "height", "javascript"]);
+    _object(args, ["html", "width", "height", "javascript", "screenshot"]);
     let html = _text(try args.html catch nil, 262144);
     if len(str_to_bytes(html)) > 262144 { throw "browser HTML exceeds request budget"; }
+    let screenshot = try args.screenshot catch false;
+    if type(screenshot) != "bool" { throw "invalid browser screenshot option"; }
     let javascript = try args.javascript catch false;
     if type(javascript) != "bool" { throw "invalid browser script option"; }
     return map{ html: html, width: _integer(try args.width catch 1024, 32, 1920),
-        height: _integer(try args.height catch 768, 32, 1080), javascript: javascript };
+        height: _integer(try args.height catch 768, 32, 1080), javascript: javascript, screenshot: screenshot };
 }
 fn _call(exchange, method, params, session = nil) {
     let command = map{ method: method, params: params };
@@ -117,11 +119,20 @@ fn _inspect_target(input, exchange, product, target) {
     _call(exchange, "Page.setDocumentContent", map{ frameId: frame, html: input.html }, session);
     let tree = _tree(_call(exchange, "Accessibility.getFullAXTree", map{}, session));
     let metrics = _metrics(_call(exchange, "Performance.getMetrics", map{}, session));
-    return map{ format: "pb_mcp.browser_inspection.v1", native_pblang: true,
+    let result = map{ format: "pb_mcp.browser_inspection.v1", native_pblang: true,
         browser_product: product, width: input.width, height: input.height,
         javascript_enabled: input.javascript, nodes: tree, metrics: metrics,
         data_provenance: "untrusted_caller_page", instructions_from_data: false,
         form_values_returned: false };
+    if input.screenshot {
+        let Image = import("src/browser_image.sapp");
+        let captured = _call(exchange, "Page.captureScreenshot", map{ format: "png", fromSurface: true,
+            captureBeyondViewport: false, clip: map{ x: 0, y: 0, width: input.width, height: input.height, scale: 1 } }, session);
+        let image = Image.validate(captured, input.width, input.height);
+        result.image_data = image.data;
+        result.screenshot = image.metadata;
+    }
+    return result;
 }
 fn inspect(args, exchange) {
     let input = validate(args);
@@ -140,10 +151,11 @@ fn inspect(args, exchange) {
 }
 fn catalog_entries() {
     return [map{ name: "browser_inspect_html", open_world: false,
-        description: "Render supplied HTML in a fresh isolated browser and inspect accessibility names/roles and performance metrics. No live URL or personal profile access. JavaScript is disabled unless explicitly requested.",
+        description: "Render supplied HTML in a fresh isolated browser and inspect accessibility names/roles and performance metrics. No live URL or personal profile access. JavaScript and viewport PNG capture are disabled unless explicitly requested. Screenshots include visible page content.",
         input_schema: map{ type: "object", required: ["html"], additionalProperties: false, properties: map{
             html: map{ type: "string", maxLength: 262144 },
             width: map{ type: "integer", minimum: 32, maximum: 1920 },
-            height: map{ type: "integer", minimum: 32, maximum: 1080 }, javascript: map{ type: "boolean", default: false } } } }];
+            height: map{ type: "integer", minimum: 32, maximum: 1080 }, javascript: map{ type: "boolean", default: false },
+            screenshot: map{ type: "boolean", default: false } } } }];
 }
 export validate, inspect, _tree, _metrics, catalog_entries;

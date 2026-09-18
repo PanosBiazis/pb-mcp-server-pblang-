@@ -109,6 +109,66 @@ class BrowserMCPTests(unittest.TestCase):
             self.assertTrue(result['target_closed'])
             self.assertEqual([n['name'] for n in result['nodes'] if n['role'] == 'button'], [expected])
             self.assertNotIn('PRIVATE_FORM_VALUE', json.dumps(result))
+            self.assertNotIn('screenshot', result)
+            self.assertEqual([c['type'] for c in response['content']], ['text'])
+
+    def workers(self, p):
+        children = set()
+        for task in Path(f'/proc/{p.pid}/task').glob('*/children'):
+            try: children.update(task.read_text().split())
+            except FileNotFoundError: pass
+        workers = []
+        for pid in children:
+            try:
+                if Path(os.readlink(f'/proc/{pid}/exe')).name == 'pblang': workers.append(int(pid))
+            except FileNotFoundError: pass
+        return workers
+
+    def test_cancel_during_png_validation(self):
+        p = self.launch()
+        self.send(p, {'jsonrpc': '2.0', 'id': 2, 'method': 'tools/call', 'params': {
+            'name': 'browser_inspect_html', 'arguments': {'html': '<body style="background:#124080">Image</body>',
+            'width': 1920, 'height': 1080, 'screenshot': True}}})
+        scope, pids = self.scope(p)
+        until = time.monotonic() + 5
+        observed = False
+        while time.monotonic() < until:
+            for pid in self.workers(p):
+                try:
+                    fields = dict(line.split(':', 1) for line in Path(f'/proc/{pid}/status').read_text().splitlines() if ':' in line)
+                    if int(fields['VmRSS'].split()[0]) > 100000: observed = True
+                except (FileNotFoundError, KeyError): pass
+            if observed: break
+            time.sleep(.01)
+        self.assertTrue(observed, 'PNG validation allocation not observed')
+        self.send(p, {'jsonrpc': '2.0', 'method': 'notifications/cancelled', 'params': {'requestId': 2}})
+        self.empty(scope, pids)
+        self.send(p, {'jsonrpc': '2.0', 'id': 3, 'method': 'ping'})
+        self.assertEqual(self.read(p)['id'], 3)
+        self.call(p, 4); self.assertFalse(self.read(p)['result']['isError'])
+
+    def test_viewport_screenshot_and_pixel_content(self):
+        import base64
+        import io
+        from PIL import Image
+        p = self.launch()
+        html = "<style>html,body{margin:0;background:#124080;color:white}h1{padding:20px}</style><h1>PB-MCP Preview</h1>"
+        for identifier, width, height in [(2, 640, 360), (3, 1920, 1080)]:
+            self.send(p, {'jsonrpc': '2.0', 'id': identifier, 'method': 'tools/call', 'params': {
+                'name': 'browser_inspect_html', 'arguments': {'html': html, 'width': width, 'height': height, 'screenshot': True}}})
+            result = self.read(p)['result']; self.assertFalse(result['isError'])
+            self.assertEqual([c['type'] for c in result['content']], ['text', 'image'])
+            image = result['content'][1]; self.assertEqual(image['mimeType'], 'image/png')
+            metadata = result['structuredContent']['screenshot']
+            self.assertTrue(metadata['contains_visible_page_content'])
+            self.assertNotIn('image_data', result['structuredContent'])
+            self.assertNotIn(image['data'], result['content'][0]['text'])
+            data = base64.b64decode(image['data'], validate=True)
+            self.assertEqual(len(data), metadata['bytes']); self.assertLessEqual(len(data), 1048576)
+            decoded = Image.open(io.BytesIO(data)); decoded.load()
+            self.assertEqual(decoded.size, (width, height))
+            self.assertEqual(decoded.convert('RGB').getpixel((0, 0)), (18, 64, 128))
+            self.assertEqual(self.workers(p), [], 'image worker should release its allocator before success')
 
     def test_invalid_arguments_then_valid(self):
         p = self.launch()

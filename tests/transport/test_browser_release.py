@@ -28,11 +28,11 @@ class BrowserReleaseTests(unittest.TestCase):
                 guard.pinned_command(release, first["manifest_sha256"])
                 with self.assertRaises(ValueError): guard.pinned_command(release, "0" * 64)
                 inventory = json.loads(manifest)
-                self.assertEqual(len(inventory), 14)
+                self.assertEqual(len(inventory), 17)
                 self.assertEqual(set(inventory) | {"SHA256.json"},
                                  {p.relative_to(release).as_posix() for p in release.rglob("*") if p.is_file()})
                 lock = tomllib.loads((release / "pblang.lock").read_text())
-                self.assertFalse(lock.get("dependencies"))
+                self.assertEqual(lock["dependencies"]["stdlib"]["path"], "stdlib")
                 self.assertNotIn(temporary, (release / "pblang.lock").read_text())
                 with self.assertRaises(ValueError): builder.build(release)
                 self.assertEqual((release / "SHA256.json").read_bytes(), manifest)

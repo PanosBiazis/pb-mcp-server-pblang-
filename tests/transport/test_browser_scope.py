@@ -6,16 +6,19 @@ import threading
 from unittest.mock import Mock, patch
 import tempfile
 import unittest
+import types
 
 ROOT = Path(__file__).resolve().parents[2]
-spec = importlib.util.spec_from_file_location("browser_scope", ROOT / "transport/browser_scope.py")
-S = importlib.util.module_from_spec(spec); spec.loader.exec_module(S)
+spec = importlib.util.spec_from_file_location("browser_polyglot_builder", ROOT / "tools/build_browser_release.py")
+builder = importlib.util.module_from_spec(spec); spec.loader.exec_module(builder)
+S = types.ModuleType("browser_scope"); S.__file__ = str(ROOT / "transport/browser_scope.py")
+exec(compile(builder.extract_boundaries()["browser_scope"], S.__file__, "exec"), S.__dict__)
 
 
 class BrowserPolicyTests(unittest.TestCase):
     def test_strict_arguments(self):
         for args in (None, {}, {"html": "x", "url": "https://localhost"}, {"html": "x", "width": True},
-                     {"html": "x", "width": 1}, {"html": "x", "height": 1081}, {"html": "x", "javascript": 1},
+                     {"html": "x", "width": 1}, {"html": "x", "height": 1081}, {"html": "x", "javascript": 1}, {"html": "x", "screenshot": 1},
                      {"html": "β" * 131073}):
             with self.assertRaises(ValueError): S.arguments(args)
         self.assertEqual(S.arguments({"html": "x"})["javascript"], False)
@@ -112,6 +115,21 @@ class BrowserPolicyTests(unittest.TestCase):
             (scope.cgroup / "cgroup.events").write_text("populated 0\nfrozen 0\n")
             with patch.object(S.subprocess, "run", return_value=Mock(returncode=3)): scope.stop()
             self.assertTrue(scope.stopped)
+
+    def test_screenshot_requires_explicit_grant_and_exact_viewport(self):
+        command = {"method": "Page.captureScreenshot", "params": {"format": "png", "fromSurface": True,
+                   "captureBeyondViewport": False, "clip": {"x": 0, "y": 0, "width": 1024, "height": 768, "scale": 1}}, "sessionId": "session"}
+        scope = self.fake(); scope.step = 10; scope.session = "session"
+        with self.assertRaises(ValueError): scope.exchange(command, 11)
+        self.assertEqual(scope.started, 0)
+        scope.args["screenshot"] = True
+        scope.methods = S.METHODS[:-1] + ["Page.captureScreenshot"] + S.METHODS[-1:]
+        for params in (dict(command["params"], captureBeyondViewport=True), dict(command["params"], format="jpeg"),
+                       dict(command["params"], clip={"x": 0, "y": 0, "width": 1920, "height": 1080, "scale": 1})):
+            with self.assertRaises(ValueError): scope.exchange(dict(command, params=params), 11)
+        scope.exchange(command, 11)
+        self.assertEqual(scope.step, 11)
+        with self.assertRaises(ValueError): scope.exchange(command, 12)
 
 
 if __name__ == "__main__": unittest.main()

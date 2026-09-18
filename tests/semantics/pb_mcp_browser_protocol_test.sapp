@@ -1,6 +1,6 @@
 let P = import("src/browser_protocol.sapp");
 fn expect(value, message) { if not value { throw message; } }
-let calls = 0;
+let calls = 0; let image_data = "iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAIAAAD8GO2jAAAAKElEQVR4nO3NsQ0AAAzCMP5/un0CNkuZ41wybXsHAAAAAAAAAAAAxR4yw/wuPL6QkAAAAABJRU5ErkJggg==";
 fn transport(command) {
     calls = calls + 1;
     if command.method == "Browser.getVersion" { return map{ protocolVersion: "1.3", product: "HeadlessChrome/fixture" }; }
@@ -8,6 +8,7 @@ fn transport(command) {
     if command.method == "Target.attachToTarget" { return map{ sessionId: "session" }; }
     if command.method == "Page.getFrameTree" { return map{ frameTree: map{ frame: map{ id: "frame" } } }; }
     if command.method == "Accessibility.getFullAXTree" { return map{ nodes: [map{ nodeId: "root", ignored: false, role: map{ value: "RootWebArea" }, name: map{ value: "Fixture" } }] }; }
+    if command.method == "Page.captureScreenshot" { return map{ data: image_data }; }
     if command.method == "Performance.getMetrics" { return map{ metrics: [] }; }
     if command.method == "Target.closeTarget" { return map{ success: true }; }
     return map{};
@@ -30,4 +31,11 @@ expect(not inspected.result.isError and inspected.result.structuredContent.targe
 expect(calls == 11, "bounded command sequence");
 expect(P.handle(map{ jsonrpc: "2.0", id: true, method: "ping" }, transport).error.code == -32600, "boolean request ID rejected");
 expect(request("unknown", map{}).error.code == -32601, "unknown method rejected");
+let shot = request("tools/call", map{ name: "browser_inspect_html", arguments: map{ html: "<h1>Fixture</h1>", width: 32, height: 32, screenshot: true } }).result;
+expect(not shot.isError and len(shot.content) == 2 and shot.content[1].type == "image" and shot.content[1].mimeType == "image/png", "real MCP image block");
+expect(shot.content[1].data == image_data and not map_has(shot.structuredContent, "image_data") and not str_contains(shot.content[0].text, image_data), "no duplicate image payload");
+expect(calls == 23, "one additional screenshot command");
+image_data = "invalid";
+expect(request("tools/call", map{ name: "browser_inspect_html", arguments: map{ html: "x", width: 32, height: 32, screenshot: true } }).result.isError, "invalid screenshot cannot become success");
+expect(calls == 35, "failed screenshot still closes the target");
 print "pb_mcp_browser_protocol_pass";

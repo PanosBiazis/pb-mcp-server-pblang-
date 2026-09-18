@@ -1,3 +1,7 @@
+// PBLang polyglot OS boundary. Build emits the Python artifact; do not run as a plain PBLang entry.
+let boundary_language = "python";
+export boundary_language;
+@python {
 """Owned browser scope, bounded CDP channel and exact inspection command policy."""
 import importlib.util
 import json
@@ -19,17 +23,17 @@ METHODS = ["Browser.getVersion", "Target.createTarget", "Target.attachToTarget",
 
 
 def arguments(value):
-    if type(value) is not dict or not set(value) <= {"html", "width", "height", "javascript"}:
+    if type(value) is not dict or not set(value) <= {"html", "width", "height", "javascript", "screenshot"}:
         raise ValueError("invalid browser arguments")
     if type(value.get("html")) is not str or len(value["html"].encode("utf-8")) > 262144:
         raise ValueError("invalid browser HTML")
     out = {"html": value["html"], "width": value.get("width", 1024), "height": value.get("height", 768),
-           "javascript": value.get("javascript", False)}
+           "javascript": value.get("javascript", False), "screenshot": value.get("screenshot", False)}
     for name, upper in (("width", 1920), ("height", 1080)):
         number = out[name]
         if type(number) not in (int, float) or not 32 <= number <= upper or int(number) != number:
             raise ValueError("invalid browser dimension")
-    if type(out["javascript"]) is not bool:
+    if type(out["javascript"]) is not bool or type(out["screenshot"]) is not bool:
         raise ValueError("invalid browser script permission")
     return out
 
@@ -46,6 +50,7 @@ class BrowserScope:
     def __init__(self, root, engine, version, args, deadline):
         self.root = Path(root); self.engine = Path(engine); self.version = version
         self.args = arguments(args); self.deadline = deadline
+        self.methods = METHODS[:-1] + (["Page.captureScreenshot"] if self.args["screenshot"] else []) + METHODS[-1:]
         self.unit = "pb-mcp-browser-" + uuid.uuid4().hex
         self.env = {"PATH": "/usr/bin:/bin", "XDG_RUNTIME_DIR": "/run/user/" + str(os.getuid())}
         self.process = None; self.cancelled = False; self.lock = threading.Lock()
@@ -198,14 +203,17 @@ class BrowserScope:
             raise ValueError("invalid browser command sequence")
         method = command.get("method")
         closing = method == "Target.closeTarget" and self.target is not None
-        if self.step >= len(METHODS) or (method != METHODS[self.step] and not closing):
+        if self.step >= len(self.methods) or (method != self.methods[self.step] and not closing):
             raise ValueError("browser command order mismatch")
         params = {"Browser.getVersion": {}, "Target.createTarget": {"url": "about:blank"},
             "Target.attachToTarget": {"targetId": self.target, "flatten": True},
             "Emulation.setDeviceMetricsOverride": {"width": self.args["width"], "height": self.args["height"], "deviceScaleFactor": 1, "mobile": False},
             "Emulation.setScriptExecutionDisabled": {"value": not self.args["javascript"]}, "Performance.enable": {},
             "Page.getFrameTree": {}, "Page.setDocumentContent": {"frameId": self.frame, "html": self.args["html"]},
-            "Accessibility.getFullAXTree": {}, "Performance.getMetrics": {}, "Target.closeTarget": {"targetId": self.target}}[method]
+            "Accessibility.getFullAXTree": {}, "Performance.getMetrics": {},
+            "Page.captureScreenshot": {"format": "png", "fromSurface": True, "captureBeyondViewport": False,
+                "clip": {"x": 0, "y": 0, "width": self.args["width"], "height": self.args["height"], "scale": 1}},
+            "Target.closeTarget": {"targetId": self.target}}[method]
         expected = {"method": method, "params": params}
         if method not in METHODS[:3] and method != "Target.closeTarget":
             expected["sessionId"] = self.session
@@ -248,3 +256,4 @@ class BrowserScope:
                 raise ValueError("browser target close failed")
             self.closed = True
         return result
+}

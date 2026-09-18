@@ -1,3 +1,7 @@
+// PBLang polyglot OS boundary. Build emits the Python artifact; do not run as a plain PBLang entry.
+let boundary_language = "python";
+export boundary_language;
+@python {
 """Local isolated-browser MCP transport. No arbitrary target or CDP entry point."""
 import functools
 import hashlib
@@ -22,6 +26,7 @@ E = load("browser_engine")
 G.REQUEST_SECONDS = 20
 G.OUTPUT_BYTES = 4194304
 FILES = {"pblang", "pblang.toml", "pblang.lock", "src/browser_inspection.sapp", "src/browser_protocol.sapp",
+    "src/browser_image.sapp", "src/desktop_png.sapp", "stdlib/flate.sapp",
     "tools/browser_stdio.sapp", "transport/stdio_guard.py", "transport/browser_guard.py", "transport/browser_scope.py",
     "transport/browser_engine.py", "transport/browser_frontend.py", "transport/browser_bootstrap.py",
     "transport/browser_worker.py", "transport/documentation_child.py"}
@@ -79,7 +84,14 @@ class BrowserJob(G.Job):
                 body = self.process.stdout.readline(G.OUTPUT_BYTES + 1)
         finally:
             if self.scope is not None:
-                self.scope.dispose()
+                try:
+                    self.scope.dispose()
+                finally:
+                    # PNG validation can grow the interpreter allocator. This
+                    # stateless worker is retired before returning an image so
+                    # a large screenshot cannot retain that RAM while idle.
+                    if self.scope.args["screenshot"]:
+                        G.Job.stop(self)
 
 
 def pinned_command(root, pin):
@@ -117,3 +129,4 @@ def main():
 
 if __name__ == "__main__":
     sys.exit(main())
+}
