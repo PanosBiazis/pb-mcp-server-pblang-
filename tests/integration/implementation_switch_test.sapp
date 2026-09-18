@@ -1,0 +1,21 @@
+let Switch = import("src/implementation_switch.sapp");
+fn check(ok,note) { if not ok { throw "implementation switch: "+note; } }
+let state=map{old_calls:0,new_calls:0,failures:0};
+let retained=fn() { state.old_calls=state.old_calls+1;return "retained"; };
+let replacement=fn() { state.new_calls=state.new_calls+1;return "pblang"; };
+let choices=map{polyglot:retained,pblang:replacement};
+check((try Switch.open(false,"polyglot",choices) catch nil)==nil,"disabled retained implementation");
+check(state.old_calls==0 and state.new_calls==0,"disabled means neither factory executes");
+check(Switch.open(true,"pblang",choices)=="pblang" and state.old_calls==0 and state.new_calls==1,"only pure PBLang replacement runs");
+check(Switch.open(true,"polyglot",choices)=="retained" and state.old_calls==1,"explicit restoration does not require deleting replacement");
+for invalid in ["missing","","../polyglot","POLYGLOT",nil,5] {
+ check((try Switch.open(true,invalid,choices) catch nil)==nil,"invalid or unavailable selection");
+}
+for invalid in [nil,"false",0,1] { check((try Switch.open(invalid,"polyglot",choices) catch nil)==nil,"exact enablement type"); }
+check(state.old_calls==1 and state.new_calls==1,"invalid policy runs neither factory");
+let failure=fn() { state.failures=state.failures+1;throw "fixture construction failure"; };
+check((try Switch.open(true,"pblang",map{pblang:failure,polyglot:retained}) catch nil)==nil,"selected failure propagated");
+check(state.failures==1 and state.old_calls==1,"no retry or automatic fallback after uncertain effect");
+check((try Switch.open(true,"pblang",map{pblang:map{}}) catch nil)==nil,"preconstructed object is not lazy");
+check(Switch.open(true,"pblang",map{pblang:replacement,polyglot:nil})=="pblang","inactive implementation not inspected or activated");
+print "implementation_switch_pass";

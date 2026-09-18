@@ -1,0 +1,149 @@
+// Temporary X11 window-lifetime and directed-key ABI. PBLang owns admission.
+let boundary_language = "c";
+export boundary_language;
+@c {
+#include <X11/Xlib.h>
+#include <X11/Xutil.h>
+#include <X11/XKBlib.h>
+#include <X11/keysym.h>
+#include <string.h>
+#include <stdlib.h>
+
+/* One binding per dedicated worker/library instance. No names, network,
+ * arbitrary native symbols, global key injection or fallback are exposed.
+ * X11 and its other local clients remain in the trusted desktop boundary.
+ */
+static Display *target_display;
+static Window target_window, target_root;
+static int target_invalid, target_error, target_owner, target_serial;
+int pbtarget_acquire(void) {
+    if (target_owner || target_serial>=2147483646) return 0;
+    target_owner=++target_serial;target_invalid=0;return target_owner;
+}
+static int fail_x11(Display *d, XErrorEvent *e) {
+    (void)d; (void)e; target_error = 1; return 0;
+}
+static int events_valid(void) {
+    XSync(target_display, False);
+    for (int i=0; i<128 && XPending(target_display); i++) {
+        XEvent e; XNextEvent(target_display, &e);
+        if (e.type==DestroyNotify || e.type==UnmapNotify || e.type==ReparentNotify)
+            target_invalid=1;
+    }
+    if (XPending(target_display) || target_error) target_invalid=1;
+    return !target_invalid;
+}
+static int usable(void) {
+    XWindowAttributes a;
+    if (!events_valid() || !XGetWindowAttributes(target_display,target_window,&a)
+        || a.root!=target_root || a.class!=InputOutput || a.map_state!=IsViewable
+        || a.width<1 || a.height<1 || a.width>32768 || a.height>32768) return 0;
+    return !target_error;
+}
+static Window focused_child(void) {
+    Window focus=None, current, root, parent, *children=NULL;
+    int revert; unsigned int count;
+    XGetInputFocus(target_display,&focus,&revert);current=focus;
+    for (int depth=0; depth<16 && current!=None && current!=PointerRoot && current!=target_root; depth++) {
+        if (current==target_window) return focus;
+        int found=XQueryTree(target_display,current,&root,&parent,&children,&count);
+        if (children) { XFree(children);children=NULL; }
+        if (!found || target_error || root!=target_root || parent==current) break;
+        current=parent;
+    }
+    return None;
+}
+int pbtarget_close(int owner) {
+    if (!owner || owner!=target_owner) return 0;
+    if (target_display) {
+        XErrorHandler old=XSetErrorHandler(fail_x11);
+        XCloseDisplay(target_display);target_display=NULL;XSetErrorHandler(old);
+    }
+    target_window=target_root=None;target_invalid=1;target_owner=0;return 1;
+}
+int pbtarget_bind(int owner, unsigned long window) {
+    if (!owner || owner!=target_owner) return 0;
+    /* A live instance cannot silently switch targets, including after failure. */
+    if (target_display || window<=1 || window>0xffffffffUL) return 0;
+    const char *display=getenv("DISPLAY");
+    if (!display || display[0]!=':' || strnlen(display,25)>24) return 0;
+    int digits=0,dots=0;
+    for (const char *p=display+1; *p; p++) {
+        if (*p=='.') { if (!digits || dots++) return 0;digits=0; }
+        else if (*p>='0' && *p<='9') digits++;
+        else return 0;
+    }
+    if (!digits) return 0;
+    target_display=XOpenDisplay(display);if (!target_display) return 0;
+    target_error=0;target_invalid=0;target_window=window;target_root=DefaultRootWindow(target_display);
+    XErrorHandler old=XSetErrorHandler(fail_x11);
+    XGrabServer(target_display);
+    XWindowAttributes a;
+    int ok=window!=target_root && XGetWindowAttributes(target_display,window,&a)
+        && a.root==target_root && a.class==InputOutput && a.map_state==IsViewable;
+    if (ok) XSelectInput(target_display,window,StructureNotifyMask);
+    XSync(target_display,False);ok=ok && !target_error;
+    XUngrabServer(target_display);XSync(target_display,False);XSetErrorHandler(old);
+    if (!ok) { pbtarget_close(owner);return 0; }
+    return 1;
+}
+int pbtarget_status(int owner) {
+    if (!owner || owner!=target_owner) return 0;
+    if (!target_display || target_invalid) return 0;
+    target_error=0;XErrorHandler old=XSetErrorHandler(fail_x11);
+    int ok=usable();XSync(target_display,False);
+    if (!ok || target_error) target_invalid=1;
+    XSetErrorHandler(old);return !target_invalid;
+}
+static int translate(KeySym symbol, KeyCode *code, unsigned int *state) {
+    *code=XKeysymToKeycode(target_display,symbol);
+    if (!*code) return 0;
+    if (XkbKeycodeToKeysym(target_display,*code,0,0)==symbol) { *state=0;return 1; }
+    if (XkbKeycodeToKeysym(target_display,*code,0,1)==symbol) { *state=ShiftMask;return 1; }
+    return 0;
+}
+static int deliver(const KeySym *symbols, size_t count) {
+    if (!target_display || target_invalid || !count || count>256) return 0;
+    KeyCode codes[256];unsigned int states[256];
+    target_error=0;XErrorHandler old=XSetErrorHandler(fail_x11);
+    /* The server is held only for bounded validation/enqueueing. No encoding,
+     * subprocess, sleep or client event handling runs while it is held. This
+     * closes the focus/destroy race with other connections. Enqueued events
+     * name the exact focused descendant; they never use InputFocus/PointerWindow.
+     */
+    XGrabServer(target_display);
+    int ok=usable();Window destination=ok?focused_child():None;
+    ok=ok && destination!=None && !target_error;
+    for (size_t i=0;ok && i<count;i++) ok=translate(symbols[i],&codes[i],&states[i]);
+    XSync(target_display,False);ok=ok && !target_error;
+    for (size_t i=0;ok && i<count;i++) {
+        XEvent e;memset(&e,0,sizeof(e));
+        e.xkey.display=target_display;e.xkey.window=destination;e.xkey.root=target_root;
+        e.xkey.same_screen=True;e.xkey.keycode=codes[i];e.xkey.state=states[i];
+        e.xkey.type=KeyPress;ok=XSendEvent(target_display,destination,False,KeyPressMask,&e)!=0;
+        e.xkey.type=KeyRelease;
+        if (ok) ok=XSendEvent(target_display,destination,False,KeyReleaseMask,&e)!=0;
+    }
+    XSync(target_display,False);ok=ok && !target_error;
+    XUngrabServer(target_display);XSync(target_display,False);
+    if (!ok || target_error) target_invalid=1;
+    XSetErrorHandler(old);return !target_invalid;
+}
+int pbtarget_text(int owner, const char *text) {
+    if (!owner || owner!=target_owner) return 0;
+    size_t n=strnlen(text,257);if (!n || n>256) return 0;
+    KeySym symbols[256];
+    for (size_t i=0;i<n;i++) {
+        unsigned char c=(unsigned char)text[i];if (c<32 || c>126) return 0;
+        symbols[i]=c;
+    }
+    return deliver(symbols,n);
+}
+int pbtarget_key(int owner, int key) {
+    if (!owner || owner!=target_owner) return 0;
+    static const KeySym keys[]={XK_Return,XK_BackSpace,XK_Delete,XK_Tab,XK_Escape,
+        XK_Left,XK_Right,XK_Up,XK_Down,XK_Home,XK_End,XK_space,XK_Page_Up,XK_Page_Down};
+    if (key<0 || (size_t)key>=sizeof(keys)/sizeof(keys[0])) return 0;
+    return deliver(&keys[key],1);
+}
+}

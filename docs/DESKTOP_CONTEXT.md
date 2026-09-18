@@ -95,6 +95,11 @@ and contain no GTK library.
 
 ## Still unfinished
 
+An [experimental window-bound keyboard backend](DESKTOP_WINDOW_TARGET.md) now
+tests lifetime, focus and XID-reuse rejection. It is disabled by default, absent
+from the installed release, and fails actual GTK4 text-consumption acceptance.
+It does not complete the target-selection/enforcement requirement below.
+
 This observes a changing environment; it does not restrict input or capture to
 a chosen monitor/application. Actual target selection and per-action enforcement,
 integrated Codex video playback, verified model identity, personal-desktop/model-issued tool
