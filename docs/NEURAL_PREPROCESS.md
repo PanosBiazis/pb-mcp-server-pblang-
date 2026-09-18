@@ -3,7 +3,7 @@
 `src/neural_preprocess.sapp` provides three independent PBLang functions for
 direct application calls. As of 2026-09-18 they are also registered as
 `neural_minmax_fit`, `neural_minmax_transform`, and `neural_softmax` in the
-normal MCP catalog and installed seven-tool offline deployment. No extra tool
+normal MCP catalog and installed nine-tool offline deployment. No extra tool
 filesystem, network, process, model-loading or desktop access is enabled.
 
 | Function | Input | Output |
@@ -91,3 +91,7 @@ specialist review or a claim of general production readiness. Desktop/master
 control, service adapters, broader neural features, other operating systems and
 ChatGPT setup remain separate work. The OpenAI Platform setup page currently
 requires user sign-in; no tunnel was created.
+
+For one explicit dense-layer parameter update after preprocessing, see
+[NEURAL_TRAINING.md](NEURAL_TRAINING.md). Calibration is still never silently
+refitted and training does not persist parameters.

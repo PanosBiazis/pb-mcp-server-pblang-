@@ -127,3 +127,17 @@ artifacts. This reuses our own functionality rather than copying foreign project
 code. The broader foreign-source conversion and live navigation/actions remain
 open. See [BROWSER_IMAGES.md](BROWSER_IMAGES.md). No additional disk inventory or
 marketplace scan was performed in this slice.
+
+
+## 2026-09-18: explicit neural training step
+
+The earlier neural-training idea now has an original PBLang mini-batch SGD
+implementation for one dense layer, with linear/ReLU/sigmoid activation and
+half mean squared loss. It is exposed as `neural_dense_train_step` and returns
+new parameters without mutating inputs, persisting a model or collecting data.
+Forty-eight finite-difference reference cases, protocol checks and malformed
+input/budget tests support this specific capability. See
+[NEURAL_TRAINING.md](NEURAL_TRAINING.md). This is not full neural-framework,
+LSTM, automatic dataset intake or GPU/NPU parity. No new disk scan, marketplace
+inventory, third-party source execution or model training on user content was
+performed. The supplied numerical fixtures are synthetic.

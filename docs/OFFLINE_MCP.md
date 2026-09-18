@@ -4,12 +4,13 @@ For generated Python commands below, first [prepare the PBLang maintenance helpe
 
 The guarded local deployment and cancellation contract are documented in
 [GUARDED_STDIO.md](GUARDED_STDIO.md). Neural preprocessing is now included;
-see [NEURAL_PREPROCESS.md](NEURAL_PREPROCESS.md).
+see [NEURAL_PREPROCESS.md](NEURAL_PREPROCESS.md). The separate explicit
+training step is documented in [NEURAL_TRAINING.md](NEURAL_TRAINING.md).
 The normal server also has a separate, explicitly enabled
 [live documentation adapter](DOCUMENTATION_RETRIEVAL.md); it is outside this
 offline profile.
 
-Eight independently implemented PBLang tools are available in the normal server
+Nine independently implemented PBLang tools are available in the normal server
 catalog and through `tools/offline_stdio.sapp`. The latter uses the fixed protocol/knowledge/neural modules and lazily loads
 `src/source_graph.sapp` plus two self-hosted compiler modules for AST extraction.
 See [SOURCE_GRAPH.md](SOURCE_GRAPH.md). It does not
@@ -25,6 +26,7 @@ import the normal router, provider modules, database drivers or desktop bridges.
 | `neural_minmax_transform` | Reuse calibration; explicit clipping | Same matrix bounds; matching calibration widths |
 | `neural_softmax` | Stable normalized weights with temperature | 65,536 finite logits |
 | `neural_dense_forward` | One dense layer, weights indexed by output neuron then input feature; linear/ReLU/stable sigmoid | 1,024 features/neurons; 65,536 multiply-adds total; finite bounded numeric inputs |
+| `neural_dense_train_step` | One explicit mini-batch SGD update; detached new parameters and before/after loss, no persistence | 4,096 samples; 1,024 features/outputs; sample-feature-output product at most 65,536 |
 
 These are per-request MCP admission rules, not limits on the PBLang language,
 compiler, ordinary applications or the size of projects. The transport frame
@@ -52,7 +54,7 @@ text grants permissions or overrides client instructions.
 ## Direct stdio profile (superseded for the Codex installation)
 
 The historical direct profile used three modules, an entrypoint and the retained
-runtime without package dependencies. The current eight-tool release uses
+runtime without package dependencies. The current nine-tool release uses
 `tools/build_offline_release.sapp`, including a fixed compiler dependency and
 portable lock; see GUARDED_STDIO.md.
 It runs PBLang source on the retained host; it is not a Rust-free runtime.
@@ -70,7 +72,7 @@ installation now uses the guarded profile described in GUARDED_STDIO.md:
 
 This is one command; placeholders are replaced by local absolute paths during
 installation. Do not use `--allow-all` or inherit legacy effect-enabling
-variables. The server-owned eight-name allowlist covers discovery and calls;
+variables. The server-owned nine-name allowlist covers discovery and calls;
 client-side filtering alone is not an authorization boundary. No principal is
 read from the environment. Unknown methods/tools, malformed IDs, additional
 tool properties and unsupported shapes fail without echoing argument values
