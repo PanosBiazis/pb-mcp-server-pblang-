@@ -39,5 +39,32 @@ expect(rejected(fn() { S.read("supabase_organizations", map{}, fn(spec) { return
 payload.items = [];
 for i 300 { array_push(payload.items, map{ id: str(i) + str_repeat("i", 500), name: str_repeat("n", 512) }); }
 expect(rejected(fn() { S.read("supabase_organizations", map{}, fn(spec) { return payload; }); }), "aggregate text bound");
-expect(len(S.catalog_entries()) == 2, "two explicit read capabilities");
+expect(len(S.catalog_entries()) == 3, "three explicit read capabilities");
 print "pb_mcp_services_core_pass";
+
+let page = map{ ok: true, provider: "vercel", operation: "vercel_projects", tls_verified: true,
+    dns_pinned: true, redirects_followed: false, items: [map{ id: "prj_fixture", name: "Example", env: "PRIVATE_MARKER" }],
+    pagination_supported: true, next_cursor: "JBSWY3DPEHPK3PXP" };
+let pages = 0;
+fn page_exchange(spec) { pages = pages + 1; expect(spec.cursor == "" or spec.cursor == "123", "checked continuation"); return page; }
+result = S.read("vercel_projects", map{}, page_exchange);
+expect(result.provider == "vercel" and not result.pagination_exhausted and result.next_cursor == "JBSWY3DPEHPK3PXP", "continuation preserved");
+expect(not str_contains(json_stringify(result), "PRIVATE_MARKER"), "Vercel secrets projected out");
+for bad in [nil, map{ cursor: nil }, map{ cursor: true }, map{ cursor: 123 }, map{ cursor: "x&teamId=other" },
+    map{ cursor: "β" }, map{ cursor: str_repeat("A", 1025) }, map{ team_id: "other" }, map{ url: "https://localhost" }] {
+    expect(rejected(fn() { S.read("vercel_projects", bad, page_exchange); }), "invalid page input rejected");
+}
+expect(pages == 1, "bad page input cannot invoke transport");
+page.next_cursor = "123";
+expect(rejected(fn() { S.read("vercel_projects", map{ cursor: "123" }, page_exchange); }), "nonadvancing continuation refused");
+page.next_cursor = nil;
+result = S.read("vercel_projects", map{ cursor: "123" }, page_exchange);
+expect(result.pagination_exhausted and result.pagination_supported, "last page explicit");
+page.pagination_supported = false;
+result = S.read("vercel_projects", map{}, page_exchange);
+expect(not result.pagination_exhausted and not result.pagination_supported, "legacy array never claims completeness");
+page.pagination_supported = "true";
+expect(rejected(fn() { S.read("vercel_projects", map{}, page_exchange); }), "malformed pagination refused");
+page.pagination_supported = true; page.provider = "supabase";
+expect(rejected(fn() { S.read("vercel_projects", map{}, page_exchange); }), "wrong provider refused");
+print "pb_mcp_vercel_core_pass";

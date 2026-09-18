@@ -58,8 +58,10 @@ class DocumentationGuardTests(unittest.TestCase):
     def launch(self, mode="normal", delay=0, deadline=3):
         bind = (f"import importlib.util; s=importlib.util.spec_from_file_location('child',{str(CHILD)!r});"
                 "c=importlib.util.module_from_spec(s);s.loader.exec_module(c);c.bind_parent(sys.argv[-1]);")
-        helper = ("import os,sys,time,json\nfrom pathlib import Path\n" + bind + "\n"
+        helper_bind = bind if self.tool != "vercel_projects" else bind.replace("sys.argv[-1]", "sys.argv[-2]")
+        helper = ("import os,sys,time,json\nfrom pathlib import Path\n" + helper_bind + "\n"
                   "Path('helper.pid').write_text(str(os.getpid()))\n"
+                  "Path('helper.args').write_text(json.dumps(sys.argv[1:]))\n"
                   f"time.sleep({delay!r})\n"
                   "print(json.dumps({'ok':True,'fixture':True}))\n")
         (self.root / "transport" / self.helper_name).write_text(helper)
@@ -69,6 +71,8 @@ class DocumentationGuardTests(unittest.TestCase):
                   " m=json.loads(line)\n"
                   " if m.get('method')=='tools/call':\n"
                   f"  frame={{'kind':'pb_mcp.{self.profile}_request.v1','id':m['id'],{self.frame_key!r}:{self.frame_value!r}}}\n"
+                  + ("  frame['cursor']=m.get('params',{}).get('arguments',{}).get('cursor','')\n" if self.tool == "vercel_projects" else "")
+                  + ("  frame['cursor']='OTHER'\n" if mode == "cursor_mismatch" else "")
                   + (f"  frame[{self.frame_key!r}]={self.mismatch_value!r}\n" if mode == "mismatch" else "")
                   + ("  frame['id']=True\n" if mode == "bool_id" else "")
                   + ("  frame['url']='https://localhost'\n" if mode == "extra" else "")
@@ -219,6 +223,49 @@ class ServicesGuardTests(DocumentationGuardTests):
             "params": {"name": self.tool, "arguments": {"credential": "PRIVATE_MARKER"}}})
         self.assertIn("error", self.response(p))
         self.assertFalse((self.root / "helper.pid").exists())
+
+
+class VercelGuardTests(unittest.TestCase):
+    # Reuse owned-process fixtures without inheriting undeclared test methods.
+    source = generated_transport() / "services_guard.py"
+    profile = "services"; frame_key = "operation"; frame_value = "vercel_projects"
+    mismatch_value = "supabase_projects"; tool = "vercel_projects"
+    helper_name = "services_https.py"
+    factory = "functools.partial(d.ServicesJob, credential='/unused-fixture-credential')"
+    setUp = DocumentationGuardTests.setUp
+    wait_for = DocumentationGuardTests.wait_for
+    launch = DocumentationGuardTests.launch
+    cleanup = DocumentationGuardTests.cleanup
+    send = DocumentationGuardTests.send
+    call = DocumentationGuardTests.call
+    response = DocumentationGuardTests.response
+    children = DocumentationGuardTests.children
+
+    def test_bound_cursor_and_helper_arguments(self):
+        for cursor in ["", "123", "ABC234"]:
+            p = self.launch()
+            self.send(p, {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                          "params": {"name": "vercel_projects", "arguments": {"cursor": cursor}}})
+            self.assertIn("result", self.response(p))
+            args = json.loads((self.root / "helper.args").read_text())
+            self.assertEqual(args[0], "vercel_projects"); self.assertEqual(args[-1], cursor)
+            self.cleanup(p)
+
+    def test_invalid_cursor_extra_args_and_worker_mismatch_no_effect(self):
+        for mode, args in [("cursor_mismatch", {"cursor": "ABC234"}), ("normal", {"cursor": True}),
+                           ("normal", {"cursor": "ABC&teamId=x"}), ("normal", {"team_id": "other"}),
+                           ("extra", {}), ("mismatch", {})]:
+            p = self.launch(mode=mode)
+            self.send(p, {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                          "params": {"name": "vercel_projects", "arguments": args}})
+            self.assertIn("error", self.response(p))
+            self.assertFalse((self.root / "helper.pid").exists()); self.cleanup(p)
+
+    def test_cancel_stops_page_request(self):
+        DocumentationGuardTests.test_cancel_stops_both_and_next_request_works(self)
+
+    def test_deadline_stops_page_request(self):
+        DocumentationGuardTests.test_deadline_stops_both(self)
 
 
 if __name__ == "__main__":
