@@ -151,3 +151,41 @@ to OFF, remove the launcher variable or set it to `0` and reconnect.
 This preference was enabled for the requested Codex desktop connection. Other
 AI connection configurations and the standalone viewer retain their defaults.
 The installation does not read or modify local codes or saved input approvals.
+
+## Live connection dashboard and low-power indicator
+
+Open **Dashboard — live AI connection activity** from Local Control. The
+Overview, Agents, Bus, Tools, Security and Metrics tabs reuse the current local
+connection. Closing this secondary window leaves the session running; its
+**STOP** button terminates the session using the existing Stop path. Tabs do
+not grant permissions, enable tools or connect to a gateway. The Rust reference
+dashboard supplied this navigation idea; its demo data is not used here.
+
+The private transport reports the latest recognized MCP operation, running or
+completed/failed state, elapsed time, completed request count and failed count.
+Counts include initialize and tool-list requests; rejected busy requests,
+notifications and local approval/review messages are excluded. Durations use
+the transport monotonic clock and include local worker work and response
+delivery to the transport, not AI generation. Running state arrives through
+the existing review loop (normally once per second); completion arrives with
+the existing worker response. These are observations, not new authorization.
+
+Model/client names remain unverified declarations. A client that does not
+provide model metadata displays **Not supplied**. The dashboard cannot inspect
+model thinking, provider-side CPU/GPU/RAM, token use or billing. A multi-agent
+bus is not connected. Unknown tool names are shown only as `tools/call`;
+arguments, results, typed text, images and credentials are not stored in these
+metrics. Only the latest observation and constant-size counters are kept in
+memory; no dashboard history is written to disk.
+
+**Low power: steady sharing indicator (no animation)** keeps the badge and
+border visible with fixed opacity. The setting lasts for this connection and
+does not change approval, sharing, heartbeat or Stop behavior. Animation stays
+enabled by default. The compositor and other applications may still use GPU
+resources. The dashboard redraws text only when changed and does no additional
+network or capture polling.
+
+GTK/X11 and process/pipe boundaries still use C/Python polyglot blocks; the
+installed interpreter is still the retained native bootstrap. The dashboard,
+presentation, controls and permission policy are PBLang, not a full self-hosted
+replacement of those native dependencies.

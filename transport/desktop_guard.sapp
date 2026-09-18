@@ -26,6 +26,51 @@ class GuardError(Exception):
     pass
 
 
+class Activity:
+    """Constant-space local call metadata; never keep arguments or results."""
+    def __init__(self):
+        self.operation = "none"
+        self.phase = "idle"
+        self.started = 0.0
+        self.elapsed = self.completed = self.failed = 0
+
+    def start(self, message, now):
+        method = message.get("method")
+        if method not in ("initialize", "tools/list", "tools/call"):
+            return
+        self.operation = method
+        # Names are diagnostic labels, never authority. Do not echo unknown data.
+        if method == "tools/call":
+            name = message.get("params", {}).get("name")
+            if type(name) is str and name in (
+                "pbremote_desktop_status", "pbremote_desktop_capture", "pbremote_desktop_context",
+                "pbremote_desktop_input", "pbremote_control_request", "pbremote_control_status",
+                "pbremote_stream_open", "pbremote_stream_next", "pbremote_stream_close",
+                "pbremote_desktop_stop", "pbremote_stream_feedback"):
+                self.operation = name
+        self.phase = "running"
+        self.started = now
+        self.elapsed = 0
+
+    def finish(self, response, now):
+        if self.phase != "running":
+            return
+        self.elapsed = max(0, int((now - self.started) * 1000))
+        self.completed = min(2**53 - 1, self.completed + 1)
+        result = response.get("result") if type(response) is dict else None
+        failed = type(response) is dict and ("error" in response or
+                 (type(result) is dict and result.get("isError") is True))
+        self.phase = "failed" if failed else "completed"
+        if failed: self.failed = min(2**53 - 1, self.failed + 1)
+
+    def snapshot(self, now):
+        elapsed = self.elapsed
+        if self.phase == "running": elapsed = max(0, int((now - self.started) * 1000))
+        return {"operation": self.operation, "phase": self.phase,
+                "elapsed_ms": min(2**53 - 1, elapsed),
+                "completed": self.completed, "failed": self.failed}
+
+
 def decode(raw):
     def pairs(items):
         result = {}
@@ -200,6 +245,7 @@ def _session(process, operator_fd, incoming, outgoing, request_seconds, heartbea
     reason = "session_closed"
     seen = set()
     after_notification = None
+    activity = Activity()
 
     def queue(fd, message, method=None):
         body = encode_mcp(message, method) if fd == outgoing else encode(message)
@@ -220,6 +266,8 @@ def _session(process, operator_fd, incoming, outgoing, request_seconds, heartbea
         active = (sequence, channel, identifier)
         active_action = message.get("action", "") if channel == "local" else ""
         active_method = message.get("method", "") if channel == "mcp" else ""
+        if channel == "mcp" and identifier is not None:
+            activity.start(message, time.monotonic())
         deadline = time.monotonic() + request_seconds
         queue(worker_in, {"sequence": sequence, "channel": channel, "message": message})
 
@@ -261,7 +309,8 @@ def _session(process, operator_fd, incoming, outgoing, request_seconds, heartbea
                                 reason = "local_revocation"; return reason
                             dispatch("local", message)
                         elif active is not None:
-                            queue(operator_fd, {"event": "busy", "retry_requires_new_review": True})
+                            queue(operator_fd, {"event": "busy", "retry_requires_new_review": True,
+                                                "activity": activity.snapshot(time.monotonic())})
                         else:
                             dispatch("local", message)
                     elif fd == incoming:
@@ -309,9 +358,11 @@ def _session(process, operator_fd, incoming, outgoing, request_seconds, heartbea
                             if type(response) is not dict or id_key(response.get("id")) != id_key(active[2]):
                                 raise GuardError("worker response identity")
                             queue(outgoing, response, active_method)
+                            activity.finish(response, time.monotonic())
                         elif active[1] == "mcp" and response is not None:
                             raise GuardError("notification produced response")
                         queue(operator_fd, {"event": "view", "view": message["view"],
+                                            "activity": activity.snapshot(time.monotonic()),
                                             "local_result": response if active[1] == "local" else None})
                         active = None
                         if after_notification is not None:

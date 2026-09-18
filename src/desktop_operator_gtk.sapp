@@ -5,6 +5,7 @@ let GTK = import("src/desktop_gtk.sapp");
 let Overlay = import("src/desktop_overlay.sapp");
 let Budget = import("src/desktop_budget.sapp");
 let Trust = import("src/desktop_trust.sapp");
+let Dashboard = import("src/desktop_dashboard_gtk.sapp");
 fn run() {
     let native = GTK.open(); let g = native.g; let c = native.c;
     fn send(message) {
@@ -19,7 +20,7 @@ fn run() {
         native.close(); throw "Invalid screen-sharing startup preference";
     }
     let model = Operator.new(send, startup_preference == "1");
-    let resources = map{ window: 0, buffer: 0, overlay: nil, trust: nil, dialog: nil };
+    let resources = map{ window: 0, buffer: 0, overlay: nil, trust: nil, dialog: nil, dashboard: nil };
     let phase = "initialize";
     fn render() {
         if not g("gtk_init_check", "->bool", []) { throw "display unavailable"; }
@@ -52,6 +53,15 @@ fn run() {
         g("gtk_entry_set_max_length", "ptr,i32->void", [nonce, 256]);
         g("gtk_entry_set_placeholder_text", "ptr,string->void", [nonce, "Local unlock code"]);
         g("gtk_box_append", "ptr,ptr->void", [box, nonce]);
+        // Avoid repeated native property notifications when sensitivity is unchanged.
+        let sensitivity = map{};
+        fn sensitive(widget, enabled) {
+            let key = str(widget);
+            if not map_has(sensitivity, key) or sensitivity[key] != enabled {
+                g("gtk_widget_set_sensitive", "ptr,bool->void", [widget, enabled]);
+                sensitivity[key] = enabled;
+            }
+        }
         let actions = [];
         phase = "buttons";
         for item in [["share", "Toggle screen sharing"], ["approve", "Approve displayed request"], ["deny", "Deny / revoke input"], ["stop", "STOP — disconnect immediately"]] {
@@ -93,6 +103,11 @@ fn run() {
         let events = limit_row("Input events", "512", "No event limit");
         let limit_note = label("Move + click uses 2 events. Text submission uses 1 event.");
         if startup_preference == "1" { label("Local startup preference: screen sharing ON when this window is foreground. Turning sharing OFF lasts for this connection."); }
+        let steady_indicator = g("gtk_check_button_new_with_label", "string->ptr", ["Low power: steady sharing indicator (no animation)"]);
+        g("gtk_box_append", "ptr,ptr->void", [box, steady_indicator]);
+        let dashboard_button = g("gtk_toggle_button_new_with_label", "string->ptr", ["Dashboard — live AI connection activity"]);
+        g("gtk_box_append", "ptr,ptr->void", [box, dashboard_button]);
+        resources.dashboard = Dashboard.new(native, window);
         fn set_limits(limits) {
             g("gtk_check_button_set_active", "ptr,bool->void", [duration.unlimited, limits.duration_ms == 0]);
             g("gtk_check_button_set_active", "ptr,bool->void", [events.unlimited, limits.max_events == 0]);
@@ -163,7 +178,7 @@ fn run() {
         let pending = ""; let last_heartbeat = 0; let last_review = 0;
         let previous_token = ""; let visible_once = false;
         let rendered_status = ""; let rendered_details = ""; let rendered_identity = ""; let rendered_context = "";
-        while not model.snapshot().stopped {
+        while not model.is_stopped() {
             phase = "events";
             for iteration 16 {
                 if native.iterate() == 0 { break; }
@@ -196,6 +211,7 @@ fn run() {
             model.startup_share(foreground);
             let view = model.snapshot();
             phase = "overlay";
+            if g("gtk_check_button_get_active", "ptr->bool", [steady_indicator]) { view.overlay.alpha = 780; }
             resources.overlay.update(view.overlay, now_ms());
             phase = "update";
             if view.review_token != previous_token {
@@ -205,13 +221,13 @@ fn run() {
             }
             let can_edit_limits = view.can_share and resources.dialog == nil;
             for row in [duration, events] {
-                g("gtk_widget_set_sensitive", "ptr,bool->void", [row.unlimited, can_edit_limits]);
+                sensitive(row.unlimited, can_edit_limits);
                 let unlimited_checked = g("gtk_check_button_get_active", "ptr->bool", [row.unlimited]);
-                g("gtk_widget_set_sensitive", "ptr,bool->void", [row.entry, can_edit_limits and not unlimited_checked]);
+                sensitive(row.entry, can_edit_limits and not unlimited_checked);
             }
             if remember != 0 {
-                g("gtk_widget_set_sensitive", "ptr,bool->void", [remember, can_edit_limits]);
-                g("gtk_widget_set_sensitive", "ptr,bool->void", [ask_connection, can_edit_limits]);
+                sensitive(remember, can_edit_limits);
+                sensitive(ask_connection, can_edit_limits);
             }
             if view.status != rendered_status {
                 g("gtk_label_set_text", "ptr,string->void", [status, view.status]); rendered_status = view.status;
@@ -225,7 +241,11 @@ fn run() {
             if view.context != rendered_context {
                 g("gtk_label_set_text", "ptr,string->void", [context, view.context]); rendered_context = view.context;
             }
-            g("gtk_widget_set_sensitive", "ptr,bool->void", [nonce, view.can_approve and foreground]);
+            if g("gtk_toggle_button_get_active", "ptr->bool", [dashboard_button]) {
+                g("gtk_toggle_button_set_active", "ptr,bool->void", [dashboard_button, false]); resources.dashboard.open();
+            }
+            if resources.dashboard.poll(view) { model.stop(); break; }
+            sensitive(nonce, view.can_approve and foreground);
             // Stop is inspected first, even if several buttons were activated.
             let order = [3, 2, 0, 1];
             for index in order {
@@ -255,9 +275,9 @@ fn run() {
                         } else { model.action(a.name, secret, foreground); }
                     }
                 }
-                g("gtk_widget_set_sensitive", "ptr,bool->void", [a.widget, enabled]);
+                sensitive(a.widget, enabled);
             }
-            if resources.trust != nil and not model.snapshot().stopped {
+            if resources.trust != nil and not model.is_stopped() {
                 if g("gtk_toggle_button_get_active", "ptr->bool", [forget]) {
                     let forgotten = resources.trust.forget(); model.stop();
                     if not forgotten { throw "saved approval could not be removed"; }
@@ -320,7 +340,7 @@ fn run() {
                         }
                     }
                 }
-            if visible and not model.snapshot().stopped {
+            if visible and not model.is_stopped() {
                 let now = now_ms();
                 if now - last_heartbeat >= 200 { send(map{ action: "heartbeat" }); last_heartbeat = now; }
                 if now - last_review >= 1000 { send(map{ action: "review" }); last_review = now; }
@@ -331,6 +351,7 @@ fn run() {
     }
     let ok = try render() catch false;
     model.stop();
+    if resources.dashboard != nil { try resources.dashboard.close() catch nil; }
     if resources.dialog != nil { try g("gtk_window_destroy", "ptr->void", [resources.dialog.window]) catch nil; }
     if resources.trust != nil { try resources.trust.close() catch nil; }
     if resources.overlay != nil { try resources.overlay.close() catch nil; }

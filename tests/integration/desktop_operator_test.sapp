@@ -113,4 +113,21 @@ let default_off = Operator.new(fn(message) { array_push(messages, message); });
 default_off.receive(map{ event: "view", view: initial });
 check(not default_off.startup_share(true) and len(messages) == 2, "other profiles keep default OFF");
 startup.stop(); check(not startup.startup_share(true), "Stop cannot restore startup sharing");
+check(startup.is_stopped() and not default_off.is_stopped(), "lightweight lifecycle reflects Stop immediately");
+let Activity = import("src/desktop_activity.sapp");
+let observation = map{ operation: "pbremote_desktop_input", phase: "running", elapsed_ms: 25, completed: 2, failed: 1 };
+default_off.receive(map{ event: "busy", activity: observation });
+check(str_contains(default_off.snapshot().activity, "running") and str_contains(default_off.snapshot().activity, "25 ms"), "live operation is shown");
+observation.operation = "private payload";
+check(not str_contains(default_off.snapshot().activity, "private"), "activity detached from sender");
+check(Activity.normalize(observation) == nil, "unknown printable contents are not labels");
+observation.operation = "tools/call";
+observation.failed = 3;
+check(Activity.normalize(observation) == nil, "failed count cannot exceed completed");
+for bad in [-1, 1.5, "1", nil] {
+    observation.failed = 0; observation.elapsed_ms = bad;
+    check(Activity.normalize(observation) == nil, "invalid duration rejected");
+}
+check(str_contains(Activity.describe(nil), "unavailable"), "legacy connection reports unavailable");
+default_off.stop(); check(str_contains(default_off.snapshot().activity, "stopped"), "Stop clears live claim");
 print "desktop_operator_pass";

@@ -4,6 +4,7 @@ let Budget = import("src/desktop_budget.sapp");
 let Identity = import("src/desktop_identity.sapp");
 let Context = import("src/desktop_context.sapp");
 let Overlay = import("src/desktop_overlay.sapp");
+let Activity = import("src/desktop_activity.sapp");
 fn _integer(n, low, high) {
     return type(n) == "number" and n == num_floor(n) and n >= low and n <= high;
 }
@@ -41,7 +42,8 @@ fn _valid(view) {
 }
 fn new(send, startup_sharing = false) {
     if type(startup_sharing) != "bool" { throw "Invalid local sharing preference"; }
-    let state = map{ startup_pending: startup_sharing, view: nil, waiting: true, stopped: false, note: "Waiting for the local session" };
+    let state = map{ activity: nil, startup_pending: startup_sharing, view: nil, waiting: true, stopped: false, note: "Waiting for the local session" };
+    fn is_stopped() { return state.stopped; }
     fn deliver(message) { send(message); return true; }
     fn stop() {
         if not state.stopped {
@@ -51,6 +53,8 @@ fn new(send, startup_sharing = false) {
     }
     fn receive(message) {
         if state.stopped { return; }
+        // Optional observation only; never influences permission decisions.
+        state.activity = Activity.normalize(try message.activity catch nil);
         if (try message.event catch "") == "stopped" { stop(); return; }
         if (try message.event catch "") == "busy" {
             state.waiting = true; state.note = "Operation in progress; Stop remains available"; return;
@@ -64,7 +68,7 @@ fn new(send, startup_sharing = false) {
         if state.view.stopped { stop(); }
     }
     fn snapshot() {
-        let out = map{ stopped: state.stopped, status: state.note,
+        let out = map{ stopped: state.stopped, status: state.note, activity: Activity.describe(state.activity, state.stopped),
             context: "Displays: unavailable\nFocused application: unavailable\nObservation only; no target restriction",
             identity: "Client: Not supplied · Model: Not supplied\nClient declarations — identity not verified\nScope: X11 desktop; not restricted to one application\nActivity: waiting for connection",
             startup_pending: state.startup_pending, ready: false, input_budget: nil, overlay: Overlay.presentation(nil, now_ms()), remembered_input: false, scopes: [], connected: false,
@@ -141,6 +145,7 @@ fn new(send, startup_sharing = false) {
         return true;
     }
     fn startup_share(foreground) {
+        if not state.startup_pending or state.stopped { return false; }
         let s = snapshot();
         if not state.startup_pending or state.stopped or not s.connected or not s.ready { return false; }
         if s.sharing { state.startup_pending = false; return false; }
@@ -157,6 +162,6 @@ fn new(send, startup_sharing = false) {
         if not (try deliver(map{ action: "authorize_session", scopes: scopes, nonce: secret, limits: limits }) catch false) { stop(); return false; }
         return true;
     }
-    return map{ startup_share: startup_share, authorize_session: authorize_session, receive: receive, snapshot: snapshot, action: action, stop: stop };
+    return map{ is_stopped: is_stopped, startup_share: startup_share, authorize_session: authorize_session, receive: receive, snapshot: snapshot, action: action, stop: stop };
 }
 export new;
