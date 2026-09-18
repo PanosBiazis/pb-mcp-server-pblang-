@@ -145,8 +145,8 @@ def viewer_checks(release,pin,stage,env):
         end=time.monotonic()+3
         while owned_children(release) and time.monotonic()<end:time.sleep(.05)
         assert not owned_children(release),"viewer left native children"
-    for action in ("stop","parent-eof","parent-data","wrapper-kill"):
-        use_service=action=="wrapper-kill"
+    for action in ("stop","parent-eof","parent-data","wrapper-kill","menu-stop"):
+        use_service=action in ("wrapper-kill","menu-stop")
         entry="desktop_service.py" if use_service else "desktop_launch.py"
         child_env=dict(env)
         if use_service:child_env["XDG_RUNTIME_DIR"]="/run/user/"+str(os.getuid())
@@ -162,7 +162,7 @@ def viewer_checks(release,pin,stage,env):
                     import verify_desktop_service as services
                     props=services.properties();group=props["ControlGroup"]
                     assert all(Path("/proc",str(pid),"cgroup").read_text().strip()=="0::"+group for pid in owned_children(release)),"viewer escaped containment"
-                if action in ("stop","wrapper-kill"):
+                if action in ("stop","wrapper-kill","menu-stop"):
                     click(view,400,55)
                     # Starting the viewer never approves sharing itself.
                     time.sleep(.3)
@@ -182,6 +182,12 @@ def viewer_checks(release,pin,stage,env):
                         command(["/usr/bin/import","-window",view,diagnostic],env)
                         print("Synthetic viewer diagnostic: "+diagnostic,flush=True)
                     assert observed>=2,"viewer did not display consecutive frames"
+                    if action=="stop":
+                        command(["/usr/bin/xdotool","windowunmap",view,"windowunmap",operator],env)
+                        time.sleep(6)
+                        assert p.poll() is None and len(owned_children(release))==3, "background session unexpectedly terminated"
+                        command(["/usr/bin/xdotool","windowmap",view,"windowmap",operator],env)
+                        time.sleep(.3)
                     # Save a synthetic-only image for maintainer inspection, never a personal screen.
                     command(["/usr/bin/import","-window",view,str(stage/"viewer-synthetic.png")],env)
                     if action=="stop":
@@ -199,6 +205,12 @@ def viewer_checks(release,pin,stage,env):
                             if i>=2:samples.append({"cpu_ms":sum(after[pid][0]-before[pid][0] for pid in pids)*1000/os.sysconf("SC_CLK_TCK"),"summed_rss_kib":sum(v[1] for v in after.values()),"wall_seconds":time.monotonic()-begin})
                         print("VIEWER_MEASUREMENTS="+json.dumps({"pin":pin,"warmups":2,"samples":samples,"median":{k:statistics.median(row[k] for row in samples) for k in samples[0]},"p95_nearest_rank":{k:max(row[k] for row in samples) for k in samples[0]},"scope":"viewer + operator + worker; actual synthetic X11 frames requested at 2 fps; shared RSS counted repeatedly; excludes supervisor and X server; no before/after comparison"}),flush=True)
                     if action=="stop":click(view,400,100)
+                    elif action=="menu-stop":
+                        import configparser,shlex
+                        menu=configparser.ConfigParser(interpolation=None);menu.read(release/"desktop/pb-mcp-stop.desktop")
+                        stop_argv=shlex.split(menu["Desktop Entry"]["Exec"])
+                        assert stop_argv==["/usr/bin/systemctl","--user","stop","pb-mcp-desktop-session.service"]
+                        subprocess.run(stop_argv,check=True,timeout=10)
                     else:p.kill()
                 elif action=="parent-eof":p.stdin.close()
                 else:p.stdin.write(b"unexpected");p.stdin.flush()
@@ -258,6 +270,8 @@ def run(installed_release=None, manifest_pin=None, viewer_only=False):
                 command(["/usr/bin/xdotool","windowfocus","--sync",window],env);time.sleep(.3)
                 command(["/usr/bin/xdotool","mousemove","--window",window,"250","166","click","1","type","--clearmodifiers","launcher-synthetic-nonce"],env)
                 command(["/usr/bin/xdotool","mousemove","--window",window,"250","258","click","1"],env);time.sleep(.4)
+                dialog=command(["/usr/bin/xdotool","search","--sync","--name","^Confirm AI input access$"],env).splitlines()[0]
+                command(["/usr/bin/xdotool","windowfocus","--sync",dialog,"key","--delay","150","Tab","space"],env);time.sleep(.3)
                 assert client.call(5,"pbremote_control_status")["structuredContent"]["state"]=="active"
                 command(["/usr/bin/xdotool","windowfocus","--sync",target_window],env)
                 response=client.call(6,"pbremote_desktop_input",{"kind":"key","payload":{"text":"pblaunch"}})

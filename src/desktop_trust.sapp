@@ -1,8 +1,14 @@
+let Budget = import("src/desktop_budget.sapp");
 // Local connection-profile preferences. Never consume MCP identity as authority.
 // The fixed OS boundary supplies owner-private storage and the local verifier.
 fn valid(value, profile) {
-    if type(value) != "map" or len(map_keys(value)) != 5 { return false; }
-    if (try value.version catch nil) != 1 or (try value.profile catch nil) != profile { return false; }
+    if type(value) != "map" { return false; }
+    if (try value.version catch nil) == 1 {
+        if len(map_keys(value)) != 5 { return false; }
+    } elif (try value.version catch nil) == 2 {
+        if len(map_keys(value)) != 6 or not Budget.valid(try value.limits catch nil) { return false; }
+    } else { return false; }
+    if (try value.profile catch nil) != profile { return false; }
     if value.mode != "each_connection" and value.mode != "until_revoked" { return false; }
     if value.sharing != false or type(value.scopes) != "array"
         or len(value.scopes) < 1 or len(value.scopes) > 2 { return false; }
@@ -37,9 +43,10 @@ fn open() {
         return json_parse(json_stringify(state.saved));
     }
     fn matches(secret) { return type(secret) == "string" and constant_time_eq(secret, key); }
-    fn save(mode, scopes, sharing, secret) {
+    fn save(mode, scopes, sharing, secret, limits = nil) {
         if state.closed or not matches(secret) { return false; }
-        let value = map{ version: 1, profile: profile, mode: mode, scopes: scopes, sharing: sharing };
+        if limits == nil { limits = Budget.unlimited(); }
+        let value = map{ version: 2, profile: profile, mode: mode, scopes: scopes, sharing: sharing, limits: limits };
         if not (try valid(value, profile) catch false) { return false; }
         if call("write", "string->i64", [seal(value, key)]) != 1 { return false; }
         state.saved = json_parse(json_stringify(value)); return true;

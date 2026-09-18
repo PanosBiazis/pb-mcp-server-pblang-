@@ -7,6 +7,9 @@ The badge shows the client/model declarations, explicitly unverified. Missing
 model metadata is displayed as `Not supplied`. This is permission/session state,
 not proof that a person or model is currently executing an action.
 
+On monitors at least 2560 pixels wide, a larger available X11 font and a
+double-height badge/border improve readability; the fixed-font fallback remains.
+
 The badge opacity gently cycles between 68% and 88% over 2.4 seconds, updated
 at most about 14 times per second. Text and borders are repainted only when
 needed. Actual translucency requires an X11 compositor; without one the badge
@@ -69,5 +72,58 @@ While remembered authority is active, `pbremote_control_request` checks that
 requested scopes are a subset of the locally saved approval and reports the
 current internally managed lease. Its `ttl_ms`/`max_events` parameters do not
 shorten that remembered session. Use local Deny/Stop to end the session or
-Forget to remove future approval. Ordinary, non-remembered requests retain
-their requested time/event limits.
+Forget to remove future approval. Ordinary API approvals without locally overridden limits retain their request limits.
+
+
+## Total input limits
+
+The local window has **Duration (seconds)** and **Input events**, each with its
+own **No time limit** / **No event limit** checkbox. A new unsaved request fills
+the fields from the requested allowance. Enter positive whole numbers; zero,
+negative, fractional, exponent and malformed text are rejected. Supported exact
+values are 1–9,007,199,254,740 seconds and 1–9,007,199,254,740,991 events. The
+checkbox, rather than a magic large number, selects unlimited authorization.
+
+Click Approve and review the confirmation showing scopes and both limits.
+This also works without remembering approval. While input is active the fields
+are disabled: use Deny, request control again, then approve the new values.
+The displayed **Approved / Remaining** values are the total local allowance,
+not the internal 120-second / 512-event renewable lease. A text submission or
+single pointer operation uses one event; move-and-click uses two and is refused
+entirely if the total allowance is insufficient. Events are reserved before an
+effect; failures are never replayed. Expiry prevents new input and renewal;
+an already-started operation remains subject to the transport operation timeout.
+Finite time uses elapsed host wall-clock readings; backward clock movement
+revokes authorization instead of extending it. No monotonic-clock guarantee is
+claimed. The user interface refreshes its countdown about once per second;
+every input checks its budget before execution.
+
+Saved version-2 preferences authenticate the limits too. Existing version-1
+approvals retain their prior unlimited semantics, now shown explicitly.
+Finite saved allowances require local confirmation on every connection, even
+if the repeat-confirmation checkbox was unchecked: reconnecting must not
+silently reset a spent allowance. Each confirmed connection gets a fresh total.
+Unlimited, remembered `until_revoked` profiles may reconnect without a prompt.
+Screen capture has its own consent switch and is not included in input budgets.
+
+**Unlimited means no total input-authorization time/event cap.** It does not
+remove transport safety bounds: this version still has a 4,096-request replay
+ledger per MCP connection, finite frame/queue sizes and per-operation timeouts.
+A fresh connection is needed when that ledger fills. It does not yet support
+an infinite uninterrupted MCP connection. Stream frame budgets are separate.
+
+## Background operation and termination
+
+Minimizing/unmapping Local Control or Live View keeps the process connected.
+The activity indicator remains visible while sharing/input is authorized.
+New local grants still require a foreground confirmation window. Closing the
+window or pressing STOP disconnects. The operator heartbeat continues while
+minimized; loss of the operator process still terminates the session.
+
+The installed application menu includes **Stop PB-MCP Desktop** (Greek:
+**Τερματισμός PB-MCP**). The Live View launcher also has a **Stop** desktop
+action where supported by the desktop menu. Both stop only the current-user
+`pb-mcp-desktop-session.service`, including its worker, operator, viewer and
+indicators, without root or deleting remembered preferences. Closing Codex is
+not required. **Forget saved approval and STOP** additionally revokes future
+approval. A stopped connection must be restarted explicitly.
