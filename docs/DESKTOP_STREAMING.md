@@ -34,8 +34,9 @@ Close when finished. Reopening is explicit; Stop requires a new local session.
 
 This is continuous **client-pulled frames**, not unsolicited video, a background
 recorder, or automatic live playback in the Codex conversation. The client must
-keep polling/rendering. A dedicated continuous viewer and actual model-issued
-acceptance on the personal desktop are still unfinished.
+keep polling/rendering. The [local continuous viewer](DESKTOP_VIEWER.md) now
+implements that loop in a separate contained session. Automatic Codex playback
+and actual model-issued acceptance on the personal desktop remain unfinished.
 
 ## Publication and revocation
 

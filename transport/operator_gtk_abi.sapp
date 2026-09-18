@@ -9,6 +9,8 @@ export boundary_language;
 #include <stddef.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <unistd.h>
+#include <fcntl.h>
 
 #define ONE(name) \
     extern void name(void *); \
@@ -41,6 +43,10 @@ TWO_TEXT(gtk_window_set_title)
 TWO_TEXT(gtk_label_set_text)
 TWO_TEXT(gtk_entry_set_placeholder_text)
 TWO_TEXT(gtk_editable_set_text)
+TWO_TEXT(gtk_picture_set_alternative_text)
+TWO_INT(gtk_widget_set_vexpand)
+TWO_INT(gtk_picture_set_can_shrink)
+TWO_PTR(gtk_picture_set_paintable)
 extern void gtk_window_set_default_size(void *, int, int);
 int pbui_gtk_window_set_default_size(void *a, int b, int c) {
     gtk_window_set_default_size(a,b,c); return 0;
@@ -56,4 +62,54 @@ long pbui_send(const char *text) {
     return send(0,text,length,MSG_DONTWAIT|MSG_NOSIGNAL);
 }
 const char *pbui_text(const char *buffer) { return buffer; }
+
+/* Dedicated viewer pipes, not the operator's private approval socket. */
+long pbui_viewer_receive(void *buffer) {
+    int flags = fcntl(0, F_GETFL);
+    if (flags < 0 || fcntl(0, F_SETFL, flags | O_NONBLOCK) < 0) return 0;
+    return read(0, buffer, 4096);
+}
+long pbui_viewer_send(const char *text) {
+    size_t n = strnlen(text, 4097);
+    int flags = fcntl(1, F_GETFL);
+    if (n > 4096 || flags < 0 || fcntl(1, F_SETFL, flags | O_NONBLOCK) < 0) return -1;
+    return write(1, text, n);
+}
+extern unsigned char *g_base64_decode(const char *, size_t *);
+extern char *g_base64_encode(const unsigned char *, size_t);
+extern void g_free(void *);
+extern void *g_bytes_new_take(void *, size_t);
+extern void g_bytes_unref(void *);
+extern void *gdk_texture_new_from_bytes(void *, void **);
+extern int gdk_texture_get_width(void *);
+extern int gdk_texture_get_height(void *);
+extern void g_error_free(void *);
+extern void g_object_unref(void *);
+static unsigned int pbui_u32(const unsigned char *p) {
+    return ((unsigned int)p[0]<<24)|((unsigned int)p[1]<<16)|((unsigned int)p[2]<<8)|p[3];
+}
+/* Only the pinned server's sanitized PNG images reach this renderer. Native
+ * image loading remains inside the contained desktop unit and is not a public
+ * arbitrary-image API. No file names, URLs or image persistence are accepted. */
+int pbui_viewer_image(void *picture, const char *text) {
+    size_t encoded = strnlen(text, 131073), length = 0;
+    if (!picture || encoded < 76 || encoded > 131072) return 0;
+    unsigned char *raw = g_base64_decode(text, &length);
+    if (!raw) return 0;
+    char *canonical = g_base64_encode(raw, length);
+    int valid = canonical && strcmp(canonical, text) == 0;
+    g_free(canonical);
+    if (!valid || length < 57 || length > 98304 || memcmp(raw,"\211PNG\r\n\032\n",8)
+        || pbui_u32(raw+8) != 13 || memcmp(raw+12,"IHDR",4)) { g_free(raw); return 0; }
+    unsigned int w=pbui_u32(raw+16), h=pbui_u32(raw+20);
+    if (!w || !h || w>1280 || h>720) { g_free(raw); return 0; }
+    void *bytes=g_bytes_new_take(raw,length), *error=NULL;
+    void *texture=gdk_texture_new_from_bytes(bytes,&error);
+    g_bytes_unref(bytes);
+    if (error) g_error_free(error);
+    if (!texture) return 0;
+    valid=gdk_texture_get_width(texture)==(int)w && gdk_texture_get_height(texture)==(int)h;
+    if (valid) gtk_picture_set_paintable(picture,texture);
+    g_object_unref(texture);return valid;
+}
 }

@@ -28,7 +28,8 @@ REQUIRED = {
     "transport/desktop_launch.py", "transport/desktop_guard.py", "transport/desktop_service.py",
     "pblang/target/release/pblang",
     "pb-mcp-server/tools/desktop_worker.sapp",
-    "pb-mcp-server/tools/desktop_operator.sapp",
+    "pb-mcp-server/tools/desktop_operator.sapp", "pb-mcp-server/tools/desktop_viewer.sapp",
+    "pb-mcp-server/src/desktop_viewer.sapp", "pb-mcp-server/src/desktop_viewer_gtk.sapp",
     "pb-mcp-server/src/desktop_worker.sapp",
     "pb-mcp-server/src/desktop_operator.sapp",
     "pb-mcp-server/src/desktop_operator_gtk.sapp",
@@ -178,7 +179,8 @@ def ui_environment(private, display, environment):
         ui_env["DBUS_SESSION_BUS_ADDRESS"] = "unix:path=" + str(private / "no-bus")
     return ui_env
 
-def run(root, expected, control, environment, incoming=0, outgoing=1):
+def run(root, expected, control, environment, incoming=0, outgoing=1, viewer=False):
+    if type(viewer) is not bool: raise LaunchError("invalid viewer mode")
     root = verify(root, expected)
     if not all(stat.S_ISFIFO(os.fstat(fd).st_mode) for fd in (incoming, outgoing)):
         raise LaunchError("local MCP input/output pipes required")
@@ -194,7 +196,7 @@ def run(root, expected, control, environment, incoming=0, outgoing=1):
     module = root / "transport/desktop_guard.py"
     spec = importlib.util.spec_from_file_location("pb_desktop_guard", module)
     guard = importlib.util.module_from_spec(spec); spec.loader.exec_module(guard)
-    ui = None; left = right = None
+    ui = None; viewer_process = None; left = right = None
     with tempfile.TemporaryDirectory(prefix="pb-desktop-launch-") as temporary:
         private = Path(temporary); session_control = private / "control"; session_control.mkdir(mode=0o700)
         fd = os.open(session_control / ".pb_master_control_unlock", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
@@ -213,9 +215,19 @@ def run(root, expected, control, environment, incoming=0, outgoing=1):
                 stdin=right.fileno(), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                 start_new_session=True, close_fds=True)
             right.close(); right = None
+            parent_fd=None
+            if viewer:
+                viewer_process=subprocess.Popen(["/usr/bin/prlimit","--as=1610612736","--nofile=128","--core=0","--",
+                    binary,"run","tools/desktop_viewer.sapp","--allow-all"],cwd=package,env=ui_env,
+                    stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,start_new_session=True,close_fds=True)
+                parent_fd=incoming
+                incoming=viewer_process.stdout.fileno();outgoing=viewer_process.stdin.fileno()
             return guard.serve([binary, "run", "tools/desktop_worker.sapp", "--allow-all"],
-                               package, env, left.fileno(), incoming, outgoing)
+                               package, env, left.fileno(), incoming, outgoing, parent_fd=parent_fd)
         finally:
+            _kill(viewer_process)
+            if viewer_process is not None:
+                viewer_process.stdin.close();viewer_process.stdout.close()
             _kill(ui)
             if left is not None: left.close()
             if right is not None: right.close()
@@ -234,11 +246,11 @@ def configure_process():
 
 
 def main():
-    # Two trusted local arguments only. No worker, module or tool selection.
-    if len(sys.argv) != 3: raise LaunchError("release pin and enrollment directory required")
+    # Optional fixed local viewer mode; never selected over MCP.
+    if len(sys.argv) not in (3,4) or (len(sys.argv)==4 and sys.argv[3]!="--viewer"): raise LaunchError("release pin and enrollment directory required")
     configure_process()
     root = Path(__file__).absolute().parent.parent
-    run(root, sys.argv[1], sys.argv[2], os.environ)
+    run(root, sys.argv[1], sys.argv[2], os.environ, viewer=len(sys.argv)==4)
 
 
 if __name__ == "__main__":

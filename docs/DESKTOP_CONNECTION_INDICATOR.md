@@ -56,5 +56,6 @@ rendering, unchanged authority controls, and Stop/visibility behavior. Client
 identity is not authentication. The native host, X server, owning account and
 system libraries remain trusted; X11 still has broad desktop authority.
 Real monitor/application selection, independently verified client identity,
-continuous viewing and non-Linux acceptance are unfinished. The broader final
+integrated Codex video playback and non-Linux acceptance are unfinished.
+A separate [local live viewer](DESKTOP_VIEWER.md) now displays approved frames. The broader final
 PB-MCP security review remains required after the remaining implementation.
