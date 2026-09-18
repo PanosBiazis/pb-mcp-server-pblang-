@@ -110,6 +110,8 @@ The package is verified before service submission and again inside the service.
 This adds a verification pass; isolated verifier measurements do not measure
 total service-start cost.
 
-The Codex desktop registration stays disabled until local enrollment and the
-remaining actual-client checks complete. The seven offline tools continue to
-use their independent installation.
+New registrations should complete local enrollment and actual-client checks.
+The current local registration has been enabled by the operator, but this alone
+is not evidence of completed enrollment or successful desktop control. Offline
+tools use their independent installation. See the current
+[installed-package acceptance and setup feedback](DESKTOP_INSTALLED_ACCEPTANCE.md).

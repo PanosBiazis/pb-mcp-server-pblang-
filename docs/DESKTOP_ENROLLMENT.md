@@ -74,10 +74,12 @@ created code for real X11 input/capture through the normal desktop launcher.
 It verifies no desktop worker exists during setup and that temporary processes
 and files are cleaned. Synthetic codes and displays are used throughout.
 
-The local package is installed with a separately stored inventory pin and an
-inactive `pb-mcp-desktop` Codex registration. Existing Codex settings were
+The local package is installed with a separately stored inventory pin and a
+`pb-mcp-desktop` Codex registration. Its current operator-selected enabled state
+is preserved; enabling it does not create a code or approve desktop control. Existing Codex settings were
 preserved with a private backup. User enrollment happens only in the local
 window; neither installation nor a successful save enables that registration.
-Client desktop activation and stronger containment still require their separate
-checks. The existing seven offline Codex tools require no OpenAI API key and
+Actual Codex-client desktop acceptance still requires its separate check.
+The contained service has passed isolated native tests; see the current
+[installed-package acceptance](DESKTOP_INSTALLED_ACCEPTANCE.md). The existing seven offline Codex tools require no OpenAI API key and
 remain unchanged. No tunnel or Specisoft deployment is involved.

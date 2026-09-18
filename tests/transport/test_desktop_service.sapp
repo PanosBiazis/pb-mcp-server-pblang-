@@ -4,10 +4,14 @@ export boundary_language;
 @python {
 """Fixed service profile validation; no desktop, service or external effects."""
 import importlib.util
-from test_browser_polyglot import generated_transport
+import contextlib
+import io
+from test_browser_polyglot import generated_transport, helper_path
 import os
 from pathlib import Path
 import tempfile
+import sys
+import subprocess
 import unittest
 from unittest.mock import patch
 
@@ -30,7 +34,7 @@ class ServiceTests(unittest.TestCase):
             root = Path(temp); launch = service.launch_module()
             runtime = Path('/run/user') / str(os.getuid())
             fake = type('Info', (), {'st_mode': 0o140600})()
-            with patch.object(launch, 'verify', return_value=root), patch.object(launch, '_directory'),\
+            with patch.object(service, 'require_enrollment'), patch.object(launch, 'verify', return_value=root), patch.object(launch, '_directory'),\
                  patch.object(launch, '_display', return_value={'DISPLAY': ':93', 'XAUTHORITY': str(root / 'auth')}),\
                  patch.object(Path, 'lstat', return_value=fake):
                 args, env = service.command(root, 'a'*64, root, {'XDG_RUNTIME_DIR': str(runtime),
@@ -51,11 +55,83 @@ class ServiceTests(unittest.TestCase):
     def test_runtime_must_be_own_user_manager(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp); launch = service.launch_module()
-            with patch.object(launch, 'verify', return_value=root), patch.object(launch, '_directory'),\
+            with patch.object(service, 'require_enrollment'), patch.object(launch, 'verify', return_value=root), patch.object(launch, '_directory'),\
                  patch.object(launch, '_display', return_value={'DISPLAY': ':93', 'XAUTHORITY': str(root / 'auth')}):
                 for value in ['', 'relative', temp, '/run/user/999999999']:
                     with self.subTest(value=value), self.assertRaises(ValueError):
                         service.command(root, 'a'*64, root, {'XDG_RUNTIME_DIR': value}, launch)
+
+
+class EnrollmentPreflightTests(unittest.TestCase):
+    def test_missing_code_is_specific_without_reading_contents(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            with self.assertRaises(service.EnrollmentRequired): service.require_enrollment(root)
+            path = root / ".pb_master_control_unlock"; path.write_bytes(b"fixture-code");path.chmod(0o600)
+            with patch.object(Path, "read_bytes", side_effect=AssertionError("content read forbidden")), \
+                 patch.object(Path, "read_text", side_effect=AssertionError("content read forbidden")), \
+                 patch.object(service.os, "open", side_effect=AssertionError("credential open forbidden")):
+                service.require_enrollment(root)
+
+    def test_invalid_file_metadata_and_links_fail(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root=Path(temporary);path=root/".pb_master_control_unlock"
+            for data, mode in [(b"short",0o600),(b"x"*258,0o600),(b"fixture-code",0o644)]:
+                path.write_bytes(data);path.chmod(mode)
+                with self.assertRaises(ValueError): service.require_enrollment(root)
+            path.unlink();os.mkfifo(path,0o600)
+            with self.assertRaises(ValueError): service.require_enrollment(root)
+            path.unlink();target=root/"target";target.write_bytes(b"fixture-code");target.chmod(0o600)
+            path.symlink_to(target)
+            with self.assertRaises(ValueError): service.require_enrollment(root)
+            path.unlink();os.link(target,path)
+            with self.assertRaises(ValueError): service.require_enrollment(root)
+
+    def test_missing_enrollment_never_submits_service_and_error_is_private(self):
+        launch=service.launch_module(); errors=io.StringIO()
+        with patch.object(service,"launch_module",return_value=launch), \
+             patch.object(launch,"configure_process"), \
+             patch.object(service,"command",side_effect=service.EnrollmentRequired("PRIVATE_MARKER")), \
+             patch.object(service,"relay",side_effect=AssertionError("service submission forbidden")), \
+             patch.object(service.sys,"argv",["service","a"*64,"/PRIVATE_PATH_MARKER"]), \
+             contextlib.redirect_stderr(errors):
+            with self.assertRaises(SystemExit) as stopped: service.main()
+        self.assertEqual(stopped.exception.code,1)
+        self.assertIn("create a local code",errors.getvalue())
+        self.assertNotIn("PRIVATE_",errors.getvalue())
+
+    def test_command_checks_setup_before_runtime_or_service_preparation(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root=Path(temporary);launch=service.launch_module()
+            with patch.object(launch,"verify",return_value=root),patch.object(launch,"_directory"), \
+                 patch.object(launch,"_display",return_value={"DISPLAY":":93","XAUTHORITY":"/unused"}):
+                with self.assertRaises(service.EnrollmentRequired):
+                    service.command(root,"a"*64,root,{},launch)
+
+
+class AcceptanceManagerTests(unittest.TestCase):
+    def helper(self):
+        path=helper_path("verify_desktop_service.py")
+        spec=importlib.util.spec_from_file_location("acceptance_service",path)
+        module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module)
+        return module
+
+    def test_manager_is_local_and_independent_of_inherited_bus(self):
+        helper=self.helper()
+        output="MainPID=0\nControlGroup=\nActiveState=inactive\nLoadState=not-found\nInvocationID=\n"
+        with patch.dict(os.environ,{"DBUS_SESSION_BUS_ADDRESS":"tcp:host=remote","XDG_RUNTIME_DIR":"/untrusted"}), \
+             patch.object(helper.subprocess,"run",return_value=subprocess.CompletedProcess([],0,output,"")) as run:
+            self.assertEqual(helper.properties()["LoadState"],"not-found")
+        env=run.call_args.kwargs["env"]
+        self.assertEqual(env["DBUS_SESSION_BUS_ADDRESS"],"unix:path=/run/user/"+str(os.getuid())+"/bus")
+        self.assertNotIn("remote",str(env));self.assertNotIn("/untrusted",str(env))
+
+    def test_failed_or_incomplete_state_is_not_reported_as_existing_session(self):
+        helper=self.helper()
+        for result in [subprocess.CompletedProcess([],1,"","PRIVATE_MARKER"),subprocess.CompletedProcess([],0,"LoadState=not-found\n","")]:
+            with patch.object(helper.subprocess,"run",return_value=result):
+                with self.assertRaisesRegex(RuntimeError,"state unavailable") as error:helper.properties()
+                self.assertNotIn("PRIVATE_MARKER",str(error.exception))
 
 
 if __name__ == '__main__': unittest.main()

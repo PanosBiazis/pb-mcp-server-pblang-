@@ -4,7 +4,9 @@ For generated Python commands below, first [prepare the PBLang maintenance helpe
 
 Status: PBLang presentation, approval logic and native GTK4 renderer pass tests on
 a private Linux x86_64 Xvfb display with a synthetic worker. A local desktop
-registration is installed but disabled. The seven offline Codex tools are unchanged.
+registration is installed; its current operator-selected enabled state is preserved.
+This does not establish completed enrollment or actual-client acceptance. Offline
+Codex tools use a separate installation.
 No OpenAI API key, network listener or tunnel is needed for this local transport.
 
 ## Behavior and authority
@@ -107,7 +109,9 @@ refresh, but does not establish semantic PBLang coverage.
 
 The [verified release launcher](DESKTOP_LAUNCHER.md) now passes whole-process
 tests with real X11 input/capture. [Local credential enrollment](DESKTOP_ENROLLMENT.md)
-also passes integrated tests. Remaining: actual Codex desktop activation;
+also passes integrated tests. The [installed-package checks](DESKTOP_INSTALLED_ACCEPTANCE.md)
+now exercise the selected frozen bytes on the current host. Remaining: personal
+enrollment and actual Codex desktop acceptance;
 actual-client checks of the [contained service](DESKTOP_SERVICE.md);
 Windows/macOS/Android equivalents; production/runtime compatibility and resource
 optimization. Other original PB-MCP browser/docs/service, AI and Graphify scope

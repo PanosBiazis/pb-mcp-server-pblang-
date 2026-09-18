@@ -3,6 +3,7 @@ let boundary_language = "python";
 export boundary_language;
 @python {
 """Whole frozen launcher on an authenticated disposable X11 display only."""
+import argparse
 import contextlib
 import importlib.util
 import json
@@ -10,13 +11,14 @@ import os
 from pathlib import Path
 import secrets
 import select
+import shutil
 import signal
 import subprocess
 import tempfile
 import time
 import statistics
 
-from build_desktop_release import build
+from build_desktop_release import build, POLY
 from verify_desktop_operator import command, kill
 
 
@@ -52,9 +54,47 @@ def owned_children(release):
     return result
 
 
-def run():
+def reviewed_verifier():
+    # Load only the verifier extracted from this reviewed source checkout.
+    # Never import an installed package's Python before verifying its pin.
+    source = POLY.extract_boundaries(profile="desktop")["desktop_launch"]
+    with tempfile.TemporaryDirectory(prefix="pb-installed-verifier-") as temporary:
+        path = Path(temporary) / "desktop_launch.py"; path.write_text(source)
+        spec = importlib.util.spec_from_file_location("reviewed_desktop_verifier", path)
+        module = importlib.util.module_from_spec(spec); spec.loader.exec_module(module)
+        return module
+
+
+def snapshot_installed(source, pin, destination, verifier):
+    source = Path(source).absolute(); destination = Path(destination).absolute()
+    if destination.exists() or destination.is_symlink() or source == destination or source in destination.parents:
+        raise ValueError("new independent snapshot destination required")
+    verifier.verify(source, pin)
+    # Test the exact installed bytes on a disposable display. A separate copy
+    # avoids mixing a user's live enrollment/UI processes with test children.
+    try:
+        shutil.copytree(source, destination, symlinks=True)
+        verifier.verify(destination, pin)
+        verifier.verify(source, pin)
+        manifest = json.loads((destination / "SHA256.json").read_text())
+        return {"manifest_sha256": pin, "files": len(manifest["files"]),
+                "bytes": sum(entry["bytes"] for entry in manifest["files"].values()),
+                "input": "verified_installed_snapshot"}
+    except BaseException:
+        if destination.is_dir() and not destination.is_symlink():
+            for base, dirs, files in os.walk(destination, followlinks=False):
+                Path(base).chmod(0o700)
+            shutil.rmtree(destination)
+        raise
+
+
+def run(installed_release=None, manifest_pin=None):
+    if (installed_release is None) != (manifest_pin is None):
+        raise ValueError("installed release and external pin are required together")
+    verifier = reviewed_verifier() if installed_release is not None else None
     with tempfile.TemporaryDirectory(prefix="pb-launch-check-") as temporary:
-        stage=Path(temporary);release=stage/"release";report=build(release)
+        stage=Path(temporary);release=stage/"release"
+        report = build(release) if installed_release is None else snapshot_installed(installed_release, manifest_pin, release, verifier)
         control=stage/"control";control.mkdir(mode=0o700)
         auth=stage/"x.auth";auth.touch(mode=0o600)
         env={"PATH":"/usr/bin:/bin","HOME":str(stage),"LANG":"C.UTF-8"}
@@ -128,7 +168,9 @@ def run():
                 spec=importlib.util.spec_from_file_location("release_verify",release/"transport/desktop_launch.py")
                 module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module)
                 module.verify(release,report["manifest_sha256"])
-                print(json.dumps({"verified_release":report,"unchanged_after_execution":True}),flush=True)
+                if installed_release is not None: verifier.verify(installed_release, manifest_pin)
+                print(json.dumps({"verified_release":report,"unchanged_after_execution":True,
+                    "personal_desktop_used":False,"personal_enrollment_used":False}),flush=True)
                 measurement = '''import importlib.util,pathlib,sys,time,json
 r=pathlib.Path(sys.argv[1]);s=importlib.util.spec_from_file_location('verify',r/'transport/desktop_launch.py');m=importlib.util.module_from_spec(s);s.loader.exec_module(m)
 wall=time.monotonic();cpu=time.process_time();m.verify(r,sys.argv[2]);elapsed=(time.monotonic()-wall)*1000;cpu_ms=(time.process_time()-cpu)*1000
@@ -152,10 +194,18 @@ print(json.dumps({'wall_ms':elapsed,'cpu_ms':cpu_ms,'peak_rss_kib':peak}))'''
                     launcher.stdin.close();launcher.stdout.close()
                 kill(target);kill(server);os.close(rd)
                 if wr is not None:os.close(wr)
-        # TemporaryDirectory cannot remove the intentionally frozen package.
-        for base,dirs,files in os.walk(release):Path(base).chmod(0o700)
+                # On failure as well as success, thaw only this owned snapshot.
+                # Never change the installed source package's permissions.
+                for base,dirs,files in os.walk(release):Path(base).chmod(0o700)
     print("PASS launcher test artifacts removed",flush=True)
 
 
-if __name__ == "__main__":run()
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="Desktop acceptance on an authenticated disposable X11 display")
+    parser.add_argument("--installed-release", type=Path)
+    parser.add_argument("--manifest-pin")
+    options = parser.parse_args()
+    if (options.installed_release is None) != (options.manifest_pin is None):
+        parser.error("--installed-release and --manifest-pin must be supplied together")
+    run(options.installed_release, options.manifest_pin)
 }

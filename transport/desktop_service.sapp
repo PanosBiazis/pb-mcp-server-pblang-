@@ -25,6 +25,23 @@ RUNTIME = "pb-mcp-desktop-session"
 QUEUE_BYTES = 65536
 
 
+class EnrollmentRequired(ValueError):
+    pass
+
+
+def require_enrollment(control):
+    # Read metadata only. The contained launcher still reads and validates the
+    # credential immediately before creating a session; this is not a grant.
+    try:
+        info = (control / ".pb_master_control_unlock").lstat()
+    except FileNotFoundError:
+        raise EnrollmentRequired("local setup required") from None
+    if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+            or stat.S_IMODE(info.st_mode) != 0o600 or info.st_nlink != 1
+            or not 8 <= info.st_size <= 257):
+        raise ValueError("invalid local enrollment metadata")
+
+
 def launch_module():
     spec = importlib.util.spec_from_file_location("pb_service_launch", Path(__file__).absolute().with_name("desktop_launch.py"))
     module = importlib.util.module_from_spec(spec); spec.loader.exec_module(module)
@@ -45,6 +62,7 @@ def command(root, pin, control, environment, launch):
     control = Path(control).absolute()
     if control != control.resolve(): raise ValueError("invalid control directory")
     launch._directory(control, 0o700)
+    require_enrollment(control)
     runtime = Path(environment.get("XDG_RUNTIME_DIR", ""))
     if not runtime.is_absolute() or runtime != runtime.resolve(): raise ValueError("local runtime required")
     launch._directory(runtime, 0o700)
@@ -161,6 +179,9 @@ def main():
         # A competing start fails; it cannot replace or stop the existing unit.
         result = relay(args, env)
         if result != 0: raise ValueError("service closed with failure")
+    except EnrollmentRequired:
+        print("PB-MCP desktop setup required: create a local code in the enrollment window before starting this profile. Do not send the code in chat.", file=sys.stderr)
+        raise SystemExit(1)
     except (OSError, ValueError, RecursionError, subprocess.TimeoutExpired, launch.LaunchError, launch.LaunchInterrupted):
         print("PB-MCP contained desktop session could not start; check the local installation and user manager.", file=sys.stderr)
         raise SystemExit(1)
