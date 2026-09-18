@@ -1,5 +1,7 @@
 # Local desktop enrollment
 
+For generated Python commands below, first [prepare the PBLang maintenance helpers](POLYGLOT_MAINTENANCE.md). Run them from the source checkout.
+
 The PBLang enrollment window creates a new code for local PB-MCP desktop
 approval. It never starts a desktop worker, captures the screen, injects input,
 grants a lease or accepts MCP requests. Creating a code and approving an actual
@@ -65,7 +67,7 @@ owning-account and system-library trust limits as the desktop launcher.
 `python3 -B -m unittest discover -s tests/transport -p 'test_*.py'` covers private
 file permissions, UTF-8/size/control bounds, no replacement, concurrent saves,
 failed writes/syncs, expiry/cancellation and malformed/oversized private frames.
-`python3 -B tools/verify_desktop_launch.py` additionally exercises the actual
+`python3 -B "$PB_MCP_MAINTENANCE_DIR/verify_desktop_launch.py"` additionally exercises the actual
 PBLang window on a private authenticated Xvfb display: Cancel, mismatch, cleared
 fields, successful retry, existing-code preservation, then use of the newly
 created code for real X11 input/capture through the normal desktop launcher.

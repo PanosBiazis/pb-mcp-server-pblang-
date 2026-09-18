@@ -7,8 +7,10 @@ import tempfile
 import tomllib
 import unittest
 
+from test_browser_polyglot import helper_path
+
 ROOT = Path(__file__).resolve().parents[2]
-spec = importlib.util.spec_from_file_location("documentation_builder", ROOT / "tools/build_documentation_release.py")
+spec = importlib.util.spec_from_file_location("documentation_builder", helper_path("build_documentation_release.py"))
 builder = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(builder)
 

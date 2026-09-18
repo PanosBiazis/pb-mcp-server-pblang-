@@ -1,0 +1,32 @@
+// Export a fixed helper set as data. Never execute a foreign block here.
+let POLYGLOT = import("stdlib:polyglot_build.sapp");
+let HASH = import("stdlib:sha256_pb.sapp");
+let CATALOG = import("catalog.sapp");
+
+fn extract(source) {
+    if type(source) != "string" or len(str_to_bytes(source)) > 262144 {
+        throw "maintenance source exceeds its reviewed-source budget";
+    }
+    let blocks = POLYGLOT.extract_blocks(source);
+    if len(blocks) != 1 or blocks[0].language != "python" {
+        throw "maintenance source requires one Python polyglot block";
+    }
+    return blocks[0].code + "\n";
+}
+
+fn extract_all(sources) {
+    if type(sources) != "map" or len(map_keys(sources)) != len(CATALOG.NAMES) {
+        throw "maintenance requires its exact source set";
+    }
+    let artifacts = map{};
+    let files = map{};
+    for name in CATALOG.NAMES {
+        let code = extract(try sources[name] catch nil);
+        artifacts[name + ".py"] = code;
+        files[name + ".py"] = HASH.sha256_hex(code);
+    }
+    return map{ format: "pb_mcp.maintenance-extraction.v1", artifacts: artifacts,
+        manifest: map{ format: "pb_mcp.maintenance-artifacts.v1", files: files,
+            foreign_code_executed: false, source_paths_persisted: false } };
+}
+export extract, extract_all;

@@ -1,5 +1,7 @@
 # Guarded local MCP transport
 
+For generated Python commands below, first [prepare the PBLang maintenance helpers](POLYGLOT_MAINTENANCE.md). Run them from the source checkout.
+
 The Linux Codex installation exposes eight numeric/document/graph tools from
 PBLang through the `@python` boundary in `transport/stdio_guard.sapp`. The Python standard-library adapter
 is a temporary OS boundary: the retained PBLang `read_line()` currently takes
@@ -43,7 +45,7 @@ claim that its interpreter has an OS-enforced filesystem sandbox.
 Deployment uses an owner-only frozen release, exact relative SHA-256 inventory,
 no symlinks and one fixed compiler dependency in its minimal manifest. Each
 startup verifies eleven release files (including runtime, guard, portable lock
-and two self-hosted compiler modules). `tools/build_offline_release.py` constructs
+and two self-hosted compiler modules). `tools/build_offline_release.sapp` constructs
 this closure; build-only lock-publisher modules are not deployed. The source
 graph parser loads lazily. See [SOURCE_GRAPH.md](SOURCE_GRAPH.md). This
 detects changes relative to that local manifest; it is not a publisher signature

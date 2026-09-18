@@ -1,0 +1,123 @@
+// Bootstrap via pblang build-polyglot; only assemble/export, never run a helper.
+let boundary_language = "python";
+export boundary_language;
+@python {
+"""Prepare a clean PBLang exporter package from the reviewed local checkout."""
+import argparse
+import hashlib
+import stat
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import tempfile
+
+
+def read_source(path, limit):
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    with os.fdopen(fd, "rb") as stream:
+        info = os.fstat(stream.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_size > limit:
+            raise ValueError("invalid maintenance source file")
+        raw = stream.read(limit + 1)
+        if len(raw) > limit: raise ValueError("maintenance source size exceeded")
+        return raw.decode("utf-8")
+
+
+def prepare(destination, verify=False):
+    root = Path.cwd().resolve()
+    if not (root / "src/transport_polyglot.sapp").is_file():
+        raise ValueError("run from the PB-MCP source checkout")
+    destination = Path(destination).absolute()
+    if destination.exists() or destination.is_symlink():
+        raise ValueError("new maintenance output directory required")
+    if destination.parent.resolve() != destination.parent:
+        raise ValueError("maintenance output parent cannot contain symlinks")
+    catalog = read_source(root / "maintenance/catalog.sapp", 16384)
+    match = re.fullmatch(r"let NAMES = (\[[^\n]+\]);\nexport NAMES;\n", catalog)
+    if match is None: raise ValueError("invalid fixed helper catalog")
+    names = json.loads(match[1])
+    if type(names) is not list or len(names) != 18 or len(set(names)) != 18 or any(type(n) is not str or not re.fullmatch(r"[a-z_]{1,80}", n) for n in names):
+        raise ValueError("invalid fixed helper names")
+    sources = {}
+    for name in names:
+        sources[name] = read_source(root / "tools" / (name + ".sapp"), 262144)
+    request = json.dumps(sources).encode() + b"\n"
+    if len(request) > 2097152: raise ValueError("helper source aggregate budget exceeded")
+    products = root.parent
+    binary = products / "pblang/target/release/pblang"
+    with tempfile.TemporaryDirectory(prefix="pb-maintenance-export-") as temporary:
+        stage = Path(temporary); copied = set()
+        def copy(name):
+            if name in copied: return
+            if len(copied) >= 256: raise ValueError("exporter dependency count exceeded")
+            relative = Path(name)
+            if relative.is_absolute() or ".." in relative.parts or relative.suffix != ".sapp":
+                raise ValueError("invalid exporter dependency")
+            source_path = products / "pblang/stdlib" / relative
+            source = read_source(source_path, 1048576)
+            target = stage / "stdlib" / relative
+            target.parent.mkdir(parents=True, exist_ok=True); target.write_text(source)
+            copied.add(name)
+            for entry in re.findall(r'\bimport\s*\(\s*"([^"\n]+)"\s*\)', source):
+                if not entry.startswith(("stdlib:", "stdlib/")):
+                    raise ValueError("unsupported exporter dependency")
+                copy(entry[7:])
+        for name in ("polyglot_build.sapp", "sha256_pb.sapp", "portable_lock.sapp"):
+            copy(name)
+        for name in ("main.sapp", "export.sapp", "catalog.sapp") + (("export_test.sapp",) if verify else ()):
+            source = root / "maintenance" / name
+            (stage / name).write_text(read_source(source, 65536))
+        (stage / "pblock.sapp").write_text(read_source(products / "pblang/tools/pblock.sapp", 1048576))
+        (stage / "pblang.toml").write_text('[package]\nname="pb-mcp-maintenance-export"\nversion="0.1.0"\nentry="main.sapp"\n[dependencies]\nstdlib={path="./stdlib"}\n')
+        for args in (["build"], ["run", "pblock.sapp", "--allow-all"]):
+            subprocess.run([str(binary), *args], cwd=stage, env={}, capture_output=True, check=True, timeout=40)
+        flags = ["--allow-import"] + ["--deny-" + name for name in
+            ("exec", "ffi", "fs", "env", "net", "http", "sqlite", "spawn", "gfx")]
+        if verify:
+            checked = subprocess.run([str(binary), "run", "export_test.sapp", *flags], cwd=stage,
+                env={}, capture_output=True, check=True, timeout=30)
+            if checked.stdout.strip() != b"pb_maintenance_export_pass": raise ValueError("exporter checks failed")
+        result = subprocess.run([str(binary), "run", "main.sapp", *flags], cwd=stage,
+            env={}, input=request, capture_output=True, check=True, timeout=60)
+        if len(result.stdout) > 2097152: raise ValueError("invalid exporter response size")
+        value = json.loads(result.stdout)
+        if value.get("format") != "pb_mcp.maintenance-extraction.v1": raise ValueError("invalid exporter response")
+        artifacts = value["artifacts"]; manifest = value["manifest"]
+        expected = {n + ".py" for n in names}
+        if set(artifacts) != expected or set(manifest["files"]) != expected:
+            raise ValueError("invalid exported artifact inventory")
+        for name, code in artifacts.items():
+            if type(code) is not str or len(code.encode()) > 262144 or hashlib.sha256(code.encode()).hexdigest() != manifest["files"][name]:
+                raise ValueError("invalid exported artifact")
+            compile(code, name, "exec")  # Syntax only; never execute a helper.
+        if manifest.get("foreign_code_executed") is not False or manifest.get("source_paths_persisted") is not False:
+            raise ValueError("invalid export provenance")
+        # New private directory and descriptor-relative exclusive writes. The
+        # completion manifest is last; incomplete exports are not admitted.
+        destination.mkdir(mode=0o700)
+        directory = os.open(destination, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        try:
+            info = os.fstat(directory)
+            if info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o700:
+                raise ValueError("private output ownership required")
+            def write(name, data):
+                fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=directory)
+                with os.fdopen(fd, "wb") as stream:
+                    stream.write(data); stream.flush(); os.fsync(stream.fileno())
+            for name in sorted(artifacts): write(name, artifacts[name].encode())
+            write("SHA256.json", json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode())
+            os.fsync(directory)
+        finally: os.close(directory)
+        return {"ok": True, "files": len(artifacts), "foreign_code_executed": False, "source_paths_persisted": False}
+
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(); parser.add_argument("destination")
+    parser.add_argument("--check", action="store_true", help="also run the pure PBLang exporter contracts")
+    args = parser.parse_args()
+    print(json.dumps(prepare(args.destination, args.check), sort_keys=True))
+}

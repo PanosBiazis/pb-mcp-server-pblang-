@@ -84,10 +84,11 @@ tests.
 
 ## Remaining work
 
-Eighteen Python build/provisioning/verification helpers in `tools/` and fourteen
-Python test modules in `tests/transport/` remain standalone foreign sources.
-Their migration needs a usable PBLang entry point and preserved test/build
-behavior. This transport milestone does not complete that broader request.
+The eighteen build/provisioning/verification helpers have since moved to
+PBLang polyglot sources with a tested bootstrap and exporter; see
+[maintenance preparation](POLYGLOT_MAINTENANCE.md). Fourteen Python test modules
+in `tests/transport/` remain standalone foreign sources. Their migration is
+still open.
 
 Live browser navigation/actions, provider-account adapters, desktop enrollment
 and actual-client acceptance, broader native/platform testing and other PB-MCP

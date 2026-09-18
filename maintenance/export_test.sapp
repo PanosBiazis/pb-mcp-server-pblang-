@@ -1,0 +1,27 @@
+let E = import("export.sapp");
+let C = import("catalog.sapp");
+fn expect(value, message) { if not value { throw "FAIL " + message; } }
+fn rejected(work) { return try { work(); false } catch true; }
+let inert = "let language=\"python\";\n@python {\nraise RuntimeError(\"must not execute\")\n}\n";
+expect(E.extract(inert) == "raise RuntimeError(\"must not execute\")\n", "foreign source is data");
+expect(rejected(fn() { E.extract(nil); }), "source type");
+expect(rejected(fn() { E.extract(str_repeat("x", 262145)); }), "source byte budget");
+expect(rejected(fn() { E.extract("@ruby {\nputs 1\n}\n"); }), "language contract");
+expect(rejected(fn() { E.extract(inert + inert); }), "one block only");
+expect(rejected(fn() { E.extract("@python {\npass\n"); }), "unterminated block");
+expect(rejected(fn() { E.extract_all([]); }), "source map type");
+expect(rejected(fn() { E.extract_all(map{}); }), "source map size");
+let sources = map{};
+for name in C.NAMES { sources[name] = inert; }
+let result = E.extract_all(sources);
+expect(len(map_keys(result.artifacts)) == 18, "complete fixed catalog");
+expect(not result.manifest.foreign_code_executed and not result.manifest.source_paths_persisted, "export provenance");
+for name in C.NAMES {
+    expect(result.artifacts[name + ".py"] == "raise RuntimeError(\"must not execute\")\n", "unchanged body");
+    expect(len(result.manifest.files[name + ".py"]) == 64, "artifact digest");
+}
+sources[C.NAMES[0]] = 1;
+expect(rejected(fn() { E.extract_all(sources); }), "member type");
+sources[C.NAMES[0]] = inert; sources.extra = inert;
+expect(rejected(fn() { E.extract_all(sources); }), "extra source refused");
+print "pb_maintenance_export_pass";

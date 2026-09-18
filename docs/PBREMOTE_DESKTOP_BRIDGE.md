@@ -1,5 +1,7 @@
 # Local PBRemote desktop bridge
 
+For generated Python commands below, first [prepare the PBLang maintenance helpers](POLYGLOT_MAINTENANCE.md). Run them from the source checkout.
+
 Status: implemented PBLang composition, validated PNG publication and MCP session handler; independently
 verified on an authenticated disposable Linux X11 desktop. **Not yet installed as
 desktop tools in Codex.** The existing seven-tool offline installation is unchanged
@@ -60,8 +62,8 @@ desktop sessions: killing and silently restarting a worker could repeat an effec
 From this repository with sibling PBLang/PBRemote checkouts:
 
 ```sh
-python3 tools/verify_desktop_bridge.py --x11
-python3 tools/verify_desktop_bridge.py --benchmark-only
+python3 "$PB_MCP_MAINTENANCE_DIR/verify_desktop_bridge.py" --x11
+python3 "$PB_MCP_MAINTENANCE_DIR/verify_desktop_bridge.py" --benchmark-only
 ```
 
 The Python file only supervises tests, process groups and temporary directories.

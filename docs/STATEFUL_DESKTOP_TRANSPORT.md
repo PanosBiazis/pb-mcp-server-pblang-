@@ -1,5 +1,7 @@
 # Stateful desktop transport and local approval boundary
 
+For generated Python commands below, first [prepare the PBLang maintenance helpers](POLYGLOT_MAINTENANCE.md). Run them from the source checkout.
+
 Status: implemented and tested with the real PBLang worker in a disposable Linux
 workspace. This is an embedding component, **not an installed desktop plugin**.
 The visible operator window now passes isolated end-to-end tests; see
@@ -89,9 +91,9 @@ of PBRemote APIs. Unsupported operating systems are not silently enabled.
 
 ```sh
 python3 -m unittest discover -s tests/transport -p 'test_desktop_guard.py'
-python3 tools/verify_desktop_transport.py
-python3 tools/verify_desktop_transport.py --idle-measurements
-python3 tools/verify_desktop_bridge.py --x11
+python3 "$PB_MCP_MAINTENANCE_DIR/verify_desktop_transport.py"
+python3 "$PB_MCP_MAINTENANCE_DIR/verify_desktop_transport.py" --idle-measurements
+python3 "$PB_MCP_MAINTENANCE_DIR/verify_desktop_bridge.py" --x11
 ```
 
 The real-worker test uses only synthetic providers. It covers initialization

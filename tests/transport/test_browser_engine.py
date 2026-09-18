@@ -13,8 +13,10 @@ import signal
 import unittest
 import zipfile
 
+from test_browser_polyglot import helper_path
+
 ROOT = Path(__file__).resolve().parents[2]
-spec = importlib.util.spec_from_file_location("engine_installer", ROOT / "tools/install_browser_engine.py")
+spec = importlib.util.spec_from_file_location("engine_installer", helper_path("install_browser_engine.py"))
 I = importlib.util.module_from_spec(spec); spec.loader.exec_module(I)
 E = I.ENGINE
 

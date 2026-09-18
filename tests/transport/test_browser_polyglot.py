@@ -1,5 +1,11 @@
 """Actual PBLang extraction, inert fixtures and explicit refusal cases."""
 import importlib.util
+import hashlib
+import json
+import os
+import re
+import stat
+import contextlib
 from pathlib import Path
 import shutil
 import subprocess
@@ -7,7 +13,51 @@ import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
-spec = importlib.util.spec_from_file_location('polyglot_builder', ROOT / 'tools/build_browser_release.py')
+_AUTOMATIC_HELPERS = None
+
+
+def automatic_helpers():
+    global _AUTOMATIC_HELPERS
+    if _AUTOMATIC_HELPERS is None:
+        temporary = tempfile.TemporaryDirectory(prefix='pb-maintenance-tests-')
+        stage = Path(temporary.name); native = stage / 'native'; native.mkdir()
+        try:
+            subprocess.run([str(ROOT.parent / 'pblang/target/release/pblang'), 'build-polyglot',
+                            str(ROOT / 'maintenance/bootstrap.sapp'), '--out-dir', str(native)],
+                           cwd=ROOT, env={'PATH': '/usr/bin:/bin'}, capture_output=True, timeout=20, check=True)
+            subprocess.run(['/usr/bin/python3', '-I', '-B', str(native / 'bootstrap_unnamed.py'), str(stage / 'helpers')],
+                           cwd=ROOT, env={}, capture_output=True, timeout=90, check=True)
+        except BaseException:
+            temporary.cleanup(); raise
+        _AUTOMATIC_HELPERS = temporary
+    return str(Path(_AUTOMATIC_HELPERS.name) / 'helpers')
+
+
+def helper_path(name):
+    raw = os.environ.get("PB_MCP_MAINTENANCE_DIR", "")
+    if not raw: raw = automatic_helpers()
+    root = Path(raw)
+    if not root.is_absolute() or root.resolve() != root or root.stat().st_uid != os.getuid() or root.stat().st_mode & 0o077:
+        raise ValueError("private generated helper directory required")
+    manifest_path = root / "SHA256.json"
+    if manifest_path.is_symlink() or manifest_path.stat().st_size > 16384:
+        raise ValueError("invalid generated helper manifest")
+    manifest = json.loads(manifest_path.read_text())
+    if manifest.get("format") != "pb_mcp.maintenance-artifacts.v1" or manifest.get("foreign_code_executed") is not False:
+        raise ValueError("unsupported generated helper manifest")
+    files = manifest["files"]
+    if type(files) is not dict or len(files) != 18 or name not in files:
+        raise ValueError("unexpected generated helper inventory")
+    for relative, digest in files.items():
+        if not re.fullmatch(r"[a-z_]+\.py", relative): raise ValueError("invalid helper artifact name")
+        path = root / relative; info = path.lstat()
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077 or info.st_size > 262144:
+            raise ValueError("invalid helper artifact")
+        if hashlib.sha256(path.read_bytes()).hexdigest() != digest: raise ValueError("helper artifact digest mismatch")
+    return root / name
+
+
+spec = importlib.util.spec_from_file_location('polyglot_builder', helper_path('build_browser_release.py'))
 B = importlib.util.module_from_spec(spec); spec.loader.exec_module(B)
 
 
@@ -34,6 +84,45 @@ def generated_transport():
 
 
 class BrowserPolyglotTests(unittest.TestCase):
+    def test_maintenance_bootstrap_and_output_preservation(self):
+        with tempfile.TemporaryDirectory(prefix='pb-maintenance-contract-') as temporary:
+            stage = Path(temporary); native = stage / 'native'; native.mkdir()
+            subprocess.run([str(ROOT.parent / 'pblang/target/release/pblang'), 'build-polyglot',
+                            str(ROOT / 'maintenance/bootstrap.sapp'), '--out-dir', str(native)],
+                           env={'PATH': '/usr/bin:/bin'}, capture_output=True, timeout=20, check=True)
+            spec = importlib.util.spec_from_file_location('maintenance_bootstrap', native / 'bootstrap_unnamed.py')
+            bootstrap = importlib.util.module_from_spec(spec); spec.loader.exec_module(bootstrap)
+            with contextlib.chdir(ROOT):
+                output = stage / 'output'; result = bootstrap.prepare(output, True)
+                self.assertEqual(result['files'], 18)
+                self.assertFalse(result['foreign_code_executed'])
+                original = (output / 'SHA256.json').read_bytes()
+                self.assertEqual(original, (helper_path('build_browser_release.py').parent / 'SHA256.json').read_bytes())
+                with self.assertRaises(ValueError): bootstrap.prepare(output)
+                alias = stage / 'alias'; alias.symlink_to(output, target_is_directory=True)
+                with self.assertRaises(ValueError): bootstrap.prepare(alias)
+                self.assertEqual(original, (output / 'SHA256.json').read_bytes())
+                fixture = stage / 'source'; fixture.mkdir()
+                linked = fixture / 'linked.sapp'; linked.symlink_to(ROOT / 'tools/build_browser_release.sapp')
+                with self.assertRaises(OSError): bootstrap.read_source(linked, 262144)
+                fifo = fixture / 'pipe.sapp'; os.mkfifo(fifo)
+                with self.assertRaises(ValueError): bootstrap.read_source(fifo, 262144)
+                large = fixture / 'large.sapp'; large.write_bytes(b'x' * 33)
+                with self.assertRaises(ValueError): bootstrap.read_source(large, 32)
+
+    def test_maintenance_artifact_tampering_is_refused(self):
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory(prefix='pb-helper-admission-') as temporary:
+            root = Path(temporary) / 'artifacts'
+            shutil.copytree(helper_path('build_browser_release.py').parent, root)
+            root.chmod(0o700)
+            with patch.dict(os.environ, {'PB_MCP_MAINTENANCE_DIR': str(root)}):
+                member = helper_path('build_browser_release.py')
+                member.write_text(member.read_text() + '\n# changed\n')
+                with self.assertRaises(ValueError): helper_path('build_browser_release.py')
+                member.unlink(); member.symlink_to(ROOT / 'tools/build_browser_release.sapp')
+                with self.assertRaises(ValueError): helper_path('build_browser_release.py')
+
     def test_native_pblang_accepts_each_boundary_source(self):
         # Native masking and the self-hosted extractor are separate parsers.
         # In particular, the retained native masker does not skip Python #

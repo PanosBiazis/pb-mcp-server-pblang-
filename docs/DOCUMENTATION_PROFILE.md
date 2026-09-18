@@ -1,5 +1,7 @@
 # Local documentation MCP profile
 
+For generated Python commands below, first [prepare the PBLang maintenance helpers](POLYGLOT_MAINTENANCE.md). Run them from the source checkout.
+
 `pb-mcp-documentation` is a separate opt-in Codex stdio connection with two
 PBLang tools: `documentation_sources` and `documentation_fetch`. Its fixed
 public source catalog and text/pagination contract are documented in
@@ -74,8 +76,8 @@ browser control, provider account adapters, ChatGPT integration or native FFI.
 Build a new owner-only destination from the PB-MCP/PBLang sibling repositories:
 
 ```sh
-python3 -I -B tools/build_documentation_release.py RELEASE
-python3 -I -B tools/verify_documentation_profile.py RELEASE MANIFEST_SHA256
+python3 -I -B "$PB_MCP_MAINTENANCE_DIR/build_documentation_release.py" RELEASE
+python3 -I -B "$PB_MCP_MAINTENANCE_DIR/verify_documentation_profile.py" RELEASE MANIFEST_SHA256
 ```
 
 The second command is offline by default. Add `--live` to explicitly perform
