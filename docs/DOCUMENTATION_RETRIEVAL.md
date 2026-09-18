@@ -7,10 +7,11 @@ a digest, provenance and continuation metadata. The implementation is original
 PBLang; external project code was not copied or executed.
 
 This is a functional local Linux adapter, tested through actual MCP protocol
-dispatch. It has **not** been enabled in the separate eight-tool offline Codex
-installation. A dedicated network-enabled client profile with independently
-verified cancellation/descendant cleanup remains integration work. No server,
-tunnel, remote deployment or provider account connection was created.
+dispatch. A separate opt-in two-tool Codex profile now provides retrieval with
+verified cancellation and child-process cleanup; see
+[DOCUMENTATION_PROFILE.md](DOCUMENTATION_PROFILE.md). The eight-tool offline
+installation keeps its existing permissions. No public listener, tunnel, remote
+deployment or provider account connection is needed.
 
 ## Sources and versions
 

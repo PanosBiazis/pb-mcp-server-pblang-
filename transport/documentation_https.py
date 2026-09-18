@@ -5,6 +5,8 @@ needed while the retained runtime cannot verify the directory/FFI contract of
 the general network executor. It deliberately does not weaken that executor.
 """
 import http.client
+import importlib.util
+from pathlib import Path
 import ipaddress
 import json
 import resource
@@ -121,8 +123,13 @@ def main():
     http.client._MAXLINE = 8192
     http.client._MAXHEADERS = 64
     try:
-        if len(sys.argv) != 2:
-            raise ValueError("one source identifier required")
+        if len(sys.argv) not in (2, 3):
+            raise ValueError("one source identifier and optional parent required")
+        if len(sys.argv) == 3:
+            spec = importlib.util.spec_from_file_location("documentation_child", Path(__file__).absolute().with_name("documentation_child.py"))
+            child = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(child)
+            child.bind_parent(sys.argv[2])
         result = fetch(sys.argv[1])
     except (OSError, ValueError, TimeoutError, http.client.HTTPException):
         result = {"ok": False, "error": "fixed documentation HTTPS request failed"}

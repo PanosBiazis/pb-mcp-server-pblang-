@@ -128,3 +128,10 @@ endpoint or public listener is required for this local profile. Any later
 ChatGPT/tunnel transport is separate work and needs its own verified contract.
 See [Codex MCP](https://developers.openai.com/codex/mcp) and
 [Secure MCP Tunnels](https://developers.openai.com/api/docs/guides/secure-mcp-tunnels).
+
+## Separate documentation retrieval profile
+
+Live fixed-source retrieval is available through the separately enabled
+`pb-mcp-documentation` connection, described in
+[DOCUMENTATION_PROFILE.md](DOCUMENTATION_PROFILE.md). Its explicit network
+capability does not add tools or effects to this offline connection.

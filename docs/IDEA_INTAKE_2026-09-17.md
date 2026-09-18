@@ -79,3 +79,14 @@ query databases, deploy projects or attach a browser. Network-enabled Codex
 installation with independently verified cancellation is still open; the
 eight-tool offline deployment remains unchanged. No additional disk inventory
 was performed in this slice.
+
+## Documentation connection: owned cancellation scope
+
+The fixed-source documentation idea now has a distinct local MCP profile. Its
+PBLang core makes the validated retrieval request, while a narrow OS adapter
+owns both worker and HTTPS lifetimes. Internal frames are never client results;
+one fetch phase is allowed and cancellation cannot replay it. This is an
+original implementation derived from the existing process-lifecycle contracts,
+not copied provider/MCP code. See DOCUMENTATION_PROFILE.md for verified scope.
+No additional disk scan, external project execution or plugin installation is
+claimed for this slice. Browser/account adapters and broader migration remain.

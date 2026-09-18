@@ -11,6 +11,7 @@ import math
 import os
 import queue
 import select
+import signal
 import stat
 import subprocess
 import sys
@@ -257,12 +258,15 @@ class Job:
             except OSError:
                 pass
 
+    def exchange(self, line):
+        self.process.stdin.write(line + b"\n")
+        self.process.stdin.flush()
+        return self.process.stdout.readline(OUTPUT_BYTES + 1)
+
     def run(self, line, events, wake):
         body = b""
         try:
-            self.process.stdin.write(line + b"\n")
-            self.process.stdin.flush()
-            body = self.process.stdout.readline(OUTPUT_BYTES + 1)
+            body = self.exchange(line)
             if len(body) > OUTPUT_BYTES or not body.endswith(b"\n"):
                 raise FrameError()
             # Exactly one response to this request. No stderr or partial output.
@@ -298,11 +302,12 @@ class Job:
             pass
 
 
-def serve(command, root, incoming=0, outgoing=1):
+def serve(command, root, incoming=0, outgoing=1, *, job_factory=Job, cancel_on_eof=False, handle_signals=False):
     os.set_blocking(incoming, False)
     os.set_blocking(outgoing, False)
     wake_read, wake_write = os.pipe()
     os.set_blocking(wake_read, False)
+    os.set_blocking(wake_write, False)
     events = queue.SimpleQueue()
     frames = Frames()
     active = None
@@ -310,6 +315,15 @@ def serve(command, root, incoming=0, outgoing=1):
     eof = False
     tokens = 16.0
     updated = time.monotonic()
+
+    shutting_down = False
+    previous_signals = {}
+
+    def request_shutdown(signum, frame):
+        nonlocal shutting_down
+        shutting_down = True
+        try: os.write(wake_write, b"x")
+        except OSError: pass
 
     def emit(body):
         write_frame(outgoing, body)
@@ -377,7 +391,7 @@ def serve(command, root, incoming=0, outgoing=1):
         if idle is not None and process is None:
             idle.dispose()
         idle = None
-        active = Job(
+        active = job_factory(
             command,
             root,
             line,
@@ -389,7 +403,12 @@ def serve(command, root, incoming=0, outgoing=1):
         )
 
     try:
+        if handle_signals:
+            for number in (signal.SIGTERM, signal.SIGINT):
+                previous_signals[number] = signal.signal(number, request_shutdown)
         while True:
+            if shutting_down:
+                return 0
             now = time.monotonic()
             if frames.started is not None and now - frames.started >= FRAME_SECONDS:
                 raise FrameError()
@@ -417,6 +436,8 @@ def serve(command, root, incoming=0, outgoing=1):
                     for line in frames.feed(chunk, time.monotonic()):
                         accept(line)
                 else:
+                    if cancel_on_eof:
+                        return 0
                     eof = True
                     for line in frames.eof():
                         accept(line)
@@ -435,6 +456,8 @@ def serve(command, root, incoming=0, outgoing=1):
             idle.dispose()
         os.close(wake_read)
         os.close(wake_write)
+        for number, previous in previous_signals.items():
+            signal.signal(number, previous)
 
 
 def main():

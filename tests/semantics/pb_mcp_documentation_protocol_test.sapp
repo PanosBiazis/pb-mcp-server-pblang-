@@ -1,0 +1,27 @@
+let P = import("src/documentation_protocol.sapp");
+fn expect(value, message) { if not value { throw message; } }
+let calls = 0;
+fn request(spec) {
+    calls = calls + 1;
+    expect(spec.url == "https://docs.python.org/3.12/_sources/library/json.rst.txt", "fixed source");
+    return map{ ok: true, transport_ok: true, status: 200, tls_verification: true, dns_pinned: true,
+        redirects_followed: false, body_encoding: "utf-8", body_text: "local fixture β", body_bytes: 16 };
+}
+fn call(name, args) { return P.handle(map{ jsonrpc: "2.0", id: 4, method: "tools/call", params: map{ name: name, arguments: args } }, request); }
+let init = P.handle(map{ jsonrpc: "2.0", id: "init", method: "initialize", params: map{ protocolVersion: "2025-06-18" } }, request);
+expect(init.result.serverInfo.name == "pb-mcp-documentation-pblang", "profile identity");
+let listing = P.handle(map{ jsonrpc: "2.0", id: 2, method: "tools/list" }, request).result.tools;
+expect(len(listing) == 2 and not listing[0].annotations.openWorldHint and listing[1].annotations.openWorldHint, "fixed tools and network hint");
+let sources = call("documentation_sources", map{});
+expect(not sources.result.isError and len(sources.result.structuredContent.sources) == 5 and calls == 0, "sources without network");
+let fetched = call("documentation_fetch", map{ source_id: "python-3.12-json" });
+expect(not fetched.result.isError and fetched.result.structuredContent.document.text == "local fixture β" and calls == 1, "computed result");
+for bad in [map{}, map{ source_id: "https://localhost" }, map{ source_id: "python-3.12-json", offset: 1 }, map{ source_id: "python-3.12-json", headers: map{} }] {
+    expect(call("documentation_fetch", bad).result.isError, "invalid input error");
+}
+expect(calls == 1, "invalid input never crosses transport");
+expect(call("execute_command", map{}).error.code == -32601, "other capabilities refused");
+expect(P.handle(map{ jsonrpc: "2.0", method: "tools/call", params: map{ name: "documentation_fetch", arguments: map{ source_id: "python-3.12-json" } } }, request) == nil and calls == 1, "notification never executes");
+for id in [nil, true, [], 1.5] { expect(P.handle(map{ jsonrpc: "2.0", id: id, method: "ping" }, request).error.code == -32600, "strict ID"); }
+expect(P.handle(map{ jsonrpc: "2.0", id: 4, method: "tools/list", params: map{ cursor: "bad" } }, request).error.code == -32602, "cursor rejected");
+print "pb_mcp_documentation_protocol_pass";
