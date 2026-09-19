@@ -21,6 +21,23 @@ Wayland, Windows and macOS are not verified by this implementation.
 
 ## Remember an AI connection
 
+The locally configured `PB_DESKTOP_UI_STARTUP=on_demand` keeps Local Control
+hidden during MCP initialization and tool discovery. Its heartbeat continues.
+The first actual `pbremote_*` operation presents the window once. The default
+`immediate` mode remains appropriate for the standalone viewer. This is window
+presentation policy, not capture/input authorization. A first operation may
+need to be requested again after local consent; effects are never replayed.
+The UI still belongs to its connection: this is not a persistent multi-client
+reattachment broker.
+
+To change an existing saved confirmation preference, first **Deny / revoke
+input**, change **Confirm each new connection without asking for the code**,
+then choose **Apply saved confirmation (revoke input first)…**. A foreground
+local dialog confirms the change. Cancel preserves the original record.
+Only the confirmation mode changes; saved scopes and limits remain identical,
+and no input permission is granted by this action. Finite saved allowances
+continue to require confirmation on each connection.
+
 A locally configured MCP launcher may set `PB_DESKTOP_PROFILE` to a distinct
 lowercase name such as `codex`, `claude` or `local-assistant` (letters, digits and
 hyphens, 1–32 characters, starting with a letter). The contained service creates

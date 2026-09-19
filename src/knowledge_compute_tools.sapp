@@ -197,6 +197,8 @@ fn _schemas() {
         minima: _a(sample, 1024, 1), maxima: _a(sample, 1024, 1)
     }, ["format", "minima", "maxima"]);
     return map{
+        ai_context_budget: _o(map{ budget: _n(0,1000000,true), reserve: _n(0,1000000,true),
+            items: _a(_o(map{ id: _s(128), cost: _n(0,1000000,true), required: map{type:"boolean"}},["id","cost","required"]),4096) },["items","budget","reserve"]),
         documentation_search: _o(map{ query: _s(256), library: _s(128, 0), version: _s(64, 0), limit: _n(1, 50, true),
             documents: _a(_o(map{ id: _s(128), library: _s(128), version: _s(64), title: _s(256), text: _s(16384, 0) },
                 ["id", "library", "version", "title", "text"]), 256) }, ["query", "documents"]),
@@ -220,7 +222,7 @@ fn _schemas() {
     };
 }
 fn implemented_tools() { return ["documentation_search", "knowledge_graph_path", "browser_metrics_summary", "neural_dense_forward",
-    "neural_minmax_fit", "neural_minmax_transform", "neural_softmax", "pblang_source_graph", "neural_dense_train_step"]; }
+    "neural_minmax_fit", "neural_minmax_transform", "neural_softmax", "pblang_source_graph", "neural_dense_train_step", "ai_context_budget"]; }
 fn catalog_entries() {
     let names = implemented_tools(); let schemas = _schemas(); let out = [];
     let descriptions = [
@@ -232,13 +234,15 @@ fn catalog_entries() {
         "Transform supplied samples using supplied min/max calibration without refitting; at most 65,536 cells. Constant columns use denominator 1; extrapolation is default, clipping is explicit.",
         "Compute stable softmax over supplied logits with optional positive temperature; CPU-only normalized weights, not a claim of calibrated confidence. No model loading or training.",
         "Parse supplied PBLang modules into a Graphify-compatible AST structure graph with callable/call-syntax containment and exact supplied-module import links. Does not execute source, open imports or resolve dynamic call targets.",
-        "Compute one explicit mini-batch SGD step on supplied dense-layer parameters and numeric samples/targets using half mean squared error. Return new parameters and before/after loss without mutating, persisting or automatically training a model; CPU-only, at most 65,536 sample-feature-output products."
+        "Compute one explicit mini-batch SGD step on supplied dense-layer parameters and numeric samples/targets using half mean squared error. Return new parameters and before/after loss without mutating, persisting or automatically training a model; CPU-only, at most 65,536 sample-feature-output products.",
+        "Select caller-ranked context identifiers within caller-supplied integer costs and a reserved budget. Preserve required items or fail; return omissions explicitly. No text copying, tokenizer, inference, model call or persistence; selection is greedy, not claimed optimal."
     ];
     for i len(names) { out[len(out)] = map{ name: names[i], category: "knowledge-compute", profile: "core-code", read_only: true,
         destructive: false, open_world: false, source: "src/knowledge_compute_tools.sapp", description: descriptions[i], input_schema: schemas[names[i]] }; }
     return out;
 }
 fn _evidence(name) {
+    if name == "ai_context_budget" { return ["pb_mcp_context_budget:positive", "pb_mcp_context_budget:negative", "pb_mcp_context_budget:protocol"]; }
     if name == "neural_dense_train_step" { return ["pb_mcp_neural_training:positive", "pb_mcp_neural_training:negative", "pb_mcp_neural_training:reference", "pb_mcp_neural_training:privacy"]; }
     if name == "pblang_source_graph" { return ["pb_mcp_source_graph:positive", "pb_mcp_source_graph:negative", "pb_mcp_source_graph:privacy", "pb_mcp_source_graph:graphify"]; }
     return ["pb_mcp_knowledge_compute:positive", "pb_mcp_knowledge_compute:negative", "pb_mcp_knowledge_compute:protocol", "pb_mcp_neural_preprocess:regression"];
@@ -252,6 +256,7 @@ fn functional_records() {
     return out;
 }
 fn call_knowledge_compute(tool, args) {
+    if tool == "ai_context_budget" { let CONTEXT = import("src/context_budget.sapp"); return CONTEXT.select(args); }
     if tool == "documentation_search" { return documentation_search(args); }
     if tool == "knowledge_graph_path" { return knowledge_graph_path(args); }
     if tool == "browser_metrics_summary" { return browser_metrics_summary(args); }

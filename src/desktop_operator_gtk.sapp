@@ -22,6 +22,9 @@ fn run() {
         native.close(); throw "Invalid screen-sharing startup preference";
     }
     let model = Operator.new(send, startup_preference == "1");
+    let ui_startup = try env_get("PB_DESKTOP_UI_STARTUP") catch "immediate";
+    if ui_startup == nil or ui_startup == "" { ui_startup = "immediate"; }
+    if ui_startup != "immediate" and ui_startup != "on_demand" { native.close(); throw "Invalid local window startup preference"; }
     let resources = map{ window: 0, buffer: 0, overlay: nil, trust: nil, dialog: nil, dashboard: nil };
     let phase = "initialize";
     fn render() {
@@ -89,6 +92,11 @@ fn run() {
                 g("gtk_check_button_set_active", "ptr,bool->void", [ask_connection, saved.mode == "each_connection"]);
             }
         }
+        let save_preference = 0;
+        if resources.trust != nil {
+            save_preference = g("gtk_toggle_button_new_with_label", "string->ptr", ["Apply saved confirmation (revoke input first)…"]);
+            g("gtk_box_append", "ptr,ptr->void", [box, save_preference]);
+        }
         label("Limits per local approval. Revoke input before changing them.");
         fn limit_row(title, initial, no_limit_label) {
             let row = g("gtk_box_new", "i32,i32->ptr", [0, 8]);
@@ -134,7 +142,7 @@ fn run() {
                 resources.dialog = nil;
             }
         }
-        fn confirm_dialog(policy, secret, token, is_saved) {
+        fn confirm_dialog(policy, secret, token, is_saved, updating = false) {
             phase = "confirmation dialog";
             if resources.dialog != nil { return; }
             let dialog = g("gtk_window_new", "->ptr", []);
@@ -158,6 +166,13 @@ fn run() {
                 explanation = explanation + "Each new connection requires confirmation, without re-entering the code. Finite allowances restart only after local confirmation.";
             }
             explanation = explanation + "\nSTOP ends this connection. Forget removes future approval. Screen sharing still requires its separate switch.";
+            if updating {
+                let choice = "Ask for confirmation on every new connection.";
+                if policy.mode == "until_revoked" { choice = "Do not ask again until this approval is revoked. Other programs using this local profile receive the same saved access."; }
+                explanation = "Change the saved confirmation setting for profile: " + profile_name
+                + "\nPermissions and limits stay the same: " + str_join(policy.scopes, ", ") + " · " + Budget.describe(policy.limits)
+                + "\n" + choice + "\nForget removes this saved approval. STOP ends the current connection.";
+            }
             phase = "confirmation widgets";
             let notice = g("gtk_label_new", "string->ptr", [explanation]);
             g("gtk_label_set_wrap", "ptr,bool->void", [notice, true]);
@@ -169,11 +184,12 @@ fn run() {
             g("gtk_window_set_child", "ptr,ptr->void", [dialog, body]);
             phase = "confirmation present";
             resources.dialog = map{ window: dialog, cancel: cancel, accept: accept,
-                emergency: emergency, policy: policy, secret: secret, token: token, is_saved: is_saved };
+                emergency: emergency, policy: policy, secret: secret, token: token, is_saved: is_saved, updating: updating };
             g("gtk_window_present", "ptr->void", [dialog]);
         }
         g("gtk_window_set_child", "ptr,ptr->void", [window, box]);
-        g("gtk_window_present", "ptr->void", [window]);
+        let presented = ui_startup == "immediate";
+        if presented { g("gtk_window_present", "ptr->void", [window]); }
         phase = "channel";
         let buffer = c("calloc", "i64,i64->ptr", [4097, 1]); resources.buffer = buffer;
         if buffer == 0 { throw "operator read buffer unavailable"; }
@@ -210,6 +226,9 @@ fn run() {
                     newline = str_index_of(pending, "\n");
                 }
             }
+            if not presented and not model.is_stopped() and model.desktop_requested() {
+                g("gtk_window_present", "ptr->void", [window]); presented = true;
+            }
             model.startup_share(foreground);
             let view = model.snapshot();
             phase = "overlay";
@@ -229,7 +248,18 @@ fn run() {
             }
             if remember != 0 {
                 sensitive(remember, can_edit_limits);
-                sensitive(ask_connection, can_edit_limits);
+                sensitive(ask_connection, can_edit_limits and foreground);
+                sensitive(save_preference, saved != nil and can_edit_limits and foreground);
+                if g("gtk_toggle_button_get_active", "ptr->bool", [save_preference]) {
+                    g("gtk_toggle_button_set_active", "ptr,bool->void", [save_preference, false]);
+                    if saved != nil and can_edit_limits and foreground {
+                        let policy = json_parse(json_stringify(saved));
+                        policy.limits = try saved.limits catch Budget.unlimited();
+                        policy.mode = "until_revoked";
+                        if g("gtk_check_button_get_active", "ptr->bool", [ask_connection]) or Budget.finite(policy.limits) { policy.mode = "each_connection"; }
+                        confirm_dialog(policy, "", "", false, true);
+                    }
+                }
             }
             if view.status != rendered_status {
                 g("gtk_label_set_text", "ptr,string->void", [status, view.status]); rendered_status = view.status;
@@ -300,7 +330,7 @@ fn run() {
                     if not write_ok { throw "saved approval unavailable"; }
                     saved = resources.trust.policy(); admitted = true;
                 }
-                if saved != nil and not admitted and view.connected and view.ready and not view.startup_pending {
+                if presented and saved != nil and not admitted and view.connected and view.ready and not view.startup_pending {
                     admitted = true;
                     let saved_limits = try saved.limits catch Budget.unlimited();
                     if saved.mode == "until_revoked" and not Budget.finite(saved_limits) {
@@ -327,7 +357,14 @@ fn run() {
                     elif g("gtk_toggle_button_get_active", "ptr->bool", [dialog.accept]) {
                         g("gtk_toggle_button_set_active", "ptr,bool->void", [dialog.accept, false]);
                         if g("gtk_window_is_active", "ptr->bool", [dialog.window]) {
-                            if dialog.is_saved {
+                            if dialog.updating and view.can_share {
+                                let current = resources.trust.policy();
+                                if current != nil and json_stringify(current) == json_stringify(saved) {
+                                    if not resources.trust.save(dialog.policy.mode, current.scopes, false, resources.trust.local_secret(), try current.limits catch Budget.unlimited()) { throw "saved confirmation setting unavailable"; }
+                                    saved = resources.trust.policy();
+                                    g("gtk_check_button_set_active", "ptr,bool->void", [ask_connection, saved.mode == "each_connection"]);
+                                }
+                            } elif dialog.is_saved {
                                 let current = resources.trust.policy();
                                 if current != nil and json_stringify(current) == json_stringify(saved) {
                                     model.authorize_session(current.scopes, resources.trust.local_secret(), try current.limits catch Budget.unlimited());
@@ -342,7 +379,7 @@ fn run() {
                         }
                     }
                 }
-            if visible and not model.is_stopped() {
+            if not model.is_stopped() {
                 let now = now_ms();
                 if now - last_heartbeat >= 200 { send(map{ action: "heartbeat" }); last_heartbeat = now; }
                 if now - last_review >= 1000 { send(map{ action: "review" }); last_review = now; }

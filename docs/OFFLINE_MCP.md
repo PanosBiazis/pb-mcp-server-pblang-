@@ -10,7 +10,7 @@ The normal server also has a separate, explicitly enabled
 [live documentation adapter](DOCUMENTATION_RETRIEVAL.md); it is outside this
 offline profile.
 
-Nine independently implemented PBLang tools are available in the normal server
+Ten independently implemented PBLang tools are available in the normal server
 catalog and through `tools/offline_stdio.sapp`. The latter uses the fixed protocol/knowledge/neural modules and lazily loads
 `src/source_graph.sapp` plus two self-hosted compiler modules for AST extraction.
 See [SOURCE_GRAPH.md](SOURCE_GRAPH.md). It does not
@@ -18,6 +18,7 @@ import the normal router, provider modules, database drivers or desktop bridges.
 
 | Tool | Actual behavior | Request bounds |
 | --- | --- | --- |
+| `ai_context_budget` | Required-first, caller-ordered selection of supplied IDs/costs; no tokenizer or document copying | 4,096 items; unique IDs up to 128 characters; costs/budget/reserve 0–1,000,000 |
 | `pblang_source_graph` | Supplied-module AST structure, call syntax and exact literal import links; no source execution | 64 modules; 64 KiB/module and 256 KiB total UTF-8; 32,768 tokens; 2,048 nodes |
 | `documentation_search` | Literal, case-insensitive term ranking; exact library/version filters; stable input-order ties; identifiers and scores only | 256 documents; 16,384 characters per body; 262,144 aggregate body/title characters; 32 distinct query terms; 50 results |
 | `knowledge_graph_path` | Iterative shortest unweighted path; directed by default; optional undirected edges; cycle-safe | 2,048 unique scalar node IDs; 8,192 edges; 128 characters per ID |
@@ -54,7 +55,7 @@ text grants permissions or overrides client instructions.
 ## Direct stdio profile (superseded for the Codex installation)
 
 The historical direct profile used three modules, an entrypoint and the retained
-runtime without package dependencies. The current nine-tool release uses
+runtime without package dependencies. The current ten-tool release uses
 `tools/build_offline_release.sapp`, including a fixed compiler dependency and
 portable lock; see GUARDED_STDIO.md.
 It runs PBLang source on the retained host; it is not a Rust-free runtime.
@@ -72,7 +73,7 @@ installation now uses the guarded profile described in GUARDED_STDIO.md:
 
 This is one command; placeholders are replaced by local absolute paths during
 installation. Do not use `--allow-all` or inherit legacy effect-enabling
-variables. The server-owned nine-name allowlist covers discovery and calls;
+variables. The server-owned ten-name allowlist covers discovery and calls;
 client-side filtering alone is not an authorization boundary. No principal is
 read from the environment. Unknown methods/tools, malformed IDs, additional
 tool properties and unsupported shapes fail without echoing argument values
@@ -142,3 +143,5 @@ Live fixed-source retrieval is available through the separately enabled
 `pb-mcp-documentation` connection, described in
 [DOCUMENTATION_PROFILE.md](DOCUMENTATION_PROFILE.md). Its explicit network
 capability does not add tools or effects to this offline connection.
+
+Context selection contract and example: [CONTEXT_BUDGET.md](CONTEXT_BUDGET.md).

@@ -1,0 +1,21 @@
+let C = import("src/context_budget.sapp");
+fn check(ok) { if not ok { throw "context budget regression"; } }
+let items = [map{id:"optional",cost:5,required:false},map{id:"required",cost:4,required:true},map{id:"small",cost:2,required:false}];
+let out = C.select(map{items:items,budget:10,reserve:2});
+check(json_stringify(out.selected_ids)==json_stringify(["required","small"]));
+check(out.used_cost==6 and out.remaining_cost==2 and not out.tokenizer_used);
+check(items[0].cost==5 and len(items)==3);
+check(len(C.select(map{items:[],budget:0,reserve:0}).selected_ids)==0);
+check(C.select(map{items:[map{id:"zero",cost:0,required:true}],budget:0,reserve:0}).used_cost==0);
+for args in [map{items:items,budget:3,reserve:0},map{items:items,budget:10,reserve:11},
+    map{items:items,budget:true,reserve:0},map{items:[items[0],items[0]],budget:10,reserve:0},
+    map{items:[map{id:"x",cost:-1,required:false}],budget:10,reserve:0},
+    map{items:[map{id:"x",cost:1.5,required:false}],budget:10,reserve:0},
+    map{items:[map{id:"x",cost:1,required:1}],budget:10,reserve:0}] {
+    check((try C.select(args) catch nil)==nil);
+}
+let many=[];for i 4096 { array_push(many,map{id:str(i),cost:1,required:false}); }
+check(len(C.select(map{items:many,budget:4096,reserve:0}).selected_ids)==4096);
+array_push(many,map{id:"overflow",cost:0,required:false});
+check((try C.select(map{items:many,budget:4096,reserve:0}) catch nil)==nil);
+print "context_budget_pass";

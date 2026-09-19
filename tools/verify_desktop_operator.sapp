@@ -147,6 +147,7 @@ print('PASS private preference ABI: permissions, bounds, symlink rejection, atom
     def window(name):return command(['/usr/bin/xdotool','search','--sync','--name','^'+name+'$'],env,timeout=8).splitlines()[0]
     def click(w,x,y):
         command(['/usr/bin/xdotool','windowfocus','--sync',w],env)
+        time.sleep(.1)  # Let the operator observe foreground before activation.
         command(['/usr/bin/xdotool','mousemove','--window',w,str(x),str(y),'click','1'],env);time.sleep(.15)
     def rpc(name,args=None):
         rpc.serial+=1
@@ -191,10 +192,10 @@ print('PASS private preference ABI: permissions, bounds, symlink rejection, atom
             if mode=='until_revoked':click(w,30,618)
             # Coordinates refer only to this owned synthetic GTK display.
             if mode=='until_revoked':
-                click(w,329,739);click(w,292,785)
+                click(w,329,785);click(w,292,831)
             else:
-                click(w,200,739);command(['/usr/bin/xdotool','key','ctrl+a','type','900'],env)
-                click(w,180,785);command(['/usr/bin/xdotool','key','ctrl+a','type','3'],env)
+                click(w,200,785);command(['/usr/bin/xdotool','key','ctrl+a','type','900'],env)
+                click(w,180,831);command(['/usr/bin/xdotool','key','ctrl+a','type','3'],env)
             click(w,250,258)
             dialog=window('Confirm AI input access')
             command(['/usr/bin/import','-window',dialog,str(stage/'trust-dialog.png')],env)
@@ -231,6 +232,28 @@ print('PASS private preference ABI: permissions, bounds, symlink rejection, atom
             deadline=time.monotonic()+5
             while not rpc('pbremote_desktop_status')['structuredContent']['remembered_input']:
                 assert time.monotonic()<deadline;time.sleep(.1)
+            if mode=='until_revoked':
+                # Change only confirmation cadence, using the signed local
+                # profile, a foreground dialog and no typed unlock code.
+                click(w,250,304)
+                assert not rpc('pbremote_desktop_status')['structuredContent']['remembered_input']
+                original=json.loads(json.loads((profile/'approval.json').read_text())['body'])
+                click(w,30,618);click(w,250,708)
+                dialog=window('Confirm AI input access')
+                command(['/usr/bin/xdotool','windowfocus','--sync',dialog,'key','space'],env)
+                assert json.loads(json.loads((profile/'approval.json').read_text())['body'])==original,'Cancel changed saved preference'
+                click(w,250,708);dialog=window('Confirm AI input access')
+                command(['/usr/bin/xdotool','windowfocus','--sync',dialog,'key','--delay','150','Tab','space'],env);time.sleep(.3)
+                changed=json.loads(json.loads((profile/'approval.json').read_text())['body'])
+                assert changed['mode']=='each_connection' and changed['scopes']==original['scopes'] and changed['limits']==original['limits']
+                click(w,30,618);click(w,250,708);dialog=window('Confirm AI input access')
+                command(['/usr/bin/xdotool','windowfocus','--sync',dialog,'key','--delay','150','Tab','space'],env);time.sleep(.3)
+                assert json.loads(json.loads((profile/'approval.json').read_text())['body'])['mode']=='until_revoked'
+                print('PASS local confirmation preference update, cancel and unchanged permissions',flush=True)
+                end();w=begin()
+                deadline=time.monotonic()+5
+                while not rpc('pbremote_desktop_status')['structuredContent']['remembered_input']:
+                    assert time.monotonic()<deadline;time.sleep(.1)
             # Removing the owner-private record revokes a live admitted connection.
             if mode=='each_connection':click(w,250,662)
             else:(profile/'approval.json').unlink()
@@ -285,6 +308,22 @@ def run(stage):
             env.update(DISPLAY=display,XAUTHORITY=str(auth))
             overlay_checks(native,env,stage)
             trust_ui_checks(stage,env,log)
+            h=Harness(stage);h.heartbeats=False
+            demand_env=dict(env,PB_DESKTOP_UI_STARTUP='on_demand')
+            ui=subprocess.Popen([str(binary),'run','tests/integration/desktop_operator_fixture.sapp','--allow-all'],cwd=h.root,env=demand_env,stdin=h.operator.fileno(),stdout=log,stderr=log,start_new_session=True)
+            h.send({'jsonrpc':'2.0','id':1,'method':'initialize','params':{'protocolVersion':'2025-06-18'}});assert h.read(h.out_read)['result']
+            h.send({'jsonrpc':'2.0','method':'notifications/initialized'})
+            h.send({'jsonrpc':'2.0','id':2,'method':'tools/list'});assert h.read(h.out_read)['result']['tools']
+            time.sleep(6)
+            visible=subprocess.run(['/usr/bin/xdotool','search','--onlyvisible','--name','^PB-MCP Local Control$'],env=env,capture_output=True)
+            assert visible.returncode==1 and ui.poll() is None and not h.done.is_set(),'discovery displayed or terminated operator'
+            h.send({'jsonrpc':'2.0','id':3,'method':'tools/call','params':{'name':'pbremote_desktop_status','arguments':{}}});assert h.read(h.out_read)['result']
+            one=command(['/usr/bin/xdotool','search','--sync','--onlyvisible','--name','^PB-MCP Local Control$'],env).splitlines();assert len(one)==1
+            for serial in (4,5,6):
+                h.send({'jsonrpc':'2.0','id':serial,'method':'tools/call','params':{'name':'pbremote_desktop_status','arguments':{}}});assert h.read(h.out_read)['result']
+            assert command(['/usr/bin/xdotool','search','--onlyvisible','--name','^PB-MCP Local Control$'],env).splitlines()==one
+            h.local({'action':'stop'});h.terminal('local_stop');assert ui.wait(timeout=4)==0;h.close();h=ui=None
+            print('PASS on-demand window: discovery stays hidden, first desktop use shows one window',flush=True)
             h=Harness(stage,"input-hang")
             ui=subprocess.Popen(["/usr/bin/prlimit","--as=1610612736","--core=0","--",str(binary),"run","tests/integration/desktop_operator_fixture.sapp","--allow-all"],cwd=h.root,env=env,stdin=h.operator.fileno(),stdout=log,stderr=log,start_new_session=True)
             h.heartbeats=False
