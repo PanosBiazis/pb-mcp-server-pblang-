@@ -1,6 +1,7 @@
 // Direct projection through the self-hosted frontend, without enabling its
 // unsupported map-represented callable factories in implementation_switch.
 let FE=import("stdlib:compiler/selfhost_frontend.sapp");
+let Core=import("src/services_core.sapp");
 let fixtures=fs_read("tests/fixtures/service_projection.json");
 let expected=json_parse(fixtures);
 // Emit only trusted fixture literals: the self-hosted VM does not yet provide
@@ -33,3 +34,23 @@ for i len(expected.cases) {
 }
 for i len(negatives) { if run.output[96+i]!=nil { throw "self-hosted invalid provider data accepted"; } }
 print "service_projection_selfhost_96_comparisons_7_rejections_pass";
+
+// The actual service-core validator additionally uses str_to_bytes. Exercise
+// that path with synthetic transport attestations, never a real provider.
+let core_source="let C=import(\"src/services_core.sapp\");";let core_expected=[];
+for item in expected.cases {
+    let response=map{ok:true,provider:item.expected.provider,operation:item.operation,
+        tls_verified:true,dns_pinned:true,redirects_followed:false,items:item.expected.items};
+    if item.expected.provider=="vercel" {
+        response.pagination_supported=item.expected.pagination_supported;
+        response.next_cursor=item.expected.next_cursor;
+    }
+    array_push(core_expected,Core._normalize(item.operation,response));
+    core_source=core_source+"print C._normalize("+json_stringify(item.operation)+","+literal(response)+");";
+}
+let core_run=FE.frontend_run(core_source);
+if not core_run.ok or len(core_run.output)!=96 { throw "self-hosted service core incomplete"; }
+for i len(core_expected) {
+    if json_stringify(core_run.output[i])!=json_stringify(core_expected[i]) { throw "self-hosted service core mismatch"; }
+}
+print "service_core_selfhost_96_comparisons_pass";
