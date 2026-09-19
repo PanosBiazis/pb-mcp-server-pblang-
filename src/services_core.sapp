@@ -59,10 +59,13 @@ fn _normalize(operation, response) {
         let item = map{};
         for field in fields {
             let value = try row[field] catch nil;
-            if type(value) != "string" or len(value) < 1 or len(str_to_bytes(value)) > 512 {
+            // Reject clearly oversized text before allocating a byte array.
+            if type(value) != "string" or len(value) < 1 or len(value) > 512 {
                 throw "invalid service metadata field";
             }
-            text_bytes = text_bytes + len(str_to_bytes(value));
+            let size = len(str_to_bytes(value));
+            if size > 512 { throw "invalid service metadata field"; }
+            text_bytes = text_bytes + size;
             if text_bytes > 262144 { throw "service metadata text bound"; }
             item[field] = value;
         }

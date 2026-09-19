@@ -6,6 +6,10 @@ that can be explicitly disabled instead of deleted. A replacement must pass
 compatibility, security, portability and resource measurements before activation.
 No performance advantage is presumed from its implementation language.
 
+Decoded Supabase/Vercel metadata now has an independent PBLang projection and
+lazy implementation selector. The retained wire decoder stays active until its
+additional guarantees have equivalent coverage; see [SERVICE_PROJECTION.md](SERVICE_PROJECTION.md).
+
 ## Implemented switching seam
 
 `src/implementation_switch.sapp` is a pure PBLang library for selecting a lazy
