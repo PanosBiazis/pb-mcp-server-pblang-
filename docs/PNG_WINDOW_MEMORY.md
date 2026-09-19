@@ -68,16 +68,28 @@ Reproduce with `bench/desktop_png_window.sapp`, a fixture from
 `tools/desktop_png_fixtures.sapp::benchmark_cases`, and `PB_PNG_STREAMING=0/1`
 in an isolated desktop-package copy. No personal image is needed.
 
-A separate self-hosted frontend probe still rejects the small PNG fixture with
-both the baseline and updated sanitizer. Missing-option defaults now use
-explicit membership checks, but further frontend compatibility work remains.
-The retained-path selection is not evidence of working self-hosted PNG support.
+The original self-hosted frontend probe rejected the small PNG fixture with
+both sanitizer paths. Subsequent diagnosis found that the flate module's mixed
+fixed-encoder cache was inferred as optional booleans, rejecting assignments of
+Huffman arrays and leaving its exports unresolved. An explicit heterogeneous
+cache declaration fixes this module-loading failure without changing cache
+contents or disabling type checking generally.
+
+`tests/integration/desktop_png_selfhost_test.sapp` now compares complete results
+for 187 cases against the retained runtime: 155 valid images and 32 rejected
+inputs. Pillow independently verifies pixels, unchanged compressed data and
+metadata removal. The two large window fixtures remain covered only by the
+retained-host corpus (156 valid / 33 negative); large-image self-hosted resource
+behavior has not been established. The self-hosted path still uses the full-array
+decoder because its callable representation does not meet the visitor contract.
+These are selected compatibility results, not full self-hosting or all-platform
+support. The frontend's generic diagnostics for unresolved imports remain work.
 
 ## Local delivery
 
 The tested immutable desktop package has manifest SHA-256
-`08d3d577d5c41ebd366a308716cc13bcb433cb45536250c844ed33e32a9e8932`
-(91 files, 34,754,156 payload bytes). Local Codex desktop and viewer launch
+`b792713517484f6d439929d9057cef172c71619f3957ca024932e6445dba7b4a`
+(91 files, 34,754,324 payload bytes). Local Codex desktop and viewer launch
 references were updated with private configuration backups; other MCP profiles,
 personal enrollment and remembered approvals were preserved. Existing sessions
 are not restarted automatically and may continue using their previous package
@@ -89,3 +101,9 @@ the absence of callback external effects. The product implementation added here
 is PBLang; Python remains in existing platform and independent test boundaries.
 This delivery does not establish full polyglot replacement or a general security
 certification. Lint and diff checks passed, with style/unused-binding warnings.
+
+For the cache-declaration follow-up, 12 targeted PBLang suites and two PB-MCP
+PNG suites passed, along with the frozen-release Linux/X11 launcher test. The
+244 transport/packaging results above belong to the preceding window-decoder
+delivery; that entire group was not rerun for the declaration-only product
+change. No new performance claim or larger self-hosted image limit is introduced.

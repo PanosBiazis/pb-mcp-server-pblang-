@@ -1,0 +1,32 @@
+// Run the independent small-fixture corpus through one real frontend import.
+// Large window fixtures are covered by desktop_png_test on the retained host.
+let FE = import("stdlib:compiler/selfhost_frontend.sapp");
+let PNG = import("src/desktop_png.sapp");
+let cases = json_parse(fs_read("png_cases.json"));
+let selected = []; let source = "let P=import(\"src/desktop_png.sapp\");";
+for c in cases {
+    if c.name != "window-adam-rgba" and c.name != "filter-after-window" {
+        let options = "map{"; let separator = "";
+        for key in map_keys(c.options) {
+            options = options+separator+json_stringify(key)+":"+json_stringify(c.options[key]);
+            separator = ",";
+        }
+        options = options+"}";
+        source = source+"print P.sanitize("+json_stringify(base64_decode_bytes(c.data))+","+options+");";
+        array_push(selected,c);
+    }
+}
+let run = FE.frontend_run(source);
+if not run.ok or len(run.output) != len(selected) { throw "self-hosted PNG corpus incomplete"; }
+let results = [];
+for i len(selected) {
+    let c = selected[i]; let actual = run.output[i];
+    let expected = PNG.sanitize(base64_decode_bytes(c.data),c.options);
+    if actual != expected or actual.ok != c.accept { throw "self-hosted PNG parity: "+c.name; }
+    if actual.ok {
+        array_push(results,map{ok:true,data:base64_encode_bytes(actual.bytes),
+            color_profile_removed:actual.color_profile_removed});
+    } else { array_push(results,map{ok:false}); }
+}
+fs_write("png_selfhost_results.json",json_stringify(results));
+print "desktop_png_selfhost_pass";

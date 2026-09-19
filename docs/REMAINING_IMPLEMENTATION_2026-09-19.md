@@ -13,7 +13,7 @@ unfinished. No project-wide completion is inferred from individual tool status.
 | Foreign transport | Stdio readiness, contained process supervision, certificate/hostname verification and system file/descriptor primitives remain foreign boundaries. They cannot be removed merely by renaming a wrapper as PBLang. |
 | Service normalization | The reviewed service transport still performs provider JSON bounding and metadata projection before returning data. Moving this logic requires retaining pre-allocation limits, ignored-field validation, credential exclusion and tested failure cleanup; no replacement was activated in this delivery. |
 | Desktop and Rust parity | The prior dashboard/control tests establish selected Linux/X11 behavior, not complete Rust feature parity, a persistent multi-client UI broker or universal OS/device support. Remaining GTK, X11, accessibility and platform replacements are still open. |
-| Source/compiler compatibility | The self-hosted PNG fixture still fails with both baseline and updated sources. Negative-exponent literals still differ in the retained lexer; the JSON numeric path used by MCP is separately tested. |
+| Source/compiler compatibility | The flate cache declaration now permits self-hosted module loading; 187 small PNG cases match the retained runtime. Typed visitor support, large-image self-hosted resource behavior and clearer failed-import diagnostics remain open. Negative-exponent literals still differ in the retained lexer; the JSON numeric path used by MCP is separately tested. |
 
 No remaining protection or platform binding was disabled without an equivalent
 tested replacement. This delivery changes no desktop authorization, enrollment
