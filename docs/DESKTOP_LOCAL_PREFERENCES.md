@@ -1,5 +1,9 @@
 # Local input preferences and visible activity
 
+The [GTK read optimization and measurements](GTK_READ_OPTIMIZATION_2026-09-19.md)
+describe reduced temporary work in window polling, its tests and the remaining
+live-view resource limitations.
+
 The verified implementation is for Linux/X11. It adds a steady four-pixel
 perimeter on each monitor reported by the selected X screen and a top-centred
 badge. Blue means screen sharing is enabled; amber means input is authorized.
