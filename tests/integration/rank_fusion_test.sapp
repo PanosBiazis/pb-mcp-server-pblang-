@@ -1,0 +1,39 @@
+let F=import("src/rank_fusion.sapp");
+fn check(ok) { if not ok { throw "rank fusion regression"; } }
+let rankings=[["a","b"],["b","c"]]; let before=json_stringify(rankings);
+let r=F.fuse(map{rankings:rankings,rank_constant:1,top_k:3});
+check(r.results[0].id=="b" and r.results[1].id=="a" and r.results[2].id=="c");
+check(r.results[0].score==1.0/3+1.0/2 and r.results[0].source_count==2);
+check(r.evaluated==3 and r.ranked_entries==4 and not r.score_is_probability);
+check(json_stringify(rankings)==before);
+let tie=F.fuse(map{rankings:[["z","a"],["a","z"]],rank_constant:60,top_k:1});
+check(tie.results[0].id=="z");
+check(F.fuse(map{rankings:[[],[]],rank_constant:60,top_k:100}).results==[]);
+check(F.fuse(map{rankings:[["Ελληνικά","__proto__","constructor"]],rank_constant:10000,top_k:100}).evaluated==3);
+for bad in [nil,map{},map{rankings:[],rank_constant:60,top_k:1},
+    map{rankings:[["a","a"]],rank_constant:60,top_k:1},
+    map{rankings:[[true]],rank_constant:60,top_k:1},
+    map{rankings:[[""]],rank_constant:60,top_k:1},
+    map{rankings:[map{}],rank_constant:60,top_k:1},
+    map{rankings:[[]],rank_constant:true,top_k:1},
+    map{rankings:[[]],rank_constant:0,top_k:1},
+    map{rankings:[[]],rank_constant:1.5,top_k:1},
+    map{rankings:[[]],rank_constant:10001,top_k:1},
+    map{rankings:[[]],rank_constant:60,top_k:0},
+    map{rankings:[[]],rank_constant:60,top_k:101},
+    map{rankings:[[]],rank_constant:60,top_k:true},
+    map{rankings:[[]],rank_constant:60,top_k:1.5},
+    map{rankings:[[]],rank_constant:60,top_k:1,private:"reject"}] {
+    check((try F.fuse(bad) catch nil)==nil);
+}
+let source=[];for i 4096 { array_push(source,str(i)); }
+let full=F.fuse(map{rankings:[source,source,source,source],rank_constant:60,top_k:100});
+check(full.ranked_entries==16384 and full.evaluated==4096 and full.results[99].id=="99");
+check((try F.fuse(map{rankings:[source,source,source,source,["x"]],rank_constant:60,top_k:1}) catch nil)==nil);
+array_push(source,"overflow");
+check((try F.fuse(map{rankings:[source],rank_constant:60,top_k:1}) catch nil)==nil);
+let sources=[];for i 16 { array_push(sources,[]); }
+check(F.fuse(map{rankings:sources,rank_constant:60,top_k:1}).results==[]);
+array_push(sources,[]);
+check((try F.fuse(map{rankings:sources,rank_constant:60,top_k:1}) catch nil)==nil);
+print "rank_fusion_pass";

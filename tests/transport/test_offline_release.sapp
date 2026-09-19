@@ -34,7 +34,7 @@ class OfflineReleaseTests(unittest.TestCase):
                 release = root / "first"
                 manifest = (release / "SHA256.json").read_bytes()
                 inventory = json.loads(manifest)
-                self.assertEqual(len(inventory), 14)
+                self.assertEqual(len(inventory), 15)
                 self.assertEqual(set(inventory) | {"SHA256.json"},
                                  {p.relative_to(release).as_posix() for p in release.rglob("*") if p.is_file()})
                 lock = tomllib.loads((release / "pblang.lock").read_text())
@@ -54,6 +54,31 @@ class OfflineReleaseTests(unittest.TestCase):
 
 
 class NeuralTrainingTests(unittest.TestCase):
+    def test_rank_fusion_reference_and_recovery(self):
+        rng=random.Random(3199)
+        for case in range(48):
+            universe=['item'+str(i) for i in range(30)]
+            rankings=[rng.sample(universe,rng.randint(0,30)) for _ in range(rng.randint(1,16))]
+            constant=rng.randint(1,10000);k=rng.randint(1,40)
+            scores={};counts={}
+            for ranking in rankings:
+                for rank,identifier in enumerate(ranking,1):
+                    scores[identifier]=scores.get(identifier,0.0)+1/(constant+rank)
+                    counts[identifier]=counts.get(identifier,0)+1
+            expected=sorted(scores,key=lambda identifier:-scores[identifier])[:k]
+            reply=self.client.call('ai_rank_fusion',{'rankings':rankings,'rank_constant':constant,'top_k':k})
+            self.assertFalse(reply['isError']);value=reply['structuredContent']
+            self.assertEqual([row['id'] for row in value['results']],expected)
+            for row in value['results']:
+                self.assertAlmostEqual(row['score'],scores[row['id']],places=12)
+                self.assertEqual(row['source_count'],counts[row['id']])
+            self.assertFalse(value['score_is_probability']);self.assertFalse(value['persisted'])
+        good={'rankings':[['a','b'],['b','a']],'rank_constant':60,'top_k':1}
+        for bad in ({**good,'rankings':[['a','a']]},{**good,'rank_constant':True},{**good,'top_k':0},{**good,'private':'PRIVATE_FUSION_MARKER'}):
+            reply=self.client.call('ai_rank_fusion',bad)
+            self.assertTrue(reply['isError']);self.assertNotIn('PRIVATE_FUSION_MARKER',json.dumps(reply))
+        self.assertEqual(self.client.call('ai_rank_fusion',good)['structuredContent']['results'][0]['id'],'a')
+
     def test_vector_search_independent_reference_and_recovery(self):
         rng=random.Random(9271)
         for case in range(40):
