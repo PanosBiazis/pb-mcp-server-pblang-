@@ -1,0 +1,35 @@
+// Direct projection through the self-hosted frontend, without enabling its
+// unsupported map-represented callable factories in implementation_switch.
+let FE=import("stdlib:compiler/selfhost_frontend.sapp");
+let fixtures=fs_read("tests/fixtures/service_projection.json");
+let expected=json_parse(fixtures);
+// Emit only trusted fixture literals: the self-hosted VM does not yet provide
+// the retained host's json_parse builtin. This is not an untrusted code loader.
+fn literal(value) {
+    if value==nil { return "nil"; }
+    if type(value)=="map" {
+        let parts=[];for key in map_keys(value) { array_push(parts,json_stringify(key)+":"+literal(value[key])); }
+        return "map{"+str_join(parts,",")+"}";
+    }
+    if type(value)=="array" {
+        let parts=[];for item in value { array_push(parts,literal(item)); }
+        return "["+str_join(parts,",")+"]";
+    }
+    return json_stringify(value);
+}
+let source="let P=import(\"src/service_projection.sapp\");";
+for item in expected.cases {
+    source=source+"print P.project("+json_stringify(item.operation)+","+literal(item.input)+");";
+}
+let negatives=[nil,true,map{},[map{id:"x",name:true}],[map{id:"x",name:""}],
+    [map{id:"x",name:"a"},map{id:"x",name:"b"}],[map{id:"x",name:str_repeat("😀",129)}]];
+for value in negatives {
+    source=source+"print try P.project(\"supabase_organizations\","+literal(value)+") catch nil;";
+}
+let run=FE.frontend_run(source);
+if not run.ok or len(run.output)!=96+len(negatives) { throw "self-hosted provider projection incomplete"; }
+for i len(expected.cases) {
+    if json_stringify(run.output[i])!=json_stringify(expected.cases[i].expected) { throw "self-hosted provider projection mismatch"; }
+}
+for i len(negatives) { if run.output[96+i]!=nil { throw "self-hosted invalid provider data accepted"; } }
+print "service_projection_selfhost_96_comparisons_7_rejections_pass";

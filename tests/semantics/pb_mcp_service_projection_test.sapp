@@ -1,0 +1,81 @@
+let P=import("src/service_projection.sapp");
+let I=import("src/service_projection_implementation.sapp");
+fn check(value,note) { if not value { throw "service projection: "+note; } }
+fn rejects(operation,value) { return (try P.project(operation,value) catch nil)==nil; }
+let row=map{id:"fixture",name:"Example α",token:"PRIVATE_MARKER",database:map{password:"PRIVATE_MARKER"}};
+let result=P.project("supabase_organizations",[row]);
+check(result.count==1 and result.items[0].name==row.name,"unicode organization");
+check(not result.transport_verified and result.source=="untrusted_provider_metadata","no invented transport attestation");
+check(len(map_keys(result.items[0]))==2 and not str_contains(json_stringify(result),"PRIVATE_MARKER"),"privacy projection");
+result.items[0].name="changed";
+check(row.name=="Example α","returned rows are detached");
+check(P.project("supabase_organizations",[]).count==0,"empty list");
+for bad in [nil,true,1,"x",map{},[nil],[true],[map{id:"x"}],[map{id:"",name:"x"}],
+    [map{id:"x",name:true}],[map{id:"x",name:str_repeat("β",257)}],[row,row]] {
+    check(rejects("supabase_organizations",bad),"malformed metadata refused");
+}
+for op in [nil,true,"", "delete", "Supabase_projects"] { check(rejects(op,[]),"operation allowlist"); }
+let rows=[];for n 500 { array_push(rows,map{id:str(n),name:"x"}); }
+check(P.project("supabase_organizations",rows).count==500,"inclusive row limit");
+array_push(rows,map{id:"extra",name:"x"});check(rejects("supabase_organizations",rows),"row overflow");
+rows=[];for n 300 { array_push(rows,map{id:str(n)+str_repeat("i",500),name:str_repeat("n",512)}); }
+check(rejects("supabase_organizations",rows),"aggregate bytes");
+check(P.project("supabase_organizations",[map{id:"x",name:str_repeat("β",256)}]).count==1,"inclusive UTF8 bytes");
+check(P.project("supabase_organizations",[map{id:"x",name:str_repeat("😀",128)}]).count==1,"four-byte Unicode boundary");
+check(rejects("supabase_organizations",[map{id:"x",name:str_repeat("😀",129)}]),"four-byte Unicode overflow");
+check(P.project("supabase_organizations",[map{id:"x",name:str_repeat("中",170)}]).count==1,"three-byte Unicode boundary");
+check(rejects("supabase_organizations",[map{id:"x",name:str_repeat("中",171)}]),"three-byte Unicode overflow");
+let project=map{id:"p",name:"Example",organization_id:"o",region:"region",created_at:"date",status:"ACTIVE",database:"PRIVATE_MARKER"};
+check(len(map_keys(P.project("supabase_projects",[project]).items[0]))==6,"project fields");
+let page=map{projects:[row],pagination:map{count:1,next:"JBSWY3DPEHPK3PXP"},env:"PRIVATE_MARKER"};
+result=P.project("vercel_projects",page);
+check(result.pagination_supported and result.next_cursor=="JBSWY3DPEHPK3PXP" and not result.pagination_exhausted,"page continuation");
+check(not P.project("vercel_projects",[row]).pagination_supported,"legacy array completeness unknown");
+for next in [nil,0,123,9007199254740991,"0001","ABC234"] {
+    page.pagination.next=next;result=P.project("vercel_projects",page);
+    check(result.pagination_exhausted==(next==nil),"last page semantics");
+    if type(next)=="number" { check(result.next_cursor==str(next),"integer cursor formatting"); }
+}
+for next in [true,false,-1,0.5,9007199254740992,"","a","β","1&x=1",str_repeat("A",1025),[],map{}] {
+    page.pagination.next=next;check(rejects("vercel_projects",page),"invalid continuation");
+}
+page.pagination.next=nil;
+for count in [nil,true,false,-1,0,2,1.5,"1",[],map{}] {
+    page.pagination.count=count;check(rejects("vercel_projects",page),"page count type and value");
+}
+for bad in [map{projects:[]},map{projects:[],pagination:nil},map{projects:[],pagination:map{count:0}},
+    map{projects:[],pagination:map{next:nil}},map{pagination:map{count:0,next:nil}}] {
+    check(rejects("vercel_projects",bad),"missing page contract");
+}
+rows=[];for n 100 { array_push(rows,map{id:str(n),name:"x"}); }
+check(P.project("vercel_projects",map{projects:rows,pagination:map{count:100,next:nil}}).count==100,"inclusive page limit");
+array_push(rows,map{id:"extra",name:"x"});check(rejects("vercel_projects",rows),"page overflow");
+let deployment=map{uid:"d",name:"Example",projectId:"prj_fixture",readyState:"READY",created:9007199254740991,token:"PRIVATE_MARKER"};
+let deployments=map{deployments:[deployment],pagination:map{count:1,next:0}};
+result=P.project("vercel_deployments",deployments);
+check(result.items[0].created_ms=="9007199254740991" and result.next_cursor=="0","exact safe integer formatting");
+check(result.items[0].id=="d" and result.items[0].project_id=="prj_fixture" and result.items[0].state=="READY","provider field mapping");
+check(not str_contains(json_stringify(result),"PRIVATE_MARKER"),"deployment private fields omitted");
+for state in ["BLOCKED","BUILDING","CANCELED","DELETED","ERROR","INITIALIZING","QUEUED","READY"] {
+    deployment.readyState=state;check(P.project("vercel_deployments",deployments).items[0].state==state,"all deployment states");
+}
+for state in [nil,true,"ready","UNKNOWN"] { deployment.readyState=state;check(rejects("vercel_deployments",deployments),"unknown state"); }
+deployment.readyState="READY";
+for created in [nil,true,false,-1,0.5,9007199254740992,"1"] {
+    deployment.created=created;check(rejects("vercel_deployments",deployments),"invalid creation timestamp");
+}
+deployment.created=0;
+for id in [nil,true,"","a/b","α","a?b",str_repeat("a",129)] {
+    deployment.projectId=id;check(rejects("vercel_deployments",deployments),"invalid project binding");
+}
+deployment.projectId="prj_fixture";
+deployments.pagination.next="123";check(rejects("vercel_deployments",deployments),"deployment cursor must be numeric before projection");
+check(rejects("vercel_deployments",[deployment]),"deployment pagination required");
+let calls=0;let retained=fn() { calls=calls+1;return P; };
+check((try I.open(false,"polyglot",retained) catch nil)==nil and calls==0,"disabled retained code inert");
+let selected=I.open(true,"pblang",retained);
+check(selected.project("supabase_organizations",[]).count==0 and calls==0,"native selected lazily");
+check(I.open(true,"polyglot",retained).project("supabase_organizations",[]).count==0 and calls==1,"explicit retained selection");
+check((try I.open(true,"missing",retained) catch nil)==nil and calls==1,"no automatic fallback");
+check((try I.open(true,"polyglot") catch nil)==nil,"missing retained factory");
+print "pb_mcp_service_projection_pass";
