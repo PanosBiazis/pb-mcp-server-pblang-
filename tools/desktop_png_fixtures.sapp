@@ -105,6 +105,33 @@ def cases():
     bad_filter = SIGNATURE + chunk(b"IHDR", struct.pack(">IIBBBBB", 1024, 20, 8, 6, 0, 0, 0))
     bad_filter += chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b"")
     add("filter-after-window", bad_filter, False)
+    for interlace in (0, 1):
+        for f in range(5):
+            add(f"window-palette-adam{interlace}-filter{f}",
+                png(color=3, depth=8, interlace=interlace, filter_type=f, width=257, height=600), True)
+    for depth in (1, 2, 4):
+        prefix = SIGNATURE + chunk(b"IHDR", struct.pack(">IIBBBBB", 1, 1, depth, 3, 0, 0, 0))
+        prefix += chunk(b"PLTE", b"\0\0\0")
+        for invalid in (False, True):
+            sample = (1 << (8-depth)) if invalid else (1 << (8-depth))-1
+            image = prefix + chunk(b"IDAT", zlib.compress(bytes([0, sample]))) + chunk(b"IEND", b"")
+            add(f"partial-palette-depth{depth}-invalid{invalid}", image, not invalid)
+        width = 4096//depth+1
+        prefix = SIGNATURE+chunk(b"IHDR",struct.pack(">IIBBBBB",width,300,depth,3,0,0,0))+chunk(b"PLTE",b"\0\0\0")
+        row = b"\0"+bytes(512)+bytes([(1 << (8-depth))-1])
+        image = prefix+chunk(b"IDAT",zlib.compress(row*300))+chunk(b"IEND",b"")
+        add(f"window-partial-padding-depth{depth}",image,True,{"max_width":width})
+        invalid_row = row[:-1]+bytes([1 << (8-depth)])
+        image = prefix+chunk(b"IDAT",zlib.compress(row*299+invalid_row))+chunk(b"IEND",b"")
+        add(f"window-partial-index-depth{depth}",image,False,{"max_width":width})
+    for width,height in ((255,512),(256,511)):
+        add(f"window-selection-{width}-{height}",png(color=3,depth=8,filter_type=4,width=width,height=height),True)
+    image = png(color=3, depth=8, width=1024, height=140)
+    payload = bytearray(zlib.decompress(b"".join(v for k,v in chunks(image) if k==b"IDAT")))
+    payload[1025*130+1] = 16
+    entries = [(k,v) for k,v in chunks(image) if k not in (b"IDAT",b"IEND")]
+    image = SIGNATURE+b"".join(chunk(k,v) for k,v in entries)+chunk(b"IDAT",zlib.compress(payload))+chunk(b"IEND",b"")
+    add("window-palette-invalid-index", image, False)
     good = png()
     add("truncated", good[:-1], False)
     add("trailing", good+b"private-canary", False)

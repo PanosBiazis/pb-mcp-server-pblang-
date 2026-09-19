@@ -14,8 +14,9 @@ Unknown chunk payloads are not made executable or retained as application data.
 
 The previous path remains present and selectable using `streaming:false` in the
 local sanitizer options. `streaming` defaults to true and must be boolean.
-Partial palettes continue to use the old reconstruction path to validate palette
-indices. The current self-hosted VM also selects it because its map-shaped
+Partial palettes now have a separate two-row visitor described in
+[PNG_PALETTE_MEMORY.md](PNG_PALETTE_MEMORY.md). The current self-hosted VM
+still selects the old path because its map-shaped
 callables do not meet the typed visitor contract. Selection happens before
 inflation, never as a retry after a failed validation. Neither path disables
 checks, and the option is not exposed as new desktop MCP authority.
@@ -48,7 +49,8 @@ Measurements include one sanitizer invocation, imports and result digesting;
 they exclude real capture, GUI/GPU, network and model processing. Raw samples:
 `bench/results/2026-09-19-png-window/measurements.json`.
 
-Final medians for 1280 x 720 fixtures:
+Window-decoder delivery medians for 1280 x 720 fixtures (before the subsequent
+partial-palette visitor):
 
 | Fixture / path | CPU seconds | Wall seconds | Peak RSS KiB |
 | --- | ---: | ---: | ---: |
