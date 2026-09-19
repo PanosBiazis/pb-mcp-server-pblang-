@@ -3,7 +3,7 @@
 `src/neural_preprocess.sapp` provides three independent PBLang functions for
 direct application calls. As of 2026-09-18 they are also registered as
 `neural_minmax_fit`, `neural_minmax_transform`, and `neural_softmax` in the
-normal MCP catalog and installed nine-tool offline deployment. No extra tool
+normal MCP catalog and installed ten-tool offline deployment. No extra tool
 filesystem, network, process, model-loading or desktop access is enabled.
 
 | Function | Input | Output |

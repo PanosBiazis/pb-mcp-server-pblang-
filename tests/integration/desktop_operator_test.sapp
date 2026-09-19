@@ -2,11 +2,16 @@ let Operator = import("src/desktop_operator.sapp");
 fn check(ok, text) { if not ok { throw "operator: " + text; } }
 let sent = [];
 let ui = Operator.new(fn(message) { array_push(sent, message); });
+check(not ui.desktop_requested(), "startup is not a desktop request");
 let view = map{ stopped: false, busy: false, capture_enabled: false, input_enabled: true,
     active_control: 0, pending_control: 1, review_token: "synthetic-review",
     control: map{ state: "pending_local_approval", scopes: ["keyboard"],
         requested_ttl_ms: 30000, remaining_events: 2, expires_at: num_floor(now_ms()) + 60000.25 } };
 ui.receive(map{ event: "view", view: view });
+ui.receive(map{ event: "view", view: view, activity: map{ operation: "tools/list", phase: "completed", elapsed_ms: 0, completed: 1, failed: 0 } });
+check(not ui.desktop_requested(), "catalog discovery does not present the UI");
+ui.receive(map{ event: "view", view: view, activity: map{ operation: "pbremote_desktop_status", phase: "completed", elapsed_ms: 0, completed: 2, failed: 0 } });
+check(ui.desktop_requested(), "actual desktop use presents the UI");
 check(ui.snapshot().can_approve, "pending review is visible");
 check(str_contains(ui.snapshot().identity, "not restricted to one application"), "desktop scope is explicit");
 view.connection_identity = map{ client: "Fixture client", model: "Fixture model", verified: false };

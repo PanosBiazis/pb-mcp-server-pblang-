@@ -14,6 +14,12 @@ fn open() {
     let libc = _library("libc.so.6");
     let abi = ffi_load(cwd() + "/transport/operator_gtk_abi.so");
     fn g(name, signature, args) {
+        // PBLang now calls the supported one-pointer void ABI directly.
+        // The legacy C wrappers remain in source and in older releases, but
+        // are inactive for these symbols. Never retry through another backend.
+        if signature == "ptr->void" and (name == "gtk_window_present" or name == "gtk_window_destroy") {
+            return ffi_call_typed(gtk, name, signature, args);
+        }
         // GTK gboolean is a C int, not the C _Bool ABI used by the host's bool.
         let native_args = [];
         for arg in args {

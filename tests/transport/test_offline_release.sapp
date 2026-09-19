@@ -34,7 +34,7 @@ class OfflineReleaseTests(unittest.TestCase):
                 release = root / "first"
                 manifest = (release / "SHA256.json").read_bytes()
                 inventory = json.loads(manifest)
-                self.assertEqual(len(inventory), 12)
+                self.assertEqual(len(inventory), 13)
                 self.assertEqual(set(inventory) | {"SHA256.json"},
                                  {p.relative_to(release).as_posix() for p in release.rglob("*") if p.is_file()})
                 lock = tomllib.loads((release / "pblang.lock").read_text())
@@ -54,6 +54,16 @@ class OfflineReleaseTests(unittest.TestCase):
 
 
 class NeuralTrainingTests(unittest.TestCase):
+    def test_context_budget_via_real_mcp(self):
+        args={'budget':10,'reserve':2,'items':[{'id':'recent','cost':5,'required':False},{'id':'rules','cost':4,'required':True},{'id':'small','cost':2,'required':False}]}
+        reply=self.client.call('ai_context_budget',args)
+        self.assertFalse(reply['isError'])
+        value=reply['structuredContent'];self.assertEqual(value['selected_ids'],['rules','small'])
+        self.assertEqual(value['skipped_ids'],['recent']);self.assertEqual(value['used_cost'],6)
+        for bad in ({**args,'reserve':11},{**args,'budget':True},{**args,'items':args['items']+[args['items'][0]]},{**args,'path':'synthetic-private-path'}):
+            error=self.client.call('ai_context_budget',bad)
+            self.assertTrue(error['isError']);self.assertNotIn('synthetic-private-path',json.dumps(error))
+        self.assertFalse(self.client.call('ai_context_budget',args)['isError'])
     @classmethod
     def setUpClass(cls):
         cls.stage = tempfile.TemporaryDirectory(prefix="pb-neural-step-test-")
