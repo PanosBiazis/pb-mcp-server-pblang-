@@ -64,16 +64,12 @@ fn _values(items, label = "values", maximum = 10000) {
     return out;
 }
 
-fn _dot(a, b) {
-    let n = len(a);
-    if len(b) < n { n = len(b); }
-    let s = 0.0;
-    for i n { s = s + a[i] * b[i]; }
-    return s;
-}
-
-fn _norm(a) {
-    return num_sqrt(_dot(a, a));
+// Scaling preserves direction while avoiding squares of subnormal values.
+fn _cosine_scale(values) {
+    let largest = 0.0;
+    for value in values { let magnitude = num_abs(value); if magnitude > largest { largest = magnitude; } }
+    if largest == 0 { throw "zero vector cannot be cosine-normalized"; }
+    return largest;
 }
 
 fn neural_embed_cosine(args) {
@@ -83,9 +79,15 @@ fn neural_embed_cosine(args) {
     let a = _values(try args.vec_a catch try args.a catch nil, "vec_a", 8192);
     let b = _values(try args.vec_b catch try args.b catch nil, "vec_b", 8192);
     if len(a) != len(b) { throw "vec_a and vec_b must have equal length"; }
-    let denom = _norm(a) * _norm(b);
-    if denom == 0 { throw "zero vector cannot be cosine-normalized"; }
-    let similarity = _dot(a, b) / denom;
+    let scale_a = _cosine_scale(a); let scale_b = _cosine_scale(b);
+    let dot = 0.0; let square_a = 0.0; let square_b = 0.0;
+    for i len(a) {
+        // Divide components directly: a reciprocal of a tiny scale can overflow.
+        let x = a[i]/scale_a; let y = b[i]/scale_b;
+        dot = dot+x*y; square_a = square_a+x*x; square_b = square_b+y*y;
+    }
+    let similarity = (dot/num_sqrt(square_a))/num_sqrt(square_b);
+    if similarity > 1 { similarity = 1.0; } elif similarity < -1 { similarity = -1.0; }
     return map{ format: "pb_mcp.neural_embed_cosine.v1", ok: true,
         similarity: similarity, cosine_similarity: similarity,
         dimensions: len(a), vector_len: len(a), bounded: true };

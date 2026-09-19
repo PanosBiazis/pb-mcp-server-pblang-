@@ -1,13 +1,13 @@
 # Remaining implementation status
 
-This is an explicit partial-delivery record. Vector ranking and its integration
-are implemented and tested; the broader request for full foreign-code
+This is an explicit partial-delivery record. Vector ranking, rank fusion, context composition
+and the wider-server small-vector cosine correction are implemented and tested; the broader request for full foreign-code
 replacement, all Rust/AI functionality and general memory improvement remains
 unfinished. No project-wide completion is inferred from individual tool status.
 
 | Area | Current evidence and outstanding work |
 | --- | --- |
-| AI retrieval | Native vector ranking and context-budget composition now work. Embedding generation, model-file loading, persistent indexing, full document ingestion and end-to-end RAG are not supplied by these tools. |
+| AI retrieval | Native vector ranking, reciprocal rank fusion and context-budget composition now work. Embedding generation, model-file loading, persistent indexing, full document ingestion and end-to-end RAG are not supplied by these tools. |
 | Implementation selection | Both local and standard-library selectors require actual runtime callable types. The self-hosted frontend exposes its callable records as maps; accepting arbitrary map markers would not prove callability. The existing refusal contract remains. A safe callable representation and associated compiler tests are still needed. |
 | General memory | The retained runtime has thread-local weak registries and incomplete root knowledge across suspended nested VMs. Specialized desktop outer-loop maintenance is not a universal collector. Owner-scoped reclamation and broad lifetime/FFI evidence are still needed. |
 | Foreign transport | Stdio readiness, contained process supervision, certificate/hostname verification and system file/descriptor primitives remain foreign boundaries. They cannot be removed merely by renaming a wrapper as PBLang. |
@@ -19,6 +19,6 @@ No remaining protection or platform binding was disabled without an equivalent
 tested replacement. This delivery changes no desktop authorization, enrollment
 secret or provider credentials. The protected reference source tree was not
 modified, and no EnterpriseOrg server was used. Existing unrelated edits are kept
-outside the commit. See [VECTOR_SEARCH.md](VECTOR_SEARCH.md) for implemented
+outside the commit. See [AI_RESCAN_2026-09-19.md](AI_RESCAN_2026-09-19.md) for fresh bounded intake and the existing cosine correction, [RANK_FUSION.md](RANK_FUSION.md) for fusion, and [VECTOR_SEARCH.md](VECTOR_SEARCH.md) for implemented
 behavior and current measurements, and [IMPLEMENTATION_MIGRATION.md](IMPLEMENTATION_MIGRATION.md)
 for the retained-source migration contract.

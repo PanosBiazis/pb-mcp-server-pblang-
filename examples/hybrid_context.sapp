@@ -1,0 +1,15 @@
+// Literal search and supplied embeddings share caller-owned document IDs.
+let K=import("src/knowledge_compute_tools.sapp");
+let V=import("src/vector_search.sapp");
+let F=import("src/rank_fusion.sapp");
+let C=import("src/context_budget.sapp");
+let docs=[map{id:"cache",library:"demo",version:"1",title:"Cache",text:"Reuse computed values"},
+    map{id:"limits",library:"demo",version:"1",title:"Cache limits",text:"Expiration and memory"}];
+let lexical=K.documentation_search(map{query:"cache",library:"demo",version:"1",documents:docs});
+let semantic=V.search(map{query:[1,0],items:[map{id:"cache",vector:[1,1]},map{id:"limits",vector:[1,0]}],top_k:2});
+let first=[];for row in lexical.results { array_push(first,row.id); }
+let second=[];for row in semantic.results { array_push(second,row.id); }
+let fused=F.fuse(map{rankings:[first,second],rank_constant:60,top_k:2});
+let items=[map{id:"rules",cost:2,required:true}];
+for row in fused.results { array_push(items,map{id:row.id,cost:3,required:false}); }
+print json_stringify(C.select(map{items:items,budget:6,reserve:1}).selected_ids);
