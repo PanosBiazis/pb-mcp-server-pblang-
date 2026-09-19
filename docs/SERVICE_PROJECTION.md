@@ -107,3 +107,11 @@ Graphify's AST refresh completed; it does not establish semantic PBLang coverage
 Full foreign replacement, shared desktop broker, remaining Rust/AI features,
 general error-preserving cleanup and wider platforms remain open. See
 `REMAINING_IMPLEMENTATION_2026-09-19.md`.
+
+With PBLang's self-hosted `str_to_bytes` dispatch present, the integration suite
+also verifies 96 synthetic responses through the actual `services_core.sapp`
+validator. This extends direct core compatibility; it does not replace the
+service process/TLS boundary or supply a guest JSON parser. The separate PBLang
+control benchmark measured +3.9% CPU and +0.8% peak RSS on an existing VM workload,
+with variation; see PBLang's `docs/SELFHOST_UTF8_BYTES.md`. No new PB-MCP permission
+or desktop restart is needed for this source-level compatibility change.
