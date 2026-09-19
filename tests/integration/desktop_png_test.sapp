@@ -3,6 +3,11 @@ let cases = json_parse(fs_read("png_cases.json"));
 let results = [];
 for c in cases {
     let result = PNG.sanitize(base64_decode_bytes(c.data), c.options);
+    let legacy_options = map{};
+    for key in map_keys(c.options) { legacy_options[key] = c.options[key]; }
+    legacy_options.streaming = false;
+    let legacy = PNG.sanitize(base64_decode_bytes(c.data),legacy_options);
+    if legacy != result { throw "PNG streaming/retained parity failed: " + c.name; }
     if result.ok != c.accept { throw "PNG case failed: " + c.name; }
     if result.ok {
         array_push(results, map{ ok: true, data: base64_encode_bytes(result.bytes),
@@ -15,5 +20,7 @@ for c in cases {
 for invalid in [nil, "png", [], [0, -1], [1, 256]] {
     if PNG.sanitize(invalid).ok { throw "invalid PNG input accepted"; }
 }
+let valid = base64_decode_bytes(cases[0].data);
+for bad in [nil,0,1,"true",[]] { if PNG.sanitize(valid,map{streaming:bad}).ok { throw "invalid streaming selector"; } }
 fs_write("png_results.json", json_stringify(results));
 print "desktop_png_pass";
