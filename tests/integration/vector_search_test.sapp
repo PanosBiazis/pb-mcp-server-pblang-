@@ -1,0 +1,36 @@
+let V = import("src/vector_search.sapp");
+fn check(ok) { if not ok { throw "vector search regression"; } }
+let items = [map{id:"opposite",vector:[-1,0]},map{id:"first",vector:[2,0]},map{id:"orthogonal",vector:[0,1]},map{id:"second",vector:[1,0]}];
+let before = json_stringify(items);
+let result = V.search(map{query:[1,0],items:items,top_k:3});
+check(result.results[0].id=="first" and result.results[1].id=="second" and result.results[2].id=="orthogonal");
+check(result.results[0].score==1 and result.results[2].score==0);
+check(json_stringify(items)==before and result.evaluated==4 and not result.embedding_model_used);
+check(V.search(map{query:[1],items:[],top_k:100}).results==[]);
+check(V.search(map{query:[1],items:[map{id:"negative",vector:[-1]}],top_k:1}).results[0].score == -1);
+// JSON transport represents this value correctly; the retained source lexer
+// still has a separate negative-exponent literal compatibility limitation.
+let micro = json_parse("1e-300");
+let tiny = V.search(map{query:[micro,0],items:[map{id:"tiny",vector:[micro,0]}],top_k:1});
+check(tiny.results[0].score==1);
+for bad in [map{query:[0,0],items:items,top_k:1},map{query:[1,0],items:items,top_k:0},
+    map{query:[1,0],items:items,top_k:true},map{query:[1,0],items:items,top_k:1.5},
+    map{query:[1,0],items:[items[0],items[0]],top_k:1},
+    map{query:[1],items:[map{id:"x",vector:[0]}],top_k:1},
+    map{query:[1],items:[map{id:"x",vector:[1,2]}],top_k:1},
+    map{query:[true],items:[],top_k:1},map{query:[],items:[],top_k:1},
+    map{query:[1],items:[map{id:"x",vector:[1],private:"reject"}],top_k:1}] {
+    check((try V.search(bad) catch nil)==nil);
+}
+let many=[];for i 4096 { array_push(many,map{id:str(i),vector:[1]}); }
+let top=V.search(map{query:[1],items:many,top_k:100});
+check(len(top.results)==100 and top.results[99].id=="99");
+array_push(many,map{id:"overflow",vector:[1]});
+check((try V.search(map{query:[1],items:many,top_k:1}) catch nil)==nil);
+let q=[];for i 16 { array_push(q,1); }
+let batch=[];for i 4096 { array_push(batch,map{id:str(i),vector:q}); }
+check(len(V.search(map{query:q,items:batch,top_k:100}).results)==100);
+let wider=[];for i 17 { array_push(wider,1); }
+check((try V.search(map{query:wider,items:batch,top_k:100}) catch nil)==nil);
+check((try V.search(map{query:[1],items:[],top_k:1,extra:0}) catch nil)==nil);
+print "vector_search_pass";

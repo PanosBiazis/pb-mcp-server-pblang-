@@ -2,7 +2,7 @@
 
 For generated Python commands below, first [prepare the PBLang maintenance helpers](POLYGLOT_MAINTENANCE.md). Run them from the source checkout.
 
-The Linux Codex installation exposes ten numeric/document/graph tools from
+The Linux Codex installation exposes eleven numeric/document/graph tools from
 PBLang through the `@python` boundary in `transport/stdio_guard.sapp`. The Python standard-library adapter
 is a temporary OS boundary: the retained PBLang `read_line()` currently takes
 no arguments and allocates a complete line before returning it. No Rust was
@@ -30,7 +30,7 @@ compiler/language limits or restrictions on ordinary PBLang programs.
 
 The cancellation behavior follows the [MCP cancellation specification](https://modelcontextprotocol.io/specification/2025-06-18/basic/utilities/cancellation).
 Already-completed and unknown requests are ignored; cancellation cannot undo a
-completed result. No automatic retry is performed. These ten tools have no
+completed result. No automatic retry is performed. These eleven tools have no
 external effects. Reusing a worker for future stateful/effectful tools requires
 a separate review and cannot inherit this deployment's approval.
 

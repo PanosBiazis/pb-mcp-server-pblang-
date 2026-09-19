@@ -1,0 +1,24 @@
+# Remaining implementation status
+
+This is an explicit partial-delivery record. Vector ranking and its integration
+are implemented and tested; the broader request for full foreign-code
+replacement, all Rust/AI functionality and general memory improvement remains
+unfinished. No project-wide completion is inferred from individual tool status.
+
+| Area | Current evidence and outstanding work |
+| --- | --- |
+| AI retrieval | Native vector ranking and context-budget composition now work. Embedding generation, model-file loading, persistent indexing, full document ingestion and end-to-end RAG are not supplied by these tools. |
+| Implementation selection | Both local and standard-library selectors require actual runtime callable types. The self-hosted frontend exposes its callable records as maps; accepting arbitrary map markers would not prove callability. The existing refusal contract remains. A safe callable representation and associated compiler tests are still needed. |
+| General memory | The retained runtime has thread-local weak registries and incomplete root knowledge across suspended nested VMs. Specialized desktop outer-loop maintenance is not a universal collector. Owner-scoped reclamation and broad lifetime/FFI evidence are still needed. |
+| Foreign transport | Stdio readiness, contained process supervision, certificate/hostname verification and system file/descriptor primitives remain foreign boundaries. They cannot be removed merely by renaming a wrapper as PBLang. |
+| Service normalization | The reviewed service transport still performs provider JSON bounding and metadata projection before returning data. Moving this logic requires retaining pre-allocation limits, ignored-field validation, credential exclusion and tested failure cleanup; no replacement was activated in this delivery. |
+| Desktop and Rust parity | The prior dashboard/control tests establish selected Linux/X11 behavior, not complete Rust feature parity, a persistent multi-client UI broker or universal OS/device support. Remaining GTK, X11, accessibility and platform replacements are still open. |
+| Source/compiler compatibility | Negative-exponent literals still differ in the retained lexer; the JSON numeric path used by MCP is separately tested. |
+
+No remaining protection or platform binding was disabled without an equivalent
+tested replacement. This delivery changes no desktop authorization, enrollment
+secret or provider credentials. The protected reference source tree was not
+modified, and no Specisoft server was used. Existing unrelated edits are kept
+outside the commit. See [VECTOR_SEARCH.md](VECTOR_SEARCH.md) for implemented
+behavior and current measurements, and [IMPLEMENTATION_MIGRATION.md](IMPLEMENTATION_MIGRATION.md)
+for the retained-source migration contract.
