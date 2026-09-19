@@ -1,0 +1,41 @@
+// Run only on an owned synthetic display after staging the fixed GTK ABI.
+// Optional iterations support the identical before/after benchmark workload.
+let GTK = import("src/desktop_gtk.sapp");
+let Memory = import("src/desktop_memory.sapp");
+let native = GTK.open(); let g = native.g; let maintenance = Memory.new();
+let window = 0;
+fn check(value) { if not value { throw "GTK read contract failed"; } }
+fn run() {
+    check(type(g("gtk_init_check","->bool",[])) == "bool");
+    check(g("gtk_init_check","->bool",[]));
+    let count = 200;
+    let supplied = try env_get("PB_GTK_READ_ITERATIONS") catch "";
+    if supplied != nil and supplied != "" { count = parse_number(supplied); }
+    check(type(count)=="number" and count>=1 and count<=50000 and count==num_floor(count));
+    window = g("gtk_window_new","->ptr",[]);
+    let box = g("gtk_box_new","i32,i32->ptr",[1,0]);
+    let toggle = g("gtk_toggle_button_new_with_label","string->ptr",["fixture"]);
+    let label = g("gtk_label_new","string->ptr",["synthetic label"]);
+    g("gtk_box_append","ptr,ptr->void",[box,toggle]);
+    g("gtk_box_append","ptr,ptr->void",[box,label]);
+    g("gtk_window_set_child","ptr,ptr->void",[window,box]);
+    let checksum = 0;
+    for i count {
+        let enabled = i % 2 == 0;
+        g("gtk_toggle_button_set_active","ptr,bool->void",[toggle,enabled]);
+        check(g("gtk_toggle_button_get_active","ptr->bool",[toggle]) == enabled);
+        check(type(g("gtk_toggle_button_get_active","ptr->bool",[toggle])) == "bool");
+        check(g("gtk_widget_get_parent","ptr->ptr",[label]) == box);
+        check(g("gtk_label_get_text","ptr->string",[label]) == "synthetic label");
+        check(g("gtk_get_major_version","->i32",[]) == 4);
+        check(g("gtk_widget_get_visible","ptr->bool",[label]));
+        check(not g("gtk_widget_get_visible","ptr->bool",[window]));
+        checksum = checksum + 7;
+        maintenance.step();
+    }
+    print "gtk_read_pass:" + str(checksum);
+    return true;
+}
+let ok = try run() catch false;
+if window != 0 { try g("gtk_window_destroy","ptr->void",[window]) catch nil; }
+native.close();check(ok);
