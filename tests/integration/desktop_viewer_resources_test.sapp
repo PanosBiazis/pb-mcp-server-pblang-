@@ -1,0 +1,50 @@
+let Viewer=import("src/desktop_viewer_gtk.sapp");
+fn check(ok,label){if not ok {throw "FAIL viewer resources: "+label;}}
+fn exercise(mode) {
+    let state=map{events:[],window:0,buffer:0,next:10};
+    fn g(name,signature,args) {
+        if name=="gtk_init_check" {return mode!="init";}
+        if name=="gtk_window_new" {state.window=10;return 10;}
+        if name=="gtk_window_set_title" and (mode=="setup" or mode=="setup_cleanup") {throw "setup";}
+        if name=="gtk_window_destroy" {
+            check(args==[state.window],"destroy owned window");
+            array_push(state.events,"window");
+            if mode=="window" or mode=="all" or mode=="setup_cleanup" {throw "window cleanup";}
+            return nil;
+        }
+        if name=="gtk_toggle_button_get_active" {return true;}
+        if name=="gdk_toplevel_get_state" {return 0;}
+        if signature=="ptr->bool" or signature=="->bool" {return true;}
+        if str_ends_with(signature,"->ptr") {state.next=state.next+1;return state.next;}
+        return nil;
+    }
+    fn c(name,signature,args) {
+        if name=="calloc" {if mode=="allocation" {return 0;}state.buffer=99;return 99;}
+        if name=="free" {
+            check(args==[state.buffer],"free owned buffer");
+            array_push(state.events,"buffer");
+            if mode=="buffer" or mode=="all" {throw "free cleanup";}
+        }
+        return 0;
+    }
+    fn send(text) {
+        check(str_contains(text,"pbremote_desktop_stop"),"no capture or input request");
+        array_push(state.events,"stop");if mode=="disconnect" {throw "closed pipe";}return len(str_to_bytes(text));
+    }
+    fn close() {array_push(state.events,"native");if mode=="native" or mode=="all" or mode=="setup_cleanup" {throw "native cleanup";}}
+    let native=map{g:g,c:c,iterate:fn(){return 0;},viewer_send:send,close:close};
+    let outcome=Viewer.run_with(native);
+    let expected=["stop","window","buffer","native"];
+    if mode=="init" {expected=["stop","native"];}
+    if mode=="setup" or mode=="setup_cleanup" or mode=="allocation" {expected=["stop","window","native"];}
+    check(state.events==expected,"ordered one-attempt cleanup: "+mode);
+    let render_failed=mode=="init" or mode=="setup" or mode=="setup_cleanup" or mode=="allocation";
+    check((outcome.body_status=="exception")==render_failed,"render failure classification");
+    let cleanup_failed=mode=="window" or mode=="buffer" or mode=="native" or mode=="all" or mode=="setup_cleanup";
+    check(outcome.cleanup_ok==(not cleanup_failed),"cleanup failure classification");
+    check(outcome.ok==(not render_failed and not cleanup_failed),"combined outcome");
+    if mode=="setup_cleanup" {check(len(outcome.cleanup_errors)==2,"body and cleanup failures retained");}
+    if mode=="all" {check(len(outcome.cleanup_errors)==3,"all failures retained");}
+}
+for mode in ["normal","init","setup","allocation","window","buffer","native","all","setup_cleanup","disconnect"] {exercise(mode);}
+print "desktop_viewer_resources_pass";

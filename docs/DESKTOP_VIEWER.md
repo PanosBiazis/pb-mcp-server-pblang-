@@ -136,3 +136,30 @@ only the desktop release arguments; other MCP profiles and the local enrollment
 were preserved. All 230 unrelated files in the preservation baseline matched.
 Graphify updated its supported AST graph; this does not provide semantic `.sapp`
 coverage. The current conversation still has no callable PB-MCP tool bindings.
+
+## Scoped resource cleanup (source integration, 2026-09-20)
+
+The source viewer now uses PBLang `resource_scope.with_scope` for its lifetime.
+It attempts Stop, window destruction, buffer release and native closure in that
+order, including when rendering fails. Each registered finalizer is attempted
+once; an exception does not prevent the remaining finalizers from running.
+The existing best-effort Stop still clears local model state even if its pipe
+has disconnected; a successful cleanup report is not proof of remote Stop delivery.
+
+Window and buffer slots are cleared before release, preventing implicit retries.
+Previously ignored window/buffer cleanup errors now make the production entry
+fail with `local viewer resource cleanup failed`. Rendering failures retain the
+existing generic rendering/connection message. The scope separately records
+body and cleanup failure status; it cannot recover the original host exception
+message. The trusted `run_with(native)` seam is for lifecycle tests, not a new
+MCP capability or a way to grant native access.
+
+The render loop, image-generation reuse, cadence, framing limits, permissions,
+and explicit Start behavior are unchanged. One resource scope is created per
+viewer invocation, not per frame. No new resource limit, background collector,
+latest-update queue or automatic foreign-code rewrite is introduced.
+
+See [validation and measurements](VIEWER_RESOURCE_SCOPE_VALIDATION.md).
+This section describes the source change, not deployment to the pinned local
+Codex desktop bundle. Packaging and end-to-end acceptance of a new installed
+bundle remain separate work.
