@@ -1,0 +1,45 @@
+let V=import("src/vector_search.sapp");
+let P=import("src/offline_protocol.sapp");
+fn check(value) { if not value { throw "vector diversify regression"; } }
+let rows=[map{id:"first",vector:[1,0]},map{id:"duplicate",vector:[2,0]},map{id:"different",vector:[0,1]}];
+let before=json_stringify(rows);
+fn request(weight,k=2) { return map{query:[1,0],items:rows,top_k:k,relevance_weight:weight}; }
+let r=V.diversify(request(0.25));
+check(r.results[0].id=="first" and r.results[1].id=="different");
+check(r.results[0].redundancy==nil and r.results[1].redundancy==0);
+check(r.pair_comparisons==2 and not r.persisted and not r.embedding_model_used);
+check(json_stringify(rows)==before);
+check(V.diversify(request(1)).results[1].id=="duplicate");
+check(V.diversify(request(0)).results[0].id=="first");
+check(len(V.diversify(request(0.25,100)).results)==3);
+check(V.diversify(map{query:[1],items:[],top_k:1,relevance_weight:0}).results==[]);
+let negative=V.diversify(map{query:[1,0],items:[map{id:"a",vector:[1,0]},map{id:"b",vector:[-1,0]}],top_k:2,relevance_weight:0.25});
+check(negative.results[1].redundancy== -1 and negative.results[1].selection_score==0.5);
+let micro=json_parse("1e-300");
+check(V.diversify(map{query:[micro],items:[map{id:"tiny",vector:[micro]}],top_k:1,relevance_weight:1}).results[0].relevance==1);
+for bad in [nil,[],map{},map{query:[0,0],items:rows,top_k:1,relevance_weight:0.5},
+    map{query:[1,0],items:rows,top_k:0,relevance_weight:0.5},
+    map{query:[1,0],items:rows,top_k:true,relevance_weight:0.5},
+    map{query:[1,0],items:rows,top_k:1.5,relevance_weight:0.5},
+    map{query:[1,0],items:rows,top_k:1,relevance_weight:true},
+    map{query:[1,0],items:rows,top_k:1,relevance_weight:-0.1},
+    map{query:[1,0],items:rows,top_k:1,relevance_weight:1.1},
+    map{query:[1,0],items:[rows[0],rows[0]],top_k:1,relevance_weight:0.5},
+    map{query:[1,0],items:[map{id:"x",vector:[1]}],top_k:1,relevance_weight:0.5},
+    map{query:[1],items:[map{id:"x",vector:[0]}],top_k:1,relevance_weight:0.5},
+    map{query:[true],items:[],top_k:1,relevance_weight:0.5},
+    map{query:[1],items:[map{id:"x",vector:[1],text:"PRIVATE_DIVERSITY_MARKER"}],top_k:1,relevance_weight:0.5},
+    map{query:[1,0],items:rows,top_k:1,relevance_weight:0.5,text:"PRIVATE_DIVERSITY_MARKER"}] {
+    check((try V.diversify(bad) catch nil)==nil);
+    let reply=P.handle(map{jsonrpc:"2.0",id:1,method:"tools/call",params:map{name:"ai_vector_diversify",arguments:bad}});
+    check(reply.result.isError and not str_contains(json_stringify(reply),"PRIVATE_DIVERSITY_MARKER"));
+}
+// Admission includes selection count, not just the size of the candidate matrix.
+let q=[];for i 16 { array_push(q,1); }
+let many=[];for i 1024 { array_push(many,map{id:str(i),vector:q}); }
+check((try V.diversify(map{query:q,items:many,top_k:65,relevance_weight:0.5}) catch nil)==nil);
+let exact=V.diversify(map{query:q,items:many,top_k:64,relevance_weight:0.5});
+check(len(exact.results)==64 and exact.results[63].id=="63");
+let ok=P.handle(map{jsonrpc:"2.0",id:2,method:"tools/call",params:map{name:"ai_vector_diversify",arguments:request(0.25)}});
+check(not ok.result.isError and ok.result.structuredContent.results[1].id=="different");
+print "vector_diversify_pass";

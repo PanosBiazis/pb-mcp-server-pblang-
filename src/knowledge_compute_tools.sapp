@@ -197,6 +197,7 @@ fn _schemas() {
         minima: _a(sample, 1024, 1), maxima: _a(sample, 1024, 1)
     }, ["format", "minima", "maxima"]);
     return map{
+        ai_vector_diversify: _o(map{query:_a(sample,1024,1),items:_a(_o(map{id:_s(128),vector:_a(sample,1024,1)},["id","vector"]),4096),top_k:_n(1,100,true),relevance_weight:_n(0,1)},["query","items","top_k","relevance_weight"]),
         ai_document_chunks: _o(map{length:_n(0,1000000000000,true),chunk_size:_n(1,65536,true),overlap:_n(0,65535,true),start_chunk:_n(0,1000000000000,true),limit:_n(1,4096,true)},["length","chunk_size","overlap","start_chunk","limit"]),
         ai_rank_fusion: _o(map{rankings:_a(_a(_s(128),4096),16,1),rank_constant:_n(1,10000,true),top_k:_n(1,100,true)},["rankings","rank_constant","top_k"]),
         ai_vector_search: _o(map{query:_a(sample,1024,1),items:_a(_o(map{id:_s(128),vector:_a(sample,1024,1)},["id","vector"]),4096),top_k:_n(1,100,true)},["query","items","top_k"]),
@@ -225,7 +226,7 @@ fn _schemas() {
     };
 }
 fn implemented_tools() { return ["documentation_search", "knowledge_graph_path", "browser_metrics_summary", "neural_dense_forward",
-    "neural_minmax_fit", "neural_minmax_transform", "neural_softmax", "pblang_source_graph", "neural_dense_train_step", "ai_context_budget", "ai_vector_search", "ai_rank_fusion", "ai_document_chunks"]; }
+    "neural_minmax_fit", "neural_minmax_transform", "neural_softmax", "pblang_source_graph", "neural_dense_train_step", "ai_context_budget", "ai_vector_search", "ai_rank_fusion", "ai_document_chunks", "ai_vector_diversify"]; }
 fn catalog_entries() {
     let names = implemented_tools(); let schemas = _schemas(); let out = [];
     let descriptions = [
@@ -241,13 +242,15 @@ fn catalog_entries() {
         "Select caller-ranked context identifiers within caller-supplied integer costs and a reserved budget. Preserve required items or fail; return omissions explicitly. No text copying, tokenizer, inference, model call or persistence; selection is greedy, not claimed optimal.",
         "Rank supplied nonzero embedding vectors by cosine similarity to a supplied query. Return only top-k identifiers and scores with stable input-order ties; no document/model loading or embedding generation. CPU-only; at most 65,536 candidate cells and 100 results.",
         "Combine caller-supplied ranked identifier lists using reciprocal rank fusion with an explicit positive rank constant. Each source votes once per ID; ties preserve first-seen order. Return top-k IDs and scores, not probabilities. No retrieval, text/model loading or persistence; at most 16 sources, 16,384 entries and 100 results.",
-        "Plan a page of overlapping document chunks from a caller-supplied Unicode scalar length only. Return zero-based, end-exclusive offsets without receiving, copying or persisting text. Explicit chunk size, overlap, start index and page limit; not token, word or grapheme segmentation. Caller must bind all pages to the same document version."
+        "Plan a page of overlapping document chunks from a caller-supplied Unicode scalar length only. Return zero-based, end-exclusive offsets without receiving, copying or persisting text. Explicit chunk size, overlap, start index and page limit; not token, word or grapheme segmentation. Caller must bind all pages to the same document version.",
+        "Select supplied embedding identifiers with greedy maximal marginal relevance: seed by query cosine, then balance relevance against similarity to selected results using explicit relevance_weight (0..1). Stable input-order ties. No text/model loading or persistence. At most 65,536 candidate cells and 1,048,576 admitted candidate-cell-selection products; not an optimal or calibrated ranking."
     ];
     for i len(names) { out[len(out)] = map{ name: names[i], category: "knowledge-compute", profile: "core-code", read_only: true,
         destructive: false, open_world: false, source: "src/knowledge_compute_tools.sapp", description: descriptions[i], input_schema: schemas[names[i]] }; }
     return out;
 }
 fn _evidence(name) {
+    if name == "ai_vector_diversify" { return ["pb_mcp_vector_diversify:positive", "pb_mcp_vector_diversify:negative", "pb_mcp_vector_diversify:reference", "pb_mcp_vector_diversify:protocol"]; }
     if name == "ai_document_chunks" { return ["pb_mcp_document_chunks:positive", "pb_mcp_document_chunks:negative", "pb_mcp_document_chunks:reference", "pb_mcp_document_chunks:protocol"]; }
     if name == "ai_rank_fusion" { return ["pb_mcp_rank_fusion:positive", "pb_mcp_rank_fusion:negative", "pb_mcp_rank_fusion:reference", "pb_mcp_rank_fusion:protocol"]; }
     if name == "ai_vector_search" { return ["pb_mcp_vector_search:positive", "pb_mcp_vector_search:negative", "pb_mcp_vector_search:reference", "pb_mcp_vector_search:protocol"]; }
@@ -265,6 +268,7 @@ fn functional_records() {
     return out;
 }
 fn call_knowledge_compute(tool, args) {
+    if tool == "ai_vector_diversify" { let VECTORS = import("src/vector_search.sapp"); return VECTORS.diversify(args); }
     if tool == "ai_document_chunks" { let CONTEXT = import("src/context_budget.sapp"); return CONTEXT.chunks(args); }
     if tool == "ai_rank_fusion" { let FUSION = import("src/rank_fusion.sapp"); return FUSION.fuse(args); }
     if tool == "ai_vector_search" { let VECTORS = import("src/vector_search.sapp"); return VECTORS.search(args); }

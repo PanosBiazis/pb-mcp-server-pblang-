@@ -1,5 +1,8 @@
 # Native PBLang vector search
 
+For optional relevance/diversity selection after retrieval, see
+[Diverse context selection](VECTOR_DIVERSIFY.md).
+
 `ai_vector_search` ranks caller-supplied embeddings by cosine similarity to a
 supplied query. It is an independent PBLang implementation: no model is loaded,
 no embedding is generated, no document is opened and no training or persistence
