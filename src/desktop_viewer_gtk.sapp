@@ -2,9 +2,11 @@
 let Client = import("src/desktop_viewer.sapp");
 let GTK = import("src/desktop_gtk.sapp");
 let Memory = import("src/desktop_memory.sapp");
-fn run() {
+let Resources = import("stdlib:resource_scope.sapp");
+// Trusted backend injection for lifecycle tests; not an MCP capability.
+fn run_with(native) {
     let maintenance = Memory.new();
-    let native = GTK.open();let g = native.g;let c = native.c;
+    let g = native.g;let c = native.c;
     fn send(message) {
         let text = json_stringify(message) + "\n";let n = len(str_to_bytes(text));
         if n > 4096 or native.viewer_send(text) != n { throw "viewer connection unavailable"; }
@@ -77,9 +79,33 @@ fn run() {
         }
         return true;
     }
-    let ok = try render() catch false;model.stop();
-    if resources.window != 0 { try g("gtk_window_destroy","ptr->void",[resources.window]) catch nil; }
-    if resources.buffer != 0 { try c("free","ptr->void",[resources.buffer]) catch nil; }
-    native.close();if not ok { throw "local viewer closed after rendering or connection failure"; }
+    // Define callbacks here to avoid the retained compiler's transitive capture
+    // limitation for callbacks nested inside the scope body.
+    fn close_native() { native.close(); return map{ok:true,value:nil}; }
+    fn free_buffer() {
+        let buffer=resources.buffer;resources.buffer=0;
+        if buffer!=0 {c("free","ptr->void",[buffer]);}
+        return map{ok:true,value:nil};
+    }
+    fn destroy_window() {
+        let window=resources.window;resources.window=0;
+        if window!=0 {g("gtk_window_destroy","ptr->void",[window]);}
+        return map{ok:true,value:nil};
+    }
+    fn stop_model() {model.stop();return map{ok:true,value:nil};}
+    return Resources.with_scope(fn(scope){
+        scope.defer(close_native);
+        scope.defer(free_buffer);
+        scope.defer(destroy_window);
+        scope.defer(stop_model);
+        return map{ok:true,value:render()};
+    });
 }
-export run;
+fn run() {
+    let outcome=run_with(GTK.open());
+    if outcome.body_status!="returned" {
+        throw "local viewer closed after rendering or connection failure";
+    }
+    if not outcome.cleanup_ok {throw "local viewer resource cleanup failed";}
+}
+export run, run_with;

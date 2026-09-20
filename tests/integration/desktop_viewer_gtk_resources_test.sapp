@@ -1,0 +1,19 @@
+// Maintainer-only: run on a new authenticated synthetic display with fixed ABI.
+// Real GTK/libc allocation and release; transport is deliberately an EOF stub.
+let GTK=import("src/desktop_gtk.sapp");
+let Viewer=import("src/desktop_viewer_gtk.sapp");
+let native=GTK.open();
+let state=map{stops:0,closed:0};
+let close_native=native.close;
+native.viewer_receive=fn(buffer){return 0;};
+native.viewer_send=fn(text){
+    if not str_contains(text,"pbremote_desktop_stop") {throw "unexpected native fixture request";}
+    state.stops=state.stops+1;
+    return len(str_to_bytes(text));
+};
+native.close=fn(){state.closed=state.closed+1;close_native();};
+let outcome=Viewer.run_with(native);
+if not outcome.ok or state.stops!=1 or state.closed!=1 or outcome.cleanups_attempted!=4 {
+    throw "FAIL native viewer lifecycle";
+}
+print "desktop_viewer_gtk_resources_pass";
