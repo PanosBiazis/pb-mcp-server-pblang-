@@ -163,3 +163,7 @@ See [validation and measurements](VIEWER_RESOURCE_SCOPE_VALIDATION.md).
 This section describes the source change, not deployment to the pinned local
 Codex desktop bundle. Packaging and end-to-end acceptance of a new installed
 bundle remain separate work.
+
+Subsequent update: [native library lifetime and installed desktop package](NATIVE_LIBRARY_LIFETIME.md)
+resolves the partial native-library acquisition/close gap and installs the viewer
+scope integration for the next connection. Other limitations above remain.
