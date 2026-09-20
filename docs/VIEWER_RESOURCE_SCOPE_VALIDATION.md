@@ -90,3 +90,7 @@ by this source commit; its packaging and live acceptance are still pending.
 
 Graphify completed its AST update (172 supported files). This does not establish
 semantic analysis of PBLang `.sapp` code. No Specisoft server was used.
+
+Subsequent update: [native library lifetime and installed desktop package](NATIVE_LIBRARY_LIFETIME.md)
+resolves the partial native-library acquisition/close gap and installs the viewer
+scope integration for the next connection. Other limitations above remain.

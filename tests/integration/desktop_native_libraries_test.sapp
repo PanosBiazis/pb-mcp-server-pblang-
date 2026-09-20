@@ -1,0 +1,34 @@
+let Libraries=import("src/desktop_native_libraries.sapp");
+fn check(ok,label){if not ok {throw "FAIL native libraries: "+label;}}
+fn exercise(load_failure,close_failure) {
+    let state=map{loads:0,released:[]};
+    fn load(name) {
+        let expected=["libgtk-4.so.1","libglib-2.0.so.0","libc.so.6","operator_gtk_abi"];
+        check(name==expected[state.loads],"fixed load order");
+        state.loads=state.loads+1;
+        if state.loads==load_failure {throw "synthetic load failure";}
+        return state.loads;
+    }
+    fn release(handle) {
+        array_push(state.released,handle);
+        if handle==close_failure or close_failure==5 {throw "synthetic close failure";}
+    }
+    let result=try [true,Libraries.acquire(load,release)] catch [false,nil];
+    if load_failure>0 {
+        check(not result[0],"acquisition fails");
+        check(state.loads==load_failure,"no load retry");
+    } else {
+        check(result[0],"acquired");let group=result[1];
+        check([group.gtk,group.glib,group.libc,group.abi]==[1,2,3,4],"handles preserved");
+        check(state.released==[],"successful acquisition retains handles");
+        let closed=try [true,group.close()] catch [false,nil];
+        check(closed[0]==(close_failure==0),"cleanup failure surfaced");
+        group.close();group.close();
+    }
+    let expected=[];let n=4;
+    if load_failure>0 {n=load_failure-1;}
+    while n>0 {array_push(expected,n);n=n-1;}
+    check(state.released==expected,"reverse order and exactly one attempt");
+}
+for load_failure in [0,1,2,3,4] {for close_failure in [0,1,2,3,4,5] {exercise(load_failure,close_failure);}}
+print "desktop_native_libraries_pass";
