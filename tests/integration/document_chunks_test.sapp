@@ -1,0 +1,65 @@
+let C=import("src/context_budget.sapp");
+fn check(ok) { if not ok { throw "document chunks regression"; } }
+fn request(n,size,overlap,start=0,limit=4096) {
+    return map{length:n,chunk_size:size,overlap:overlap,start_chunk:start,limit:limit};
+}
+let args=request(10,4,1,0,2);let before=json_stringify(args);
+let first=C.chunks(args);
+check(first.spans==[map{index:0,start:0,end:4},map{index:1,start:3,end:7}]);
+check(first.total_chunks==3 and first.next_chunk==2 and not first.content_received);
+check(first.offset_unit=="unicode_scalar" and first.end_exclusive and not first.grapheme_aligned);
+check(json_stringify(args)==before);
+let last=C.chunks(request(10,4,1,2,2));
+check(last.spans==[map{index:2,start:6,end:10}] and last.next_chunk==nil);
+check(C.chunks(request(10,4,1,3)).spans==[]);
+check(C.chunks(request(0,4,3)).total_chunks==0);
+check(C.chunks(request(3,4,3)).spans==[map{index:0,start:0,end:3}]);
+check(C.chunks(request(4,4,3)).total_chunks==1);
+check(C.chunks(request(5,4,3)).total_chunks==2);
+check(C.chunks(request(8,4,0)).spans==[map{index:0,start:0,end:4},map{index:1,start:4,end:8}]);
+let full=C.chunks(request(1000000000000,1,0,999999999999,1));
+check(full.total_chunks==1000000000000 and full.spans==[map{index:999999999999,start:999999999999,end:1000000000000}]);
+check(full.next_chunk==nil);
+check(len(C.chunks(request(1000000000000,65536,65535)).spans)==4096);
+// Scalar offsets follow PBLang slicing. Combining sequences may cross chunks;
+// UTF-8 scalar bytes are never split. Whitespace and NUL are preserved.
+for text in ["", "αβγδε", "😀界a", "éx", "a\r\nb\u0000c"] {
+    let spans=C.chunks(request(len(text),2,0)).spans;let pieces=[];
+    for part in spans { array_push(pieces,str_slice(text,part.start,part.end)); }
+    check(str_join(pieces,"")==text);
+}
+// Independent iterative reference over every small shape and paginated result.
+for n 33 {
+    for size0 8 {
+        let size=size0+1;
+        for overlap size {
+            let expected=[];let start=0;let index=0;
+            while start<n {
+                array_push(expected,map{index:index,start:start,end:num_min(n,start+size)});
+                if start+size>=n { break; }
+                start=start+size-overlap;index=index+1;
+            }
+            let page=0;let actual=[];let done=false;
+            while not done {
+                let result=C.chunks(request(n,size,overlap,page,3));
+                check(result.total_chunks==len(expected));
+                for span in result.spans { array_push(actual,span); }
+                done=result.next_chunk==nil;
+                if not done { check(result.next_chunk>page);page=result.next_chunk; }
+            }
+            check(actual==expected);
+        }
+    }
+}
+for bad in [nil,map{},request(-1,4,1),request(1.5,4,1),request(true,4,1),
+    request(1000000000001,4,1),request(1,0,0),request(1,65537,0),request(1,2,2),
+    request(1,4,-1),request(1,4,0,2),request(1,4,0,0,0),request(1,4,0,0,4097),
+    request(1,4,0,0,1.5),request(1,4,0,0,true),request(1,"4",0),request(1,4,nil),
+    request(1,4,0,0.5),request(0,4,1,1)] {
+    check((try C.chunks(bad) catch nil)==nil);
+}
+let extra=request(1,4,0);extra.text="PRIVATE_CONTENT";
+check((try C.chunks(extra) catch nil)==nil);
+let huge=request(1,4,0);huge.length=parse_number("1e999");
+check((try C.chunks(huge) catch nil)==nil);
+print "document_chunks_1188_shapes_pass";

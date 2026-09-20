@@ -1,0 +1,17 @@
+let FE=import("stdlib:compiler/selfhost_frontend.sapp");
+let C=import("src/context_budget.sapp");
+let cases=[[0,4,1,0,2],[10,4,1,0,2],[10,4,1,2,2],[10,4,1,3,2],
+    [1000000000000,1,0,999999999999,1],[1000000000000,65536,123,15287000,2]];
+let source="let C=import(\"src/context_budget.sapp\");";let expected=[];
+for row in cases {
+    let args=map{length:row[0],chunk_size:row[1],overlap:row[2],start_chunk:row[3],limit:row[4]};
+    // Scalar fixture fields become trusted literals, never caller text/code.
+    source=source+"print C.chunks(map{length:"+str(row[0])+",chunk_size:"+str(row[1])+
+        ",overlap:"+str(row[2])+",start_chunk:"+str(row[3])+",limit:"+str(row[4])+"});";
+    array_push(expected,C.chunks(args));
+}
+source=source+"print (try C.chunks(map{length:1,chunk_size:1,overlap:1,start_chunk:0,limit:1}) catch \"rejected\");";
+array_push(expected,"rejected");
+let result=FE.frontend_run(source);
+if not result.ok or json_stringify(result.output)!=json_stringify(expected) { throw "document chunks selfhost mismatch"; }
+print "document_chunks_selfhost_pass";

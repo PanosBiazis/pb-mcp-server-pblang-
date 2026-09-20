@@ -35,4 +35,41 @@ fn select(args) {
         reserve: args.reserve, cost_source: "caller_supplied", tokenizer_used: false,
         optimal_selection_claimed: false, persisted: false, network_accessed: false };
 }
-export select;
+// Paginated scalar-offset planning. No document is accepted or copied. The
+// caller owns text/version binding and uses str_slice(text, start, end).
+fn chunks(args) {
+    let keys = ["length", "chunk_size", "overlap", "start_chunk", "limit"];
+    if type(args) != "map" or len(map_keys(args)) != len(keys) { throw "invalid chunk request"; }
+    for key in keys {
+        if not map_has(args,key) { throw "invalid chunk request"; }
+        let value = args[key];
+        if type(value) != "number" or not (value >= 0 and value <= 1000000000000)
+            or value != num_floor(value) { throw "invalid chunk integer"; }
+    }
+    if args.chunk_size < 1 or args.chunk_size > 65536 or args.overlap >= args.chunk_size
+        or args.limit < 1 or args.limit > 4096 { throw "invalid chunk bounds"; }
+    let step = args.chunk_size - args.overlap;
+    let count = 0;
+    if args.length > 0 {
+        count = 1;
+        if args.length > args.chunk_size {
+            count = count + num_ceil((args.length - args.chunk_size) / step);
+        }
+    }
+    if args.start_chunk > count { throw "chunk cursor exceeds result"; }
+    let stop = num_min(count, args.start_chunk + args.limit);
+    let spans = []; let index = args.start_chunk;
+    while index < stop {
+        let start = index * step;
+        array_push(spans,map{index:index,start:start,end:num_min(args.length,start+args.chunk_size)});
+        index = index + 1;
+    }
+    return map{format:"pb_mcp.document-chunks.v1",ok:true,native_pblang:true,
+        effect_performed:false,network_used:false,model_loaded:false,persisted:false,
+        data_provenance:"untrusted_caller_supplied",instructions_from_data:false,
+        offset_unit:"unicode_scalar",end_exclusive:true,tokenizer_used:false,
+        grapheme_aligned:false,content_received:false,source_verified:false,
+        length:args.length,chunk_size:args.chunk_size,overlap:args.overlap,
+        total_chunks:count,spans:spans,next_chunk:if stop < count { stop } else { nil }};
+}
+export select, chunks;

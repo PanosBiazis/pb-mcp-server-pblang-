@@ -7,7 +7,7 @@ unfinished. No project-wide completion is inferred from individual tool status.
 
 | Area | Current evidence and outstanding work |
 | --- | --- |
-| AI retrieval | Native vector ranking, reciprocal rank fusion and context-budget composition now work. Embedding generation, model-file loading, persistent indexing, full document ingestion and end-to-end RAG are not supplied by these tools. |
+| AI retrieval | Native vector ranking, reciprocal rank fusion, context-budget composition and paginated scalar-offset chunk planning now work. The chunk planner receives numeric length only; it does not read or segment document content. Embedding generation, model-file loading, persistent indexing, full document ingestion and end-to-end RAG are not supplied by these tools. |
 | Implementation selection | Both local and standard-library selectors require actual runtime callable types. The self-hosted frontend exposes its callable records as maps; accepting arbitrary map markers would not prove callability. The existing refusal contract remains. A safe callable representation and associated compiler tests are still needed. |
 | General memory | The retained runtime has thread-local weak registries and incomplete root knowledge across suspended nested VMs. Specialized desktop outer-loop maintenance is not a universal collector. PNG validation now has bounded-history and two-row partial-palette paths. Self-hosted PNG retains full-array reconstruction. Error-preserving cleanup of all direct VM failures, owner-scoped reclamation and broad lifetime/FFI evidence are still needed. |
 | Foreign transport | Stdio readiness, contained process supervision, certificate/hostname verification and system file/descriptor primitives remain foreign boundaries. They cannot be removed merely by renaming a wrapper as PBLang. |
@@ -27,3 +27,5 @@ See [PNG_WINDOW_MEMORY.md](PNG_WINDOW_MEMORY.md) for the bounded-history
 decoder, explicit retained selection, measurements and current platform limits.
 See [PNG_PALETTE_MEMORY.md](PNG_PALETTE_MEMORY.md) for the indexed-image extension
 and the direct-error cleanup limitation.
+
+See [DOCUMENT_CHUNKS.md](DOCUMENT_CHUNKS.md) for document-offset planning, its MCP contract and current measurements.
