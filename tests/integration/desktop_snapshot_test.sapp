@@ -1,0 +1,33 @@
+let Operator=import("src/desktop_operator.sapp");
+let sent=[];let ui=Operator.new(fn(message){array_push(sent,message);});
+assert(ui.snapshot().overlay.mode==0,"initial overlay hidden");
+let view=map{stopped:false,busy:false,capture_enabled:true,input_enabled:true,
+    active_control:0,pending_control:1,review_token:"synthetic-review",
+    control:map{state:"pending_local_approval",scopes:["pointer","keyboard"],
+        requested_ttl_ms:30000,remaining_events:2,expires_at:9007199254740991}};
+ui.receive(map{event:"view",view:view});
+let first=ui.snapshot();let second=ui.snapshot();
+assert(first.can_approve and first.overlay.mode==1,"pending approval and sharing");
+first.scopes[0]="invalid";array_push(first.scopes,"extra");
+first.requested_limits.max_events=999;first.overlay.mode=2;
+view.control.scopes[1]="sender-change";
+assert(second.scopes==["pointer","keyboard"] and ui.snapshot().scopes==second.scopes,"detached scope arrays");
+assert(ui.snapshot().requested_limits.max_events==2 and ui.snapshot().overlay.mode==1,"detached presentation fields");
+view.control.scopes=["keyboard"];view.control.expires_at=0;
+ui.receive(map{event:"view",view:view});
+assert(not ui.snapshot().can_approve and not ui.action("approve","synthetic-code",true),"expired approval rejected");
+assert(len(sent)==0,"snapshots never send input or grants");
+view.active_control=1;view.pending_control=0;view.review_token="";view.control.state="active";
+view.control.expires_at=9007199254740991;ui.receive(map{event:"view",view:view});
+assert(ui.snapshot().overlay.mode==2 and not ui.snapshot().can_approve,"active control display");
+view.control.expires_at=0;ui.receive(map{event:"view",view:view});
+assert(ui.snapshot().overlay.mode==1,"expired input retains sharing indicator");
+view.capture_enabled=false;ui.receive(map{event:"view",view:view});
+assert(ui.snapshot().overlay.mode==0,"expired input without sharing hides indicator");
+for scopes in [[map{scope:"pointer"}],["shell"],[],["pointer","keyboard","pointer"]] {
+    let invalid=Operator.new(fn(message){});view.control.scopes=scopes;
+    invalid.receive(map{event:"view",view:view});assert(invalid.is_stopped(),"unsupported scope fails closed");
+}
+ui.stop();assert(ui.snapshot().stopped and ui.snapshot().overlay.mode==0,"Stop clears indicator");
+assert(len(sent)==1 and sent[0].action=="stop","one Stop only");
+print "PASS snapshot copies, expiry, invalid scopes and Stop";

@@ -1,0 +1,22 @@
+// Identical process workload for old/new operator modules; no native UI/effects.
+let Operator=import("src/desktop_operator.sapp");
+let Memory=import("src/desktop_memory.sapp");
+let mode=env_get("PBLANG_SCRIPT_ARGS");
+assert(mode=="sharing" or mode=="input","expected sharing|input");
+let ui=Operator.new(fn(message){throw "unexpected external effect";});
+let view=map{stopped:false,busy:false,capture_enabled:true,input_enabled:true,
+    active_control:0,pending_control:0,review_token:"",control:nil,
+    connection_identity:map{client:"Synthetic",model:"Fixture",verified:false}};
+if mode=="input" {
+    view.active_control=1;
+    view.control=map{state:"active",scopes:["pointer","keyboard"],
+        requested_ttl_ms:120000,remaining_events:512,expires_at:9007199254740991};
+}
+ui.receive(map{event:"view",view:view});let maintenance=Memory.new();
+for i 200000 {
+    let s=ui.snapshot();assert(not s.stopped and s.sharing,"view remains live");
+    if mode=="input" {assert(s.overlay.mode==2 and s.scopes==["pointer","keyboard"],"input display");}
+    else {assert(s.overlay.mode==1 and len(s.scopes)==0,"sharing display");}
+    maintenance.step();
+}
+print "snapshot benchmark pass";
