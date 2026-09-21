@@ -71,23 +71,24 @@ fn new(send, startup_sharing = false) {
         if state.view.stopped { stop(); }
     }
     fn snapshot() {
+        // One observation time per presentation; never cache it across calls.
+        let now = now_ms();
+        let v = state.view;
         let out = map{ stopped: state.stopped, status: state.note, activity: Activity.describe(state.activity, state.stopped),
             context: "Displays: unavailable\nFocused application: unavailable\nObservation only; no target restriction",
             identity: "Client: Not supplied · Model: Not supplied\nClient declarations — identity not verified\nScope: X11 desktop; not restricted to one application\nActivity: waiting for connection",
-            startup_pending: state.startup_pending, ready: false, input_budget: nil, overlay: Overlay.presentation(nil, now_ms()), remembered_input: false, scopes: [], connected: false,
+            startup_pending: state.startup_pending, ready: false, input_budget: nil, overlay: Overlay.presentation(v, now), remembered_input: false, scopes: [], connected: false,
             requested_limits: map{ duration_ms: 120000, max_events: 512 },
             details: "No control request\n", review_token: "", sharing: false,
             can_share: false, can_approve: false, can_deny: false };
         if state.stopped { out.status = "Stopped — start a new local session to reconnect"; return out; }
-        let v = state.view;
         if v == nil { return out; }
-        out.overlay = Overlay.presentation(v, now_ms());
         out.remembered_input = try v.remembered_input catch false;
         out.input_budget = try v.input_budget catch nil;
         out.connected = map_has(v, "connection_identity");
         out.ready = not state.waiting and not v.busy;
         let context = try v.desktop_context catch nil;
-        if context != nil and now_ms() >= context.observed_at_ms and now_ms() - context.observed_at_ms <= 3000 {
+        if context != nil and now >= context.observed_at_ms and now - context.observed_at_ms <= 3000 {
             out.context = "Displays: " + str(len(context.monitors)) + " · Desktop: " + str(context.root_width) + " × " + str(context.root_height);
             if context.monitor_source == "root" { out.context = "Display layout unavailable · Virtual desktop: " + str(context.root_width) + " × " + str(context.root_height); }
             out.context = out.context + "\nFocused application (unverified): " + context.application
@@ -110,13 +111,15 @@ fn new(send, startup_sharing = false) {
         if v.control != nil {
             let c = v.control;
             out.requested_limits = map{ duration_ms: c.requested_ttl_ms, max_events: c.remaining_events };
-            out.scopes = json_parse(json_stringify(c.scopes));
+            // _valid admitted only primitive scope strings. Copy the array so
+            // callers cannot mutate state, without allocating a JSON round trip.
+            out.scopes = slice(c.scopes, 0, len(c.scopes));
             out.details = if c.state == "active" { "Active: " } else { "Requested: " };
             out.details = out.details + str_join(c.scopes, ", ") + "\nDuration: "
                 + str(c.requested_ttl_ms / 1000) + " s · Events remaining: " + str(c.remaining_events);
             out.review_token = v.review_token;
             out.can_approve = out.can_share and c.state == "pending_local_approval"
-                and c.expires_at > now_ms();
+                and c.expires_at > now;
         }
         let budget = try v.input_budget catch nil;
         if budget != nil {
