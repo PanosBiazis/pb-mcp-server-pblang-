@@ -33,6 +33,7 @@ fn run_with(native) {
         let buffer = c("calloc","i64,i64->ptr",[4097,1]);resources.buffer = buffer;
         if buffer == 0 { throw "viewer buffer unavailable"; }
         let pending = "";let partial_at = 0;let generation = -1;let note = "";let visible_once = false;let start_enabled = nil;
+        let rendered_revision = -1;
         while not model.is_stopped() {
             for i 16 { if native.iterate() == 0 { break; } }
             let surface = g("gtk_native_get_surface","ptr->ptr",[window]);
@@ -61,18 +62,22 @@ fn run_with(native) {
                 }
             }
             if pending != "" and now_ms()-partial_at > 5000 { throw "viewer partial response timeout"; }
-            model.tick(num_floor(now_ms()));let view = model.snapshot();
-            if note != view.note {
-                note = view.note;g("gtk_label_set_text","ptr,string->void",[status,note]);
-                g("gtk_window_set_title","ptr,string->void",[window,"PB-MCP Live View — frame " + str(view.frame_index)]);
-            }
-            if generation != view.generation {
-                if view.frame == "" { g("gtk_picture_set_paintable","ptr,ptr->void",[picture,0]); }
-                elif not native.viewer_image(picture,view.frame) { throw "viewer rejected image"; }
-                generation = view.generation;
-            }
-            if start_enabled != view.can_start {
-                g("gtk_widget_set_sensitive","ptr,bool->void",[start,view.can_start]); start_enabled = view.can_start;
+            model.tick(num_floor(now_ms()));let revision = model.revision();
+            if rendered_revision != revision {
+                let view = model.snapshot();
+                if note != view.note {
+                    note = view.note;g("gtk_label_set_text","ptr,string->void",[status,note]);
+                    g("gtk_window_set_title","ptr,string->void",[window,"PB-MCP Live View — frame " + str(view.frame_index)]);
+                }
+                if generation != view.generation {
+                    if view.frame == "" { g("gtk_picture_set_paintable","ptr,ptr->void",[picture,0]); }
+                    elif not native.viewer_image(picture,view.frame) { throw "viewer rejected image"; }
+                    generation = view.generation;
+                }
+                if start_enabled != view.can_start {
+                    g("gtk_widget_set_sensitive","ptr,bool->void",[start,view.can_start]); start_enabled = view.can_start;
+                }
+                rendered_revision = revision;
             }
             maintenance.step();
             sleep_ms(25);
