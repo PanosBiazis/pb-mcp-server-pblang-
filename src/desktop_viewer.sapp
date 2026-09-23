@@ -11,17 +11,19 @@ fn delay(n) {
 fn new(send) {
     let s = map{ id: 0, pending: "", deadline: 0, ready: false, wanted: false,
         stopped: false, phase: "initialize", due: 0, frame: "", generation: 0,
-        index: 0, note: "Connecting; viewing grants no input control" };
+        index: 0, revision: 0, note: "Connecting; viewing grants no input control" };
     fn request(method, params, kind, now) {
         s.id = s.id + 1;
         if s.id > 4000 { throw "viewer session capacity reached"; }
         s.pending = kind;s.deadline = now + 35000;
+        s.revision = s.revision + 1;
         send(map{ jsonrpc: "2.0", id: s.id, method: method, params: params });
     }
     fn tool(name, args, kind, now) { request("tools/call",map{ name: name, arguments: args },kind,now); }
     fn stop() {
         if not s.stopped {
             s.stopped = true;s.frame = "";s.generation = s.generation + 1;s.note = "Stopped";
+            s.revision = s.revision + 1;
             try send(map{ jsonrpc: "2.0", id: s.id + 1, method: "tools/call",
                 params: map{ name: "pbremote_desktop_stop", arguments: map{} } }) catch nil;
         }
@@ -43,12 +45,14 @@ fn new(send) {
         if s.stopped or not s.ready or s.wanted or s.pending != "" { return false; }
         s.wanted = true;s.phase = "consent";s.due = 0;s.index = 0;
         s.frame = "";s.generation = s.generation + 1;
+        s.revision = s.revision + 1;
         s.note = "Enable screen sharing in Local Control; no input is requested";return true;
     }
     fn consume(message, now) {
         if type(message) != "map" or message.jsonrpc != "2.0" or message.id != s.id
             or s.pending == "" or s.stopped { throw "unexpected viewer response"; }
         let kind = s.pending;s.pending = "";
+        s.revision = s.revision + 1;
         if map_has(message,"error") { throw "viewer request failed"; }
         let result = message.result;
         if kind == "initialize" {
@@ -92,6 +96,9 @@ fn new(send) {
     fn snapshot() { return map{ stopped: s.stopped, can_start: s.ready and not s.wanted and s.pending == "",
         note: s.note, frame: s.frame, generation: s.generation, frame_index: s.index }; }
     fn is_stopped() { return s.stopped; }
-    return map{ is_stopped: is_stopped, start: start, stop: stop, tick: tick, receive: receive, snapshot: snapshot };
+    // A scalar change marker lets renderers avoid allocating idle snapshots.
+    // snapshot() still returns a fresh envelope; no mutable internal map escapes.
+    fn revision() { return s.revision; }
+    return map{ is_stopped: is_stopped, start: start, stop: stop, tick: tick, receive: receive, snapshot: snapshot, revision: revision };
 }
 export new;

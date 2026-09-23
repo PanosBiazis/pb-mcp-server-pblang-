@@ -1,0 +1,21 @@
+// A synthetic viewer client: no desktop, network or input access.
+let Viewer=import("src/desktop_viewer.sapp");
+let requests=[];
+let viewer=Viewer.new(fn(message){array_push(requests,message);});
+let last=-1;
+fn present_changed() {
+    let revision=viewer.revision();
+    if revision!=last {
+        let view=viewer.snapshot();
+        print view.note;
+        last=revision;
+    }
+}
+viewer.tick(0);
+present_changed();
+viewer.receive(map{jsonrpc:"2.0",id:1,result:map{protocolVersion:"2025-06-18"}},1);
+present_changed();
+// Idle ticks keep deadline processing without allocating presentation maps.
+for i 100 {viewer.tick(i+2);present_changed();}
+viewer.stop();present_changed();
+assert(viewer.snapshot().stopped,"local state stopped");

@@ -1,0 +1,27 @@
+// Synthetic polling only; no display, capture, input or MCP process is opened.
+let Viewer=import("src/desktop_viewer.sapp");
+let Memory=import("src/desktop_memory.sapp");
+let policy=env_get("PB_VIEW_POLICY");let workload=env_get("PB_VIEW_WORKLOAD");
+assert(policy=="eager" or policy=="changes","select eager or changes");
+assert(workload=="idle" or workload=="consent","select idle or consent");
+let wire=map{id:0,request:false};
+let viewer=Viewer.new(fn(m){if map_has(m,"id"){wire.id=m.id;wire.request=true;}});
+viewer.tick(0);viewer.receive(map{jsonrpc:"2.0",id:1,result:map{protocolVersion:"2025-06-18"}},1);wire.request=false;
+if workload=="consent" {viewer.start();}
+let maintenance=Memory.new();let last=-1;let presentations=0;let view=nil;
+for i 50000 {
+    let now=2+i*25;viewer.tick(now);
+    if wire.request {
+        viewer.receive(map{jsonrpc:"2.0",id:wire.id,result:map{isError:false,structuredContent:map{stopped:false,local_capture_consent:false}}},now);
+        wire.request=false;
+    }
+    if policy=="eager" {view=viewer.snapshot();presentations=presentations+1;}
+    else {
+        let revision=viewer.revision();
+        if revision!=last {view=viewer.snapshot();last=revision;presentations=presentations+1;}
+    }
+    maintenance.step();
+}
+assert(not view.stopped and view.frame=="","no image or stopped state invented");
+print json_stringify(map{workload:workload,presentations:presentations,requests:wire.id,
+    state:view,iterations:50000});

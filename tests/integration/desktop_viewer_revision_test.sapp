@@ -1,0 +1,42 @@
+let Viewer=import("src/desktop_viewer.sapp");
+let sent=[];let v=Viewer.new(fn(message){array_push(sent,message);});
+let observed=map{revision:-1,view:nil,count:0};
+fn refresh() {
+    let revision=v.revision();
+    if revision!=observed.revision {
+        observed.view=v.snapshot();observed.revision=revision;observed.count=observed.count+1;
+    }
+    assert(observed.view==v.snapshot(),"revision-driven presentation matches a fresh snapshot");
+}
+fn respond(result,now) {
+    v.receive(map{jsonrpc:"2.0",id:sent[len(sent)-1].id,result:result},now);refresh();
+}
+refresh();v.tick(0);refresh();respond(map{protocolVersion:"2025-06-18"},1);
+let stable=v.revision();let count=observed.count;
+for i 1000 {v.tick(i+2);refresh();}
+assert(v.revision()==stable and observed.count==count and len(sent)==2,"idle creates no new presentation or requests");
+let detached=v.snapshot();detached.note="modified outside model";
+assert(v.snapshot().note!=detached.note,"fresh snapshot envelope isolates consumer writes");
+assert(v.start(),"explicit start");refresh();assert(not observed.view.can_start,"Start disabled immediately");
+v.tick(2000);refresh();respond(map{isError:false,structuredContent:map{stopped:false,local_capture_consent:false}},2001);
+stable=v.revision();v.tick(3000);refresh();assert(v.revision()==stable,"consent backoff does not publish idle changes");
+v.tick(3001);refresh();respond(map{isError:false,structuredContent:map{stopped:false,local_capture_consent:true}},3002);
+v.tick(3002);refresh();respond(map{isError:false,structuredContent:map{state:"open",next_frame_in_ms:0}},3003);
+v.tick(3003);refresh();
+let image=str_repeat("A",80);
+respond(map{isError:false,content:[map{type:"text",text:"fixture"},map{type:"image",mimeType:"image/png",data:image}],
+    structuredContent:map{state:"frame",frame_index:1,remaining_frames:1,next_frame_in_ms:500}},3004);
+assert(observed.view.frame==image,"frame becomes visible");
+let generation=observed.view.generation;
+v.tick(3504);refresh();respond(map{isError:false,structuredContent:map{state:"unchanged",frame_index:2,remaining_frames:0,next_frame_in_ms:500}},3505);
+assert(observed.view.frame=="" and observed.view.generation>generation and observed.view.can_start,"completion clears image and enables Start");
+v.stop();refresh();stable=v.revision();count=len(sent);v.stop();v.tick(9000);refresh();
+assert(v.revision()==stable and len(sent)==count and observed.view.stopped,"Stop stays idempotent");
+for mode in ["deadline","malformed","refused"] {
+    v=Viewer.new(fn(message){});observed=map{revision:-1,view:nil,count:0};v.tick(0);refresh();
+    if mode=="deadline" {v.tick(35000);}
+    elif mode=="malformed" {v.receive(nil,1);}
+    else {v.receive(map{jsonrpc:"2.0",id:1,error:map{code:-1,message:"fixture"}},1);}
+    refresh();assert(observed.view.stopped and observed.view.frame=="","failure is visible to change-driven renderer");
+}
+print "desktop_viewer_revision_pass";

@@ -14,7 +14,8 @@ window. Starting the viewer does not approve sharing. The local unlock code is
 not needed for read-only viewing; never enter it in this viewer or send it in chat.
 It remains part of the independent input-approval flow in Local Control.
 
-Both windows offer Stop. Closing or minimizing either window closes the session.
+Both windows offer Stop. Closing the viewer ends its session; minimizing the
+viewer keeps its event loop active.
 The viewer shows the received frame count and identifies itself as a local viewer
 with no AI model/input control. The control window retains the declared client
 identity, desktop scope and permission indicators. Declarations are not
@@ -167,3 +168,13 @@ bundle remain separate work.
 Subsequent update: [native library lifetime and installed desktop package](NATIVE_LIBRARY_LIFETIME.md)
 resolves the partial native-library acquisition/close gap and installs the viewer
 scope integration for the next connection. Other limitations above remain.
+
+## Revision-driven presentation (2026-09-23)
+
+The GTK loop now uses the model's scalar `revision()` to avoid creating identical
+state snapshots while idle. `snapshot()` still returns a fresh public map.
+Deadlines, consent, Stop, input permissions, image reuse and polling cadence are
+unchanged. This is not a background-recording or automatic approval capability.
+
+See `examples/viewer_state_changes.sapp` for a synthetic client with no screen
+access, and [measurements, installation and limitations](VIEWER_PRESENTATION_COST.md).
