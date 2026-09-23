@@ -1,0 +1,40 @@
+// Synthetic stream only: no screen capture, input or permissions are used.
+let Streams=import("src/desktop_stream.sapp");
+for failure in ["throw","deny","malformed"] {
+    let s=map{step:0,closes:0,fail:true};
+    let image=str_repeat("A",131072);let digest=sha256(image);
+    let backend=map{
+        stream_open:fn(service,args,owner) { return map{ok:true,stream_id:"private-id",fps:2,max_frames:4,next_frame_in_ms:500,expires_at:1234,profile:"normal"}; },
+        stream_next:fn(service,args,owner) {
+            s.step=s.step+1;
+            let kind="frame";if s.step>1 { kind="unchanged"; }
+            return map{ok:true,state:kind,
+                data_b64:image,sha256:digest,base_sha256:digest,frame_index:s.step,
+                remaining_frames:2,next_frame_in_ms:500,captured_at:123,profile:"normal",fps:2};
+        },
+        stream_close:fn(service,args,owner) {
+            assert(args.stream_id=="private-id","same private stream retried");s.closes=s.closes+1;
+            if s.fail {
+                if failure=="throw" { throw "original close failure"; }
+                if failure=="malformed" { return nil; }
+                return map{ok:false};
+            }
+            return map{ok:true};
+        }
+    };
+    let adapter=Streams.new(backend,map{},"private-owner");
+    assert(adapter.open(map{}).ok and adapter.next(map{}).ok,"synthetic cached frame");
+    if failure=="throw" {
+        assert(try { adapter.close();false } catch true,"close exception remains visible");
+        assert(try { adapter.next(map{});false } catch true,"failed cleanup cannot reuse the old cached image");
+    } else {
+        assert(adapter.close().ok,"best-effort close preserves already-pruned backend compatibility");
+        assert(not adapter.next(map{}).ok,"completed local close cannot fetch again");
+    }
+    s.fail=false;
+    let calls=1;if failure=="throw" { calls=2; }
+    assert(adapter.close().ok and s.closes==calls,"explicit retry only after thrown backend error");
+    assert(adapter.close().ok and s.closes==calls,"successful close is idempotent");
+    assert(not adapter.next(map{}).ok,"closed adapter cannot fetch");
+}
+print "desktop_stream_cleanup_pass|3";

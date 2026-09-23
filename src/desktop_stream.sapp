@@ -16,7 +16,14 @@ fn new(desktop, service, owner) {
     let state = map{ id: "", raw: "", digest: "" };
     fn reset() { state.id = ""; state.raw = ""; state.digest = ""; }
     fn close() {
-        if state.id != "" { desktop.stream_close(service, map{ stream_id: state.id }, owner); }
+        // Release image references even if backend cleanup fails. Retain only
+        // the private identifier on a thrown error so callers can retry.
+        state.raw = ""; state.digest = "";
+        if state.id != "" {
+            // Existing best-effort close: PBRemote can prune an exhausted
+            // stream before resolving this call. Do not reject that completion.
+            desktop.stream_close(service, map{ stream_id: state.id }, owner);
+        }
         reset(); return map{ ok: true, state: "closed" };
     }
     fn open(args) {
