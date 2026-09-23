@@ -1,0 +1,19 @@
+// Safe lifecycle demonstration with synthetic data; never accesses a desktop.
+let Streams=import("src/desktop_stream.sapp");
+let state=map{attempts:0};
+let backend=map{
+    stream_open:fn(service,args,owner) { return map{ok:true,stream_id:"example-stream",fps:2,max_frames:1,next_frame_in_ms:500,expires_at:1234,profile:"normal"}; },
+    stream_close:fn(service,args,owner) {
+        state.attempts=state.attempts+1;
+        if state.attempts==1 { throw "simulated temporary cleanup failure"; }
+        return map{ok:true};
+    }
+};
+let stream=Streams.new(backend,map{},"example-owner");
+assert(stream.open(map{}).ok,"example stream opens without capture");
+let first=try stream.close() catch map{ok:false};
+assert(not first.ok,"cleanup failure remains visible");
+// Retry is explicit, not automatic. No image is retained while retrying.
+assert(stream.close().ok,"second cleanup succeeds");
+assert(stream.close().ok and state.attempts==2,"closed stream needs no further backend calls");
+print "synthetic_stream_cleanup_pass";
