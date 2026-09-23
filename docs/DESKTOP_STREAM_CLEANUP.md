@@ -51,3 +51,10 @@ replaced or restarted. No live-view speedup or physical RAM reduction was
 measured: dropping these references does not guarantee immediate host memory
 return. General runtime cycles, FFI cleanup, platform coverage, shared desktop
 broker and remaining Rust/polyglot migration work are still outstanding.
+
+## Subsequent installation
+
+The cleanup fix is now included in the locally selected desktop package; see
+the [desktop update and activation instructions](DESKTOP_FRAME_DELTA_UPDATE.md).
+The pre-existing personal session remains on its already running version until
+it is stopped and reconnected locally.
