@@ -10,7 +10,7 @@ The normal server also has a separate, explicitly enabled
 [live documentation adapter](DOCUMENTATION_RETRIEVAL.md); it is outside this
 offline profile.
 
-Thirteen independently implemented PBLang tools are available in the normal server
+Fifteen independently implemented PBLang tools are available in the normal server
 catalog and through `tools/offline_stdio.sapp`. The latter uses the fixed protocol/knowledge/neural modules and lazily loads
 `src/source_graph.sapp` plus two self-hosted compiler modules for AST extraction.
 See [SOURCE_GRAPH.md](SOURCE_GRAPH.md). It does not
@@ -18,6 +18,8 @@ import the normal router, provider modules, database drivers or desktop bridges.
 
 | Tool | Actual behavior | Request bounds |
 | --- | --- | --- |
+| `pblang_form_check` | Shared text-DFM structural web preflight; value-free counts, no imported handler execution | One source string, at most 65,536 UTF-8 bytes |
+| `ai_vector_diversify` | Greedy relevance/diversity selection over supplied numeric embeddings; IDs and scores only | 65,536 candidate cells; at most 1,048,576 candidate-cell-selection products |
 | `ai_document_chunks` | Paginated overlapping scalar offsets from a numeric length; no document transfer or text copying | Length up to 10^12; size 1–65,536; overlap smaller than size; at most 4,096 spans/page |
 | `ai_rank_fusion` | Combine supplied ranked ID lists via reciprocal rank fusion; no score calibration or retrieval | 16 sources; 4,096 IDs/source; 16,384 total entries; k≤100 |
 | `ai_vector_search` | Stable cosine top-k ranking of supplied embeddings; IDs/scores only, no model loading | 4,096 candidates; 1,024 dimensions; 65,536 candidate cells; k≤100 |
@@ -58,7 +60,7 @@ text grants permissions or overrides client instructions.
 ## Direct stdio profile (superseded for the Codex installation)
 
 The historical direct profile used three modules, an entrypoint and the retained
-runtime without package dependencies. The current thirteen-tool release uses
+runtime without package dependencies. The current fifteen-tool release uses
 `tools/build_offline_release.sapp`, including a fixed compiler dependency and
 portable lock; see GUARDED_STDIO.md.
 It runs PBLang source on the retained host; it is not a Rust-free runtime.
@@ -76,7 +78,7 @@ installation now uses the guarded profile described in GUARDED_STDIO.md:
 
 This is one command; placeholders are replaced by local absolute paths during
 installation. Do not use `--allow-all` or inherit legacy effect-enabling
-variables. The server-owned thirteen-name allowlist covers discovery and calls;
+variables. The server-owned fifteen-name allowlist covers discovery and calls;
 client-side filtering alone is not an authorization boundary. No principal is
 read from the environment. Unknown methods/tools, malformed IDs, additional
 tool properties and unsupported shapes fail without echoing argument values
@@ -152,3 +154,19 @@ Context selection contract and example: [CONTEXT_BUDGET.md](CONTEXT_BUDGET.md).
 Native vector search and context composition: [VECTOR_SEARCH.md](VECTOR_SEARCH.md).
 
 Document offset planning and limits: [DOCUMENT_CHUNKS.md](DOCUMENT_CHUNKS.md).
+
+## Form preflight for coding agents
+
+Call `pblang_form_check` with `{"source": "object Form1: TForm1\nClientWidth = 300\nClientHeight = 200\nend"}`.
+The supplied text is treated as inert data. Output excludes component/handler names,
+labels, values and file paths. `ok:true` means supported structure, while
+`conversion_complete:false` and `production_ready:false` remain explicit. The
+caller must implement and test application behavior separately. Binary DFM,
+unsupported controls and semantics are reported; no implicit code translation is
+attempted. This is the same checker exposed by PBIDE's DFM preflight.
+
+The offline package adds five fixed PBLang library files (20 files in total);
+HTTP/secure-file/FFI libraries are absent from that closure. Worker effect denials,
+transport admission/cancellation and private immutable release verification are
+unchanged. New tool discovery in an already-running Codex connection can require
+reconnection. This does not update the separately installed desktop-control server.
