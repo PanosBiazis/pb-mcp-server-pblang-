@@ -1,0 +1,17 @@
+let K=import("src/knowledge_compute_tools.sapp");
+let P=import("src/offline_protocol.sapp");
+let source="object PrivateForm: TForm1\nCaption = 'PRIVATE_TITLE'\nClientWidth = 300\nClientHeight = 200\nobject PrivateButton: TButton\nCaption = 'PRIVATE_VALUE'\nOnClick = PrivateHandler\nend\nend";
+fn call(args) {return P.handle(map{jsonrpc:"2.0",id:1,method:"tools/call",params:map{name:"pblang_form_check",arguments:args}});}
+let reply=call(map{source:source});assert(not reply.result.isError and reply.result.structuredContent.ok,"offline dispatch");
+let report=reply.result.structuredContent;assert(report.requires_explicit_actions and not report.conversion_complete and not report.effect_performed,"truthful effect contract");
+assert(not str_contains(json_stringify(reply),"PRIVATE") and not str_contains(json_stringify(reply),"Private"),"response excludes source values");
+let found=0;let listing=P.handle(map{jsonrpc:"2.0",id:2,method:"tools/list"});
+for tool in listing.result.tools {if tool.name=="pblang_form_check" {found=found+1;assert(tool.annotations.readOnlyHint and not tool.annotations.openWorldHint,"pure metadata");assert(not tool.inputSchema.additionalProperties,"strict schema");}}
+assert(found==1,"listed exactly once");
+for args in [map{},map{source:nil},map{source:source,path:"PRIVATE_PATH"},map{source:str_repeat("a",65537)},map{source:str_repeat("😀",16385)}] {
+    let bad=call(args);assert(bad.result.isError and not str_contains(json_stringify(bad),"PRIVATE"),"private input errors");
+}
+assert(not call(map{source:source}).result.isError,"recovery");
+let binary=call(map{source:"TPF0binary"});assert(not binary.result.isError and not binary.result.structuredContent.ok,"unsupported form is structured report");
+assert(P.handle(map{jsonrpc:"2.0",method:"tools/call",params:map{name:"pblang_form_check",arguments:map{source:source}}})==nil,"notifications do not execute");
+print "pb_mcp_form_check_pass";
