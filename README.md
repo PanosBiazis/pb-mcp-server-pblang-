@@ -1,3 +1,5 @@
+<img src="assets/brand/icon.svg" width="80" height="80" alt="PB-MCP icon" />
+
 # pb-mcp-server for pblang
 
 Current security, functional-completeness, and dual-implementation evidence is
