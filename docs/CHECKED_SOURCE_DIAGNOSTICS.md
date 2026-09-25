@@ -56,3 +56,22 @@ The additional checking cost about 6.7% CPU here; RAM remained close. This is a
 correctness improvement, not a measured MCP speedup. With seven samples, this
 p95 is the observed maximum, not a reliable latency bound. These are direct
 source-tool measurements, not end-to-end MCP transport or installed-app tests.
+
+## Dependency reduction follow-up (2026-09-25)
+
+PBLang diagnostics now use the source-only parse/type facade instead of loading
+the full execution frontend. The IDE tools keep the same API and checks; no
+result cache, permission change or source execution was introduced. Upgrade
+the PBLang dependency to receive the change.
+
+With the same 30-call workload, one warmup and seven alternating samples, CPU
+was 2.50 -> 2.23 s and peak RSS 44860 -> 41876 KiB (about 11% and 7% less).
+Observed CPU p95 was 2.99 -> 2.34 s. A separate paired comparison against the
+earlier lint-only tool measured 2.44 -> 2.24 s CPU and 44808 -> 41828 KiB RSS,
+covering the earlier 6.7% cost in this workload while retaining type checks.
+These are whole-process direct-tool measurements including module loading, not
+a guarantee for all inputs or long-lived MCP services. Seven-sample p95 is the
+observed maximum. Absolute historical timings are not directly comparable.
+
+The installed desktop bundle's inventory lacks these analysis/IDE modules.
+It was not replaced; there is no demonstrated Live View benefit from this work.
