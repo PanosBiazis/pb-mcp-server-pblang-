@@ -1,0 +1,41 @@
+let IDE = import("src/ide_tools.sapp");
+let PATH = "checked-source-fixture.sapp";
+fn check_source(source, arguments = nil) {
+    fs_write(PATH, source);
+    let args = if arguments == nil { map{} } else { arguments };
+    args.path = PATH;
+    let result = IDE.pblang_source_diagnostics(args);
+    assert(fs_read(PATH) == source, "diagnostics must not modify source");
+    assert(not str_contains(json_stringify(result), cwd()), "no absolute workspace path in response");
+    return result;
+}
+fn checks() {
+    let arity = check_source("fn f(x:number){return x;} f();");
+    assert(arity.ok and not arity.analysis_ok and arity.type_checked and arity.counts.error == 1,
+        "MCP rejects incorrect arity");
+    let types = check_source("let value:number=\"wrong\";", map{severity:"error",max_diagnostics:1});
+    assert(not types.analysis_ok and types.type_checked and types.returned == 1
+        and types.diagnostics[0].severity == "error", "type errors survive filtering");
+    let hidden = check_source("let value=nil-1;", map{severity:"warning"});
+    assert(not hidden.analysis_ok and hidden.counts.error > 0, "warning filter cannot turn errors into success");
+    let many = check_source("let a:number=\"x\"; let b:number=\"y\";", map{severity:"error",max_diagnostics:1});
+    assert(many.total_matching == 2 and many.returned == 1 and many.truncated, "output cap and total preserved");
+    for adapter in ["vscode_get_diagnostics", "zed_get_diagnostics"] {
+        let result = IDE.call_ide(adapter, map{path:PATH,severity:"error",max_diagnostics:1});
+        assert(not result.analysis_ok and result.type_checked and result.returned == 1, "editor adapters share checks");
+    }
+    let syntax = check_source("let = ;");
+    assert(not syntax.analysis_ok and not syntax.type_checked, "parse errors stop type checking");
+    let valid = check_source("throw \"must never execute\";");
+    assert(valid.analysis_ok and valid.type_checked, "checking does not run the program");
+    assert(not check_source("/* comments only */").analysis_ok, "empty program rejected");
+    fs_write(PATH, "let n=1; print n;");
+    assert(try { IDE.pblang_source_diagnostics(map{path:PATH,max_chars:1}); false } catch true,
+        "partial source refused");
+    assert(try { IDE.pblang_source_diagnostics(map{path:"../outside"}); false } catch true,
+        "path confinement retained");
+}
+let ok = try { checks(); true } catch { try fs_remove(PATH) catch nil; throw "checked diagnostics regression"; };
+fs_remove(PATH);
+assert(ok, "checks complete");
+print "pb_mcp_checked_diagnostics_pass";
