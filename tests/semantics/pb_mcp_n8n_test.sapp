@@ -1,0 +1,20 @@
+let P=import("src/n8n_protocol.sapp");
+fn expect(value,message) { if not value { throw message; } }
+let calls=0;
+fn exchange(spec) { calls=calls+1;return map{ok:true,format:"pb_mcp.n8n.v1",operation:spec.operation,data:map{status:"ok"}}; }
+fn request(name,args) {return P.handle(map{jsonrpc:"2.0",id:1,method:"tools/call",params:map{name:name,arguments:args}},exchange);}
+let listed=P.handle(map{jsonrpc:"2.0",id:1,method:"tools/list"},exchange).result.tools;
+expect(len(listed)==14,"catalog size");
+expect(listed[0].annotations.readOnlyHint and not listed[3].annotations.readOnlyHint,"mutation annotations");
+for args in [map{url:"http://elsewhere"},map{token:"SECRET"},nil,[]] {expect(request("n8n_health",args).result.isError,"caller cannot select target or credentials");}
+expect(request("n8n_workflow",map{id:"../credentials"}).result.isError,"path traversal rejected");
+expect(request("n8n_runtime_start",map{confirm:false}).result.isError,"unconfirmed effect rejected");
+expect(request("n8n_runtime_start",map{confirm:1}).result.isError,"boolean required");
+expect(P.handle(map{jsonrpc:"2.0",method:"tools/call",params:map{name:"n8n_runtime_start",arguments:map{confirm:true}}},exchange)==nil,"notifications inert");
+expect(calls==0,"no effect on invalid input");
+expect(not request("n8n_health",map{}).result.isError,"health dispatch");
+expect(not request("n8n_runtime_start",map{confirm:true}).result.isError,"valid effect delegated to private grant boundary");
+expect(calls==2,"one call per valid request");
+let fail=P.handle(map{jsonrpc:"2.0",id:1,method:"tools/call",params:map{name:"n8n_health"}},fn(spec){throw "PRIVATE_ERROR";});
+expect(fail.result.isError and not str_contains(json_stringify(fail),"PRIVATE_ERROR"),"private errors not exposed");
+print "pb_mcp_n8n_semantics_pass";

@@ -1,0 +1,149 @@
+// Export with pblang build-polyglot; run against a freshly built n8n release.
+let boundary_language="python";
+export boundary_language;
+@python {
+import contextlib
+import http.client
+import http.server
+import importlib.util
+import json
+import os
+from pathlib import Path
+import select
+import signal
+import time
+import subprocess
+import tempfile
+import threading
+import unittest
+from unittest.mock import patch
+
+ROOT=Path(os.environ["PB_N8N_TEST_RELEASE"])
+spec=importlib.util.spec_from_file_location("n8n_http",ROOT/"transport/n8n_http.py")
+N=importlib.util.module_from_spec(spec);spec.loader.exec_module(N)
+KEY="FAKE_KEY_FOR_LOCAL_FIXTURES_ONLY"
+ROW={"id":"w1","name":"Fixture","active":False,"updatedAt":"2026-01-01T00:00:00Z","nodes":[{"name":"a","type":"n8n-nodes-base.noOp","parameters":{"password":"PRIVATE"},"credentials":{"key":"PRIVATE"}}],"pinData":{"PRIVATE":True}}
+
+
+class Contract(unittest.TestCase):
+    def setUp(self):
+        self.tmp=tempfile.TemporaryDirectory();self.path=Path(self.tmp.name)/"account.json"
+        self.account={"format":"pb_mcp.n8n-account.v1","api_key":KEY,"operations":list(N.OPERATIONS),"workflow_ids":["w1"],"webhooks":{"fixture":"/webhook/fixture"},"container":"test-n8n"}
+        self.save()
+    def tearDown(self):self.tmp.cleanup()
+    def save(self):self.path.write_text(json.dumps(self.account));self.path.chmod(0o600)
+    def test_grants(self):
+        self.account["operations"]=["n8n_workflow"];self.save()
+        with self.assertRaises(ValueError):N.read_account(self.path,"n8n_workflow_activate")
+        self.path.chmod(0o644)
+        with self.assertRaises(ValueError):N.read_account(self.path,"n8n_workflow")
+    def test_symlink_hardlink(self):
+        other=self.path.with_name("other");other.symlink_to(self.path)
+        with self.assertRaises(OSError):N.read_account(other,"n8n_workflow")
+        other.unlink();os.link(self.path,other)
+        with self.assertRaises(ValueError):N.read_account(self.path,"n8n_workflow")
+    def test_no_caller_authority(self):
+        for args in [{"url":"http://evil"},{"token":KEY},{"id":"../x"}]:
+            with self.assertRaises(ValueError):N.validate("n8n_health",args)
+        with self.assertRaises(ValueError):N.validate("n8n_workflow",{"id":"../x"})
+        with self.assertRaises(ValueError):N.validate("n8n_runtime_start",{"confirm":1})
+    def test_json_bounds(self):
+        for data in [b'{"a":1,"a":2}',b'{"a":NaN}',b'['*33+b']'*33,b'"unterminated']:
+            with self.assertRaises(ValueError):N.bounded_json(data)
+    def test_projection(self):
+        with patch.object(N,"request",return_value=ROW):r=N.perform("n8n_workflow",{"id":"w1"},self.path)
+        self.assertNotIn("PRIVATE",json.dumps(r));self.assertEqual(r["data"]["node_count"],1)
+    def test_scope_before_network(self):
+        with patch.object(N,"request") as call:
+            with self.assertRaises(ValueError):N.perform("n8n_workflow",{"id":"w2"},self.path)
+            call.assert_not_called()
+    def test_pages(self):
+        with patch.object(N,"request",return_value={"data":[ROW,dict(ROW,id="w2")],"nextCursor":"opaque="}):
+            r=N.perform("n8n_workflows",{},self.path)["data"]
+        self.assertEqual(len(r["items"]),1);self.assertEqual(r["next_cursor"],"opaque=")
+        with patch.object(N,"request",return_value={"data":[],"nextCursor":"same"}):
+            with self.assertRaises(ValueError):N.perform("n8n_workflows",{"cursor":"same"},self.path)
+    def test_execution_scope(self):
+        with patch.object(N,"request",return_value={"id":"3","workflowId":"w2"}) as call:
+            with self.assertRaises(ValueError):N.perform("n8n_execution_stop",{"id":"3","confirm":True},self.path)
+            self.assertEqual(call.call_count,1)
+    def test_reflected_key(self):
+        with patch.object(N,"request",return_value=dict(ROW,name=KEY)):
+            with self.assertRaises(ValueError):N.perform("n8n_workflow",{"id":"w1"},self.path)
+    def test_update_refuses_active_and_stale(self):
+        args={"id":"w1","confirm":True,"expected_updated_at":"old","workflow":{"name":"Fixture","nodes":ROW["nodes"],"connections":{},"settings":{}}}
+        for row in [ROW,dict(ROW,active=True,updatedAt="old")]:
+            with patch.object(N,"request",return_value=row) as call:
+                with self.assertRaises(ValueError):N.perform("n8n_workflow_update",args,self.path)
+                self.assertEqual(call.call_count,1)
+    def test_create_and_update_routes(self):
+        payload={"name":"Fixture","nodes":ROW["nodes"],"connections":{},"settings":{}}
+        with patch.object(N,"request",return_value=ROW) as call:
+            N.perform("n8n_workflow_create",{"confirm":True,"workflow":payload},self.path)
+            self.assertEqual(call.call_args.args,("POST","/api/v1/workflows",KEY,payload))
+        with patch.object(N,"request",return_value=ROW) as call:
+            N.perform("n8n_workflow_update",{"id":"w1","confirm":True,"expected_updated_at":ROW["updatedAt"],"workflow":payload},self.path)
+            self.assertEqual(call.call_args.args,("PUT","/api/v1/workflows/w1",KEY,payload))
+    def test_webhook_never_sends_key(self):
+        with patch.object(N,"request",return_value={"ok":True}) as call:
+            N.perform("n8n_webhook_run",{"alias":"fixture","payload":{"prompt":"hello"},"confirm":True},self.path)
+            self.assertEqual(call.call_args.args,("POST","/webhook/fixture"));self.assertNotIn(KEY,str(call.call_args));self.assertEqual(call.call_args.kwargs["timeout"],120)
+    def test_runtime_fixed_argv(self):
+        with patch.object(N.subprocess,"run",return_value=subprocess.CompletedProcess([],0,b'{"running":true}',b"")) as call:
+            N.perform("n8n_runtime_start",{"confirm":True},self.path)
+            self.assertEqual(call.call_args_list[0].args[0],["/usr/bin/docker","--host","unix:///var/run/docker.sock","start","test-n8n"])
+            self.assertEqual(call.call_args_list[0].kwargs["env"],{})
+    def test_real_http_and_redirect_refusal(self):
+        seen=[]
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self,*args):pass
+            def do_GET(self):
+                seen.append((self.path,self.headers.get("X-N8N-API-KEY")))
+                self.send_response(302 if self.path=="/redirect" else 200)
+                self.send_header("Content-Type","application/json");self.end_headers();self.wfile.write(b'{"status":"ok"}')
+        server=http.server.HTTPServer(("127.0.0.1",0),Handler)
+        thread=threading.Thread(target=server.serve_forever,daemon=True);thread.start()
+        original=http.client.HTTPConnection
+        try:
+            with patch.object(N.http.client,"HTTPConnection",side_effect=lambda host,port,timeout:original(host,server.server_port,timeout=timeout)):
+                self.assertEqual(N.request("GET","/healthz",KEY),{"status":"ok"})
+                with self.assertRaises(ValueError):N.request("GET","/redirect",KEY)
+            self.assertEqual(seen,[("/healthz",KEY),("/redirect",KEY)])
+        finally:server.shutdown();server.server_close();thread.join()
+    def test_actual_mcp_worker_and_missing_account(self):
+        pin=__import__('hashlib').sha256((ROOT/"SHA256.json").read_bytes()).hexdigest()
+        p=subprocess.Popen(["/usr/bin/python3","-I","-B",str(ROOT/"transport/n8n_guard.py"),"--enable-n8n-management",pin,str(self.path.with_name("missing.json"))],stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE)
+        def call(method,params):
+            p.stdin.write(json.dumps({"jsonrpc":"2.0","id":1,"method":method,"params":params}).encode()+b"\n");p.stdin.flush()
+            if not select.select([p.stdout],[],[],35)[0]:raise AssertionError("MCP timeout")
+            return json.loads(p.stdout.readline())
+        try:
+            self.assertEqual(len(call("tools/list",{})["result"]["tools"]),14)
+            self.assertTrue(call("tools/call",{"name":"n8n_workflows","arguments":{}})["result"]["isError"])
+            self.assertEqual(call("ping",{})["result"],{})
+        finally:
+            p.stdin.close();p.wait(timeout=5);p.stdout.close();p.stderr.close()
+        self.assertEqual(p.returncode,0)
+
+    def test_release_pin_refuses_tampering(self):
+        spec=importlib.util.spec_from_file_location("n8n_guard_test",ROOT/"transport/n8n_guard.py")
+        guard=importlib.util.module_from_spec(spec);spec.loader.exec_module(guard)
+        with self.assertRaises(ValueError):guard.pinned_command(ROOT,"0"*64)
+
+    def test_cancellation_kills_owned_helper_group(self):
+        spec=importlib.util.spec_from_file_location("n8n_guard_cancel",ROOT/"transport/n8n_guard.py")
+        guard=importlib.util.module_from_spec(spec);spec.loader.exec_module(guard)
+        helper=subprocess.Popen(["/usr/bin/python3","-I","-c","import time;time.sleep(30)"],start_new_session=True)
+        job=object.__new__(guard.N8nJob)
+        job.lock=threading.Lock();job.cancelled=False;job.helper=helper
+        try:
+            with patch.object(guard.G.Job,"stop") as parent_stop:job.stop()
+            self.assertTrue(job.cancelled);self.assertEqual(helper.returncode,-signal.SIGKILL)
+            parent_stop.assert_called_once()
+        finally:
+            if helper.poll() is None:helper.kill()
+            helper.wait(timeout=2)
+
+
+if __name__=="__main__":unittest.main()
+}

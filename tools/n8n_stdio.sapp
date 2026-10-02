@@ -1,0 +1,18 @@
+// Effect-denied worker. Only the owning guard can consume private frames.
+let MCP = import("src/n8n_protocol.sapp");
+loop {
+    let line = read_line();
+    if line == nil { break; }
+    // Guard bounds bytes before decoding. Defense in depth for direct use.
+    if len(line) > 2097152 { throw "n8n request exceeds bounds"; }
+    let message = try json_parse(line) catch nil;
+    let response = MCP.handle(message, fn(spec) {
+        // Core selection and argument validation completed before this call.
+        let frame = map{ kind: "pb_mcp.n8n_request.v1", id: message.id, operation: spec.operation, arguments: spec.arguments };
+        print json_stringify(frame);
+        let reply = read_line();
+        if reply == nil or len(reply) > 2097152 { return nil; }
+        return try json_parse(reply) catch nil;
+    });
+    if response != nil { print json_stringify(response); }
+}
