@@ -1740,3 +1740,10 @@ entry-scoped security audit pass, but this residual lint debt remains open.
 This is not a wrapper around the Rust binary. It is pblang code. The generated
 catalog is copied from Rust source only to keep the port aligned while modules
 are translated one by one.
+
+## Local n8n management
+
+The optional [n8n profile](docs/N8N.md) adds 14 PBLang MCP tools for fixed-local
+workflow management, execution metadata, granted webhooks and Docker lifecycle.
+It requires local account grants and existing Docker access; it does not replace
+the n8n engine or provide every n8n feature. See the contract and limits before enabling.

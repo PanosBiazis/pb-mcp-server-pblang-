@@ -1,0 +1,159 @@
+// PBLang polyglot OS boundary; the build emits the reviewed Python runtime artifact.
+let boundary_language = "python";
+export boundary_language;
+@python {
+"""Local n8n management profile. Own both computation and HTTP lifetimes.
+
+PBLang validates and processes data with runtime effects denied. This adapter
+accepts one private fixed-source request, never a caller-selected executable.
+"""
+import functools
+import hashlib
+import importlib.util
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import signal
+import time
+import threading
+
+
+def load(name):
+    spec = importlib.util.spec_from_file_location(name, Path(__file__).absolute().with_name(name + ".py"))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+G = load("stdio_guard")
+HTTP = load("n8n_http")
+FILES = {"pblang", "pblang.toml", "pblang.lock", "stdlib/sha256_pb.sapp",
+         "src/n8n_core.sapp", "src/n8n_protocol.sapp", "tools/n8n_stdio.sapp",
+         "transport/stdio_guard.py", "transport/n8n_guard.py", "transport/n8n_http.py",
+         "transport/documentation_child.py", "transport/n8n_child.py"}
+HELPER_BYTES = 2097152
+
+
+class N8nJob(G.Job):
+    def __init__(self, command, root, line, identifier, method, events, wake, process=None, *, credential):
+        self.credential = credential
+        self.lock = threading.Lock()
+        self.cancelled = False
+        self.helper = None
+        self.root = Path(root)
+        super().__init__(command, root, line, identifier, method, events, wake, process)
+        self.deadline = time.monotonic() + 135.0
+
+    def stop(self):
+        # Pair the cancellation flag with helper creation: no late helper can
+        # escape a cancellation that arrived between validation and Popen.
+        with self.lock:
+            self.cancelled = True
+            helper = self.helper
+            if helper is not None and helper.poll() is None:
+                try:
+                    os.killpg(helper.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+        if helper is not None:
+            helper.wait(timeout=2)
+        super().stop()
+
+    def fetch(self, operation, args):
+        with self.lock:
+            if self.cancelled:
+                raise G.FrameError()
+            helper = subprocess.Popen(["/usr/bin/python3", "-I", "-B",
+                str(self.root / "transport/n8n_http.py"), str(self.credential), str(os.getpid())],
+                cwd=self.root, env={}, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL, start_new_session=True)
+            self.helper = helper
+        # Requests and workflow text never appear in process arguments.
+        helper.stdin.write(json.dumps({"operation": operation, "arguments": args}).encode()+b"\n")
+        helper.stdin.close()
+        try:
+            # One entire JSON line, followed by EOF; a second record is refused.
+            body = helper.stdout.read(HELPER_BYTES + 1)
+            if len(body) > HELPER_BYTES:
+                raise G.FrameError()
+            status = helper.wait(timeout=2)
+            if status != 0 or not body.endswith(b"\n"):
+                return b'{"ok":false}\n'
+            response = G.decode(body)
+            if type(response) is not dict:
+                raise G.FrameError()
+            return body
+        finally:
+            if helper.poll() is None:
+                os.killpg(helper.pid, signal.SIGKILL)
+            helper.wait(timeout=2)
+            helper.stdout.close()
+            with self.lock:
+                self.helper = None
+
+    def exchange(self, line):
+        body = super().exchange(line)
+        if len(body) > G.OUTPUT_BYTES or not body.endswith(b"\n"):
+            raise G.FrameError()
+        response = G.decode(body)
+        if type(response) is dict and "kind" in response:
+            original = G.decode(line)
+            params = original.get("params")
+            args = params.get("arguments", {}) if type(params) is dict else None
+            operation = response.get("operation")
+            if (set(response) != {"kind", "id", "operation", "arguments"}
+                or response["kind"] != "pb_mcp.n8n_request.v1"
+                or response.get("id") != self.identifier
+                or original.get("method") != "tools/call" or type(params) is not dict
+                or type(operation) is not str or operation not in HTTP.OPERATIONS
+                or params.get("name") != operation or response.get("arguments") != args):
+                raise G.FrameError()
+            HTTP.validate(operation, args)
+            reply = self.fetch(operation, args)
+            self.process.stdin.write(reply)
+            self.process.stdin.flush()
+            body = self.process.stdout.readline(G.OUTPUT_BYTES + 1)
+            if len(body) > G.OUTPUT_BYTES or not body.endswith(b"\n"):
+                raise G.FrameError()
+            response = G.decode(body)
+        if type(response) is not dict or "kind" in response or response.get("jsonrpc") != "2.0":
+            raise G.FrameError()
+        return body
+
+
+def pinned_command(root, expected):
+    if type(expected) is not str or len(expected) != 64 or any(c not in "0123456789abcdef" for c in expected):
+        raise ValueError("manifest pin required")
+    # Reuse the closed inventory/permissions/digest verifier, not its command.
+    old_files = G.FILES
+    try:
+        G.FILES = FILES
+        G.pinned_command(root)
+    finally:
+        G.FILES = old_files
+    if hashlib.sha256((root / "SHA256.json").read_bytes()).hexdigest() != expected:
+        raise ValueError("manifest pin mismatch")
+    return ["/usr/bin/python3", "-I", "-B", str(root / "transport/n8n_child.py"), str(os.getpid())]
+
+
+def main():
+    try:
+        if len(sys.argv) != 4 or sys.argv[1] != "--enable-n8n-management":
+            raise ValueError("explicit local n8n management grant required")
+        root = Path(__file__).absolute().parent.parent
+        command = pinned_command(root, sys.argv[2])
+        credential = Path(sys.argv[3])
+        if not credential.is_absolute() or ".." in credential.parts:
+            raise ValueError("absolute operator credential required")
+        factory = functools.partial(N8nJob, credential=credential)
+        return G.serve(command, root, job_factory=factory, cancel_on_eof=True, handle_signals=True)
+    except (OSError, ValueError, RecursionError, G.FrameError):
+        print("PB-MCP n8n transport could not start", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+}

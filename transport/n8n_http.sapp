@@ -1,0 +1,238 @@
+// Temporary Linux HTTP/process/private-file boundary; exported by PBLang.
+let boundary_language="python";
+export boundary_language;
+@python {
+"""Fixed-loopback n8n effects. Not an arbitrary URL, shell or credential proxy."""
+import http.client
+import importlib.util
+import json
+import os
+from pathlib import Path
+import re
+import resource
+import signal
+import stat
+import subprocess
+import sys
+from urllib.parse import urlencode
+
+
+def load(name):
+    spec=importlib.util.spec_from_file_location(name,Path(__file__).with_name(name+".py"))
+    module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module);return module
+
+
+G=load("stdio_guard")
+B=load("documentation_child")
+OPERATIONS={
+    "n8n_health":(),"n8n_workflows":("cursor",),"n8n_workflow":("id",),
+    "n8n_workflow_create":("workflow","confirm"),
+    "n8n_workflow_update":("id","workflow","expected_updated_at","confirm"),
+    "n8n_workflow_activate":("id","confirm"),"n8n_workflow_deactivate":("id","confirm"),
+    "n8n_executions":("cursor",),"n8n_execution":("id",),"n8n_execution_stop":("id","confirm"),
+    "n8n_webhook_run":("alias","payload","confirm"),"n8n_runtime_status":(),
+    "n8n_runtime_start":("confirm",),"n8n_runtime_stop":("confirm",)}
+MAX_BYTES=2097152
+
+
+def identifier(v):
+    if type(v) is not str or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}",v):raise ValueError("invalid identifier")
+    return v
+
+
+def bounded_json(raw,limit=MAX_BYTES):
+    if len(raw)>limit:raise ValueError("JSON size bound")
+    depth=0;quoted=False;escaped=False
+    for c in raw:
+        if quoted:
+            if escaped:escaped=False
+            elif c==92:escaped=True
+            elif c==34:quoted=False
+        elif c==34:quoted=True
+        elif c in (91,123):
+            depth+=1
+            if depth>32:raise ValueError("JSON nesting bound")
+        elif c in (93,125):
+            depth-=1
+            if depth<0:raise ValueError("JSON structure")
+    if depth or quoted:raise ValueError("incomplete JSON")
+    return G.decode(raw)
+
+
+def validate(operation,args):
+    if operation not in OPERATIONS or type(args) is not dict:raise ValueError("unsupported operation")
+    keys=set(OPERATIONS[operation]);required=keys-{"cursor"}
+    if set(args)-keys or not required<=set(args):raise ValueError("invalid arguments")
+    if "confirm" in keys and args["confirm"] is not True:raise ValueError("confirmation required")
+    for key in ("id","alias"):
+        if key in args:identifier(args[key])
+    if "cursor" in args and (type(args["cursor"]) is not str or len(args["cursor"])>1024 or any(not 33<=ord(c)<=126 for c in args["cursor"])):raise ValueError("invalid cursor")
+    if "expected_updated_at" in args and (type(args["expected_updated_at"]) is not str or not 1<=len(args["expected_updated_at"])<=64):raise ValueError("invalid revision")
+    for key in ("workflow","payload"):
+        if key in args:
+            if type(args[key]) is not dict:raise ValueError("object required")
+            bounded_json(json.dumps(args[key],allow_nan=False).encode(),262144)
+    if "workflow" in args:
+        w=args["workflow"]
+        if set(w)!={"name","nodes","connections","settings"}:raise ValueError("workflow requires exact editable fields")
+        if type(w["name"]) is not str or not 1<=len(w["name"])<=128:raise ValueError("workflow name bound")
+        if type(w["nodes"]) is not list or not 1<=len(w["nodes"])<=256:raise ValueError("workflow nodes bound")
+        if type(w["connections"]) is not dict or type(w["settings"]) is not dict:raise ValueError("workflow objects required")
+        for node in w["nodes"]:
+            if type(node) is not dict or type(node.get("type")) is not str or type(node.get("name")) is not str:raise ValueError("invalid workflow node")
+    return args
+
+
+def read_account(path,operation):
+    path=Path(path)
+    if not path.is_absolute() or ".." in path.parts:raise ValueError("absolute operator account required")
+    parent=os.open("/",os.O_RDONLY|os.O_DIRECTORY)
+    try:
+        for part in path.parts[1:-1]:
+            child=os.open(part,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW,dir_fd=parent)
+            os.close(parent);parent=child
+        info=os.fstat(parent)
+        if info.st_uid!=os.getuid() or info.st_mode&0o077:raise ValueError("private account directory required")
+        fd=os.open(path.name,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK,dir_fd=parent)
+        with os.fdopen(fd,"rb") as stream:
+            info=os.fstat(stream.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_uid!=os.getuid() or info.st_mode&0o077 or info.st_nlink!=1:raise ValueError("private regular account required")
+            raw=stream.read(16385)
+    finally:os.close(parent)
+    a=bounded_json(raw,16384)
+    if type(a) is not dict or set(a)!={"format","api_key","operations","workflow_ids","webhooks","container"} or a["format"]!="pb_mcp.n8n-account.v1":raise ValueError("invalid account format")
+    if type(a["operations"]) is not list or not a["operations"] or any(type(v) is not str or v not in OPERATIONS for v in a["operations"]) or len(set(a["operations"]))!=len(a["operations"]):raise ValueError("invalid operation grants")
+    if operation not in a["operations"]:raise ValueError("operation not granted")
+    if type(a["api_key"]) is not str or (a["api_key"] and not re.fullmatch(r"[A-Za-z0-9._~=-]{16,4096}",a["api_key"])):raise ValueError("invalid API key")
+    if type(a["workflow_ids"]) is not list or len(a["workflow_ids"])>256:raise ValueError("workflow grant bound")
+    for value in a["workflow_ids"]:identifier(value)
+    if len(set(a["workflow_ids"]))!=len(a["workflow_ids"]):raise ValueError("duplicate workflow grant")
+    identifier(a["container"])
+    if type(a["webhooks"]) is not dict or len(a["webhooks"])>32:raise ValueError("webhook grant bound")
+    for alias,path in a["webhooks"].items():
+        identifier(alias)
+        if type(path) is not str or len(path)>256 or not re.fullmatch(r"/webhook/[A-Za-z0-9_-]+(?:/[A-Za-z0-9_-]+)*",path):raise ValueError("invalid local webhook path")
+    if not operation.startswith("n8n_runtime_") and operation!="n8n_webhook_run" and not a["api_key"]:raise ValueError("API key required")
+    return a
+
+
+def request(method,path,key="",payload=None,*,timeout=10):
+    body=None if payload is None else json.dumps(payload,separators=(",",":"),allow_nan=False).encode()
+    conn=http.client.HTTPConnection("127.0.0.1",5678,timeout=timeout)
+    headers={"Accept":"application/json","Accept-Encoding":"identity","Connection":"close"}
+    if key:headers["X-N8N-API-KEY"]=key
+    if body is not None:headers["Content-Type"]="application/json"
+    try:
+        conn.request(method,path,body=body,headers=headers)
+        response=conn.getresponse()
+        if response.status not in (200,201):raise ValueError("n8n rejected request")
+        if response.getheader("Content-Encoding","identity")!="identity":raise ValueError("compressed response refused")
+        if response.getheader("Content-Type","").split(";")[0].strip()!="application/json":raise ValueError("JSON response required")
+        return bounded_json(response.read(MAX_BYTES+1))
+    finally:conn.close()
+
+
+def workflow(row):
+    if type(row) is not dict:raise ValueError("invalid workflow response")
+    out={k:row[k] for k in ("id","name","active","isArchived","createdAt","updatedAt") if k in row}
+    identifier(out.get("id"))
+    if type(out.get("name")) is not str or type(out.get("active")) is not bool:raise ValueError("invalid workflow metadata")
+    nodes=row.get("nodes",[])
+    if type(nodes) is not list or len(nodes)>256:raise ValueError("workflow node bound")
+    out["node_types"]=sorted({n["type"] for n in nodes if type(n) is dict and type(n.get("type")) is str})
+    out["node_count"]=len(nodes)
+    out["openai_dependency"]=any("openai" in n.lower() for n in out["node_types"])
+    return out
+
+
+def execution(row,account):
+    if type(row) is not dict or row.get("workflowId") not in account["workflow_ids"]:raise ValueError("execution workflow not granted")
+    return {k:row[k] for k in ("id","workflowId","status","finished","mode","startedAt","stoppedAt","retryOf","retrySuccessId") if k in row}
+
+
+def run_docker(arguments,timeout):
+    # The helper is single-threaded; bind its fixed child before exec as well.
+    parent=str(os.getpid())
+    return subprocess.run(["/usr/bin/docker","--host","unix:///var/run/docker.sock",*arguments],
+        env={},capture_output=True,timeout=timeout,preexec_fn=lambda:B.bind_parent(parent))
+
+
+def runtime(operation,account):
+    name=account["container"]
+    if operation in ("n8n_runtime_start","n8n_runtime_stop"):
+        action=operation.removeprefix("n8n_runtime_")
+        result=run_docker([action,name],15)
+        if result.returncode:raise ValueError("Docker operation failed")
+    template='{"running":{{.State.Running}},"status":{{json .State.Status}},"restart_policy":{{json .HostConfig.RestartPolicy.Name}},"memory_bytes":{{.HostConfig.Memory}},"memory_swap_bytes":{{.HostConfig.MemorySwap}},"nano_cpus":{{.HostConfig.NanoCpus}},"started_at":{{json .State.StartedAt}}}'
+    result=run_docker(["inspect","--format",template,name],5)
+    if result.returncode:raise ValueError("Docker status unavailable")
+    out=bounded_json(result.stdout,8192)
+    out["boot_id"]=Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+    return out
+
+
+def perform(operation,args,path):
+    validate(operation,args)
+    if operation=="n8n_health":
+        data=request("GET","/healthz")
+        if data!={"status":"ok"}:raise ValueError("health not ready")
+        return {"format":"pb_mcp.n8n.v1","ok":True,"operation":operation,"data":data}
+    a=read_account(path,operation);key=a["api_key"]
+    if operation.startswith("n8n_runtime_"):data=runtime(operation,a)
+    elif operation=="n8n_webhook_run":
+        if args["alias"] not in a["webhooks"]:raise ValueError("webhook alias not granted")
+        data=request("POST",a["webhooks"][args["alias"]],payload=args["payload"],timeout=120)
+    elif operation in ("n8n_workflows","n8n_executions"):
+        workflows=operation=="n8n_workflows"
+        query={"limit":100,"excludePinnedData":"true"} if workflows else {"limit":100,"includeData":"false"}
+        if args.get("cursor"):query["cursor"]=args["cursor"]
+        raw=request("GET","/api/v1/"+("workflows" if workflows else "executions")+"?"+urlencode(query),key)
+        if type(raw) is not dict or type(raw.get("data")) is not list or len(raw["data"])>100:raise ValueError("invalid page")
+        cursor=raw.get("nextCursor")
+        if cursor is not None and (type(cursor) is not str or not cursor or len(cursor)>1024 or cursor==args.get("cursor")):raise ValueError("invalid continuation")
+        items=[]
+        for row in raw["data"]:
+            if type(row) is not dict:raise ValueError("invalid page row")
+            if row.get("id" if workflows else "workflowId") in a["workflow_ids"]:items.append(workflow(row) if workflows else execution(row,a))
+        data={"items":items,"next_cursor":cursor,"scope":"locally_granted_workflows"}
+    elif operation=="n8n_workflow_create":data=workflow(request("POST","/api/v1/workflows",key,args["workflow"]))
+    elif operation.startswith("n8n_workflow"):
+        wid=args["id"]
+        if wid not in a["workflow_ids"]:raise ValueError("workflow not granted")
+        endpoint="/api/v1/workflows/"+wid
+        if operation=="n8n_workflow":data=workflow(request("GET",endpoint+"?excludePinnedData=true",key))
+        elif operation=="n8n_workflow_update":
+            current=request("GET",endpoint+"?excludePinnedData=true",key)
+            if current.get("active") is not False or current.get("updatedAt")!=args["expected_updated_at"]:raise ValueError("workflow active or changed")
+            data=workflow(request("PUT",endpoint,key,args["workflow"]))
+        else:data=workflow(request("POST",endpoint+"/"+operation.removeprefix("n8n_workflow_"),key))
+    else:
+        endpoint="/api/v1/executions/"+args["id"]
+        current=request("GET",endpoint+"?includeData=false",key)
+        data=execution(current,a)
+        if operation=="n8n_execution_stop":data=execution(request("POST",endpoint+"/stop",key),a)
+    # Do not echo a reflected API key, even if the provider put it in metadata.
+    encoded=json.dumps(data,ensure_ascii=False,allow_nan=False)
+    if len(encoded.encode())>MAX_BYTES or (key and key in encoded):raise ValueError("response refused")
+    return {"format":"pb_mcp.n8n.v1","ok":True,"operation":operation,"data":data,"source":"untrusted_local_service","credentials_returned":False}
+
+
+def main():
+    try:
+        if len(sys.argv)!=3:return 1
+        B.bind_parent(sys.argv[2]);signal.alarm(125)
+        resource.setrlimit(resource.RLIMIT_AS,(134217728,134217728))
+        resource.setrlimit(resource.RLIMIT_CORE,(0,0))
+        resource.setrlimit(resource.RLIMIT_CPU,(15,15))
+        resource.setrlimit(resource.RLIMIT_NOFILE,(32,32))
+        raw=sys.stdin.buffer.readline(524289)
+        value=bounded_json(raw,524288)
+        if type(value) is not dict or set(value)!={"operation","arguments"}:raise ValueError("request shape")
+        result=perform(value["operation"],value["arguments"],sys.argv[1])
+        print(json.dumps(result,separators=(",",":"),allow_nan=False));return 0
+    except (OSError,ValueError,KeyError,TypeError,RecursionError,subprocess.SubprocessError,http.client.HTTPException):
+        print('{"ok":false}');return 0
+
+
+if __name__=="__main__":sys.exit(main())
+}
