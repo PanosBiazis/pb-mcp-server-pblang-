@@ -81,6 +81,30 @@ assert(maximum.counts.changed==512 and len(maximum.changed)==512
     and maximum.changed[511].id=="d511","maximum snapshots complete without truncation");
 current[len(current)]=row("extra");refused(map{baseline:[],current:current});
 baseline[len(baseline)]=row("extra");refused(map{baseline:baseline,current:[]});
+// Every subset is independently listed so field order is part of the contract.
+let subsets=[[],["module"],["code"],["severity"],["module","code"],
+    ["module","severity"],["code","severity"],["module","code","severity"]];
+for fields in subsets {
+    let updated=row("subset");
+    for field in fields {updated[field]=if field=="severity" {"hint"} else {"different"};}
+    let compared=call(map{baseline:[row("subset")],current:[updated]});
+    if len(fields)==0 {assert(compared.unchanged_ids==["subset"] and len(compared.changed)==0,"empty subset unchanged");}
+    else {assert(compared.changed[0].changed_fields==fields and len(compared.unchanged_ids)==0,"exact ordered change subset");}
+}
+// A maximum unchanged batch must still validate its final record before output.
+let stable=[];let reversed=[];
+for i 512 {push(stable,row("stable"+str(i)));push(reversed,row("stable"+str(511-i)));}
+let stable_args=map{baseline:stable,current:reversed};let stable_result=call(stable_args);
+assert(stable_result.counts==map{new:0,resolved:0,changed:0,unchanged:512},"maximum unchanged counts");
+for i 512 {assert(stable_result.unchanged_ids[i]=="stable"+str(i),"every unchanged ID retains baseline order");}
+reversed[511]=row("stable1");refused(stable_args);
+reversed[511]=row("stable0","module","E1","invalid");refused(stable_args);
+reversed[511]=row("stable0");stable[511]=row("stable510");refused(stable_args);
+stable[511]=row("stable511","module","E1","invalid");refused(stable_args);
+stable[511]=row("stable511");
+assert(call(stable_args).counts.unchanged==512,"late rejection leaves no retained comparison state");
+stable_result.unchanged_ids[0]="changed-after-return";
+assert(stable[0].id=="stable0" and call(stable_args).unchanged_ids[0]=="stable0","unchanged output remains detached");
 // pb_mcp_agent_diagnostics:privacy
 for bad in [map{baseline:[],current:[],PRIVATE_DIAGNOSTIC_CANARY:"PRIVATE_DIAGNOSTIC_CANARY"},
     map{baseline:[],current:[map{id:"d",module:"m",code:"c",severity:"error",PRIVATE_DIAGNOSTIC_CANARY:"PRIVATE_DIAGNOSTIC_CANARY"}]},

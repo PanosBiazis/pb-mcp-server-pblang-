@@ -1,0 +1,20 @@
+// Cumulative allocation counters are not live RAM; now_ms is a wall clock.
+let D=import("src/agent_diagnostics.sapp");
+let mode=env_get("PB_DIAGNOSTICS_CASE");
+if mode!="small" and mode!="unchanged" and mode!="mixed" and mode!="changed" {throw "invalid benchmark case";}
+let size=512;let repeats=20;
+if mode=="small" {size=8;repeats=100;}
+let baseline=[];let current=[];
+for i size {
+    let id="d"+str(i);
+    push(baseline,map{id:id,module:"parser",code:"E01",severity:"error"});
+    let severity="error";if mode=="changed" or (mode=="mixed" and num_mod(i,2)==0) {severity="warning";}
+    push(current,map{id:id,module:"parser",code:"E01",severity:severity});
+}
+let args=map{baseline:baseline,current:current};
+for i 3 {D.compare(args);}
+let before=gc_stats();let started=now_ms();let count=0;
+for i repeats {let r=D.compare(args);count=count+r.counts.changed+r.counts.unchanged;}
+let elapsed=now_ms()-started;let after=gc_stats();
+assert(count==size*repeats,"complete identical comparison workload");
+print json_stringify(map{case:mode,repeats:repeats,size:size,elapsed_ms:elapsed,before:before,after:after});

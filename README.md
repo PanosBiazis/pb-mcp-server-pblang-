@@ -6,7 +6,7 @@ The local offline profile now includes four [bounded native archive tools](docs/
 
 # pb-mcp-server for pblang
 
-The local offline package **0.11.0** exposes **41 tools**, including bounded helpers for people and language-model agents:
+The local offline package **0.11.1** exposes **41 tools**, including bounded helpers for people and language-model agents:
 
 
 - [RAG context, Unicode feature embeddings and Agent Skills inspection](docs/AGENT_KNOWLEDGE.md)
