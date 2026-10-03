@@ -6,6 +6,22 @@ The local offline profile now includes four [bounded native archive tools](docs/
 
 # pb-mcp-server for pblang
 
+The local offline package **0.9.0** exposes **38 tools**, including ten new
+helpers for people and language-model agents:
+
+- [RAG context, Unicode feature embeddings and Agent Skills inspection](docs/AGENT_KNOWLEDGE.md)
+- [Explicit bounded session memory: add, search, forget, clear, inspect quotas](docs/AGENT_MEMORY.md)
+- [Workflow dependency and citation-presence checks](docs/AGENT_ASSISTANCE.md)
+- [Research observation windows](docs/RESEARCH_WINDOWS_TOOLS.md)
+
+Start with `ai_workflow_check` to validate declared steps, `ai_rag_context` to
+assemble cited caller-supplied text, and `ai_evidence_check` to find missing
+citation IDs. These checks support an agent or human; they do not verify factual
+truth, generate answers or grant authority. Feature embeddings are deterministic
+lexical vectors, not neural inference. Memory is explicit and process-local,
+with no disk persistence or automatic conversation collection. A separate local
+process is required per client/user; the multi-user router excludes session memory.
+
 Current security, functional-completeness, and dual-implementation evidence is
 tracked in
 [`docs/SECURITY_QUALITY_REVIEW_2026-08-12.md`](docs/SECURITY_QUALITY_REVIEW_2026-08-12.md)

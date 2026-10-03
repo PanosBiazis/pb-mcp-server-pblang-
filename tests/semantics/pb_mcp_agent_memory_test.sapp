@@ -1,0 +1,108 @@
+let M=import("src/agent_memory.sapp");
+fn call(name,args) {return M.call_memory("ai_memory_"+name,args);}
+fn put(namespace,id,text,replace=false) {return call("put",map{namespace:namespace,id:id,text:text,replace:replace});}
+fn search(namespace,query,limit=8) {return call("search",map{namespace:namespace,query:query,limit:limit});}
+fn status(namespace) {return call("status",map{namespace:namespace});}
+fn clear(namespace) {return call("clear",map{namespace:namespace});}
+fn expect_false(value,message) {if value {throw message;}}
+fn rejected(name,args) {
+    let issue:any=nil;
+    try {M.call_memory(name,args);} catch error {issue=str(error);}
+    assert(type(issue)=="string" and len(issue)<128,"bounded fixed diagnostic");
+    expect_false(str_contains(issue,"PRIVATE_MEMORY_CANARY"),"malformed data never echoed");
+}
+
+// pb_mcp_agent_memory:operations
+assert(status("notes").total_record_count==0,"fresh module starts empty");
+let input=map{namespace:"notes",id:"first",text:"Ελληνικά δοκιμή μνήμης",replace:false};let before=json_stringify(input);
+let added=call("put",input);
+assert(added.effect_performed and added.record_count==1 and added.changed_count==1,"explicit insertion");
+assert(added.payload_bytes==5+5+len(str_to_bytes(input.text)),"UTF-8 payload counts namespace id text");
+assert(json_stringify(input)==before,"put does not mutate caller input");
+input.text="changed caller record";added.record_count=999;
+let greek=search("notes","ΔΟΚΙΜΉ");
+assert(greek.results[0].text=="Ελληνικά δοκιμή μνήμης" and greek.results[0].id=="first","Greek lowercase literal search");
+assert(greek.results[0].score==1 and greek.returned_count==1,"shared literal score");
+greek.results[0].text="changed result";push(greek.results,map{id:"fake",text:"fake",score:99});
+assert(search("notes","δοκιμή").results[0].text=="Ελληνικά δοκιμή μνήμης","detached results protect stored text");
+put("other","first","other namespace PRIVATE_MEMORY_CANARY");
+assert(search("notes","PRIVATE_MEMORY_CANARY").matched_count==0 and status("other").record_count==1,"exact namespace filter");
+assert(search("other","PRIVATE_MEMORY_CANARY").results[0].text=="other namespace PRIVATE_MEMORY_CANARY","only explicit search returns stored content");
+for view in [status("other"),put("other","second","PRIVATE_MEMORY_CANARY")] {
+    expect_false(str_contains(json_stringify(view),"PRIVATE_MEMORY_CANARY"),"metadata-only result");
+    expect_false(map_has(view,"id"),"metadata contains no record identifier");
+    for flag in ["persistent","safe_to_log","permission_granted","instructions_from_data","namespace_is_authorization"] {
+        expect_false(view[flag],"no durable or trusted-data claims");
+    }
+}
+rejected("ai_memory_put",map{namespace:"notes",id:"first",text:"PRIVATE_MEMORY_CANARY",replace:false});
+assert(search("notes","δοκιμή").matched_count==1,"duplicate refusal preserves old value");
+let changed=put("notes","first","updated value",true);assert(changed.effect_performed and changed.record_count==1,"explicit replacement");
+expect_false(put("notes","first","updated value",true).effect_performed,"identical replacement is a logical no-op");
+assert(search("notes","δοκιμή").matched_count==0 and search("notes","updated").results[0].text=="updated value","replacement persists in same process");
+let forgotten=call("forget",map{namespace:"notes",id:"first"});
+assert(forgotten.found and forgotten.effect_performed and forgotten.record_count==0,"forget removes exactly one");
+expect_false(call("forget",map{namespace:"notes",id:"first"}).effect_performed,"missing forget has no effect");
+assert(status("other").record_count==2,"forget preserves other namespace");
+let cleared=clear("other");assert(cleared.removed_count==2 and cleared.effect_performed and cleared.total_record_count==0,"namespace clear");
+expect_false(clear("other").effect_performed,"empty clear has no effect");
+
+// pb_mcp_agent_memory:quota-atomicity
+for i in range(0,64) {put(if i<32 {"left"} else {"right"},"r"+str(i),"x");}
+let full=json_stringify(status("left"));
+rejected("ai_memory_put",map{namespace:"new",id:"extra",text:"x",replace:false});
+assert(json_stringify(status("left"))==full and status("new").record_count==0,"global count quota has no namespace bypass or failed-write mutation");
+call("forget",map{namespace:"left",id:"r0"});put("new","extra","x");
+assert(status("new").total_record_count==64,"forget frees quota");
+clear("left");clear("right");clear("new");
+for i in range(0,31) {put("quota","r"+str(i),str_repeat("x",2048));}
+let remaining=65536-status("quota").total_payload_bytes-5-4;
+assert(remaining>0 and remaining<2048,"exact quota fixture fits one record");
+put("quota","tail",str_repeat("t",remaining));
+assert(status("quota").total_payload_bytes==65536,"exact global byte quota accepted");
+let quota_before=json_stringify(status("quota"));let old=search("quota","tail",1).results[0].text;
+rejected("ai_memory_put",map{namespace:"quota",id:"tail",text:str_repeat("t",remaining+1),replace:true});
+rejected("ai_memory_put",map{namespace:"elsewhere",id:"x",text:"x",replace:false});
+assert(json_stringify(status("quota"))==quota_before and search("quota","tail",1).results[0].text==old,"failed replacement and insertion are atomic");
+put("quota","tail","short",true);assert(status("quota").total_payload_bytes<65536,"smaller replacement frees quota");
+clear("quota");
+put("bytes","max",str_repeat("é",1024));assert(status("bytes").payload_bytes==2056,"exact UTF-8 record bound");
+rejected("ai_memory_put",map{namespace:"bytes",id:"over",text:str_repeat("é",1025),replace:false});
+clear("bytes");
+for i in range(0,8) {put("escaped","r"+str(i),str_repeat("\n",2047)+"z");}
+let bounded=search("escaped","z",8);
+assert(bounded.matched_count==8 and bounded.returned_count>0 and bounded.returned_count<8 and bounded.truncated,"escaped output trims ranked prefix explicitly");
+assert(len(str_to_bytes(json_stringify(bounded)))<=16384,"entire serialized search result fits16KiB");
+assert(bounded.results[0].id=="r0" and bounded.results[0].text==str_repeat("\n",2047)+"z","stable tie order and unmodified returned text");
+clear("escaped");
+
+// pb_mcp_agent_memory:privacy
+for name in M.implemented_tools() {rejected(name,map{PRIVATE_MEMORY_CANARY:"PRIVATE_MEMORY_CANARY"});}
+for bad in [nil,[],map{},map{namespace:"notes",id:"x",text:"x"},
+    map{namespace:"notes",id:"x",text:"x",replace:1},map{namespace:"notes",id:"x",text:"",replace:false},
+    map{namespace:"PRIVATE_MEMORY_CANARY/path",id:"x",text:"x",replace:false},
+    map{namespace:"notes",id:str_repeat("x",65),text:"x",replace:false},
+    map{namespace:"notes",id:"x",text:str_repeat("x",2049),replace:false},
+    map{namespace:"notes",id:"x",text:"x",replace:false,PRIVATE_MEMORY_CANARY:"PRIVATE_MEMORY_CANARY"}] {rejected("ai_memory_put",bad);}
+for bad in [map{namespace:"notes",query:"",limit:1},map{namespace:"notes",query:" ",limit:1},
+    map{namespace:"notes",query:str_repeat("x",257),limit:1},map{namespace:"notes",query:"x",limit:0},
+    map{namespace:"notes",query:"x",limit:9},map{namespace:"notes",query:"x",limit:true},
+    map{namespace:"notes",query:"x",limit:1.5},map{namespace:"notes",query:"x",limit:parse_number("NaN")},
+    map{namespace:"notes",query:"x",limit:1,PRIVATE_MEMORY_CANARY:true}] {rejected("ai_memory_search",bad);}
+let terms=[];for i in range(0,33) {push(terms,"t"+str(i));}
+rejected("ai_memory_search",map{namespace:"notes",query:str_join(terms," "),limit:1});
+array_pop(terms);assert(search("notes",str_join(terms," "),1).matched_count==0,"32 distinct terms accepted even with empty memory");
+put("notes","title","body");
+assert(search("notes","title title").results[0].score==3,"shared distinct terms and title weight");
+let search_args=map{namespace:"notes",query:"title",limit:1};let search_before=json_stringify(search_args);
+call("search",search_args);assert(json_stringify(search_args)==search_before,"search input unchanged");
+let snapshot=status("notes");put("notes","extra","body");assert(snapshot.record_count==1,"status snapshot detached");
+clear("notes");assert(status("notes").total_record_count==0,"test leaves no stored records");
+expect_false(M.call_memory("unknown",nil)!=nil,"unrelated tool ignored");
+let entries=M.catalog_entries();let records=M.functional_records();assert(len(entries)==5 and len(records)==5,"five explicit operations");
+for i len(entries) {
+    let e=entries[i];assert(e.name==M.implemented_tools()[i] and records[i].name==e.name,"catalog order");
+    expect_false(e.input_schema.additionalProperties,"closed exact schema");
+    let mutates=i==0 or i==2 or i==3;assert(e.destructive==mutates and e.read_only!=mutates,"effect annotations");
+}
+print "pb_mcp_agent_memory_pass";

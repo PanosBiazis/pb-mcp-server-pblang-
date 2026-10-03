@@ -1,0 +1,38 @@
+let T=import("src/research_tools.sapp");
+let C=import("src/catalog.sapp");
+let R=import("src/router.sapp");
+let F=import("src/functional_registry.sapp");
+let P=import("src/mcp_protocol.sapp");
+let O=import("src/offline_protocol.sapp");
+fn expect_false(value,message) {if value {throw message;}}
+let name="research_windows_review";
+let document=map{spec:map{value_unit:"cm",summary_unit:"m",value_mode:"absolute",time_unit:"s",timebase:"relative"},
+    rows:[map{subject:64,time:1,value:25}],grid:map{start:0,duration:2,count:1}};
+let args=map{review_json:json_stringify(document)};
+// pb_mcp_research:protocol-parity
+let entry=C.find_tool(name);
+assert(entry!=nil and entry.public_mcp and entry.functional_status=="complete"
+    and entry.read_only and not entry.open_world,"complete pure research catalog entry");
+assert(F.validate_arguments(name,args).ok,"registry accepts request envelope");
+assert(R.multi_user_classification(name)=="stateless","pure review has no organization resource");
+let routed=R.call(name,args);assert(routed.ok,"normal router executes research review");
+let request=map{jsonrpc:"2.0",id:1,method:"tools/call",params:map{name:name,arguments:args}};
+let full=P.handle(request);let offline=O.handle(request);
+assert(not full.value.result.isError and not offline.result.isError,"both protocols compute");
+let expected=json_stringify(T.call_research(name,args));
+assert(json_stringify(routed.value)==expected and json_stringify(full.value.result.structuredContent)==expected
+    and json_stringify(offline.result.structuredContent)==expected,"direct/router/full/offline output parity");
+for bad in [map{},map{review_json:nil},map{review_json:1},map{review_json:args.review_json,PRIVATE_RESEARCH_CANARY:"PRIVATE_RESEARCH_CANARY_VALUE"},
+    map{review_json:str_repeat(" ",262145)}] {
+    let validation=F.validate_arguments(name,bad);
+    assert(not validation.ok and validation.error=="Invalid research review arguments","fixed schema errors");
+    let response=P.handle(map{jsonrpc:"2.0",id:2,method:"tools/call",params:map{name:name,arguments:bad}});
+    expect_false(str_contains(json_stringify(response),"PRIVATE_RESEARCH_CANARY"),"full MCP does not echo unknown keys");
+}
+let invalid=map{review_json:"{PRIVATE_RESEARCH_CANARY"};
+let denied=R.call(name,invalid);expect_false(denied.ok,"router rejects malformed review");expect_false(str_contains(json_stringify(denied),"PRIVATE_RESEARCH_CANARY"),"router redacts malformed review");
+let failed=P.handle(map{jsonrpc:"2.0",id:3,method:"tools/call",params:map{name:name,arguments:invalid}});
+assert(failed.value.result.isError and not str_contains(json_stringify(failed),"PRIVATE_RESEARCH_CANARY"),"full protocol fixed tool error");
+let record=T.functional_records()[0];assert(record.status=="complete" and record.public_mcp,"real computation complete");
+assert(json_stringify(record.input_schema)==json_stringify(F.classify(name,true).input_schema),"registry schema parity");
+print "pb_mcp_research_registry_pass";
