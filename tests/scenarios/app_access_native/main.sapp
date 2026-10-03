@@ -1,0 +1,15 @@
+// Run only in a temporary product copy with the adjacent policy installed.
+let P=import("src/mcp_protocol.sapp");let R=import("src/router.sapp");
+let CONFIG=import("src/app_access_config.sapp");let expected=CONFIG.configuration().allow_tools;
+fn check(value){if not value{throw "native-only policy discovery regression";}}
+fn listing(){return P.handle_as(map{jsonrpc:"2.0",id:1,method:"tools/list",params:map{}},"synthetic-owner").value.result;}
+for i 2{
+    let list=listing();check(len(list.tools)==len(expected));
+    let names=[];for item in list.tools{names[len(names)]=item.name;}
+    for wanted in expected{let found=false;for name in names{if wanted==name{found=true;}}check(found);}
+    check(not map_has(list,"nextCursor"));
+}
+check(not R.call("server_meta_tools",map{}).ok);
+check(not R.call("native_tool_groups",map{}).ok);
+check(not R.call("organization_metrics",map{organization_id:"synthetic"}).ok);
+print "native-only discovery and dispatch restrictions passed";
