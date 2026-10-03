@@ -6,8 +6,8 @@ The local offline profile now includes four [bounded native archive tools](docs/
 
 # pb-mcp-server for pblang
 
-The local offline package **0.10.0** exposes **40 tools**, including ten new
-helpers for people and language-model agents:
+The local offline package **0.11.0** exposes **41 tools**, including bounded helpers for people and language-model agents:
+
 
 - [RAG context, Unicode feature embeddings and Agent Skills inspection](docs/AGENT_KNOWLEDGE.md)
 - [Explicit bounded session memory: add, search, forget, clear, inspect quotas](docs/AGENT_MEMORY.md)
@@ -1771,3 +1771,5 @@ the n8n engine or provide every n8n feature. See the contract and limits before 
 Exact supplied-text edits can be checked with [`text_edit_preview`](docs/AGENT_EDIT.md), without file access. This is a portable MCP preview, not a claim that another client lacks editing.
 
 [Revision-bound acceptance checking](docs/AGENT_ACCEPTANCE.md) distinguishes current declared checks from stale or missing observations; it does not execute or authenticate tests. [Client portability](docs/CLIENT_TOOL_PORTABILITY.md) explains the limits of tool parity.
+
+`diagnostics_compare` compares exact-ID diagnostic snapshots without running a compiler or treating missing findings as proven fixes; see [the offline contract](docs/OFFLINE_MCP.md#diagnostic-snapshot-comparison-0110).
