@@ -14,7 +14,7 @@ let TOOLS = [
     "system_admin_set",
     "organization_create", "organization_get", "organization_update",
     "organization_status_set", "organization_list", "organization_members", "organization_member_set",
-    "organization_member_remove", "organization_authorize",
+    "organization_member_remove", "organization_authorize", "organization_metrics",
     "identity_credential_create", "identity_credential_list", "identity_credential_revoke"
 ];
 
@@ -403,6 +403,27 @@ fn call_with_store(tool, args, principal, storage, organization_scope = nil) {
                 try args.status catch nil, num_floor(now_ms()));
         });
         return _with_metadata(result.value, principal, result.revision);
+    }
+    if tool == "organization_metrics" {
+        args = _args(args, ["organization_id"]);
+        let organization_id = _require_scope(try args.organization_id catch nil, organization_scope);
+        return _read(storage, principal, fn(state, actor) {
+            // Authorization runs before reading/counting tenant member data.
+            let members = IAM.list_members(state, actor, organization_id);
+            let roles = map{owner:0,admin:0,member:0,viewer:0}; let active = 0; let disabled = 0;
+            for row in members {
+                roles[row.role] = roles[row.role] + 1;
+                if row.user.status == "active" { active = active + 1; }
+                if row.user.status != "active" { disabled = disabled + 1; }
+            }
+            let table = []; for role in ["owner","admin","member","viewer"] {
+                table[len(table)] = map{role:role,count:roles[role]};
+            }
+            return _with_metadata(map{organization_id:organization_id,member_count:len(members),
+                active_members:active,disabled_members:disabled,roles:roles,table:table,
+                global_counts_exposed:false,member_identifiers_included:false,
+                credentials_included:false,usage_statistics_included:false},actor,state.revision);
+        });
     }
     if tool == "organization_members" {
         args = _args(args, ["organization_id"]); let organization_id = _require_scope(try args.organization_id catch nil, organization_scope);

@@ -1,0 +1,20 @@
+// Read-only, bounded live snapshots. Stop with Ctrl+C; nothing is persisted.
+let LIVE=import("src/connectivity_live.sapp");
+let OS=import("stdlib:os.sapp");
+let opts=OS.script_args();
+let tool=if len(opts)>0{opts[0]}else{"net_radio_status"};
+let samples=if len(opts)>1{parse_number(opts[1])}else{3};
+let interval=if len(opts)>2{parse_number(opts[2])}else{1000};
+if type(samples)!="number" or samples!=num_floor(samples) or samples<1 or samples>30{throw "samples must be1..30";}
+if type(interval)!="number" or interval!=num_floor(interval) or interval<1000 or interval>10000{throw "interval must be1000..10000ms";}
+let known=false;for name in LIVE.implemented_tools(){if name==tool{known=true;}}
+if not known{throw "unknown snapshot tool";}
+let previous="";
+for i samples{
+    let snapshot=LIVE.call_live(tool,map{});
+    if not snapshot.ok{throw "live snapshot unavailable";}
+    let encoded=json_stringify(snapshot);
+    print json_stringify(map{sequence:i+1,changed:encoded!=previous,snapshot:snapshot,hard_realtime:false});
+    previous=encoded;
+    if i+1<samples{sleep_ms(interval);}
+}

@@ -10,7 +10,7 @@ The normal server also has a separate, explicitly enabled
 [live documentation adapter](DOCUMENTATION_RETRIEVAL.md); it is outside this
 offline profile.
 
-Nineteen independently implemented PBLang tools are available in the normal server
+Twenty-six independently implemented PBLang tools are available in the normal server
 catalog and through `tools/offline_stdio.sapp`. The latter uses the fixed protocol/knowledge/neural modules and lazily loads
 `src/source_graph.sapp` plus two self-hosted compiler modules for AST extraction.
 See [SOURCE_GRAPH.md](SOURCE_GRAPH.md). It does not
@@ -18,6 +18,13 @@ import the normal router, provider modules, database drivers or desktop bridges.
 
 | Tool | Actual behavior | Request bounds |
 | --- | --- | --- |
+| `gps_nmea_summary` | Supplied GPS sentences, coordinates opt-in only |32 sentences,84 chars each |
+| `microcontroller_catalog` | Offline board descriptors and compiler coverage |No hardware discovery |
+| `microcontroller_inspect` | Board/pin capabilities and warnings |64/32 character IDs |
+| `input_surface_transform` | Normalize, rotate and reflect supplied touch/pen coordinates |256 points |
+| `input_trace_analyze` | Validate phases, summarize pressure/tilt/contact counts |256 events,32 contacts |
+| `nfc_text_encode` | Encode one UTF-8 NDEF Text record; no tag write |4000 UTF-8 text bytes |
+| `nfc_text_inspect` | Validate one Text record; content hidden by default |4096 message bytes |
 | `archive_pack` | Standard ZIP from explicit named binary entries; fast/auto/store | 128 entries; 256 KiB aggregate input; 1 MiB output |
 | `archive_inspect` | Verify every member, list names/sizes without content | 1 MiB ZIP; 128 entries; 256 KiB expanded total |
 | `archive_unpack` | Verified named Base64 entries, no disk writes | Same input/expanded limits |
@@ -59,14 +66,14 @@ or NPU acceleration is claimed.
 
 Archive behavior and unsupported formats are documented in [ARCHIVE_TOOLS.md](ARCHIVE_TOOLS.md).
 
-Every result marks `data_provenance:"untrusted_caller_supplied"` and
-`instructions_from_data:false`. Identifiers remain caller data. No returned
+All supplied content and derived results are untrusted data, including results
+without explicit provenance fields. Identifiers remain caller data. No returned
 text grants permissions or overrides client instructions.
 
 ## Direct stdio profile (superseded for the Codex installation)
 
 The historical direct profile used three modules, an entrypoint and the retained
-runtime without package dependencies. The current nineteen-tool release uses
+runtime without package dependencies. The current twenty-six-tool release uses
 `tools/build_offline_release.sapp`, including a fixed compiler dependency and
 portable lock; see GUARDED_STDIO.md.
 It runs PBLang source on the retained host; it is not a Rust-free runtime.
@@ -84,7 +91,7 @@ installation now uses the guarded profile described in GUARDED_STDIO.md:
 
 This is one command; placeholders are replaced by local absolute paths during
 installation. Do not use `--allow-all` or inherit legacy effect-enabling
-variables. The server-owned nineteen-name allowlist covers discovery and calls;
+variables. The server-owned twenty-six-name allowlist covers discovery and calls;
 client-side filtering alone is not an authorization boundary. No principal is
 read from the environment. Unknown methods/tools, malformed IDs, additional
 tool properties and unsupported shapes fail without echoing argument values
@@ -171,8 +178,12 @@ caller must implement and test application behavior separately. Binary DFM,
 unsupported controls and semantics are reported; no implicit code translation is
 attempted. This is the same checker exposed by PBIDE's DFM preflight.
 
-The offline package adds five fixed PBLang library files (20 files in total);
+The offline package uses the explicit fixed file inventory in the guarded launcher;
 HTTP/secure-file/FFI libraries are absent from that closure. Worker effect denials,
 transport admission/cancellation and private immutable release verification are
 unchanged. New tool discovery in an already-running Codex connection can require
 reconnection. This does not update the separately installed desktop-control server.
+
+Connectivity, touch/pen, NFC, tenant metrics and optional per-process policies:
+[CONNECTIVITY_INPUT_ACCESS.md](CONNECTIVITY_INPUT_ACCESS.md). Tenant metrics and
+blocked live device adapters are outside the offline package.

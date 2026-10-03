@@ -1,0 +1,35 @@
+let ID=import("src/identity_tools.sapp");let DIR=import("stdlib:linux_dirfs.sapp");
+let MCP=import("src/mcp_protocol.sapp");let ROUTER=import("src/router.sapp");
+fn check(v){if not v{throw "tenant metrics regression";}}
+let root="/tmp/pb-mcp-metrics-"+str_slice(sha256(str(now_ms())+str(random_bytes(8))),0,20);
+let store=ID.store(root);
+fn work(){
+    ID.call_with_store("identity_bootstrap",map{display_name:"Synthetic Owner",organization_id:"first",organization_name:"First"},"owner",store);
+    ID.call_with_store("user_create",map{user_id:"viewer",display_name:"PRIVATE_NAME_MARKER"},"owner",store);
+    ID.call_with_store("organization_member_set",map{organization_id:"first",user_id:"viewer",role:"viewer"},"owner",store);
+    ID.call_with_store("organization_create",map{organization_id:"second",name:"Second"},"owner",store);
+    let r=ID.call_with_store("organization_metrics",map{organization_id:"first"},"owner",store,"first");
+    check(r.value.member_count==2 and r.value.roles.owner==1 and r.value.roles.viewer==1);
+    check(len(r.value.table)==4 and not r.value.member_identifiers_included);
+    check(not str_contains(json_stringify(r),"PRIVATE_NAME_MARKER"));
+    let response=MCP.handle_as(map{jsonrpc:"2.0",id:1,method:"tools/call",params:map{
+        name:"organization_metrics",arguments:map{organization_id:"first"}}},"owner",store,"first");
+    check(response.kind=="response" and not response.value.result.isError);
+    check(str_contains(json_stringify(response.value.result),"member_count"));
+    check(not str_contains(json_stringify(response.value.result),"PRIVATE_NAME_MARKER"));
+    check(ROUTER.multi_user_available("input_trace_analyze") and ROUTER.multi_user_available("microcontroller_catalog"));
+    check(not ROUTER.multi_user_available("device_usb_inventory"));
+    check((try ID.call_with_store("organization_metrics",map{organization_id:"second"},"owner",store,"first") catch nil)==nil);
+    check((try ID.call_with_store("organization_metrics",map{organization_id:"second"},"viewer",store) catch nil)==nil);
+    check((try ID.call_with_store("organization_metrics",map{organization_id:"first",principal:"owner"},"viewer",store) catch nil)==nil);
+    check(ID.call_with_store("organization_metrics",map{organization_id:"first"},"viewer",store,"first").value.member_count==2);
+    ID.call_with_store("user_status_set",map{user_id:"viewer",status:"disabled"},"owner",store);
+    r=ID.call_with_store("organization_metrics",map{organization_id:"first"},"owner",store,"first");
+    check(r.value.active_members==1 and r.value.disabled_members==1);
+    check((try ID.call_with_store("organization_metrics",map{organization_id:"first"},"viewer",store) catch nil)==nil);
+    return true;
+}
+let success=try work() catch false;
+let held=DIR.open_absolute(root,false,true);if held.ok{DIR.remove_file(held,"iam.json");DIR.remove_file(held,"iam.lock");DIR.close(held);}
+try fs_remove(root) catch nil;
+check(success);print "tenant metrics tests passed";

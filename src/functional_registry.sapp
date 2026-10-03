@@ -1,3 +1,7 @@
+let nfc=import("src/nfc_tools.sapp");
+let inputs=import("src/input_surface_tools.sapp");
+let connectivity_live=import("src/connectivity_live.sapp");
+let connectivity=import("src/connectivity_compute.sapp");
 // Canonical functional-completion and MCP schema registry.
 //
 // Routing is not implementation. Every catalog entry receives exactly one
@@ -722,6 +726,9 @@ fn _verified() {
         _complete("organization_list", _object(map{}), [
             "pb_mcp_identity:principal_scoped_organizations", "pb_mcp_identity:deterministic_order"
         ]),
+        _complete("organization_metrics", _object(map{
+            organization_id: _string(map{ minLength: 3, maxLength: 64, pattern: "^[a-z][a-z0-9_-]{2,63}$" })
+        }, ["organization_id"]), ["pb_mcp_identity_metrics:tenant-scope", "pb_mcp_identity_metrics:aggregate-privacy"]),
         _complete("organization_members", _object(map{
             organization_id: _string(map{ minLength: 3, maxLength: 64, pattern: "^[a-z][a-z0-9_-]{2,63}$" })
         }, ["organization_id"]), [
@@ -5656,6 +5663,12 @@ let _blocked_ready = false;
 fn _verified_map() {
     if _verified_ready { return _verified_cache; }
     let out = map{};
+    for entry in nfc.functional_records(){out[entry.name]=entry;}
+    for entry in inputs.functional_records(){out[entry.name]=entry;}
+    let live_entries=connectivity_live.functional_records();
+    for i len(live_entries){out[live_entries[i].name]=live_entries[i];}
+    let connectivity_entries=connectivity.functional_records();
+    for i len(connectivity_entries){out[connectivity_entries[i].name]=connectivity_entries[i];}
     let archive_entries = ARCHIVE_TOOLS.functional_records();
     for i len(archive_entries) { out[archive_entries[i].name] = archive_entries[i]; }
     let entries = _verified();
@@ -5685,7 +5698,7 @@ fn classify(name, routed = false) {
             name == "organization_create" or name == "organization_get" or
             name == "organization_update" or name == "organization_status_set" or
             name == "organization_list" or
-            name == "organization_members" or name == "organization_member_set" or
+            name == "organization_metrics" or name == "organization_members" or name == "organization_member_set" or
             name == "organization_member_remove" or name == "organization_authorize" or
             name == "identity_credential_create" or name == "identity_credential_list" or
             name == "identity_credential_revoke") and platform() != "linux" {
@@ -5743,7 +5756,7 @@ fn classify(name, routed = false) {
             name == "user_list" or
             name == "organization_create" or name == "organization_get" or
             name == "organization_update" or name == "organization_status_set" or
-            name == "organization_list" or name == "organization_members" or
+            name == "organization_list" or name == "organization_metrics" or name == "organization_members" or
             name == "organization_member_set" or name == "organization_member_remove" or
             name == "organization_authorize" or
             name == "history_bus_replay" or name == "history_tool_calls" or
