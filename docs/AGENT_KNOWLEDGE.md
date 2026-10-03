@@ -27,10 +27,46 @@ Titles are1..256 bytes and text1..8192 bytes, with65536 combined title/text byte
 All documents validate before ranking, including those that do not match.
 
 The shared documentation ranker scores literal lowercase term matches, with
-title weight3 and body weight1; ties keep input order. It returns bounded **source
-prefixes**, including exact zero-based/end-exclusive Unicode scalar citations,
-truncation and omission counts. Pass pre-chunked documents when passages occur
-later in a large document; `ai_document_chunks` supplies offset plans.
+title weight3 and body weight1; ties keep input order. Ranking is unchanged by
+excerpt selection. Optional `excerpt_mode` accepts exactly:
+
+- `source_prefix` (default): the existing bounded source prefix, with the same
+  result fields and behavior as calls that omit the option.
+- `query_window`: a bounded source window containing the earliest body occurrence
+  of a whole query term that fits the remaining context budget. Distinct terms
+  use the ranker's lowercase/whitespace rules. Original source position determines
+  the first match; query term order breaks equal-position ties. An oversized
+  occurrence is skipped when a later occurrence or another term fits. The window
+  centers spare space around the selected match, then clamps to source boundaries.
+
+Each citation is an exact zero-based/end-exclusive **original Unicode scalar**
+range. The text is always the unchanged source slice at that range; no case-folded
+text is substituted. Lowercase expansions such as `İ` becoming `i` plus combining
+dot are explicitly mapped back to the original scalar. Mapping is verified
+against whole-text lowercase, including contextual Greek final sigma; unsupported
+contextual changes fall back rather than guessing offsets. Matching uses the
+whole document's lowercase context; there is no Unicode normalization, grapheme
+segmentation, word/sentence boundary guarantee or semantic passage extraction.
+
+Query-window rows additionally return `body_match_included` and `excerpt_reason`:
+`body_match` identifies a selected complete source match; `title_only` means that
+ranking found no body occurrence; `body_match_exceeds_budget` means that no whole
+body term fits; `case_mapping_unavailable` means that exact casing offsets could
+not be established; `search_budget_exhausted` means that selection reached the
+shared limit of **1,024 literal-search attempts per request**. The latter four
+return the ordinary prefix and set
+`body_match_included:false`. A title-only result is never presented as a body hit.
+No ranked documents means an empty result; exhausted budgets omit further ranked
+matches. These fields are absent in the default prefix mode for compatibility.
+
+`context_chars` remains a single shared budget in original scalars, spent in
+ranking order; the first long document can consume it. `used_chars`, per-row
+`truncated` (any source text omitted) and `omitted_matches` retain their meanings.
+The search-attempt limit bounds repetitive searches independently of input/output
+lengths; an exhausted search does not claim that no fitting match exists. A known
+partial candidate is not reported as the earliest match. This is not a runtime-wide
+CPU, allocation or GC guarantee. There is no one-window-per-term guarantee. Use pre-chunked documents or
+`ai_document_chunks` offset plans when several passages are needed.
 
 This implements retrieval and context assembly for RAG. Answer generation belongs
 to the caller's model. No generated answer, verified factual claim, automatic
@@ -48,6 +84,6 @@ This is an inspection tool, not a skill installer/executor or malware detector.
 A missing pattern finding does not establish safety. Referenced resources are
 not read. A caller must separately authorize any skill execution.
 
-All required arguments are explicit, additional properties are rejected, and
+All required arguments are explicit (`excerpt_mode` is optional), additional properties are rejected, and
 malformed inputs produce fixed diagnostics. Limits do not establish runtime-wide
 GC, secure memory erasure, or support on every operating system.

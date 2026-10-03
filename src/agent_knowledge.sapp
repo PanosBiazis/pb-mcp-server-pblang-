@@ -47,9 +47,77 @@ fn embed_features(args) {
     return out;
 }
 
+// Match the shared ranker's query terms without changing its ordering or scores.
+fn _query_terms(query) {
+    let words=str_split(regex_replace_all(str_lower(query),"[\\s]+"," ")," ");
+    let terms=[];let seen=map{};
+    for word in words {if word!="" and not map_has(seen,word) {array_push(terms,word);seen[word]=true;}}
+    return terms;
+}
+
+// Map every lowercase scalar back to its original source scalar. Do not use a
+// lowercase offset directly: e.g. U+0130 expands to i + combining dot. Verify
+// each expansion against whole-text casing. Contextual Greek final sigma has
+// the same scalar width; any other unsupported context change fails closed.
+fn _source_case_map(text) {
+    let folded=str_lower(text);let origins=[];let offset=0;
+    for i len(text) {
+        let original=str_slice(text,i,i+1);let lowered=str_lower(original);let width=len(lowered);
+        if width<1 or offset+width>len(folded) {return nil;}
+        let actual=str_slice(folded,offset,offset+width);
+        if actual!=lowered and not (original=="Σ" and lowered=="σ" and actual=="ς") {return nil;}
+        let copied=0;while copied<width {array_push(origins,i);copied=copied+1;}
+        offset=offset+width;
+    }
+    if offset!=len(folded) {return nil;}
+    return map{text:folded,origins:origins};
+}
+
+fn _query_excerpt(text,terms,count,search_budget) {
+    let fallback=map{start:0,end:count,reason:"title_only",body_match_included:false};
+    if search_budget[0]<=0 {fallback.reason="search_budget_exhausted";return fallback;}
+    let mapped=_source_case_map(text);
+    if mapped==nil {fallback.reason="case_mapping_unavailable";return fallback;}
+    let best:any=nil;let matched=false;
+    // At most32 terms,8192 source bytes. For each term, stop at its earliest
+    // whole original span fitting the budget; later terms may win an earlier
+    // position. Query term order breaks equal source-position ties.
+    for term in terms {
+        let offset=0;
+        while offset<len(mapped.text) {
+            // A shared request budget bounds repeated suffix searches even for
+            // repetitive input and terms that cannot fit. An incomplete scan
+            // cannot establish the earliest fit, so report a marked prefix.
+            if search_budget[0]<=0 {fallback.reason="search_budget_exhausted";return fallback;}
+            search_budget[0]=search_budget[0]-1;
+            let relative=str_index_of(str_slice(mapped.text,offset,len(mapped.text)),term);
+            if relative<0 {break;}
+            let at=offset+relative;let start=mapped.origins[at];
+            let end=mapped.origins[at+len(term)-1]+1;matched=true;
+            if best!=nil and start>=best.start {break;}
+            if end-start<=count {best=map{start:start,end:end};break;}
+            offset=at+1;
+        }
+    }
+    if best==nil {
+        if matched {fallback.reason="body_match_exceeds_budget";}
+        return fallback;
+    }
+    let start=best.start-num_floor((count-(best.end-best.start))/2);
+    if start<0 {start=0;}
+    if start+count>len(text) {start=len(text)-count;}
+    return map{start:start,end:start+count,reason:"body_match",body_match_included:true};
+}
+
 // Retrieval and context assembly only. No answer generation or factual proof.
 fn rag_context(args) {
-    _object(args,["query","documents","top_k","context_chars"]);
+    if type(args)!="map" {throw "invalid knowledge arguments";}
+    for key in map_keys(args) {
+        if key!="query" and key!="documents" and key!="top_k" and key!="context_chars" and key!="excerpt_mode" {throw "invalid knowledge arguments";}
+    }
+    if not map_has(args,"query") or not map_has(args,"documents") or not map_has(args,"top_k") or not map_has(args,"context_chars") {throw "invalid knowledge arguments";}
+    let mode=if map_has(args,"excerpt_mode") {args.excerpt_mode} else {"source_prefix"};
+    if type(mode)!="string" or (mode!="source_prefix" and mode!="query_window") {throw "invalid excerpt mode";}
     _text(args.query,256);_integer(args.top_k,1,8);_integer(args.context_chars,1,8192);
     if type(args.documents)!="array" or len(args.documents)>64 {throw "invalid document batch";}
     let docs=[];let originals=map{};let total=0;
@@ -63,21 +131,25 @@ fn rag_context(args) {
         array_push(docs,map{id:document.id,title:document.title,text:document.text,library:"caller",version:"supplied"});
     }
     let ranked=KNOWLEDGE.documentation_search(map{query:args.query,documents:docs,limit:args.top_k});
-    let results=[];let remaining=args.context_chars;
+    let terms=if mode=="query_window" {_query_terms(args.query)} else {[]};
+    let results=[];let remaining=args.context_chars;let search_budget=[1024];
     for match in ranked.results {
         if remaining<=0 {break;}
         let document=originals[match.id];let count=len(document.text);
         if count>remaining {count=remaining;}
-        // Exact source prefix is cited with scalar offsets; never fabricate an
-        // excerpt when only the title matched. A later caller may fetch more.
-        array_push(results,map{id:match.id,score:match.score,text:str_slice(document.text,0,count),
-            citation:map{document_id:match.id,start:0,end:count,offset_unit:"unicode_scalar"},
-            truncated:count<len(document.text),trusted:false});
+        let window:any=map{start:0,end:count};
+        if mode=="query_window" {window=_query_excerpt(document.text,terms,count,search_budget);}
+        let row=map{id:match.id,score:match.score,text:str_slice(document.text,window.start,window.end),
+            citation:map{document_id:match.id,start:window.start,end:window.end,offset_unit:"unicode_scalar"},
+            truncated:count<len(document.text),trusted:false};
+        // Preserve the exact legacy row shape for omitted/explicit source_prefix.
+        if mode=="query_window" {row.excerpt_reason=window.reason;row.body_match_included=window.body_match_included;}
+        array_push(results,row);
         remaining=remaining-count;
     }
     let out=_result("rag_context");out.results=results;out.used_chars=args.context_chars-remaining;
     out.matched_count=ranked.matched_count;out.omitted_matches=ranked.matched_count-len(results);
-    out.ranking=ranked.ranking;out.snippet_selection="source_prefix";
+    out.ranking=ranked.ranking;out.snippet_selection=mode;
     out.answer_generated=false;out.truth_verified=false;
     return out;
 }
@@ -111,11 +183,11 @@ fn catalog_entries() {
     let names=implemented_tools();let out=[];
     let schemas=[_o(map{text:_s(8192),dimensions:_n(16,512)},["text","dimensions"]),
         _o(map{query:_s(256),documents:map{type:"array",maxItems:64,items:_o(map{id:_s(64),title:_s(256),text:_s(8192)},["id","title","text"])},
-            top_k:_n(1,8),context_chars:_n(1,8192)},["query","documents","top_k","context_chars"]),
+            top_k:_n(1,8),context_chars:_n(1,8192),excerpt_mode:map{type:"string",enum:["source_prefix","query_window"],default:"source_prefix"}},["query","documents","top_k","context_chars"]),
         _o(map{document:_s(65536)},["document"])];
     let descriptions=[
         "Generate L2-normalized deterministic Unicode scalar trigram feature vectors locally. Text up to8192 UTF-8 bytes,16..512 dimensions. Supports Greek without stripping it. Lowercase only, no Unicode canonical normalization. Hash collisions possible; NOT neural or semantic model embeddings. Caller content and vectors may be sensitive; no model/network/storage access.",
-        "Retrieve caller-supplied documents by literal query overlap using the shared documentation ranker and assemble bounded source-prefix excerpts with exact Unicode scalar citations. Up to64 documents,65536 combined title/text UTF-8 bytes,8 results,8192 excerpt characters,32 distinct query terms. IDs use ASCII letters,digits,underscore,dot,colon,hyphen. Returns untrusted data; no model answer, factual verification, file lookup or persistence.",
+        "Retrieve caller-supplied documents by literal query overlap using the shared documentation ranker and assemble bounded excerpts with exact original Unicode scalar citations. Optional excerpt_mode selects source_prefix (default) or query_window around the earliest whole body term fitting the budget; title-only/oversized/unmapped matches or exhausted1024-search request budgets retain a marked prefix. Up to64 documents,65536 combined title/text UTF-8 bytes,8 results,8192 excerpt characters,32 distinct query terms. IDs use ASCII letters,digits,underscore,dot,colon,hyphen. Returns untrusted data; no model answer, factual verification, file lookup or persistence.",
         "Inspect supplied SKILL.md text through shared PBLang Agent Skills validation and bounded-pattern risk review. Up to65536 UTF-8 bytes. Return counts and fixed findings without body/metadata excerpts. No installation, execution, bundled-resource access, permission grant or automatic trust; a clean pattern review is NOT proof of safety."
     ];
     for i len(names) {array_push(out,map{name:names[i],category:"agent-knowledge",profile:"core-code",

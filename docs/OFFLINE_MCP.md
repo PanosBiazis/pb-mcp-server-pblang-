@@ -190,9 +190,9 @@ blocked live device adapters are outside the offline package.
 
 `module_contract_plan` validates caller-supplied composition declarations using the shared PBLang resolver. It never loads modules or grants runtime capabilities; see [MODULARITY_TOOLS.md](MODULARITY_TOOLS.md).
 
-`research_windows_review` computes caller-supplied relative-time window statistics through the shared PBLang research core (up to 256 rows/32 windows). It returns aggregate statistics and relative grid boundaries, with no raw rows or subject IDs and no acquisition or monitoring; see [RESEARCH_WINDOWS_TOOLS.md](RESEARCH_WINDOWS_TOOLS.md). Offline package 0.9.0 advertises 38 tools, including the ten agent helpers below.
+`research_windows_review` computes caller-supplied relative-time window statistics through the shared PBLang research core (up to 256 rows/32 windows). It returns aggregate statistics and relative grid boundaries, with no raw rows or subject IDs and no acquisition or monitoring; see [RESEARCH_WINDOWS_TOOLS.md](RESEARCH_WINDOWS_TOOLS.md). Offline package 0.10.0 advertises 40 tools, including the ten agent helpers below.
 
-## Agent helpers (0.9.0)
+## Agent helpers (0.10.0)
 
 - [Features, RAG context and skills](AGENT_KNOWLEDGE.md): `ai_embed_features`,
   `ai_rag_context`, `ai_skill_inspect`. Pure computation on supplied content.
@@ -210,3 +210,5 @@ this profile; no content is written to disk or exported to a provider.
 
 Reconnection loads a newly installed package. An already running older client
 process continues its pinned version; it is not silently restarted.
+
+`text_edit_preview` validates an entire batch of exact original-source edits and returns the candidate text. It never writes files; see [the contract](AGENT_EDIT.md).

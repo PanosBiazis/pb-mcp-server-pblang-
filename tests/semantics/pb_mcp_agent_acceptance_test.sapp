@@ -1,0 +1,102 @@
+let A=import("src/agent_acceptance.sapp");
+fn call(args) {return A.call_acceptance("ai_acceptance_check",args);}
+fn expect_false(value,message) {if value {throw message;}}
+fn refused(args) {assert((try call(args) catch nil)==nil,"whole invalid request rejected");}
+fn observation(check,revision,status) {return map{check:check,revision:revision,status:status};}
+// pb_mcp_agent_acceptance:states
+let args=map{revision:"rev2",required:["ok","bad","absent","old","uncertain"],observations:[
+    observation("old","rev1","passed"),observation("bad","rev2","failed"),
+    observation("uncertain","rev2","inconclusive"),observation("ok","rev2","passed"),
+    observation("unrelated","rev2","failed")]};
+let before=json_stringify(args);let result=call(args);
+assert(result.checks==[map{check:"ok",status:"passed"},map{check:"bad",status:"failed"},
+    map{check:"absent",status:"missing"},map{check:"old",status:"stale"},
+    map{check:"uncertain",status:"inconclusive"}],"five states preserve required order");
+assert(result.counts==map{passed:1,failed:1,missing:1,stale:1,inconclusive:1}
+    and result.required_count==5 and result.observation_count==5 and result.ignored_observations==1,"complete state counts");
+expect_false(result.ready,"one pass cannot authorize other checks");
+assert(result.revision=="rev2" and result.native_pblang and result.data_source=="caller_supplied","caller revision and native result");
+for flag in ["checks_executed","evidence_authenticated","independently_verified","effects_performed",
+    "permission_granted","instructions_from_data","safe_to_log","network_used","model_loaded"] {
+    expect_false(result[flag],"calculation is not attestation");
+}
+result.checks[0].check="changed";result.counts.passed=99;
+assert(json_stringify(args)==before and call(args).checks[0].check=="ok"
+    and call(args).counts.passed==1,"detached results and unchanged request");
+let ready=call(map{revision:"r",required:["b","a"],observations:[
+    observation("a","r","passed"),observation("irrelevant","old","failed"),observation("b","r","passed")]});
+assert(ready.ready and ready.checks==[map{check:"b",status:"passed"},map{check:"a",status:"passed"}]
+    and ready.ignored_observations==1,"only exact revision required passes allow ready");
+// pb_mcp_agent_acceptance:revision
+for status in ["passed","failed","inconclusive"] {
+    let stale=call(map{revision:"new",required:["a"],observations:[observation("a","old",status)]});
+    assert(stale.checks[0].status=="stale" and stale.counts.stale==1,"revision mismatch takes precedence");
+    expect_false(stale.ready,"stale observation cannot allow readiness");
+}
+for status in ["failed","inconclusive"] {
+    expect_false(call(map{revision:"r",required:["a"],observations:[observation("a","r",status)]}).ready,"non-pass prevents readiness");
+}
+let missing=call(map{revision:"r",required:["a"],observations:[]});
+assert(missing.checks[0].status=="missing","no observation is explicit");expect_false(missing.ready,"missing blocks ready");
+assert(call(map{revision:"R",required:["a"],observations:[observation("a","r","passed")]}).checks[0].status=="stale","revision comparison is exact case-sensitive");
+// Duplicate history never silently selects a latest or favorable observation.
+for second in [observation("a","r","passed"),observation("a","r","failed"),observation("a","old","passed")] {
+    refused(map{revision:"r",required:["a"],observations:[observation("a","r","passed"),second]});
+}
+refused(map{revision:"r",required:["a"],observations:[observation("other","r","passed"),observation("other","old","failed")]});
+for bad in [nil,[],true,map{},map{revision:"r",required:["a"]},
+    map{revision:"r",required:["a"],observations:[],extra:true},map{revision:"r",required:nil,observations:[]},
+    map{revision:"r",required:["a"],observations:nil},map{revision:"r",required:[],observations:[]},
+    map{revision:"r",required:["a","a"],observations:[]}] {refused(bad);}
+for bad in [nil,[],true,map{},map{check:"a",revision:"r"},map{check:"a",status:"passed"},
+    map{revision:"r",status:"passed"},map{check:"a",revision:"r",status:"passed",extra:true}] {
+    refused(map{revision:"r",required:["a"],observations:[bad]});
+}
+for status in [nil,true,1,[],map{},"","pass","skipped","PASSED","passed\n",str_repeat("p",65537)] {
+    refused(map{revision:"r",required:["a"],observations:[observation("a","r",status)]});
+    refused(map{revision:"r",required:["a"],observations:[observation("unrelated","old",status)]});
+}
+// pb_mcp_agent_acceptance:bounds
+for id in [nil,1,true,[],map{},"","a b","abc\n","abc\r\n","abc\t","é","α","a/b","a\x00b",str_repeat("x",65)] {
+    refused(map{revision:id,required:["a"],observations:[]});
+    refused(map{revision:"r",required:[id],observations:[]});
+    refused(map{revision:"r",required:["a"],observations:[observation(id,"r","passed")]});
+    refused(map{revision:"r",required:["a"],observations:[observation("unrelated",id,"passed")]});
+}
+let exact=str_repeat("x",64);
+assert(call(map{revision:exact,required:[exact],observations:[observation(exact,exact,"passed")]}).ready,"64-byte IDs and revision");
+assert(call(map{revision:"R_0.:-",required:["C_0.:-"],observations:[observation("C_0.:-","R_0.:-","passed")]}).ready,"full identifier alphabet");
+let required=[];let observations=[];
+for i 256 {
+    let id="check"+str(i);
+    if i<64 {required[len(required)]=id;}
+    observations[len(observations)]=observation(id,"r","passed");
+}
+let max=call(map{revision:"r",required:required,observations:observations});
+assert(max.ready and max.required_count==64 and max.observation_count==256
+    and max.ignored_observations==192,"maximum record budgets");
+required[len(required)]="extra";refused(map{revision:"r",required:required,observations:[]});
+observations[len(observations)]=observation("extra","r","passed");
+refused(map{revision:"r",required:["check0"],observations:observations});
+// pb_mcp_agent_acceptance:privacy
+let hidden=map{check:"unrelated",revision:"old",status:"passed",PRIVATE_ACCEPTANCE_CANARY:"PRIVATE_ACCEPTANCE_CANARY"};
+refused(map{revision:"r",required:["a"],observations:[observation("a","r","passed"),hidden]});
+refused(map{revision:"r",required:["a"],observations:[observation("unrelated","old","PRIVATE_ACCEPTANCE_CANARY")]});
+refused(map{revision:"r",required:["a"],observations:[observation("PRIVATE_ACCEPTANCE_CANARY\n","old","passed")]});
+let ignored=call(map{revision:"r",required:["a"],observations:[observation("a","r","passed"),
+    observation("PRIVATE_ACCEPTANCE_CANARY","old","inconclusive")]});
+assert(ignored.ready and ignored.ignored_observations==1,"valid unrelated data accounted for");
+expect_false(str_contains(json_stringify(ignored),"PRIVATE_ACCEPTANCE_CANARY"),"unrelated record identifiers not returned");
+assert(call(map{revision:"r",required:["a"],observations:[observation("a","r","passed")]}).ready,"refusals do not poison later calls");
+assert(A.call_acceptance("unknown",nil)==nil,"unknown tool does not dispatch");
+let entries=A.catalog_entries();let records=A.functional_records();let schema=entries[0].input_schema;
+assert(A.implemented_tools()==["ai_acceptance_check"] and len(entries)==1 and len(records)==1,"one tool inventory");
+assert(entries[0].read_only and records[0].status=="complete" and records[0].input_schema==schema,"functional catalog agreement");
+expect_false(entries[0].destructive,"non-destructive");expect_false(entries[0].open_world,"closed world");
+expect_false(schema.additionalProperties,"closed top-level schema");
+expect_false(schema.properties.observations.items.additionalProperties,"closed observation schema");
+assert(schema.required==["revision","required","observations"] and schema.properties.required.minItems==1
+    and schema.properties.required.maxItems==64 and schema.properties.required.uniqueItems
+    and schema.properties.observations.maxItems==256 and schema.properties.revision.maxLength==64
+    and schema.properties.observations.items.properties.status.enum==["passed","failed","inconclusive"],"exact bounded schema");
+print "pb_mcp_agent_acceptance_pass";

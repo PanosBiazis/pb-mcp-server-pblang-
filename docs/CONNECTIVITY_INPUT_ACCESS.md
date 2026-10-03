@@ -1,6 +1,6 @@
 # Connectivity, input surfaces and per-client access
 
-Seven new effect-free tools are in the fixed offline deployment (38 tools total after research and agent-assistance integration):
+Seven new effect-free tools are in the fixed offline deployment (40 tools total after research and agent-assistance integration):
 `gps_nmea_summary`, `microcontroller_catalog`, `microcontroller_inspect`,
 `input_surface_transform`, `input_trace_analyze`, `nfc_text_encode`, `nfc_text_inspect`. They use shared PBLang libraries
 nmea, embedded_targets, input_surface and nfc_text. They do not discover a physical board,

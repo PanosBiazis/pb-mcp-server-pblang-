@@ -36,7 +36,7 @@ class OfflineReleaseTests(unittest.TestCase):
                 release = root / "first"
                 manifest = (release / "SHA256.json").read_bytes()
                 inventory = json.loads(manifest)
-                self.assertEqual(len(inventory), 52)
+                self.assertEqual(len(inventory), 54)
                 self.assertEqual(set(inventory) | {"SHA256.json"},
                                  {p.relative_to(release).as_posix() for p in release.rglob("*") if p.is_file()})
                 lock = tomllib.loads((release / "pblang.lock").read_text())
@@ -72,9 +72,9 @@ class AgentKnowledgeTransportTests(unittest.TestCase):
             try:
                 first = clients.Client(release); second = clients.Client(release)
                 init = first.rpc("initialize", {"protocolVersion": "2025-06-18"})["result"]
-                self.assertEqual(init["serverInfo"]["version"], "0.9.0")
+                self.assertEqual(init["serverInfo"]["version"], "0.10.0")
                 listing = first.rpc("tools/list", {})["result"]["tools"]
-                self.assertEqual(len(listing), 38)
+                self.assertEqual(len(listing), 40)
                 entries = {x["name"]: x for x in listing}
                 for name in ("ai_memory_put", "ai_memory_forget", "ai_memory_clear"):
                     self.assertFalse(entries[name]["annotations"]["readOnlyHint"])
@@ -83,6 +83,12 @@ class AgentKnowledgeTransportTests(unittest.TestCase):
                     result = (client or first).call(name, args)
                     self.assertFalse(result["isError"], name)
                     return result["structuredContent"]
+                edited = good("text_edit_preview", dict(text="α😀\r\nxyz\n", edits=[dict(start=1, end=2, expected="😀", replacement="Β"), dict(start=4, end=7, expected="xyz", replacement="data")]))
+                self.assertEqual(edited["text"], "αΒ\r\ndata\n")
+                self.assertFalse(edited["filesystem_written"])
+                self.assertEqual(edited["result_bytes"], len(edited["text"].encode()))
+                mismatch = first.call("text_edit_preview", dict(text="abc", edits=[dict(start=1, end=2, expected="PRIVATE_AGENT_CANARY", replacement="x")]))
+                self.assertTrue(mismatch["isError"]); self.assertNotIn("PRIVATE_AGENT_CANARY", json.dumps(mismatch))
                 text = "Ελληνικά δεδομένα"
                 embedded = good("ai_embed_features", dict(text=text, dimensions=32))
                 expected = [0.0] * 32
@@ -101,6 +107,17 @@ class AgentKnowledgeTransportTests(unittest.TestCase):
                 self.assertEqual(rag["results"][0]["text"], text[:8])
                 self.assertEqual(rag["results"][0]["citation"], dict(document_id="source", start=0, end=8, offset_unit="unicode_scalar"))
                 self.assertFalse(rag["truth_verified"]); self.assertFalse(rag["answer_generated"])
+                late_text = "İİ prefix TARGET ending"
+                window = good("ai_rag_context", dict(query="target", documents=[dict(id="late", title="Guide", text=late_text)], top_k=1, context_chars=6, excerpt_mode="query_window"))
+                row = window["results"][0]
+                self.assertEqual(row["text"], "TARGET"); self.assertTrue(row["body_match_included"])
+                self.assertEqual(row["citation"]["start"], 10); self.assertEqual(row["citation"]["end"], 16)
+                self.assertEqual(late_text[int(row["citation"]["start"]):int(row["citation"]["end"])], row["text"])
+                accepted = good("ai_acceptance_check", dict(revision="new", required=["test"], observations=[dict(check="test", revision="old", status="passed")]))
+                self.assertFalse(accepted["ready"])
+                accepted = good("ai_acceptance_check", dict(revision="new", required=["test"], observations=[dict(check="test", revision="new", status="passed")]))
+                self.assertTrue(accepted["ready"])
+
                 skill = good("ai_skill_inspect", dict(document="---\nname: example\ndescription: Example\n---\nSummarize supplied text."))
                 self.assertTrue(skill["valid"]); self.assertFalse(skill["safe_to_auto_load"])
                 risky = good("ai_skill_inspect", dict(document="---\nname: example\ndescription: Example\n---\nsudo PRIVATE_AGENT_CANARY"))
@@ -122,7 +139,7 @@ class AgentKnowledgeTransportTests(unittest.TestCase):
                 self.assertTrue(good("ai_memory_forget", dict(**ns, id="note"))["found"])
                 self.assertEqual(good("ai_memory_status", ns)["record_count"], 0)
                 good("ai_memory_put", dict(**ns, id="close", text="session-only", replace=False))
-                for name in ("ai_embed_features", "ai_rag_context", "ai_skill_inspect", "ai_workflow_check", "ai_evidence_check",
+                for name in ("ai_acceptance_check", "text_edit_preview", "ai_embed_features", "ai_rag_context", "ai_skill_inspect", "ai_workflow_check", "ai_evidence_check",
                              "ai_memory_put", "ai_memory_search", "ai_memory_forget", "ai_memory_clear", "ai_memory_status"):
                     result = first.call(name, {"PRIVATE_AGENT_CANARY_KEY": "PRIVATE_AGENT_CANARY_VALUE"})
                     self.assertTrue(result["isError"]); self.assertNotIn("PRIVATE_AGENT_CANARY", json.dumps(result))
@@ -177,7 +194,7 @@ class ResearchWindowsTransportTests(unittest.TestCase):
                     target = language / name; target.parent.mkdir(parents=True, exist_ok=True)
                     shutil.copy2(ROOT.parent / "pblang" / name, target)
                 report = builder.build(release, products)
-                self.assertEqual(report["files"], 52)
+                self.assertEqual(report["files"], 54)
                 shutil.rmtree(products)
                 self.assertFalse(products.exists())
                 inventory = json.loads((release / "SHA256.json").read_text())
@@ -197,9 +214,9 @@ class ResearchWindowsTransportTests(unittest.TestCase):
                 client = client_module.Client(release)
                 try:
                     initialized = client.rpc("initialize", {"protocolVersion": "2025-06-18"})["result"]
-                    self.assertEqual(initialized["serverInfo"]["version"], "0.9.0")
+                    self.assertEqual(initialized["serverInfo"]["version"], "0.10.0")
                     listed = client.rpc("tools/list", {})["result"]["tools"]
-                    self.assertEqual(len(listed), 38)
+                    self.assertEqual(len(listed), 40)
                     descriptors = [x for x in listed if x["name"] == "research_windows_review"]
                     self.assertEqual(len(descriptors), 1)
                     schema = descriptors[0]["inputSchema"]
@@ -251,7 +268,7 @@ class ResearchWindowsTransportTests(unittest.TestCase):
                     self.assertEqual(client.rpc("ping", {})["result"], {})
                 finally: client.close()
                 print(json.dumps(dict(research_transport="passed", source_snapshot_removed=True,
-                                      requests=client.identifier, tools=38, version="0.9.0",
+                                      requests=client.identifier, tools=40, version="0.10.0",
                                       candidate=str(release) if candidate else "temporary-removed",
                                       release=report)), flush=True)
             finally:
