@@ -36,6 +36,56 @@ let too_many=[];for i 65 {array_push(too_many,map{id:str(i),title:"x",text:"x"})
 reject("ai_rag_context",map{query:"x",documents:too_many,top_k:1,context_chars:10});
 let oversized=[];for i 8 {array_push(oversized,map{id:str(i),title:"x",text:str_repeat("a",8192)});}
 reject("ai_rag_context",map{query:"x",documents:oversized,top_k:1,context_chars:10});
+// Query windows preserve default behavior while citing exact original scalars.
+fn context(text,query,budget,mode="query_window",title="Guide") {
+    return call("ai_rag_context",map{query:query,documents:[map{id:"source",title:title,text:text}],
+        top_k:1,context_chars:budget,excerpt_mode:mode});
+}
+let legacy_args=map{query:"ελληνικά",documents:documents,top_k:8,context_chars:10};
+let implicit=call("ai_rag_context",legacy_args);legacy_args.excerpt_mode="source_prefix";
+assert(json_stringify(implicit)==json_stringify(call("ai_rag_context",legacy_args)),"default prefix output unchanged");
+let late=str_repeat("intro ",30)+"Ελληνικά δεδομένα για μνήμη";
+let window=context(late,"ελληνικά",24);let part=window.results[0];
+assert(part.citation.start>0 and str_contains(str_lower(part.text),"ελληνικά") and part.body_match_included,"late Greek body hit included");
+assert(part.text==str_slice(late,part.citation.start,part.citation.end) and part.citation.end-part.citation.start==24,"exact scalar citation and budget");
+assert(part.excerpt_reason=="body_match" and window.snippet_selection=="query_window" and window.used_chars==24,"explicit query mode");
+assert(json_stringify(window)==json_stringify(context(late,"ελληνικά",24)),"deterministic window");
+// Unicode lowercase expansion before a hit must never shift original offsets.
+let expanded="İİ prefix TARGET ending";let exact=context(expanded,"target",6).results[0];
+assert(exact.text=="TARGET" and exact.citation.start==10 and exact.citation.end==16,"expanded prefix mapping");
+let dotted=context("before İ after","i̇",1).results[0];
+assert(dotted.text=="İ" and dotted.citation.end-dotted.citation.start==1 and dotted.body_match_included,"expanded match maps to one original scalar");
+let later_fits=context("i̇ then İ","i̇",1).results[0];
+assert(later_fits.text=="İ" and later_fits.citation.start==8,"skip oversized first occurrence for fitting later expansion");
+let sigma=context("start ΟΣ end","ος",2).results[0];
+assert(sigma.text=="ΟΣ" and sigma.citation.start==6 and sigma.citation.end==8,"contextual Greek final sigma mapping");
+let supplementary=context("😀 x TARGET y","target",6).results[0];
+assert(supplementary.citation.start==4 and supplementary.text=="TARGET","offsets count scalars not bytes or UTF16");
+let competing=context("longword then x","longword x",1).results[0];
+assert(competing.text=="x" and competing.body_match_included,"fitting later term beats oversized early term");
+let ties=context("ab xyz","ab a",1).results[0];
+assert(ties.text=="a" and ties.body_match_included,"same-position fitting shorter term");
+let too_small=context("prefix target tail","target",3).results[0];
+assert(too_small.text=="pre" and not too_small.body_match_included and too_small.excerpt_reason=="body_match_exceeds_budget","no invented whole match when budget too small");
+let title_only=context("unrelated body","target",5,"query_window","target guide").results[0];
+assert(title_only.text=="unrel" and not title_only.body_match_included and title_only.excerpt_reason=="title_only","title-only hit is an explicit prefix fallback");
+assert(len(context("unrelated body","absent",5).results)==0,"no matched documents means no excerpt");
+let edge=context("target","target",8192).results[0];
+assert(edge.text=="target" and edge.citation.start==0 and edge.citation.end==6 and not edge.truncated,"short document uses actual length");
+let multi_args=map{query:"hit",documents:[map{id:"one",title:"first",text:"hit"},map{id:"two",title:"second",text:"prefix hit"}],top_k:2,context_chars:6,excerpt_mode:"query_window"};
+let multi_snapshot=json_stringify(multi_args);let multi=call("ai_rag_context",multi_args);
+assert(multi.used_chars==6 and len(multi.results)==2 and multi.results[1].text=="hit","remaining shared budget applied to later document");
+multi.results[0].text="changed";multi.results[1].citation.start=999;
+assert(json_stringify(multi_args)==multi_snapshot and call("ai_rag_context",multi_args).results[1].citation.start==7,"requests and subsequent results remain detached");
+for mode in [nil,true,1,[],map{},"", "PRIVATE_CANARY"] {
+    reject("ai_rag_context",map{query:"x",documents:[],top_k:1,context_chars:1,excerpt_mode:mode});
+}
+reject("ai_rag_context",map{query:"hit",documents:[map{id:"one",title:"hit",text:"hit"},map{id:"invalid",title:"unmatched",text:""}],top_k:1,context_chars:1,excerpt_mode:"query_window"});
+let repetitive=context(str_repeat("a",1536),"aa aaa aaaa aaaaa",1).results[0];
+assert(repetitive.excerpt_reason=="search_budget_exhausted" and not repetitive.body_match_included and repetitive.text=="a","repetitive nonfitting searches have a fixed request budget");
+let schema=K.catalog_entries()[1].input_schema;
+assert(schema.properties.excerpt_mode.enum==["source_prefix","query_window"] and schema.properties.excerpt_mode.default=="source_prefix","optional bounded mode in MCP schema");
+assert(schema.required==["query","documents","top_k","context_chars"] and not schema.additionalProperties,"legacy required keys and closed schema");
 let doc="---\nname: example\ndescription: Example skill\n---\nSummarize supplied text.";
 let s=call("ai_skill_inspect",map{document:doc});
 assert(s.valid and s.validation_error_count==0 and not s.safe_to_auto_load and not s.permission_granted,"valid is not authority");

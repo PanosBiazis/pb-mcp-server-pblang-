@@ -6,7 +6,7 @@ The local offline profile now includes four [bounded native archive tools](docs/
 
 # pb-mcp-server for pblang
 
-The local offline package **0.9.0** exposes **38 tools**, including ten new
+The local offline package **0.10.0** exposes **40 tools**, including ten new
 helpers for people and language-model agents:
 
 - [RAG context, Unicode feature embeddings and Agent Skills inspection](docs/AGENT_KNOWLEDGE.md)
@@ -1767,3 +1767,7 @@ The optional [n8n profile](docs/N8N.md) adds 14 PBLang MCP tools for fixed-local
 workflow management, execution metadata, granted webhooks and Docker lifecycle.
 It requires local account grants and existing Docker access; it does not replace
 the n8n engine or provide every n8n feature. See the contract and limits before enabling.
+
+Exact supplied-text edits can be checked with [`text_edit_preview`](docs/AGENT_EDIT.md), without file access. This is a portable MCP preview, not a claim that another client lacks editing.
+
+[Revision-bound acceptance checking](docs/AGENT_ACCEPTANCE.md) distinguishes current declared checks from stale or missing observations; it does not execute or authenticate tests. [Client portability](docs/CLIENT_TOOL_PORTABILITY.md) explains the limits of tool parity.
