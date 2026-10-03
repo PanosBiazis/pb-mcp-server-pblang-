@@ -42,12 +42,18 @@ fn compare(args) {
             resolved[len(resolved)]=_copy(before);
             continue;
         }
-        let after=current[before.id];let fields=[];
-        for field in ["module","code","severity"] {
-            if before[field]!=after[field] {fields[len(fields)]=field;}
+        let after=current[before.id];
+        // Unchanged rows need no temporary changed-fields arrays. Both snapshots
+        // were fully validated above; this branch does not skip admission checks.
+        if before.module==after.module and before.code==after.code and before.severity==after.severity {
+            unchanged[len(unchanged)]=before.id;
+            continue;
         }
-        if len(fields)==0 {unchanged[len(unchanged)]=before.id;}
-        else {changed[len(changed)]=map{id:before.id,before:_copy(before),after:_copy(after),changed_fields:fields};}
+        let fields=[];
+        if before.module!=after.module {fields[len(fields)]="module";}
+        if before.code!=after.code {fields[len(fields)]="code";}
+        if before.severity!=after.severity {fields[len(fields)]="severity";}
+        changed[len(changed)]=map{id:before.id,before:_copy(before),after:_copy(after),changed_fields:fields};
     }
     for after in args.current {
         if not map_has(baseline,after.id) {added[len(added)]=_copy(after);}

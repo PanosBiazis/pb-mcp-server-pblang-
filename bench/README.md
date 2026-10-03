@@ -887,3 +887,7 @@ Across 50 warm samples of 500 calls, the 20-tool contract layer measured
 focused release matrix verifies routing, schemas, discovery and catalog
 invariants. See
 `bench/results/2026-08-14-computer-use-tools/REPORT.md`.
+
+## Diagnostic comparison
+
+See [bounded diagnostic comparison allocation measurements](DIAGNOSTICS.md) and `agent_diagnostics.sapp`. The 0.11.1 fast path preserves the public contract; results include mixed timing and resource metrics, not a general speed guarantee.
