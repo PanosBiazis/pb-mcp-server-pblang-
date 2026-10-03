@@ -10,7 +10,7 @@ The normal server also has a separate, explicitly enabled
 [live documentation adapter](DOCUMENTATION_RETRIEVAL.md); it is outside this
 offline profile.
 
-Fifteen independently implemented PBLang tools are available in the normal server
+Nineteen independently implemented PBLang tools are available in the normal server
 catalog and through `tools/offline_stdio.sapp`. The latter uses the fixed protocol/knowledge/neural modules and lazily loads
 `src/source_graph.sapp` plus two self-hosted compiler modules for AST extraction.
 See [SOURCE_GRAPH.md](SOURCE_GRAPH.md). It does not
@@ -18,6 +18,10 @@ import the normal router, provider modules, database drivers or desktop bridges.
 
 | Tool | Actual behavior | Request bounds |
 | --- | --- | --- |
+| `archive_pack` | Standard ZIP from explicit named binary entries; fast/auto/store | 128 entries; 256 KiB aggregate input; 1 MiB output |
+| `archive_inspect` | Verify every member, list names/sizes without content | 1 MiB ZIP; 128 entries; 256 KiB expanded total |
+| `archive_unpack` | Verified named Base64 entries, no disk writes | Same input/expanded limits |
+| `archive_view` | Verified bounded byte preview, never active rendering | Same limits; at most 64 KiB preview |
 | `pblang_form_check` | Shared text-DFM structural web preflight; value-free counts, no imported handler execution | One source string, at most 65,536 UTF-8 bytes |
 | `ai_vector_diversify` | Greedy relevance/diversity selection over supplied numeric embeddings; IDs and scores only | 65,536 candidate cells; at most 1,048,576 candidate-cell-selection products |
 | `ai_document_chunks` | Paginated overlapping scalar offsets from a numeric length; no document transfer or text copying | Length up to 10^12; size 1–65,536; overlap smaller than size; at most 4,096 spans/page |
@@ -53,6 +57,8 @@ request sets have null mean/p95. Dense inference loads no model file, changes
 no weights and performs no training. It has a deterministic CPU path; no GPU
 or NPU acceleration is claimed.
 
+Archive behavior and unsupported formats are documented in [ARCHIVE_TOOLS.md](ARCHIVE_TOOLS.md).
+
 Every result marks `data_provenance:"untrusted_caller_supplied"` and
 `instructions_from_data:false`. Identifiers remain caller data. No returned
 text grants permissions or overrides client instructions.
@@ -60,7 +66,7 @@ text grants permissions or overrides client instructions.
 ## Direct stdio profile (superseded for the Codex installation)
 
 The historical direct profile used three modules, an entrypoint and the retained
-runtime without package dependencies. The current fifteen-tool release uses
+runtime without package dependencies. The current nineteen-tool release uses
 `tools/build_offline_release.sapp`, including a fixed compiler dependency and
 portable lock; see GUARDED_STDIO.md.
 It runs PBLang source on the retained host; it is not a Rust-free runtime.
@@ -78,7 +84,7 @@ installation now uses the guarded profile described in GUARDED_STDIO.md:
 
 This is one command; placeholders are replaced by local absolute paths during
 installation. Do not use `--allow-all` or inherit legacy effect-enabling
-variables. The server-owned fifteen-name allowlist covers discovery and calls;
+variables. The server-owned nineteen-name allowlist covers discovery and calls;
 client-side filtering alone is not an authorization boundary. No principal is
 read from the environment. Unknown methods/tools, malformed IDs, additional
 tool properties and unsupported shapes fail without echoing argument values
