@@ -1,5 +1,10 @@
+let nfc=import("src/nfc_tools.sapp");
+let inputs=import("src/input_surface_tools.sapp");
+let connectivity_live=import("src/connectivity_live.sapp");
 // Tool router for the pblang pb-mcp-server port.
 
+let APP_ACCESS = import("src/app_access.sapp");
+let connectivity = import("src/connectivity_compute.sapp");
 let archives = import("src/archive_tools.sapp");
 let catalog = import("src/catalog.sapp");
 let watchertools = import("src/watcher_tools.sapp");
@@ -70,7 +75,7 @@ let functional = import("src/functional_registry.sapp");
 let _handlers = [
     searchtools.call_search, core.call_core, thinking.call_thinking, text.call_text, runtime.call_runtime,
     algorithm.call_algorithm, codebase.call_codebase, workspace.call_workspace,
-    archives.call_archive, git.call_git, convert.call_convert, data.call_data, logtools.call_log, chart.call_chart,
+    nfc.call_nfc, inputs.call_input_surface, connectivity_live.call_live, connectivity.call_connectivity, archives.call_archive, git.call_git, convert.call_convert, data.call_data, logtools.call_log, chart.call_chart,
     agent.call_agent, agentcoord.call_agent_coordination,
     mcp.call_mcp, history.call_history, consensus.call_consensus,
     system.call_system, app.call_app, review.call_review, wait.call_wait,
@@ -168,6 +173,8 @@ fn multi_user_classification(tool) {
         return "organization";
     }
     if _read_meta_tool(tool) { return "stateless"; }
+    if _contains_tool(nfc.implemented_tools(),tool) or _contains_tool(inputs.implemented_tools(),tool) or
+       _contains_tool(connectivity.implemented_tools(),tool) { return "stateless"; }
     if _contains_tool(agent.implemented_tools(), tool) and
        not _contains_tool(agent.resource_tools(), tool) {
         return "stateless";
@@ -349,6 +356,7 @@ fn call_as(tool, args = nil, principal = nil, identity_store = nil, organization
     let parsed_tool = TOOL_IDENTITY.parse(tool);
     if not parsed_tool.ok { return err("", parsed_tool.error); }
     tool = parsed_tool.name;
+    if not APP_ACCESS.allowed(tool,args) { return err(tool,"application access policy denied operation"); }
     let encoded = try json_stringify(args) catch "";
     let token_estimate = num_floor((len(encoded) + 3) / 4);
     let audit_context = nil; let audit_id = ""; let audit_actor = ""; let audit_started = false;
@@ -419,6 +427,7 @@ fn preflight_call(tool, args = nil, principal = nil) {
     if type(args) != "map" {
         return map{ ok: false, code: -32602, error: "tool arguments must be an object" };
     }
+    if not APP_ACCESS.allowed(parsed.name,args) { return map{ok:false,code:-32001,error:"application access policy denied operation"}; }
     let access = functional.classify(parsed.name, true);
     if access.status == "missing" {
         return map{ ok: false, code: -32602, error: access.reason };

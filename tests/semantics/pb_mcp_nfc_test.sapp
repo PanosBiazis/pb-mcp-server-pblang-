@@ -1,0 +1,12 @@
+let T=import("src/nfc_tools.sapp");let P=import("src/offline_protocol.sapp");
+fn check(v){if not v{throw "NFC tool regression";}}
+let encoded=T.call_nfc("nfc_text_encode",map{text:"PRIVATE_NFC_MARKER",language:"en"});
+let hidden=T.call_nfc("nfc_text_inspect",map{data_base64:encoded.data_base64});
+check(not map_has(hidden,"text") and not str_contains(json_stringify(hidden),"PRIVATE_NFC_MARKER"));
+check(T.call_nfc("nfc_text_inspect",map{data_base64:encoded.data_base64,include_text:true}).text=="PRIVATE_NFC_MARKER");
+for bad in [map{data_base64:"!"},map{data_base64:encoded.data_base64,include_text:1},map{data_base64:encoded.data_base64,device:"nfc0"}]{
+    check((try T.call_nfc("nfc_text_inspect",bad) catch nil)==nil);
+}
+let called=P.handle(map{jsonrpc:"2.0",id:1,method:"tools/call",params:map{name:"nfc_text_encode",arguments:map{text:"Hi",language:"en"}}});
+check(not called.result.isError and called.result.structuredContent.data_base64=="0QEFVAJlbkhp");
+print "NFC tool tests passed";

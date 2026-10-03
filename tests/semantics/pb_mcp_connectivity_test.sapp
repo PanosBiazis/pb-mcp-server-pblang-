@@ -1,0 +1,26 @@
+let T=import("src/connectivity_compute.sapp");
+let N=import("stdlib:nmea.sapp");
+let P=import("src/offline_protocol.sapp");
+fn check(value){if not value{throw "connectivity assertion failed";}}
+let framed=N.frame("GPRMC,120000,A,4807.038,N,01131.000,E,0,0,010126").sentence;
+let result=T.call_connectivity("gps_nmea_summary",map{sentences:[framed]});
+check(result.valid==1 and not map_has(result.records[0],"location"));
+check(not str_contains(json_stringify(result),"120000"));
+let located=T.call_connectivity("gps_nmea_summary",map{sentences:[framed],include_location:true});
+check(located.records[0].location.latitude==48.12);
+let invalid=N.frame("GPRMC,120000,V,4807.038,N,01131.000,E,0,0,010126").sentence;
+check(not map_has(T.call_connectivity("gps_nmea_summary",map{sentences:[invalid],include_location:true}).records[0],"location"));
+check(T.call_connectivity("gps_nmea_summary",map{sentences:["$GPRMC,bad*00"]}).valid==0);
+for bad in [map{sentences:[framed],app_id:"other"},map{sentences:[framed],include_location:1},map{sentences:[framed],coordinate_decimals:5},map{sentences:[str_repeat("x",85)]},map{sentences:[nil]}]{
+    check((try T.call_connectivity("gps_nmea_summary",bad) catch nil)==nil);
+}
+let board=T.call_connectivity("microcontroller_inspect",map{board:"arduino-uno-r4-wifi"});
+check(board.ok and board.pin_alias_count==0 and not board.hardware_presence_verified);
+let pin=T.call_connectivity("microcontroller_inspect",map{board:"esp32",pin:"GPIO6"});
+check(pin.ok and pin.pin.reserved);
+check(not T.call_connectivity("microcontroller_inspect",map{board:"missing"}).ok);
+let listed=P.handle(map{jsonrpc:"2.0",id:1,method:"tools/list",params:map{}});
+check(len(listed.result.tools)==26);
+let called=P.handle(map{jsonrpc:"2.0",id:2,method:"tools/call",params:map{name:"gps_nmea_summary",arguments:map{sentences:[framed]}}});
+check(not called.result.isError and called.result.structuredContent.valid==1);
+print "connectivity tests passed";

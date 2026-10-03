@@ -1,0 +1,15 @@
+let C=import("src/connectivity_live.sapp");
+fn check(value){if not value{throw "connectivity live assertion failed";}}
+let usb=C.parse_usb("Bus 001 Device 002: ID 1234:abcd synthetic secret label\n");
+check(usb.count==1 and usb.devices[0].vendor_id=="1234");
+check(not str_contains(json_stringify(usb),"secret"));
+check((try C.parse_usb("bad") catch nil)==nil);
+check((try C.parse_usb(str_repeat("x",32769)) catch nil)==nil);
+check(C.parse_radio("WIFI-HW: enabled\nWIFI: disabled\nWWAN-HW: enabled\nWWAN: enabled\n").wifi=="disabled");
+check((try C.parse_radio("WIFI: enabled\nWIFI: disabled") catch nil)==nil);
+check((try C.parse_radio("password: secret") catch nil)==nil);
+let ap=C.parse_hotspot("GENERAL.TYPE: ethernet\nGENERAL.TYPE: wifi\nWIFI-PROPERTIES.AP: yes\n");
+check(ap.count==1 and ap.adapters[0].ap_supported and not ap.hotspot_started);
+check((try C.parse_hotspot("GENERAL.TYPE: ethernet\nWIFI-PROPERTIES.AP: yes") catch nil)==nil);
+for tool in C.implemented_tools(){check((try C.call_live(tool,map{}) catch nil)==nil);}
+print "connectivity live contract tests passed";

@@ -1,0 +1,18 @@
+let A=import("src/app_access.sapp");
+fn check(value){if not value{throw "app access assertion failed";}}
+let config=map{enabled:true,app_id:"agent-one",allow_tools:["net_serial_read","microcontroller_inspect"],target_rules:[map{tool:"net_serial_read",argument:"port",values:["/dev/ttyUSB0"]}]};
+let p=A.compile(config);
+check(A.permits(p,"net_serial_read",map{port:"/dev/ttyUSB0"}));
+check(not A.permits(p,"net_serial_read",map{port:"/dev/ttyUSB1"}));
+check(not A.permits(p,"net_serial_read",map{device:"/dev/ttyUSB0"}));
+check(not A.permits(p,"net_serial_send",map{port:"/dev/ttyUSB0",app_id:"agent-one"}));
+check(not A.permits(p,"net_serial_read",map{}));
+check(not A.permits(nil,"net_serial_read",map{}));
+config.allow_tools[0]="net_serial_send";config.target_rules[0].values[0]="/dev/ttyUSB1";
+check(A.permits(p,"net_serial_read",map{port:"/dev/ttyUSB0"}));
+check(not A.permits(p,"net_serial_read",map{port:"/dev/ttyUSB1"}));
+for bad in [nil,map{},map{enabled:1},map{enabled:true,app_id:"*",allow_tools:[],target_rules:[]},map{enabled:true,app_id:"app",allow_tools:["*"],target_rules:[]},map{enabled:true,app_id:"app",allow_tools:["a","a"],target_rules:[]},map{enabled:true,app_id:"app",allow_tools:["a"],target_rules:[map{tool:"b",argument:"port",values:["x"]}]}]{check((try A.compile(bad) catch nil)==nil);}
+let denied=A.compile(map{enabled:true,app_id:"empty",allow_tools:[],target_rules:[]});
+check(not A.visible(denied,"microcontroller_inspect"));
+check(A.visible(A.compile(map{enabled:false}),"microcontroller_inspect"));
+print "app access tests passed";
