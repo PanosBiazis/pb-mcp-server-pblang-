@@ -187,3 +187,5 @@ reconnection. This does not update the separately installed desktop-control serv
 Connectivity, touch/pen, NFC, tenant metrics and optional per-process policies:
 [CONNECTIVITY_INPUT_ACCESS.md](CONNECTIVITY_INPUT_ACCESS.md). Tenant metrics and
 blocked live device adapters are outside the offline package.
+
+`module_contract_plan` validates caller-supplied composition declarations using the shared PBLang resolver. It never loads modules or grants runtime capabilities; see [MODULARITY_TOOLS.md](MODULARITY_TOOLS.md).

@@ -1,0 +1,105 @@
+let T=import("src/modularity_tools.sapp");
+let P=import("src/offline_protocol.sapp");
+fn module(id) {return map{id:id,version:"1.0.0",interfaces:map{value:"1.0.0"},capabilities:[],dependencies:[]};}
+fn edge(id,optional=false,fallback=nil) {return map{slot:"value",module:id,version:"1.0.0",interface:"value",interface_version:"1.0.0",optional:optional,fallback:fallback};}
+fn request(modules,root="app") {return map{contract_json:json_stringify(map{format:"pblang.controlled-modularity.v1",modules:modules}),root:root};}
+fn call(args) {return T.call_modularity("module_contract_plan",args);}
+fn refused(args,code) {
+    let plan=call(args);
+    assert(not plan.ok and plan.code==code and len(plan.order)==0 and len(plan.bindings)==0,"closed refusal: "+code);
+    assert(plan.plan_only and plan.capability_source=="caller_claims" and not plan.permission_granted
+        and not plan.capability_claims_verified and not plan.execution_performed,"refusal has no authority");
+}
+fn protocol(args) {return P.handle(map{jsonrpc:"2.0",id:1,method:"tools/call",params:map{name:"module_contract_plan",arguments:args}});}
+
+// pb_mcp_modularity:positive
+let app=module("app");let cpu=module("cpu");let fast=module("fast");
+let standalone=call(request([cpu],"cpu"));
+assert(standalone.ok and standalone.order==["cpu"] and standalone.bindings==[],"standalone provider");
+app.dependencies=[edge("fast",true,"cpu")];
+let fallback=call(request([app,cpu]));
+assert(fallback.ok and fallback.order==["cpu","app"] and fallback.bindings[0].status=="fallback","explicit fallback");
+let integrated=call(request([cpu,app,fast]));
+assert(integrated.ok and integrated.order==["fast","app"] and integrated.bindings[0].status=="primary","primary integrated plan");
+assert(json_stringify(integrated)==json_stringify(call(request([fast,cpu,app]))),"catalog order independent");
+app.dependencies=[edge("fast",true)];
+let disabled=call(request([app]));
+assert(disabled.ok and disabled.bindings[0].provider==nil and disabled.bindings[0].status=="disabled","explicit optional absence");
+app.dependencies=[edge("fast")];
+fast.capabilities=["accelerator"];
+let args=request([app,fast]);args.available=["accelerator"];
+let before=json_stringify(args);let accepted=call(args);
+assert(accepted.ok and accepted.plan_only and accepted.capability_source=="caller_claims"
+    and not accepted.permission_granted and not accepted.capability_claims_verified and not accepted.execution_performed,"claimed capability does not grant authority");
+accepted.bindings[0].provider="changed";push(accepted.order,"changed");
+assert(json_stringify(args)==before,"input and claims unchanged by planning or result mutation");
+let response=protocol(args);
+assert(not response.result.isError and response.result.structuredContent.ok
+    and response.result.structuredContent.order==["fast","app"]
+    and not response.result.structuredContent.permission_granted,"offline protocol integration");
+
+// pb_mcp_modularity:negative
+refused(request([app]),"missing_required");
+refused(request([app,fast]),"missing_capability");
+fast.capabilities=[];fast.version="2.0.0";
+refused(request([app,fast]),"package_version_mismatch");
+app.dependencies=[edge("fast",true,"cpu")];
+refused(request([app,fast,cpu]),"package_version_mismatch");
+fast.version="1.0.0";fast.interfaces.value="2.0.0";
+refused(request([app,fast]),"interface_version_mismatch");
+fast.interfaces=map{};refused(request([app,fast]),"missing_interface");
+fast.interfaces=map{value:"1.0.0"};fast.dependencies=[edge("app")];
+refused(request([app,fast]),"dependency_cycle");
+fast.dependencies=[];refused(request([app]),"missing_fallback");
+refused(request([cpu]),"missing_root");
+refused(request([cpu],"private/path"),"invalid_request");
+for claims in [["x","x"],["private/path"],[1],[str_repeat("x",65)]] {
+    let invalid=request([cpu],"cpu");invalid.available=claims;refused(invalid,"invalid_request");
+}
+let too_many=[];for i 65 {push(too_many,"c"+str(i));}
+let valid=request([cpu],"cpu");
+for bad in [nil,[],map{},map{root:"cpu"},map{contract_json:valid.contract_json},
+    map{contract_json:1,root:"cpu"},map{contract_json:valid.contract_json,root:1},
+    map{contract_json:valid.contract_json,root:""},map{contract_json:valid.contract_json,root:str_repeat("x",65)},
+    map{contract_json:valid.contract_json,root:"cpu",available:nil},
+    map{contract_json:valid.contract_json,root:"cpu",available:"x"},
+    map{contract_json:valid.contract_json,root:"cpu",available:too_many},
+    map{contract_json:str_repeat(" ",262145),root:"cpu"},
+    map{contract_json:valid.contract_json,root:"cpu",file:"PRIVATE_ARGUMENT_CANARY"}] {
+    assert((try call(bad) catch nil)==nil,"strict wrapper rejects malformed arguments");
+}
+assert(T.call_modularity("unknown_tool",nil)==nil,"unrelated tool is not dispatched");
+let boundary=valid.contract_json+str_repeat(" ",262144-len(valid.contract_json));
+assert(call(map{contract_json:boundary,root:"cpu"}).ok,"exact UTF-8 byte boundary");
+
+// pb_mcp_modularity:schema-privacy
+for invalid in ["{PRIVATE_CONTRACT_CANARY", "[]", "null",
+    "{\"format\":\"pblang.controlled-modularity.v1\",\"format\":\"PRIVATE_CONTRACT_CANARY\",\"modules\":[]}",
+    str_repeat("[",14)+"0"+str_repeat("]",14),str_repeat("é",131073)] {
+    let bad=map{contract_json:invalid,root:"cpu"};refused(bad,"invalid_contract");
+    assert(not str_contains(json_stringify(protocol(bad)),"PRIVATE_CONTRACT_CANARY"),"malformed JSON is never echoed");
+}
+let private_module=module("cpu");private_module.extra="PRIVATE_CONTRACT_CANARY";
+let hidden=protocol(request([private_module],"cpu"));
+assert(hidden.result.structuredContent.code=="invalid_contract"
+    and not str_contains(json_stringify(hidden),"PRIVATE_CONTRACT_CANARY"),"unknown contract fields hidden");
+let private_arg=protocol(map{contract_json:valid.contract_json,root:"cpu",extra:"PRIVATE_ARGUMENT_CANARY"});
+assert(private_arg.result.isError and not str_contains(json_stringify(private_arg),"PRIVATE_ARGUMENT_CANARY"),"invalid argument not echoed");
+let entries=T.catalog_entries();let schema=entries[0].input_schema;
+assert(T.implemented_tools()==["module_contract_plan"] and len(entries)==1,"single explicit tool");
+assert(schema.required==["contract_json","root"] and not schema.additionalProperties
+    and schema.properties.contract_json.maxLength==262144 and schema.properties.root.maxLength==64
+    and schema.properties.root.pattern=="^[A-Za-z0-9_.-]+$"
+    and schema.properties.available.maxItems==64 and schema.properties.available.uniqueItems
+    and schema.properties.available.default==[],"closed bounded request schema");
+let record=T.functional_records()[0];
+assert(record.status=="complete" and record.public_mcp
+    and json_stringify(record.input_schema)==json_stringify(schema),"complete planner schema agrees");
+let listed=P.handle(map{jsonrpc:"2.0",id:2,method:"tools/list",params:map{}}).result.tools;
+let matches=0;
+for item in listed {if item.name=="module_contract_plan" {
+    matches=matches+1;assert(json_stringify(item.inputSchema)==json_stringify(schema),"public schema agrees");
+    assert(item.annotations.readOnlyHint and not item.annotations.destructiveHint and not item.annotations.openWorldHint,"offline annotation");
+}}
+assert(matches==1,"tool listed exactly once");
+print "PB MCP modularity tests passed";
