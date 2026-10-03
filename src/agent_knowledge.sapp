@@ -1,0 +1,132 @@
+// Bounded offline knowledge helpers. Content is data, never authority.
+let KNOWLEDGE=import("src/knowledge_compute_tools.sapp");
+let SKILLS=import("stdlib:agent_skills.sapp");
+
+fn _object(value,keys) {
+    if type(value)!="map" or len(value)!=len(keys) {throw "invalid knowledge arguments";}
+    for key in keys {if map_has(value,key) {continue;}throw "invalid knowledge arguments";}
+}
+fn _text(value,maximum) {
+    if type(value)!="string" or len(value)<1 or len(value)>maximum {throw "invalid knowledge text";}
+    if len(str_to_bytes(value))>maximum or str_trim(value)=="" {throw "invalid knowledge text";}
+    return value;
+}
+fn _integer(value,low,high) {
+    if type(value)!="number" or not (value>=low and value<=high) or value!=num_floor(value) {throw "invalid knowledge bound";}
+}
+fn _id(value) {
+    _text(value,64);
+    let alphabet="abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.:-";
+    for i len(value) {if str_contains(alphabet,str_slice(value,i,i+1)) {continue;}throw "invalid knowledge identifier";}
+}
+fn _result(name) {
+    return map{format:"pb_mcp."+name+".v1",native_pblang:true,
+        data_provenance:"untrusted_caller_supplied",instructions_from_data:false,
+        effects_performed:false,permission_granted:false,network_used:false,
+        model_loaded:false,persisted:false,safe_to_log:false};
+}
+
+// Unicode scalar trigrams, no ASCII-only token stripping. Small integer modular
+// arithmetic stays exact in f64. This is a feature hash, not neural inference.
+fn embed_features(args) {
+    _object(args,["text","dimensions"]);_text(args.text,8192);_integer(args.dimensions,16,512);
+    let value=str_lower(args.text);let width=3;if len(value)<width {width=len(value);}
+    let vector=[];for i args.dimensions {array_push(vector,0.0);}
+    let count=len(value)-width+1;
+    for i count {
+        let hash=17;
+        for j width {let point=strcharcodeat(value,i+j);hash=num_mod(hash*131+point,2147483647);}
+        let index=num_mod(hash,args.dimensions);vector[index]=vector[index]+1;
+    }
+    let squared=0.0;for x in vector {squared=squared+x*x;}
+    let norm=num_sqrt(squared);for i len(vector) {vector[i]=vector[i]/norm;}
+    let out=_result("embed_features");out.vector=vector;out.dimensions=args.dimensions;
+    out.feature_count=count;out.method="unicode-scalar-trigram-hash-v1";
+    out.normalization="lowercase then L2; no Unicode canonical normalization";
+    out.neural_embedding=false;out.collisions_possible=true;
+    return out;
+}
+
+// Retrieval and context assembly only. No answer generation or factual proof.
+fn rag_context(args) {
+    _object(args,["query","documents","top_k","context_chars"]);
+    _text(args.query,256);_integer(args.top_k,1,8);_integer(args.context_chars,1,8192);
+    if type(args.documents)!="array" or len(args.documents)>64 {throw "invalid document batch";}
+    let docs=[];let originals=map{};let total=0;
+    for document in args.documents {
+        _object(document,["id","title","text"]);_id(document.id);
+        _text(document.title,256);_text(document.text,8192);
+        if map_has(originals,document.id) {throw "duplicate document identifier";}
+        total=total+len(str_to_bytes(document.title))+len(str_to_bytes(document.text));
+        if total>65536 {throw "document byte budget exceeded";}
+        originals[document.id]=document;
+        array_push(docs,map{id:document.id,title:document.title,text:document.text,library:"caller",version:"supplied"});
+    }
+    let ranked=KNOWLEDGE.documentation_search(map{query:args.query,documents:docs,limit:args.top_k});
+    let results=[];let remaining=args.context_chars;
+    for match in ranked.results {
+        if remaining<=0 {break;}
+        let document=originals[match.id];let count=len(document.text);
+        if count>remaining {count=remaining;}
+        // Exact source prefix is cited with scalar offsets; never fabricate an
+        // excerpt when only the title matched. A later caller may fetch more.
+        array_push(results,map{id:match.id,score:match.score,text:str_slice(document.text,0,count),
+            citation:map{document_id:match.id,start:0,end:count,offset_unit:"unicode_scalar"},
+            truncated:count<len(document.text),trusted:false});
+        remaining=remaining-count;
+    }
+    let out=_result("rag_context");out.results=results;out.used_chars=args.context_chars-remaining;
+    out.matched_count=ranked.matched_count;out.omitted_matches=ranked.matched_count-len(results);
+    out.ranking=ranked.ranking;out.snippet_selection="source_prefix";
+    out.answer_generated=false;out.truth_verified=false;
+    return out;
+}
+
+fn skill_inspect(args) {
+    _object(args,["document"]);_text(args.document,65536);
+    let parsed=try SKILLS.parse_document(args.document) catch nil;
+    if parsed==nil {throw "invalid skill document";}
+    let review=try SKILLS.security_review(args.document) catch nil;
+    if review==nil {throw "invalid skill document";}
+    let out=_result("skill_inspect");out.valid=parsed.valid;
+    out.validation_error_count=len(parsed.errors);out.warning_count=len(parsed.warnings);
+    out.body_chars=parsed.body_chars;out.line_count=parsed.line_count;
+    out.findings=review.findings;out.risk=review.risk;
+    out.analysis="bounded-pattern; supported YAML subset";
+    out.semantic_complete=false;out.safe_to_auto_load=false;
+    out.skill_executed=false;out.resources_opened=false;
+    return out;
+}
+fn call_knowledge(tool,args) {
+    if tool=="ai_embed_features" {return embed_features(args);}
+    if tool=="ai_rag_context" {return rag_context(args);}
+    if tool=="ai_skill_inspect" {return skill_inspect(args);}
+    return nil;
+}
+fn implemented_tools() {return ["ai_embed_features","ai_rag_context","ai_skill_inspect"];}
+fn _s(maximum) {return map{type:"string",minLength:1,maxLength:maximum};}
+fn _n(low,high) {return map{type:"integer",minimum:low,maximum:high};}
+fn _o(properties,required) {return map{type:"object",properties:properties,required:required,additionalProperties:false};}
+fn catalog_entries() {
+    let names=implemented_tools();let out=[];
+    let schemas=[_o(map{text:_s(8192),dimensions:_n(16,512)},["text","dimensions"]),
+        _o(map{query:_s(256),documents:map{type:"array",maxItems:64,items:_o(map{id:_s(64),title:_s(256),text:_s(8192)},["id","title","text"])},
+            top_k:_n(1,8),context_chars:_n(1,8192)},["query","documents","top_k","context_chars"]),
+        _o(map{document:_s(65536)},["document"])];
+    let descriptions=[
+        "Generate L2-normalized deterministic Unicode scalar trigram feature vectors locally. Text up to8192 UTF-8 bytes,16..512 dimensions. Supports Greek without stripping it. Lowercase only, no Unicode canonical normalization. Hash collisions possible; NOT neural or semantic model embeddings. Caller content and vectors may be sensitive; no model/network/storage access.",
+        "Retrieve caller-supplied documents by literal query overlap using the shared documentation ranker and assemble bounded source-prefix excerpts with exact Unicode scalar citations. Up to64 documents,65536 combined title/text UTF-8 bytes,8 results,8192 excerpt characters,32 distinct query terms. IDs use ASCII letters,digits,underscore,dot,colon,hyphen. Returns untrusted data; no model answer, factual verification, file lookup or persistence.",
+        "Inspect supplied SKILL.md text through shared PBLang Agent Skills validation and bounded-pattern risk review. Up to65536 UTF-8 bytes. Return counts and fixed findings without body/metadata excerpts. No installation, execution, bundled-resource access, permission grant or automatic trust; a clean pattern review is NOT proof of safety."
+    ];
+    for i len(names) {array_push(out,map{name:names[i],category:"agent-knowledge",profile:"core-code",
+        read_only:true,destructive:false,open_world:false,source:"src/agent_knowledge.sapp",
+        description:descriptions[i],input_schema:schemas[i]});}
+    return out;
+}
+fn functional_records() {
+    let out=[];for entry in catalog_entries() {array_push(out,map{name:entry.name,status:"complete",public_mcp:true,
+        input_schema:entry.input_schema,reason:"bounded offline knowledge helper; content is never authority",
+        evidence_ids:["pb_mcp_agent_knowledge:positive","pb_mcp_agent_knowledge:negative","pb_mcp_agent_knowledge:privacy","pb_mcp_agent_knowledge:transport"]});}
+    return out;
+}
+export call_knowledge,implemented_tools,catalog_entries,functional_records;

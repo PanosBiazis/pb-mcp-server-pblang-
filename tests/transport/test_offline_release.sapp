@@ -10,6 +10,8 @@ import math
 import random
 import sys
 import os
+import re
+import shutil
 from pathlib import Path
 import tempfile
 import tomllib
@@ -34,7 +36,7 @@ class OfflineReleaseTests(unittest.TestCase):
                 release = root / "first"
                 manifest = (release / "SHA256.json").read_bytes()
                 inventory = json.loads(manifest)
-                self.assertEqual(len(inventory), 20)
+                self.assertEqual(len(inventory), 52)
                 self.assertEqual(set(inventory) | {"SHA256.json"},
                                  {p.relative_to(release).as_posix() for p in release.rglob("*") if p.is_file()})
                 lock = tomllib.loads((release / "pblang.lock").read_text())
@@ -51,6 +53,209 @@ class OfflineReleaseTests(unittest.TestCase):
                     self.assertEqual(path.stat().st_mode & 0o077, 0)
             finally:
                 for base, dirs, files in os.walk(root): Path(base).chmod(0o700)
+
+
+class AgentKnowledgeTransportTests(unittest.TestCase):
+    def test_helpers_memory_isolation_privacy_and_reference(self):
+        helper = helper_path("verify_source_graph.py")
+        sys.path.insert(0, str(helper.parent))
+        try:
+            client_spec = importlib.util.spec_from_file_location("agent_mcp_client", helper)
+            clients = importlib.util.module_from_spec(client_spec); client_spec.loader.exec_module(clients)
+        finally: sys.path.pop(0)
+        with tempfile.TemporaryDirectory(prefix="pb-agent-release-test-") as temporary:
+            stage = Path(temporary)
+            supplied = os.environ.get("PB_AGENT_RELEASE_CANDIDATE", "")
+            release = Path(supplied).absolute() if supplied else stage / "release"
+            if not supplied: builder.build(release)
+            first = second = None
+            try:
+                first = clients.Client(release); second = clients.Client(release)
+                init = first.rpc("initialize", {"protocolVersion": "2025-06-18"})["result"]
+                self.assertEqual(init["serverInfo"]["version"], "0.9.0")
+                listing = first.rpc("tools/list", {})["result"]["tools"]
+                self.assertEqual(len(listing), 38)
+                entries = {x["name"]: x for x in listing}
+                for name in ("ai_memory_put", "ai_memory_forget", "ai_memory_clear"):
+                    self.assertFalse(entries[name]["annotations"]["readOnlyHint"])
+                    self.assertTrue(entries[name]["annotations"]["destructiveHint"])
+                def good(name, args, client=None):
+                    result = (client or first).call(name, args)
+                    self.assertFalse(result["isError"], name)
+                    return result["structuredContent"]
+                text = "Ελληνικά δεδομένα"
+                embedded = good("ai_embed_features", dict(text=text, dimensions=32))
+                expected = [0.0] * 32
+                lowered = text.lower(); width = min(3, len(lowered))
+                for start in range(len(lowered)-width+1):
+                    hashed = 17
+                    for char in lowered[start:start+width]: hashed = (hashed*131+ord(char)) % 2147483647
+                    expected[hashed % 32] += 1
+                norm = math.sqrt(sum(x*x for x in expected)); expected = [x/norm for x in expected]
+                for actual, wanted in zip(embedded["vector"], expected): self.assertAlmostEqual(actual, wanted)
+                self.assertFalse(embedded["neural_embedding"])
+                ranked = good("ai_vector_search", dict(query=embedded["vector"], items=[dict(id="self", vector=embedded["vector"])], top_k=1))
+                self.assertEqual(ranked["results"][0]["id"], "self")
+                self.assertAlmostEqual(ranked["results"][0]["score"], 1.0)
+                rag = good("ai_rag_context", dict(query="δεδομένα", documents=[dict(id="source", title="Οδηγός", text=text)], top_k=1, context_chars=8))
+                self.assertEqual(rag["results"][0]["text"], text[:8])
+                self.assertEqual(rag["results"][0]["citation"], dict(document_id="source", start=0, end=8, offset_unit="unicode_scalar"))
+                self.assertFalse(rag["truth_verified"]); self.assertFalse(rag["answer_generated"])
+                skill = good("ai_skill_inspect", dict(document="---\nname: example\ndescription: Example\n---\nSummarize supplied text."))
+                self.assertTrue(skill["valid"]); self.assertFalse(skill["safe_to_auto_load"])
+                risky = good("ai_skill_inspect", dict(document="---\nname: example\ndescription: Example\n---\nsudo PRIVATE_AGENT_CANARY"))
+                self.assertEqual(risky["risk"], "high"); self.assertNotIn("PRIVATE_AGENT_CANARY", json.dumps(risky))
+                workflow = good("ai_workflow_check", dict(steps=[dict(id="a", requires=[]), dict(id="b", requires=["a"])], completed=[]))
+                self.assertEqual(workflow["ready"], ["a"]); self.assertEqual(workflow["pending"], ["b"])
+                evidence = good("ai_evidence_check", dict(sources=["s"], claims=[dict(id="a", sources=["s"]), dict(id="b", sources=[]), dict(id="c", sources=["unknown"])]))
+                self.assertEqual([x["status"] for x in evidence["claims"]], ["cited", "uncited", "unknown_source"])
+                self.assertFalse(evidence["truth_verified"])
+                ns = dict(namespace="example")
+                good("ai_memory_put", dict(**ns, id="note", text=text, replace=False))
+                self.assertEqual(good("ai_memory_status", ns)["record_count"], 1)
+                self.assertEqual(good("ai_memory_status", ns, second)["record_count"], 0)
+                self.assertEqual(good("ai_memory_search", dict(**ns, query="δεδομένα", limit=1))["results"][0]["text"], text)
+                duplicate = first.call("ai_memory_put", dict(**ns, id="note", text="replacement", replace=False))
+                self.assertTrue(duplicate["isError"])
+                self.assertEqual(good("ai_memory_search", dict(**ns, query="δεδομένα", limit=1))["results"][0]["text"], text)
+                self.assertTrue(good("ai_memory_put", dict(**ns, id="note", text="updated", replace=True))["effect_performed"])
+                self.assertTrue(good("ai_memory_forget", dict(**ns, id="note"))["found"])
+                self.assertEqual(good("ai_memory_status", ns)["record_count"], 0)
+                good("ai_memory_put", dict(**ns, id="close", text="session-only", replace=False))
+                for name in ("ai_embed_features", "ai_rag_context", "ai_skill_inspect", "ai_workflow_check", "ai_evidence_check",
+                             "ai_memory_put", "ai_memory_search", "ai_memory_forget", "ai_memory_clear", "ai_memory_status"):
+                    result = first.call(name, {"PRIVATE_AGENT_CANARY_KEY": "PRIVATE_AGENT_CANARY_VALUE"})
+                    self.assertTrue(result["isError"]); self.assertNotIn("PRIVATE_AGENT_CANARY", json.dumps(result))
+                self.assertEqual(good("ai_memory_status", ns)["record_count"], 1, "malformed calls preserve memory")
+                second.close(); second = None
+                first.close(); first = None
+                first = clients.Client(release)
+                self.assertEqual(good("ai_memory_status", ns)["record_count"], 0, "new connection starts empty")
+                good("ai_memory_put", dict(**ns, id="new", text="new session", replace=False))
+                self.assertEqual(good("ai_memory_clear", ns)["removed_count"], 1)
+                self.assertEqual(good("ai_memory_status", ns)["record_count"], 0)
+                self.assertEqual(first.rpc("ping", {})["result"], {})
+            finally:
+                if second is not None: second.close()
+                if first is not None: first.close()
+                for base, dirs, files in os.walk(stage): Path(base).chmod(0o700)
+
+
+class ResearchWindowsTransportTests(unittest.TestCase):
+    def test_source_hidden_review_bounds_privacy_and_recovery(self):
+        # Build from an owned source snapshot, remove it, then use only release
+        # files from the release cwd and an empty environment. Never rename the
+        # working checkouts or claim that the whole host filesystem is hidden.
+        with tempfile.TemporaryDirectory(prefix="pb-research-release-test-") as temporary:
+            stage = Path(temporary); products = stage / "build-sources"
+            project = products / "pb-mcp-server"; language = products / "pblang"
+            candidate = os.environ.get("PB_RESEARCH_RELEASE_CANDIDATE", "")
+            release = Path(candidate).absolute() if candidate else stage / "release"
+            copied = set()
+            def copy_library(name):
+                if name in copied: return
+                copied.add(name)
+                path = Path(name)
+                if path.is_absolute() or ".." in path.parts: raise ValueError("invalid test library")
+                text = (ROOT.parent / "pblang/stdlib" / path).read_text()
+                target = language / "stdlib" / path
+                target.parent.mkdir(parents=True, exist_ok=True); target.write_text(text)
+                for imported in re.findall(r'\bimport\s*\(\s*"([^"\n]+)"\s*\)', text):
+                    if not imported.startswith(("stdlib:", "stdlib/")):
+                        raise ValueError("unexpected fixture import")
+                    copy_library(imported[7:])
+            try:
+                for name in builder.SOURCES + ("src/transport_polyglot.sapp", "transport/stdio_guard.sapp"):
+                    target = project / name; target.parent.mkdir(parents=True, exist_ok=True)
+                    text = (ROOT / name).read_text(); target.write_text(text)
+                    for imported in re.findall(r'\bimport\s*\(\s*"([^"\n]+)"\s*\)', text):
+                        if imported.startswith(("stdlib:", "stdlib/")): copy_library(imported[7:])
+                for name in ("polyglot_build.sapp", "portable_lock.sapp", "compiler/tokenizer.sapp", "compiler/parser.sapp",
+                             "ui_form_check.sapp", "ui_form_delphi_dfm.sapp", "ui_document.sapp", "ui_form_web_document.sapp", "html.sapp"):
+                    copy_library(name)
+                for name in ("tools/pblock.sapp", "target/release/pblang"):
+                    target = language / name; target.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(ROOT.parent / "pblang" / name, target)
+                report = builder.build(release, products)
+                self.assertEqual(report["files"], 52)
+                shutil.rmtree(products)
+                self.assertFalse(products.exists())
+                inventory = json.loads((release / "SHA256.json").read_text())
+                for name in ("research_windows", "research_observations", "units", "sample_series"):
+                    self.assertIn("stdlib/" + name + ".sapp", inventory)
+                self.assertNotIn("stdlib/secure_file.sapp", inventory)
+                self.assertNotIn("stdlib/http.sapp", inventory)
+                lock = tomllib.loads((release / "pblang.lock").read_text())
+                self.assertEqual(lock["dependencies"]["stdlib"]["path"], "stdlib")
+                self.assertNotIn(str(stage), (release / "pblang.lock").read_text())
+                helper = helper_path("verify_source_graph.py")
+                sys.path.insert(0, str(helper.parent))
+                try:
+                    client_spec = importlib.util.spec_from_file_location("research_mcp_client", helper)
+                    client_module = importlib.util.module_from_spec(client_spec); client_spec.loader.exec_module(client_module)
+                finally: sys.path.pop(0)
+                client = client_module.Client(release)
+                try:
+                    initialized = client.rpc("initialize", {"protocolVersion": "2025-06-18"})["result"]
+                    self.assertEqual(initialized["serverInfo"]["version"], "0.9.0")
+                    listed = client.rpc("tools/list", {})["result"]["tools"]
+                    self.assertEqual(len(listed), 38)
+                    descriptors = [x for x in listed if x["name"] == "research_windows_review"]
+                    self.assertEqual(len(descriptors), 1)
+                    schema = descriptors[0]["inputSchema"]
+                    self.assertEqual(schema["required"], ["review_json"])
+                    self.assertFalse(schema["additionalProperties"])
+                    self.assertEqual(schema["properties"]["review_json"]["maxLength"], 262144)
+                    document = dict(spec=dict(value_unit="degF", summary_unit="degC", value_mode="absolute", time_unit="min", timebase="relative"),
+                                    rows=[dict(subject=64, time=0, value=68), dict(subject=64, time=1, value=None),
+                                          dict(subject=64, time=3, value=77), dict(subject=2, time=3, value=None), dict(subject=64, time=4, value=86)],
+                                    grid=dict(start=0, duration=1, count=4))
+                    def review(value): return client.call("research_windows_review", dict(review_json=json.dumps(value, separators=(",", ":"))))
+                    good = review(document); self.assertFalse(good["isError"])
+                    value = good["structuredContent"]
+                    self.assertEqual(value["state_counts"], dict(empty=1, all_missing=1, partial=1, observed=1))
+                    self.assertEqual(value["included_rows"], 4); self.assertEqual(value["after_rows"], 1)
+                    self.assertEqual(value["windows"][0]["metrics"]["mean"], 20)
+                    self.assertEqual(value["windows"][3]["metrics"]["mean"], 25)
+                    self.assertEqual(value["grid"]["duration_seconds"], 60)
+                    for key in ("contains_rows", "contains_subject_ids", "contains_observation_times", "acquisition_performed", "monitoring_started", "safe_to_log", "authoritative", "permission_granted"):
+                        self.assertFalse(value[key])
+                    self.assertEqual(value["data_source"], "caller_supplied")
+                    rendered = json.dumps(good)
+                    for key in ('"subject":', '"time":', '"rows":', '"value":'): self.assertNotIn(key, rendered)
+                    maximum = copy.deepcopy(document)
+                    maximum["spec"] = dict(value_unit="m", summary_unit="m", value_mode="difference", time_unit="s", timebase="relative")
+                    maximum["rows"] = [dict(subject=1, time=i, value=i) for i in range(256)]
+                    maximum["grid"] = dict(start=0, duration=8, count=32)
+                    result = review(maximum); self.assertFalse(result["isError"])
+                    self.assertEqual(result["structuredContent"]["included_rows"], 256)
+                    self.assertEqual(result["structuredContent"]["state_counts"]["observed"], 32)
+                    encoded = json.dumps(document, separators=(",", ":"))
+                    boundary = encoded + " " * (262144 - len(encoded.encode()))
+                    self.assertFalse(client.call("research_windows_review", dict(review_json=boundary))["isError"])
+                    bad_documents = []
+                    for field, invalid in (("count", 33), ("duration", 0), ("count", True), ("PRIVATE_RESEARCH_CANARY_KEY", "PRIVATE_RESEARCH_CANARY_VALUE")):
+                        bad = copy.deepcopy(document); bad["grid"][field] = invalid; bad_documents.append(bad)
+                    bad = copy.deepcopy(maximum); bad["rows"].append(dict(subject=1, time=256, value=1)); bad_documents.append(bad)
+                    bad = copy.deepcopy(document); bad["rows"][-1]["value"] = "PRIVATE_RESEARCH_CANARY_VALUE"; bad_documents.append(bad)
+                    for bad in bad_documents:
+                        result = review(bad); self.assertTrue(result["isError"])
+                        self.assertNotIn("structuredContent", result); self.assertNotIn("PRIVATE_RESEARCH_CANARY", json.dumps(result))
+                    for bad in (dict(review_json=encoded, PRIVATE_RESEARCH_CANARY_KEY="PRIVATE_RESEARCH_CANARY_VALUE"),
+                                dict(review_json="{PRIVATE_RESEARCH_CANARY"), dict(review_json="é" * 131073),
+                                dict(review_json=" " * 262145), dict(review_json="[" * 10 + "0" + "]" * 10),
+                                dict(review_json='{"spec":{},"spec":{},"rows":[],"grid":{}}')):
+                        result = client.call("research_windows_review", bad); self.assertTrue(result["isError"])
+                        self.assertNotIn("PRIVATE_RESEARCH_CANARY", json.dumps(result))
+                    self.assertEqual(review(document), good)
+                    self.assertEqual(client.rpc("ping", {})["result"], {})
+                finally: client.close()
+                print(json.dumps(dict(research_transport="passed", source_snapshot_removed=True,
+                                      requests=client.identifier, tools=38, version="0.9.0",
+                                      candidate=str(release) if candidate else "temporary-removed",
+                                      release=report)), flush=True)
+            finally:
+                for base, dirs, files in os.walk(stage): Path(base).chmod(0o700)
 
 
 class NeuralTrainingTests(unittest.TestCase):

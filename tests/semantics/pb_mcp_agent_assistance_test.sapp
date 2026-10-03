@@ -1,0 +1,126 @@
+let A=import("src/agent_assistance.sapp");
+fn workflow(args) {return A.call_assistance("ai_workflow_check",args);}
+fn evidence(args) {return A.call_assistance("ai_evidence_check",args);}
+fn refused(name,args) {
+    assert((try A.call_assistance(name,args) catch nil)==nil,"invalid whole request rejected");
+}
+fn rejected_workflow(args) {refused("ai_workflow_check",args);}
+fn rejected_evidence(args) {refused("ai_evidence_check",args);}
+fn expect_false(value,message) {if value {throw message;}}
+fn flags(result) {
+    assert(result.native_pblang and result.data_source=="caller_supplied","native caller computation");
+    for key in ["effects_performed","permission_granted","instructions_from_data","safe_to_log","network_used","model_loaded"] {
+        expect_false(result[key],"bounded no-authority flags");
+    }
+}
+// pb_mcp_agent_assistance:positive
+let steps=[map{id:"deliver",requires:["review"]},map{id:"draft",requires:[]},
+    map{id:"review",requires:["draft"]},map{id:"independent",requires:[]}];
+let request=map{steps:steps,completed:["draft"]};let before=json_stringify(request);
+let result=workflow(request);flags(result);
+assert(result.ready==["review","independent"] and result.pending==["deliver"]
+    and result.completed==["draft"] and not result.finished,"input order and direct prerequisite readiness");
+assert(not result.execution_performed and not result.completion_verified,"completion is caller declaration");
+let finished=workflow(map{steps:steps,completed:["independent","review","draft","deliver"]});
+assert(finished.finished and finished.ready==[] and finished.pending==[]
+    and finished.completed==["deliver","draft","review","independent"],"finished output in step order");
+assert(workflow(map{steps:[],completed:[]}).finished,"empty workflow is finished");
+result.ready[0]="changed";
+assert(json_stringify(request)==before and workflow(request).ready[0]=="review","no input mutation or retained result state");
+let cited=map{sources:["s1","s2"],claims:[map{id:"c1",sources:["s2","s1"]},
+    map{id:"c2",sources:[]},map{id:"c3",sources:["missingB","s1","missingA"]},
+    map{id:"c4",sources:["missingA"]}]};
+let evidence_before=json_stringify(cited);let review=evidence(cited);flags(review);
+assert(review.claims==[map{id:"c1",status:"cited",missing_sources:[]},
+    map{id:"c2",status:"uncited",missing_sources:[]},
+    map{id:"c3",status:"unknown_source",missing_sources:["missingB","missingA"]},
+    map{id:"c4",status:"unknown_source",missing_sources:["missingA"]}],"presence statuses and stable missing order");
+assert(review.missing_sources==["missingB","missingA"] and not review.truth_verified
+    and not review.source_contents_checked,"deduplicated missing sources, no truth claim");
+review.claims[0].id="changed";
+assert(json_stringify(cited)==evidence_before and evidence(cited).claims[0].id=="c1","detached output");
+assert(evidence(map{sources:[],claims:[]}).claims==[],"empty citation input");
+// pb_mcp_agent_assistance:negative
+for bad in [nil,true,[],map{},map{steps:[],completed:[],extra:true},map{steps:nil,completed:[]},
+    map{steps:[],completed:nil},map{steps:[map{id:"a"}],completed:[]},
+    map{steps:[map{id:"a",requires:[],extra:true}],completed:[]},
+    map{steps:[map{id:"a",requires:nil}],completed:[]},
+    map{steps:[map{id:"a",requires:[]},map{id:"a",requires:[]}],completed:[]},
+    map{steps:[map{id:"a",requires:["a"]}],completed:[]},
+    map{steps:[map{id:"a",requires:["missing"]}],completed:[]},
+    map{steps:steps,completed:["draft","draft"]},map{steps:steps,completed:["missing"]},
+    map{steps:steps,completed:["review"]},map{steps:steps,completed:["deliver","review"]}] {
+    rejected_workflow(bad);
+}
+let cycle=[map{id:"a",requires:["b"]},map{id:"b",requires:["c"]},map{id:"c",requires:["a"]}];
+rejected_workflow(map{steps:cycle,completed:[]});
+rejected_workflow(map{steps:cycle,completed:["a","b","c"]});
+let disconnected=[map{id:"ready",requires:[]},map{id:"a",requires:["b"]},map{id:"b",requires:["a"]}];
+rejected_workflow(map{steps:disconnected,completed:["ready"]});
+rejected_workflow(map{steps:[map{id:"a",requires:[]},map{id:"b",requires:["a","a"]}],completed:["a"]});
+for bad in [nil,[],map{},map{sources:[],claims:[],extra:true},map{sources:nil,claims:[]},
+    map{sources:[],claims:nil},map{sources:["s","s"],claims:[]},
+    map{sources:[],claims:[map{id:"a"}]},map{sources:[],claims:[map{id:"a",sources:[],extra:true}]},
+    map{sources:[],claims:[map{id:"a",sources:nil}]},
+    map{sources:[],claims:[map{id:"a",sources:[]},map{id:"a",sources:[]}]},
+    map{sources:[],claims:[map{id:"a",sources:["missing","missing"]}]}] {rejected_evidence(bad);}
+for id in [nil,true,1,[],map{},"","white space","line\n","abc\n","abc\r\n","abc\t","é","a/b",str_repeat("a",65)] {
+    rejected_workflow(map{steps:[map{id:id,requires:[]}],completed:[]});
+    rejected_workflow(map{steps:[map{id:"a",requires:[id]}],completed:[]});
+    rejected_workflow(map{steps:[],completed:[id]});
+    rejected_evidence(map{sources:[id],claims:[]});
+    rejected_evidence(map{sources:[],claims:[map{id:id,sources:[]}]});
+    rejected_evidence(map{sources:[],claims:[map{id:"a",sources:[id]}]});
+}
+// pb_mcp_agent_assistance:bounds
+let maximal_id=str_repeat("a",64);
+assert(workflow(map{steps:[map{id:maximal_id,requires:[]}],completed:[]}).ready==[maximal_id],"exact ID bound");
+assert(evidence(map{sources:["A_z-0.:"],claims:[map{id:maximal_id,sources:["A_z-0.:"]}]}).claims[0].status=="cited","ASCII alphabet");
+let chain=[];let complete=[];
+for i len(range(0,64)) {
+    let deps=if i==0 {[]} else {["step"+str(i-1)]};
+    chain[len(chain)]=map{id:"step"+str(i),requires:deps};complete[len(complete)]="step"+str(i);
+}
+assert(workflow(map{steps:chain,completed:complete}).finished,"64-step reverse closure boundary");
+let reverse=[];for i len(chain) {reverse[len(reverse)]=chain[63-i];}
+assert(workflow(map{steps:reverse,completed:[]}).ready==["step0"],"maximum closure passes for reverse chain");
+chain[len(chain)]=map{id:"extra",requires:[]};rejected_workflow(map{steps:chain,completed:[]});
+complete[len(complete)]="extra";rejected_workflow(map{steps:[],completed:complete});
+let roots=[];let graph=[];
+for i 16 {let id="root"+str(i);roots[len(roots)]=id;graph[len(graph)]=map{id:id,requires:[]};}
+for i 16 {graph[len(graph)]=map{id:"leaf"+str(i),requires:roots};}
+assert(len(workflow(map{steps:graph,completed:roots}).ready)==16,"256 edge boundary");
+graph[len(graph)]=map{id:"extra",requires:["root0"]};rejected_workflow(map{steps:graph,completed:[]});
+let sources=[];let claims=[];
+for i 128 {sources[len(sources)]="s"+str(i);claims[len(claims)]=map{id:"c"+str(i),sources:[]};}
+assert(len(evidence(map{sources:sources,claims:claims}).claims)==128,"128 source and claim boundary");
+let dense=[];for i 8 {dense[len(dense)]=map{id:"c"+str(i),sources:sources};}
+assert(evidence(map{sources:sources,claims:dense}).claims[7].status=="cited","1024 link boundary");
+dense[len(dense)]=map{id:"extra",sources:["s0"]};rejected_evidence(map{sources:sources,claims:dense});
+sources[len(sources)]="extra";rejected_evidence(map{sources:sources,claims:[]});
+rejected_evidence(map{sources:[],claims:[map{id:"a",sources:sources}]});
+claims[len(claims)]=map{id:"extra",sources:[]};rejected_evidence(map{sources:[],claims:claims});
+rejected_workflow(map{steps:[map{id:"a",requires:sources}],completed:[]});
+// pb_mcp_agent_assistance:privacy
+// Malformed data is rejected even when it follows otherwise ready/cited items.
+rejected_workflow(map{steps:[map{id:"ready",requires:[]},
+    map{id:"hidden",requires:[],PRIVATE_ASSISTANCE_CANARY:"PRIVATE_ASSISTANCE_CANARY"}],completed:["ready"]});
+rejected_evidence(map{sources:["s1"],claims:[map{id:"ok",sources:["s1"]},
+    map{id:"hidden",sources:[],PRIVATE_ASSISTANCE_CANARY:"PRIVATE_ASSISTANCE_CANARY"}]});
+rejected_evidence(map{sources:["PRIVATE_ASSISTANCE_CANARY\n"],claims:[]});
+assert(not workflow(request).safe_to_log and not evidence(cited).safe_to_log,"valid identifiers remain caller-private data");
+assert(A.call_assistance("unknown",nil)==nil,"nonmatching name does not dispatch");
+let entries=A.catalog_entries();let records=A.functional_records();
+assert(A.implemented_tools()==["ai_workflow_check","ai_evidence_check"] and len(entries)==2 and len(records)==2,"two tool inventory");
+for i 2 {
+    assert(entries[i].read_only and not entries[i].destructive and not entries[i].open_world,"read-only annotations");
+    assert(not entries[i].input_schema.additionalProperties and records[i].status=="complete"
+        and records[i].input_schema==entries[i].input_schema,"closed matching catalog contract");
+}
+assert(entries[0].input_schema.properties.steps.maxItems==64
+    and not entries[0].input_schema.properties.steps.items.additionalProperties
+    and entries[0].input_schema.properties.completed.uniqueItems,"workflow schema bounds");
+assert(entries[1].input_schema.properties.sources.maxItems==128
+    and entries[1].input_schema.properties.claims.items.properties.sources.maxItems==128
+    and not entries[1].input_schema.properties.claims.items.additionalProperties,"evidence schema bounds");
+print "pb_mcp_agent_assistance_pass";

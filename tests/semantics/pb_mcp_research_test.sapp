@@ -1,0 +1,84 @@
+let T=import("src/research_tools.sapp");
+let P=import("src/offline_protocol.sapp");
+let W=import("stdlib:research_windows.sapp");
+fn expect_false(value,message) {if value {throw message;}}
+fn encoded(spec,rows,grid) {return map{review_json:json_stringify(map{spec:spec,rows:rows,grid:grid})};}
+fn call(args) {return T.call_research("research_windows_review",args);}
+fn protocol(args) {return P.handle(map{jsonrpc:"2.0",id:1,method:"tools/call",params:map{name:"research_windows_review",arguments:args}});}
+fn rejected(args) {
+    assert((try call(args) catch nil)==nil,"invalid input refuses whole review");
+    let reply=protocol(args);
+    if map_has(reply,"result") {
+        assert(reply.result.isError and not map_has(reply.result,"structuredContent"),"no partial statistics on refusal");
+    } else {assert(map_has(reply,"error"),"invalid request rejected before dispatch");}
+    assert(not str_contains(json_stringify(reply),"PRIVATE_RESEARCH_CANARY"),"fixed private diagnostic");
+}
+let spec=map{value_unit:"degF",summary_unit:"degC",value_mode:"absolute",time_unit:"min",timebase:"relative"};
+let rows=[map{subject:64,time:0,value:68},map{subject:64,time:1,value:nil},
+    map{subject:64,time:3,value:77},map{subject:2,time:3,value:nil},map{subject:64,time:4,value:86}];
+let grid=map{start:0,duration:1,count:4};
+let args=encoded(spec,rows,grid);let before=json_stringify([spec,rows,grid,args]);
+let review=call(args);let canonical=W.review(spec,rows,grid);
+// pb_mcp_research:canonical
+for key in map_keys(canonical) {assert(json_stringify(review[key])==json_stringify(canonical[key]),"canonical shared output: "+key);}
+assert(review.included_rows==4 and review.after_rows==1 and review.before_rows==0,"final boundary excluded");
+assert(review.state_counts==map{observed:1,all_missing:1,empty:1,partial:1},"all four states");
+assert(review.windows[0].metrics.mean==20 and review.windows[3].metrics.mean==25,"shared unit conversion");
+assert(review.data_source=="caller_supplied" and review.native_pblang and not review.authoritative
+    and not review.effects_performed and not review.permission_granted,"bounded computation has no authority");
+for flag in ["contains_rows","contains_subject_ids","contains_observation_times","acquisition_performed",
+    "monitoring_started","safe_to_log","expected_cadence_verified","coverage_verified","scientific_validity_verified"] {
+    expect_false(review[flag],"honest research limitations");
+}
+let rendered=json_stringify(review);
+for field in ["\"subject\":","\"time\":","\"rows\":","\"value\":"] {expect_false(str_contains(rendered,field),"no raw observation field");}
+let reply=protocol(args);assert(not reply.result.isError and json_stringify(reply.result.structuredContent)==rendered,"offline computation parity");
+review.windows[0].metrics.mean=99;review.overall.method.summary_unit="changed";
+assert(json_stringify([spec,rows,grid,args])==before and call(args).windows[0].metrics.mean==20,"detached output and unchanged input");
+let empty=call(encoded(spec,[],grid));assert(empty.state_counts.empty==4 and empty.overall.mean==nil,"empty input is explicit");
+let many=[];for i in range(0,256) {push(many,map{subject:1,time:i,value:i});}
+let seconds=map{value_unit:"m",summary_unit:"m",value_mode:"difference",time_unit:"s",timebase:"relative"};
+let maximal=encoded(seconds,many,map{start:0,duration:8,count:32});
+assert(call(maximal).included_rows==256 and call(maximal).state_counts.observed==32,"row/window maxima");
+// pb_mcp_research:bounds-privacy
+push(many,map{subject:1,time:256,value:0});rejected(encoded(seconds,many,grid));
+for bad in [nil,[],map{},map{review_json:nil},map{review_json:map{}},
+    map{review_json:args.review_json,PRIVATE_RESEARCH_CANARY:"PRIVATE_RESEARCH_CANARY_VALUE"},map{review_json:str_repeat(" ",262145)},
+    map{review_json:str_repeat("é",131073)}] {rejected(bad);}
+for text in ["{PRIVATE_RESEARCH_CANARY","null","[]","{}", "{\"spec\":{},\"spec\":{},\"rows\":[],\"grid\":{}}",
+    str_repeat("[",10)+"0"+str_repeat("]",10),str_repeat("\n",8193),
+    str_replace_all(args.review_json,"\"subject\":64","\"subject\":64,\"subject\":64"),
+    str_replace_all(args.review_json,"\"value\":68","\"value\":NaN"),
+    str_replace_all(args.review_json,"\"value\":68","\"value\":1e999") ] {rejected(map{review_json:text});}
+let boundary=args.review_json+str_repeat(" ",262144-len(args.review_json));
+assert(call(map{review_json:boundary}).included_rows==4,"exact document byte boundary accepted");
+let document=map{spec:spec,rows:rows,grid:grid,PRIVATE_RESEARCH_CANARY:true};
+rejected(map{review_json:json_stringify(document)});
+for bad in [map{start:0,duration:0,count:1},map{start:0,duration:1,count:33},
+    map{start:0,duration:1,count:1.5},map{start:0,duration:1,count:true},
+    map{start:0,duration:1,count:1,PRIVATE_RESEARCH_CANARY:true},map{start:1000000000,duration:0.000000000001,count:1}] {
+    rejected(encoded(seconds,[],bad));
+}
+for bad in [map{subject:0,time:0,value:1},map{subject:65,time:0,value:1},map{subject:1.5,time:0,value:1},
+    map{subject:true,time:0,value:1},map{subject:"PRIVATE_RESEARCH_CANARY",time:0,value:1},
+    map{subject:1,time:-1,value:1},map{subject:1,time:1000000001,value:1},
+    map{subject:1,time:0,value:1000000001},map{subject:1,time:0,value:true},
+    map{subject:1,time:0,value:1,PRIVATE_RESEARCH_CANARY:true}] {rejected(encoded(seconds,[bad],grid));}
+rejected(encoded(seconds,[map{subject:1,time:10,value:1},map{subject:1,time:9,value:2}],grid));
+rejected(encoded(seconds,[map{subject:1,time:0,value:1},map{subject:1,time:0,value:2}],grid));
+rejected(encoded(seconds,[map{subject:1,time:10,value:"PRIVATE_RESEARCH_CANARY"}],grid));
+for field in ["value_unit","summary_unit","value_mode","time_unit","timebase","PRIVATE_RESEARCH_CANARY"] {
+    let broken=json_parse(json_stringify(spec));broken[field]="PRIVATE_RESEARCH_CANARY";rejected(encoded(broken,[],grid));
+}
+assert(T.call_research("unknown",nil)==nil,"unrelated tool not dispatched");
+let schema=T.catalog_entries()[0].input_schema;
+assert(schema.required==["review_json"] and not schema.additionalProperties
+    and schema.properties.review_json.type=="string" and schema.properties.review_json.maxLength==262144,"closed bounded schema");
+let listing=P.handle(map{jsonrpc:"2.0",id:2,method:"tools/list",params:map{}}).result.tools;let count=0;
+for item in listing {if item.name=="research_windows_review" {
+    count=count+1;assert(json_stringify(item.inputSchema)==json_stringify(schema),"offline schema agreement");
+    assert(item.annotations.readOnlyHint and not item.annotations.destructiveHint and not item.annotations.openWorldHint,"offline effect annotations");
+}}
+assert(count==1 and len(listing)==38,"fixed 38-tool listing");
+assert(not protocol(args).result.isError,"invalid inputs do not poison subsequent review");
+print "pb_mcp_research_pass";

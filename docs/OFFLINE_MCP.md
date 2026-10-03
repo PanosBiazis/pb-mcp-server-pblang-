@@ -10,7 +10,7 @@ The normal server also has a separate, explicitly enabled
 [live documentation adapter](DOCUMENTATION_RETRIEVAL.md); it is outside this
 offline profile.
 
-Twenty-six independently implemented PBLang tools are available in the normal server
+Twenty-eight independently implemented PBLang tools are available in the normal server
 catalog and through `tools/offline_stdio.sapp`. The latter uses the fixed protocol/knowledge/neural modules and lazily loads
 `src/source_graph.sapp` plus two self-hosted compiler modules for AST extraction.
 See [SOURCE_GRAPH.md](SOURCE_GRAPH.md). It does not
@@ -73,7 +73,7 @@ text grants permissions or overrides client instructions.
 ## Direct stdio profile (superseded for the Codex installation)
 
 The historical direct profile used three modules, an entrypoint and the retained
-runtime without package dependencies. The current twenty-six-tool release uses
+runtime without package dependencies. The current twenty-eight-tool release uses
 `tools/build_offline_release.sapp`, including a fixed compiler dependency and
 portable lock; see GUARDED_STDIO.md.
 It runs PBLang source on the retained host; it is not a Rust-free runtime.
@@ -91,7 +91,7 @@ installation now uses the guarded profile described in GUARDED_STDIO.md:
 
 This is one command; placeholders are replaced by local absolute paths during
 installation. Do not use `--allow-all` or inherit legacy effect-enabling
-variables. The server-owned twenty-six-name allowlist covers discovery and calls;
+variables. The server-owned twenty-eight-name allowlist covers discovery and calls;
 client-side filtering alone is not an authorization boundary. No principal is
 read from the environment. Unknown methods/tools, malformed IDs, additional
 tool properties and unsupported shapes fail without echoing argument values
@@ -189,3 +189,24 @@ Connectivity, touch/pen, NFC, tenant metrics and optional per-process policies:
 blocked live device adapters are outside the offline package.
 
 `module_contract_plan` validates caller-supplied composition declarations using the shared PBLang resolver. It never loads modules or grants runtime capabilities; see [MODULARITY_TOOLS.md](MODULARITY_TOOLS.md).
+
+`research_windows_review` computes caller-supplied relative-time window statistics through the shared PBLang research core (up to 256 rows/32 windows). It returns aggregate statistics and relative grid boundaries, with no raw rows or subject IDs and no acquisition or monitoring; see [RESEARCH_WINDOWS_TOOLS.md](RESEARCH_WINDOWS_TOOLS.md). Offline package 0.9.0 advertises 38 tools, including the ten agent helpers below.
+
+## Agent helpers (0.9.0)
+
+- [Features, RAG context and skills](AGENT_KNOWLEDGE.md): `ai_embed_features`,
+  `ai_rag_context`, `ai_skill_inspect`. Pure computation on supplied content.
+- [Explicit session memory](AGENT_MEMORY.md): `ai_memory_put`, `ai_memory_search`,
+  `ai_memory_forget`, `ai_memory_clear`, `ai_memory_status`. State belongs to one
+  guarded process and disappears on disconnect/cancellation/restart.
+- [Workflow and evidence checks](AGENT_ASSISTANCE.md): `ai_workflow_check`,
+  `ai_evidence_check`. Declared dependencies/citations, never execution or truth.
+
+The three memory mutation tools have readOnlyHint=false/destructiveHint=true.
+The full multi-user router excludes all five process-memory tools; caller-supplied
+namespace labels are NOT tenant authentication. Use a separate local process for
+each client/user. Explicit session mutations are the sole stateful additions to
+this profile; no content is written to disk or exported to a provider.
+
+Reconnection loads a newly installed package. An already running older client
+process continues its pinned version; it is not silently restarted.

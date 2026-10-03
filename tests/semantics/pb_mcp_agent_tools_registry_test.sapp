@@ -1,0 +1,53 @@
+fn is_false(value) {if value {return false;}return true;}
+let C=import("src/catalog.sapp");
+let R=import("src/router.sapp");
+let F=import("src/functional_registry.sapp");
+let P=import("src/mcp_protocol.sapp");
+let O=import("src/offline_protocol.sapp");
+let K=import("src/agent_knowledge.sapp");
+let A=import("src/agent_assistance.sapp");
+let M=import("src/agent_memory.sapp");
+let samples=[
+    map{name:"ai_embed_features",args:map{text:"Greek Ελληνικά",dimensions:16}},
+    map{name:"ai_rag_context",args:map{query:"data",documents:[map{id:"one",title:"data",text:"supplied data"}],top_k:1,context_chars:5}},
+    map{name:"ai_skill_inspect",args:map{document:"---\nname: example\ndescription: Example\n---\nSummarize supplied text."}},
+    map{name:"ai_workflow_check",args:map{steps:[map{id:"read",requires:[]},map{id:"write",requires:["read"]}],completed:[]}},
+    map{name:"ai_evidence_check",args:map{sources:["source"],claims:[map{id:"claim",sources:["source"]}]}}
+];
+fn request(name,args) {return map{jsonrpc:"2.0",id:1,method:"tools/call",params:map{name:name,arguments:args}};}
+for sample in samples {
+    let entry=C.find_tool(sample.name);
+    assert(entry.public_mcp and entry.functional_status=="complete" and entry.read_only,"pure public catalog");
+    assert(R.multi_user_classification(sample.name)=="stateless","stateless positive admission");
+    let routed=R.call(sample.name,sample.args);let full=P.handle(request(sample.name,sample.args));let offline=O.handle(request(sample.name,sample.args));
+    assert(routed.ok and is_false(full.value.result.isError) and is_false(offline.result.isError),"routed calls execute");
+    assert(json_stringify(routed.value)==json_stringify(offline.result.structuredContent) and
+        json_stringify(routed.value)==json_stringify(full.value.result.structuredContent),"all protocol output parity");
+}
+let names=K.implemented_tools();
+for name in A.implemented_tools() {push(names,name);}
+for name in M.implemented_tools() {push(names,name);}
+for name in names {
+    let bad=map{PRIVATE_CANARY_KEY:"PRIVATE_CANARY_VALUE"};
+    let validated=F.validate_arguments(name,bad);
+    assert(is_false(validated.ok) and validated.error=="Invalid agent tool arguments","fixed schema errors");
+    for response in [P.handle(request(name,bad)),O.handle(request(name,bad)),R.call(name,bad)] {
+        assert(is_false(str_contains(json_stringify(response),"PRIVATE_CANARY")),"private keys and values not reflected");
+    }
+}
+for name in M.implemented_tools() {
+    assert(R.multi_user_classification(name)=="process-session" and is_false(R.multi_user_available(name)),"never expose process memory as tenant-safe");
+}
+let listing=O.handle(map{jsonrpc:"2.0",id:2,method:"tools/list",params:map{}}).result.tools;
+assert(len(listing)==38,"fixed offline inventory");
+for tool in listing {
+    if tool.name=="ai_memory_put" or tool.name=="ai_memory_forget" or tool.name=="ai_memory_clear" {
+        assert(is_false(tool.annotations.readOnlyHint) and tool.annotations.destructiveHint,"memory mutation annotations");
+    }
+}
+let put=O.handle(request("ai_memory_put",map{namespace:"registry",id:"one",text:"session data",replace:false}));
+assert(is_false(put.result.isError),"explicit memory put");
+let found=O.handle(request("ai_memory_search",map{namespace:"registry",query:"session",limit:1}));
+assert(is_false(found.result.isError) and len(found.result.structuredContent.results)==1,"retained worker memory");
+assert(is_false(O.handle(request("ai_memory_clear",map{namespace:"registry"})).result.isError),"explicit cleanup");
+print "agent tools registry/protocol/privacy/session admission: PASS";
