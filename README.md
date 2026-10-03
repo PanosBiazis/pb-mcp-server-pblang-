@@ -1,5 +1,7 @@
 <img src="assets/brand/icon.svg" width="80" height="80" alt="PB-MCP icon" />
 
+The local offline profile now includes four [bounded native archive tools](docs/ARCHIVE_TOOLS.md): standard ZIP packing, full verification/listing, unpacking to named bytes and inert byte previews. No implicit filesystem effects.
+
 # pb-mcp-server for pblang
 
 Current security, functional-completeness, and dual-implementation evidence is

@@ -1,0 +1,27 @@
+let A=import("src/archive_tools.sapp");
+let P=import("src/offline_protocol.sapp");
+fn expect(value,message) { if not value { throw message; } }
+fn rejected(fnvalue) { return try { fnvalue(); false } catch true; }
+let input=map{files:[map{name:"folder/",data_base64:""},map{name:"folder/b.bin",data_base64:"AID/"}],mode:"fast"};
+let packed=A.call_archive("archive_pack",input);
+let report=A.call_archive("archive_inspect",map{data_base64:packed.data_base64});
+expect(report.verified and report.total_bytes==3 and len(report.entries)==2,"inspect binary tree");
+let unpacked=A.call_archive("archive_unpack",map{data_base64:packed.data_base64});
+expect(unpacked.files[1].data_base64=="AID/" and unpacked.files[0].directory,"unpack exact");
+let preview=A.call_archive("archive_view",map{data_base64:packed.data_base64,name:"folder/b.bin",max_bytes:1});
+expect(preview.data_base64=="AA==" and preview.truncated,"view prefix");
+expect(rejected(fn(){A.call_archive("archive_pack",map{files:[map{name:"../escape",data_base64:""}]});}),"reject traversal");
+expect(rejected(fn(){A.call_archive("archive_pack",map{files:[map{name:"a",data_base64:"AB=="}]});}),"canonical base64");
+expect(rejected(fn(){A.call_archive("archive_view",map{data_base64:packed.data_base64,name:"folder/b.bin",max_bytes:-1});}),"negative preview");
+expect(rejected(fn(){A.call_archive("archive_unpack",map{data_base64:packed.data_base64,dest:"unexpected"});}),"no filesystem option");
+let listing=P.handle(map{jsonrpc:"2.0",id:1,method:"tools/list"});
+let count=0;
+for i len(listing.result.tools) { if str_starts_with(listing.result.tools[i].name,"archive_") { count=count+1; } }
+expect(count==4,"four exposed tools");
+for name in ["archive_inspect","archive_unpack"] {
+    let result=P.handle(map{jsonrpc:"2.0",id:2,method:"tools/call",params:map{name:name,arguments:map{data_base64:packed.data_base64}}});
+    expect(not result.result.isError and result.result.structuredContent.verified,"MCP success");
+}
+let bad=P.handle(map{jsonrpc:"2.0",id:3,method:"tools/call",params:map{name:"archive_inspect",arguments:map{data_base64:"private-text"}}});
+expect(bad.result.isError and not str_contains(json_stringify(bad),"private-text"),"generic errors do not echo input");
+print "pb_mcp_archive_native_pass";
