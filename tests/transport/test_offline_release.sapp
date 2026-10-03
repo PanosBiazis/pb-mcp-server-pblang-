@@ -36,7 +36,7 @@ class OfflineReleaseTests(unittest.TestCase):
                 release = root / "first"
                 manifest = (release / "SHA256.json").read_bytes()
                 inventory = json.loads(manifest)
-                self.assertEqual(len(inventory), 54)
+                self.assertEqual(len(inventory), 55)
                 self.assertEqual(set(inventory) | {"SHA256.json"},
                                  {p.relative_to(release).as_posix() for p in release.rglob("*") if p.is_file()})
                 lock = tomllib.loads((release / "pblang.lock").read_text())
@@ -72,9 +72,9 @@ class AgentKnowledgeTransportTests(unittest.TestCase):
             try:
                 first = clients.Client(release); second = clients.Client(release)
                 init = first.rpc("initialize", {"protocolVersion": "2025-06-18"})["result"]
-                self.assertEqual(init["serverInfo"]["version"], "0.10.0")
+                self.assertEqual(init["serverInfo"]["version"], "0.11.0")
                 listing = first.rpc("tools/list", {})["result"]["tools"]
-                self.assertEqual(len(listing), 40)
+                self.assertEqual(len(listing), 41)
                 entries = {x["name"]: x for x in listing}
                 for name in ("ai_memory_put", "ai_memory_forget", "ai_memory_clear"):
                     self.assertFalse(entries[name]["annotations"]["readOnlyHint"])
@@ -118,6 +118,24 @@ class AgentKnowledgeTransportTests(unittest.TestCase):
                 accepted = good("ai_acceptance_check", dict(revision="new", required=["test"], observations=[dict(check="test", revision="new", status="passed")]))
                 self.assertTrue(accepted["ready"])
 
+                old = [dict(id="kept", module="parser", code="E01", severity="error"),
+                       dict(id="absent", module="checker", code="E02", severity="warning")]
+                now = [dict(id="new", module="checker", code="E03", severity="hint"),
+                       dict(id="kept", module="parser", code="E01", severity="info")]
+                compared = good("diagnostics_compare", dict(baseline=old, current=now))
+                self.assertEqual(compared["new"], now[:1])
+                self.assertEqual(compared["resolved"], old[1:])
+                self.assertEqual(compared["changed"], [dict(id="kept", before=old[0], after=now[1], changed_fields=["severity"])])
+                self.assertEqual(compared["unchanged_ids"], [])
+                self.assertFalse(compared["id_stability_verified"])
+                self.assertFalse(compared["snapshot_completeness_verified"])
+                self.assertFalse(compared["safe_to_log"])
+                for bad in [dict(baseline=old+old[:1], current=now),
+                            dict(baseline=old, current=now+[dict(id="bad", module="PRIVATE_AGENT_CANARY/path", code="E", severity="error")])]:
+                    rejected = first.call("diagnostics_compare", bad)
+                    self.assertTrue(rejected["isError"])
+                    self.assertNotIn("PRIVATE_AGENT_CANARY", json.dumps(rejected))
+
                 skill = good("ai_skill_inspect", dict(document="---\nname: example\ndescription: Example\n---\nSummarize supplied text."))
                 self.assertTrue(skill["valid"]); self.assertFalse(skill["safe_to_auto_load"])
                 risky = good("ai_skill_inspect", dict(document="---\nname: example\ndescription: Example\n---\nsudo PRIVATE_AGENT_CANARY"))
@@ -139,7 +157,7 @@ class AgentKnowledgeTransportTests(unittest.TestCase):
                 self.assertTrue(good("ai_memory_forget", dict(**ns, id="note"))["found"])
                 self.assertEqual(good("ai_memory_status", ns)["record_count"], 0)
                 good("ai_memory_put", dict(**ns, id="close", text="session-only", replace=False))
-                for name in ("ai_acceptance_check", "text_edit_preview", "ai_embed_features", "ai_rag_context", "ai_skill_inspect", "ai_workflow_check", "ai_evidence_check",
+                for name in ("diagnostics_compare", "ai_acceptance_check", "text_edit_preview", "ai_embed_features", "ai_rag_context", "ai_skill_inspect", "ai_workflow_check", "ai_evidence_check",
                              "ai_memory_put", "ai_memory_search", "ai_memory_forget", "ai_memory_clear", "ai_memory_status"):
                     result = first.call(name, {"PRIVATE_AGENT_CANARY_KEY": "PRIVATE_AGENT_CANARY_VALUE"})
                     self.assertTrue(result["isError"]); self.assertNotIn("PRIVATE_AGENT_CANARY", json.dumps(result))
@@ -194,7 +212,7 @@ class ResearchWindowsTransportTests(unittest.TestCase):
                     target = language / name; target.parent.mkdir(parents=True, exist_ok=True)
                     shutil.copy2(ROOT.parent / "pblang" / name, target)
                 report = builder.build(release, products)
-                self.assertEqual(report["files"], 54)
+                self.assertEqual(report["files"], 55)
                 shutil.rmtree(products)
                 self.assertFalse(products.exists())
                 inventory = json.loads((release / "SHA256.json").read_text())
@@ -214,9 +232,9 @@ class ResearchWindowsTransportTests(unittest.TestCase):
                 client = client_module.Client(release)
                 try:
                     initialized = client.rpc("initialize", {"protocolVersion": "2025-06-18"})["result"]
-                    self.assertEqual(initialized["serverInfo"]["version"], "0.10.0")
+                    self.assertEqual(initialized["serverInfo"]["version"], "0.11.0")
                     listed = client.rpc("tools/list", {})["result"]["tools"]
-                    self.assertEqual(len(listed), 40)
+                    self.assertEqual(len(listed), 41)
                     descriptors = [x for x in listed if x["name"] == "research_windows_review"]
                     self.assertEqual(len(descriptors), 1)
                     schema = descriptors[0]["inputSchema"]
@@ -268,7 +286,7 @@ class ResearchWindowsTransportTests(unittest.TestCase):
                     self.assertEqual(client.rpc("ping", {})["result"], {})
                 finally: client.close()
                 print(json.dumps(dict(research_transport="passed", source_snapshot_removed=True,
-                                      requests=client.identifier, tools=40, version="0.10.0",
+                                      requests=client.identifier, tools=41, version="0.11.0",
                                       candidate=str(release) if candidate else "temporary-removed",
                                       release=report)), flush=True)
             finally:

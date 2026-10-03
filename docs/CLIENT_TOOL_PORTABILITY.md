@@ -11,6 +11,7 @@ The useful additions here are narrower, reusable contracts:
 
 | Contract | What is executed | What is not provided |
 |---|---|---|
+| `diagnostics_compare` | Exact-ID comparison of two bounded caller diagnostic snapshots | Compiler execution, verified issue identity, proof that absent issues were fixed |
 | `text_edit_preview` | Exact original-source range checks and candidate text composition | Filesystem reads/writes, fuzzy patch syntax, TOCTOU-safe publication |
 | `ai_acceptance_check` | Revision-bound comparison of required checks with caller observations | Test execution, authenticated evidence, proof of correctness |
 | `ai_rag_context` with `query_window` | Literal relevant-window selection with original scalar citations | Neural retrieval, answer generation or truth verification |

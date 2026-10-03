@@ -1,0 +1,111 @@
+let D=import("src/agent_diagnostics.sapp");
+fn call(args) {return D.call_diagnostics("diagnostics_compare",args);}
+fn row(id,module="module",code="E1",severity="error") {return map{id:id,module:module,code:code,severity:severity};}
+fn refused(args) {assert((try call(args) catch nil)==nil,"whole invalid request rejected");}
+fn no(value,message) {if value {throw message;}}
+// pb_mcp_agent_diagnostics:states
+let args=map{baseline:[row("same"),row("gone"),row("changed"),row("module"),row("code")],
+    current:[row("added2"),row("code","module","E2"),row("changed","other","W2","warning"),
+        row("same"),row("added1"),row("module","other")]};
+let before=json_stringify(args);let result=call(args);
+assert(result.new==[row("added2"),row("added1")] and result.resolved==[row("gone")]
+    and result.unchanged_ids==["same"],"source snapshot order for all states");
+assert(result.changed==[
+    map{id:"changed",before:row("changed"),after:row("changed","other","W2","warning"),changed_fields:["module","code","severity"]},
+    map{id:"module",before:row("module"),after:row("module","other"),changed_fields:["module"]},
+    map{id:"code",before:row("code"),after:row("code","module","E2"),changed_fields:["code"]}],"metadata changes and fixed field order");
+assert(result.counts==map{new:2,resolved:1,changed:3,unchanged:1}
+    and result.baseline_count==5 and result.current_count==6,"complete counts");
+assert(result.baseline_count==result.counts.resolved+result.counts.changed+result.counts.unchanged
+    and result.current_count==result.counts.new+result.counts.changed+result.counts.unchanged,"count conservation");
+assert(result.format=="pb_mcp.diagnostics_compare.v1" and result.native_pblang
+    and result.data_source=="caller_supplied" and result.data_provenance=="untrusted_caller_supplied"
+    and result.resolved_meaning=="absent_from_supplied_current_snapshot","declared evidence boundary");
+for flag in ["id_stability_verified","snapshot_completeness_verified","compiler_executed","checks_executed",
+    "evidence_authenticated","independently_verified","regression_verified","effects_performed",
+    "permission_granted","instructions_from_data","safe_to_log","network_used","model_loaded"] {
+    no(result[flag],"comparison cannot attest to external truth");
+}
+let empty=call(map{baseline:[],current:[]});
+assert(empty.counts==map{new:0,resolved:0,changed:0,unchanged:0} and empty.new==[]
+    and empty.changed==[] and empty.resolved==[] and empty.unchanged_ids==[],"empty snapshots valid");
+// pb_mcp_agent_diagnostics:mutation
+result.new[0].module="mutated";result.resolved[0].code="mutated";
+result.changed[0].before.severity="hint";result.changed[0].after.id="mutated";
+result.changed[0].changed_fields[0]="mutated";result.unchanged_ids[0]="mutated";result.counts.new=99;
+assert(json_stringify(args)==before and call(args).counts.new==2
+    and call(args).changed[0].before.severity=="error","result fully detached from request and later calls");
+let detached=call(args);args.current[0].module="later";
+assert(detached.new[0].module=="module","later caller mutation does not alter result");
+// pb_mcp_agent_diagnostics:identity
+let churn=call(map{baseline:[row("ID")],current:[row("id")]});
+assert(churn.counts.new==1 and churn.counts.resolved==1 and churn.counts.changed==0,"exact case-sensitive identity without inference");
+let reordered=call(map{baseline:[row("b"),row("a")],current:[row("a"),row("b")]});
+assert(reordered.unchanged_ids==["b","a"],"unchanged follows baseline even after reorder");
+for severity in ["error","warning","info","hint"] {
+    let change=call(map{baseline:[row("d")],current:[row("d","module","E1",severity)]});
+    if severity=="error" {assert(change.unchanged_ids==["d"],"same severity unchanged");}
+    else {assert(change.changed[0].changed_fields==["severity"],"all admitted severities explicit change");}
+}
+for duplicate in [row("d"),row("d","different","W1","warning")] {
+    refused(map{baseline:[row("d"),duplicate],current:[]});
+    refused(map{baseline:[],current:[row("d"),duplicate]});
+}
+// pb_mcp_agent_diagnostics:bounds
+for bad in [nil,true,1,"",[],map{},map{baseline:[]},map{current:[]},map{baseline:[],current:[],extra:true}] {refused(bad);}
+for bad in [nil,true,1,"",map{}] {
+    refused(map{baseline:bad,current:[]});refused(map{baseline:[],current:bad});
+}
+for bad in [nil,true,1,"",[],map{},map{id:"d",module:"m",code:"c"},
+    map{id:"d",module:"m",severity:"error"},map{id:"d",code:"c",severity:"error"},
+    map{module:"m",code:"c",severity:"error"},map{id:"d",module:"m",code:"c",severity:"error",message:"private"}] {
+    refused(map{baseline:[bad],current:[]});refused(map{baseline:[],current:[row("valid"),bad]});
+}
+for bad in [nil,true,1,[],map{},"","a b","a\n","a\r\n","a\t","a/b","a\\b","α","é","a\x00b",str_repeat("x",65)] {
+    for field in ["id","module","code"] {
+        let invalid=row("d");invalid[field]=bad;
+        refused(map{baseline:[invalid],current:[]});refused(map{baseline:[],current:[invalid]});
+    }
+}
+for bad in [nil,true,1,[],map{},"","ERROR","fatal","high","error\n",str_repeat("x",65537)] {
+    refused(map{baseline:[row("d","m","c",bad)],current:[]});
+    refused(map{baseline:[],current:[row("valid"),row("d","m","c",bad)]});
+}
+let exact=str_repeat("x",64);
+assert(call(map{baseline:[row(exact,exact,exact)],current:[row(exact,exact,exact)]}).unchanged_ids==[exact],"64 byte identifiers admitted");
+assert(call(map{baseline:[],current:[row("A_z.:-09","M_0.:-","C_0.:-")]}).counts.new==1,"full identifier alphabet");
+let baseline=[];let current=[];
+for i 512 {baseline[len(baseline)]=row("d"+str(i));current[len(current)]=row("d"+str(i),"other","W2","warning");}
+let maximum=call(map{baseline:baseline,current:current});
+assert(maximum.counts.changed==512 and len(maximum.changed)==512
+    and maximum.changed[511].id=="d511","maximum snapshots complete without truncation");
+current[len(current)]=row("extra");refused(map{baseline:[],current:current});
+baseline[len(baseline)]=row("extra");refused(map{baseline:baseline,current:[]});
+// pb_mcp_agent_diagnostics:privacy
+for bad in [map{baseline:[],current:[],PRIVATE_DIAGNOSTIC_CANARY:"PRIVATE_DIAGNOSTIC_CANARY"},
+    map{baseline:[],current:[map{id:"d",module:"m",code:"c",severity:"error",PRIVATE_DIAGNOSTIC_CANARY:"PRIVATE_DIAGNOSTIC_CANARY"}]},
+    map{baseline:[],current:[row("PRIVATE_DIAGNOSTIC_CANARY\n")]},
+    map{baseline:[],current:[row("d","m","c","PRIVATE_DIAGNOSTIC_CANARY")]},
+    map{baseline:[row("PRIVATE_DIAGNOSTIC_CANARY"),row("PRIVATE_DIAGNOSTIC_CANARY")],current:[]}] {
+    // Catch expressions expose no exception message. Verify complete rejection here;
+    // registry/transport tests verify the actual public non-echoing error response.
+    refused(bad);
+}
+assert(call(map{baseline:[],current:[]}).counts.new==0,"refusals do not poison later calls");
+assert(D.call_diagnostics("unknown",nil)==nil,"unknown tool does not dispatch");
+let entries=D.catalog_entries();let records=D.functional_records();let schema=entries[0].input_schema;
+assert(D.implemented_tools()==["diagnostics_compare"] and len(entries)==1 and len(records)==1
+    and entries[0].read_only and records[0].status=="complete" and records[0].input_schema==schema,"catalog and functional agreement");
+no(entries[0].destructive,"read-only");no(entries[0].open_world,"closed world");
+assert(schema.required==["baseline","current"],"required snapshots");no(schema.additionalProperties,"closed arguments");
+for field in ["baseline","current"] {
+    let snapshot=schema.properties[field];let item=snapshot.items;
+    assert(snapshot.minItems==0 and snapshot.maxItems==512 and item.required==["id","module","code","severity"],"bounded exact schema");
+    no(item.additionalProperties,"closed records");
+    for id in ["id","module","code"] {
+        assert(item.properties[id].minLength==1 and item.properties[id].maxLength==64
+            and item.properties[id].pattern=="^[A-Za-z0-9_.:-]+$","exact identifier schema");
+    }
+    assert(item.properties.severity.enum==["error","warning","info","hint"],"severity schema");
+}
+print "pb_mcp_agent_diagnostics_pass";
