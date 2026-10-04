@@ -331,6 +331,15 @@ class BrowserScope:
             self.events += 1
             if self.events > 1024 or type(response.get("method")) is not str:
                 raise ValueError("browser event bound")
+            # A detached owned target cannot complete further page work. Keep
+            # explicit close waiting for its success acknowledgement instead.
+            event_params = response.get("params")
+            if (not closing and response["method"] == "Target.detachedFromTarget"
+                    and response.get("sessionId") is None and type(event_params) is dict
+                    and self.session is not None and self.target is not None
+                    and event_params.get("sessionId") == self.session
+                    and event_params.get("targetId") == self.target):
+                raise ValueError("owned browser target detached")
         def identifier(value):
             if type(value) is not str or not 1 <= len(value) <= 128:
                 raise ValueError("invalid browser returned identifier")
