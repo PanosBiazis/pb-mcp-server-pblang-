@@ -87,3 +87,11 @@ not read. A caller must separately authorize any skill execution.
 All required arguments are explicit (`excerpt_mode` is optional), additional properties are rejected, and
 malformed inputs produce fixed diagnostics. Limits do not establish runtime-wide
 GC, secure memory erasure, or support on every operating system.
+
+## Optional installed instruction catalog
+
+The same `ai_rag_context` tool also accepts disjoint `catalog:"skills"` search/read
+requests against an operator-owned immutable catalog. The default package leaves
+it disabled. Caller-document inputs/results above are unchanged; catalog requests
+cannot contain `documents`. See [SKILL_CATALOG.md](SKILL_CATALOG.md) for category
+restrictions, revision-bound Unicode chunks, exact schemas and non-execution limits.
