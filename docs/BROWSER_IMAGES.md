@@ -19,6 +19,34 @@ of form-value fields is not a promise to redact pixels. The tool never captures
 the personal desktop or an existing browser profile and never saves the image
 to a host file. The client receiving the image controls its own retention.
 
+## Scrolled viewport and observation timing
+
+Capture now omits the explicit document-origin `clip` and retains exactly
+`format:png`, `fromSurface:true`, `captureBeyondViewport:false`. The former
+`clip:{x:0,y:0,width,height,scale:1}` could lie outside the visible region after
+scrolling, yielding a valid but background-only PNG while AX still described the
+whole document. Exact requested dimensions and all PNG validation remain mandatory.
+The independent transport admits only the three fixed parameters; caller clips,
+scale, alternate formats, full-page capture and extra options remain refused.
+No new CDP method, origin, profile, page script, sleep, retry or readiness loop
+was added. Screenshot capture still adds exactly one command.
+
+The synthetic `tests/fixtures/browser_scrolled_netvis.html` is the exact NetVis
+0.5.8 boundary report (SHA256
+`14d4524d74b7f175b12d963ee576e3b4d02fea5370d43235d53bb3331de310fc`).
+At 320×568, scripts disabled, Tab/Tab/Enter/Tab/End reproduced the blank capture
+on pinned Chromium 153.0.8010.52. Removing the clip restored visible table content
+on the same engine. Separate vertical/horizontal anchor fixtures assert known
+pixel colors in the scrolled viewport, without timing sleeps.
+
+A populated AX tree is not a screenshot-readiness signal. Native smooth scrolling,
+page animations and asynchronous activity may continue after input acknowledgement;
+the first corrected NetVis capture can show intermediate rows. Subsequent retained
+views can observe progress without replaying the action. No generic settled-page
+or atomic AX/PNG snapshot promise is made, and `action_outcome_verified:false`,
+`application_settled:false`, `atomic_snapshot:false` keep their existing meanings.
+The fix corrects viewport selection; it does not declare animations completed.
+
 ## Validation, memory and cancellation
 
 `src/browser_image.sapp` reuses `src/desktop_png.sapp` and PBLang's DEFLATE library.
