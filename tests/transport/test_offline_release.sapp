@@ -37,7 +37,7 @@ class OfflineReleaseTests(unittest.TestCase):
                 release = root / "first"
                 manifest = (release / "SHA256.json").read_bytes()
                 inventory = json.loads(manifest)
-                self.assertEqual(len(inventory), 55)
+                self.assertEqual(len(inventory), 57)
                 self.assertEqual(set(inventory) | {"SHA256.json"},
                                  {p.relative_to(release).as_posix() for p in release.rglob("*") if p.is_file()})
                 lock = tomllib.loads((release / "pblang.lock").read_text())
@@ -53,6 +53,58 @@ class OfflineReleaseTests(unittest.TestCase):
                     self.assertFalse(path.is_symlink())
                     self.assertEqual(path.stat().st_mode & 0o077, 0)
             finally:
+                for base, dirs, files in os.walk(root): Path(base).chmod(0o700)
+
+
+class SensoryTransportTests(unittest.TestCase):
+    def test_source_hidden_replay_oracle_and_privacy(self):
+        helper = helper_path("verify_source_graph.py")
+        spec = importlib.util.spec_from_file_location("sensory_client", helper)
+        clients = importlib.util.module_from_spec(spec); spec.loader.exec_module(clients)
+        with tempfile.TemporaryDirectory(prefix="pb-sensory-test-") as temporary:
+            root = Path(temporary); release = root / "release"
+            builder.build(release)
+            source = ROOT / "src"; hidden = ROOT / "sensory-test-source-hidden"
+            self.assertFalse(hidden.exists())
+            client = None
+            try:
+                source.rename(hidden)
+                client = clients.Client(release)
+                tools = client.rpc("tools/list", {})["result"]["tools"]
+                self.assertEqual(len(tools), 42)
+                descriptor = next(t for t in tools if t["name"] == "sensory_series_review")
+                self.assertFalse(descriptor["inputSchema"]["additionalProperties"])
+                def request(document):
+                    return client.call("sensory_series_review", {"series_json": json.dumps(document, separators=(",", ":"))})
+                rng = random.Random(1042026)
+                for case in range(24):
+                    n = rng.randint(2, 64); count = rng.randint(1, n)
+                    rate = rng.choice([1, 2, 10, 250, 1000, 10000])
+                    values = [rng.randint(-100, 100) for _ in range(n)]
+                    scale = rng.choice([-2, -1, 1, 2]); offset = rng.randint(-10, 10)
+                    doc = dict(modality="emg_voltage", unit="mV", summary_unit="V", provenance="synthetic",
+                        sample_rate_hz=rate, calibration=dict(scale=scale, offset=offset),
+                        range=dict(minimum=-0.1, maximum=0.1),
+                        samples=[dict(sequence=i, time_us=i*(1000000//rate), value=v) for i,v in enumerate(values)], replay_count=count)
+                    result = request(doc); self.assertFalse(result["isError"])
+                    out = result["structuredContent"]
+                    expected = [(v*scale+offset)/1000 for v in values[:count]]
+                    self.assertAlmostEqual(out["metrics"]["mean"], math.fsum(expected)/count, places=12)
+                    self.assertAlmostEqual(out["metrics"]["minimum"], min(expected), places=12)
+                    self.assertAlmostEqual(out["metrics"]["maximum"], max(expected), places=12)
+                    self.assertEqual(out["quality"]["outside_supplied_range"], sum(v < -0.1 or v > 0.1 for v in expected))
+                    self.assertEqual(out["quality"]["equal_adjacent_pairs"], sum(a==b for a,b in zip(expected,expected[1:])))
+                    self.assertEqual(out["remaining_samples"], n-count)
+                    self.assertFalse(out["safe_to_log"]); self.assertFalse(out["acquisition_performed"])
+                    self.assertFalse(out["persisted"]); self.assertFalse(out["contains_raw_samples"])
+                    broken = copy.deepcopy(doc); broken["replay_count"] = 1; broken["samples"][-1]["time_us"] += 1
+                    self.assertTrue(request(broken)["isError"])
+                invalid = client.call("sensory_series_review", dict(series_json="{PRIVATE_SENSORY_CANARY"))
+                self.assertTrue(invalid["isError"]); self.assertNotIn("PRIVATE_SENSORY_CANARY", json.dumps(invalid))
+                self.assertFalse(request(doc)["isError"])
+            finally:
+                if client: client.close()
+                if hidden.exists(): hidden.rename(source)
                 for base, dirs, files in os.walk(root): Path(base).chmod(0o700)
 
 
@@ -75,7 +127,7 @@ class AgentKnowledgeTransportTests(unittest.TestCase):
                 init = first.rpc("initialize", {"protocolVersion": "2025-06-18"})["result"]
                 self.assertEqual(init["serverInfo"]["version"], "0.11.1")
                 listing = first.rpc("tools/list", {})["result"]["tools"]
-                self.assertEqual(len(listing), 41)
+                self.assertEqual(len(listing), 42)
                 entries = {x["name"]: x for x in listing}
                 for name in ("ai_memory_put", "ai_memory_forget", "ai_memory_clear"):
                     self.assertFalse(entries[name]["annotations"]["readOnlyHint"])
@@ -213,7 +265,7 @@ class ResearchWindowsTransportTests(unittest.TestCase):
                     target = language / name; target.parent.mkdir(parents=True, exist_ok=True)
                     shutil.copy2(ROOT.parent / "pblang" / name, target)
                 report = builder.build(release, products)
-                self.assertEqual(report["files"], 55)
+                self.assertEqual(report["files"], 57)
                 shutil.rmtree(products)
                 self.assertFalse(products.exists())
                 inventory = json.loads((release / "SHA256.json").read_text())
@@ -235,7 +287,7 @@ class ResearchWindowsTransportTests(unittest.TestCase):
                     initialized = client.rpc("initialize", {"protocolVersion": "2025-06-18"})["result"]
                     self.assertEqual(initialized["serverInfo"]["version"], "0.11.1")
                     listed = client.rpc("tools/list", {})["result"]["tools"]
-                    self.assertEqual(len(listed), 41)
+                    self.assertEqual(len(listed), 42)
                     descriptors = [x for x in listed if x["name"] == "research_windows_review"]
                     self.assertEqual(len(descriptors), 1)
                     schema = descriptors[0]["inputSchema"]
@@ -287,7 +339,7 @@ class ResearchWindowsTransportTests(unittest.TestCase):
                     self.assertEqual(client.rpc("ping", {})["result"], {})
                 finally: client.close()
                 print(json.dumps(dict(research_transport="passed", source_snapshot_removed=True,
-                                      requests=client.identifier, tools=41, version="0.11.1",
+                                      requests=client.identifier, tools=42, version="0.11.1",
                                       candidate=str(release) if candidate else "temporary-removed",
                                       release=report)), flush=True)
             finally:

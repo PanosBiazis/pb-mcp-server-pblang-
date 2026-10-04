@@ -1,0 +1,39 @@
+let T=import("src/sensory_tools.sapp");
+let C=import("src/catalog.sapp");
+let R=import("src/router.sapp");
+let F=import("src/functional_registry.sapp");
+let P=import("src/mcp_protocol.sapp");
+let O=import("src/offline_protocol.sapp");
+let Access=import("src/app_access.sapp");
+let name="sensory_series_review";
+let document=map{modality:"pressure",unit:"kPa",summary_unit:"Pa",provenance:"synthetic",sample_rate_hz:10000,
+    calibration:map{scale:1,offset:0},range:map{minimum:0,maximum:5000},
+    samples:[map{sequence:0,time_us:0,value:1},map{sequence:1,time_us:100,value:3}],replay_count:2};
+let args=map{series_json:json_stringify(document)};
+// pb_mcp_sensory:protocol-parity
+let entry=C.find_tool(name);
+assert(entry!=nil and entry.public_mcp and entry.functional_status=="complete" and entry.read_only and not entry.open_world,"catalog");
+assert(F.validate_arguments(name,args).ok,"valid schema");
+assert(R.multi_user_classification(name)=="stateless" and R.required_permission(name)=="tools.read","explicit tenant classification");
+let routed=R.call(name,args);assert(routed.ok and routed.value.metrics.mean==2000,"normal dispatch");
+let request=map{jsonrpc:"2.0",id:1,method:"tools/call",params:map{name:name,arguments:args}};
+let full=P.handle(request);let offline=O.handle(request);let expected=json_stringify(T.call_sensory(name,args));
+assert(not full.value.result.isError and not offline.result.isError,"both protocols");
+assert(json_stringify(full.value.result.structuredContent)==expected and json_stringify(offline.result.structuredContent)==expected,"protocol parity");
+for bad in [map{},map{series_json:nil},map{series_json:1},map{series_json:args.series_json,PRIVATE_SENSORY_CANARY:"PRIVATE_SENSORY_CANARY"},map{series_json:str_repeat(" ",65537)}] {
+    let validation=F.validate_arguments(name,bad);
+    assert(not validation.ok and validation.error=="Invalid sensory series arguments","fixed schema diagnostic");
+    let _response=P.handle(map{jsonrpc:"2.0",id:2,method:"tools/call",params:map{name:name,arguments:bad}});
+    assert(not str_contains(json_stringify(_response),"PRIVATE_SENSORY_CANARY"),"no unknown key echo");
+}
+assert(not R.call_as(name,args,nil,map{},nil).ok,"tenant dispatch requires server-owned identity");
+let invalid=map{series_json:"{PRIVATE_SENSORY_CANARY"};
+let _failed=R.call(name,invalid);assert(not _failed.ok and not str_contains(json_stringify(_failed),"PRIVATE_SENSORY_CANARY"),"no source echo");
+let _denied=Access.compile(map{enabled:true,app_id:"synthetic-app",allow_tools:[],target_rules:[]});
+assert(not Access.visible(_denied,name) and not Access.permits(_denied,name,args),"app allowlist default deny");
+let allowed=Access.compile(map{enabled:true,app_id:"synthetic-app",allow_tools:[name],target_rules:[]});
+assert(Access.visible(allowed,name) and Access.permits(allowed,name,args),"exact app tool grant");
+assert(not Access.permits(nil,name,args),"invalid app config fails closed");
+let found=0;for tool in O.handle(map{jsonrpc:"2.0",id:3,method:"tools/list",params:map{}}).result.tools {if tool.name==name {found=found+1;assert(tool.annotations.readOnlyHint and not tool.annotations.openWorldHint,"descriptor");}}
+assert(found==1,"exactly one registration");
+print "pb_mcp_sensory_registry_pass";
