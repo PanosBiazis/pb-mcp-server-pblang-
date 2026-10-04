@@ -457,6 +457,69 @@ class BrowserMCPTests(unittest.TestCase):
         self.assertEqual(self.read(p)['id'], 3)
         self.call(p, 4); self.assertFalse(self.read(p)['result']['isError'])
 
+    def test_netvis_scrolled_viewport_screenshot(self):
+        import base64
+        import io
+        from PIL import Image
+        # Exact synthetic NetVis 0.5.8 boundary fixture; no NetVis installation,
+        # JavaScript, origin grant, external file or personal data is required.
+        html=(Path.cwd()/'tests/fixtures/browser_scrolled_netvis.html').read_text()
+        self.assertEqual(hashlib.sha256(html.encode()).hexdigest(),
+            '14d4524d74b7f175b12d963ee576e3b4d02fea5370d43235d53bb3331de310fc')
+        p=self.launch();actions=[{'type':'key','key':k} for k in ['Tab','Tab','Enter','Tab','End']]
+        result=self.session_call(p,2,'browser_inspect_html',dict(html=html,width=320,height=568,
+            javascript=False,actions=actions,screenshot=True))
+        self.assertFalse(result['isError']);data=result['structuredContent']
+        self.assertTrue(data['target_closed']);self.assertFalse(data['action_outcome_verified'])
+        self.assertTrue(any(n['name']=='Check results' for n in data['nodes']))
+        raw=base64.b64decode(next(c['data'] for c in result['content'] if c['type']=='image'),validate=True)
+        im=Image.open(io.BytesIO(raw)).convert('RGB');self.assertEqual(im.size,(320,568))
+        colors=im.getcolors(320*568);self.assertGreater(len(colors),64)
+        self.assertLess(max(count for count,_ in colors),320*568*.95)
+        # Nonblank is the regression here, not completion of native End scroll.
+        self.assertEqual(self.workers(p),[])
+
+    def test_scrolled_viewport_screenshot(self):
+        self.scrolled_viewport_case(False)
+
+    def test_scrolled_horizontal_viewport_screenshot(self):
+        self.scrolled_viewport_case(True)
+
+    def scrolled_viewport_case(self, horizontal):
+        import base64
+        import io
+        from PIL import Image
+        p=self.launch()
+        # Native anchor navigation scrolls the document without a timer, page
+        # JavaScript or smooth-scroll readiness assumption.
+        html=("<style>html,body{margin:0;scroll-behavior:auto;background:white}"
+              "#bottom{height:240px}#bottom div{height:120px}</style>"
+              "<a href='#bottom'>Jump to marker</a><div style='height:2000px'>Spacer</div>"
+              "<section id='bottom'><div style='background:#13579b'>BOTTOM TOP</div>"
+              "<div style='background:#b34b21'>BOTTOM LOWER</div></section>")
+        if horizontal:
+            html=html.replace('#bottom{height:240px}', '#bottom{height:240px;width:320px;position:absolute;left:2000px;top:2000px}')
+        actions=[{'type':'key','key':'Tab'},{'type':'key','key':'Enter'}]
+        def pixels(reply):
+            self.assertFalse(reply['isError'])
+            data=reply['structuredContent'];self.assertEqual(data['screenshot']['width'],320)
+            self.assertEqual(data['screenshot']['height'],240)
+            self.assertTrue(any(n['name']=='BOTTOM LOWER' for n in data['nodes']))
+            raw=base64.b64decode(next(c['data'] for c in reply['content'] if c['type']=='image'),validate=True)
+            im=Image.open(io.BytesIO(raw)).convert('RGB');self.assertEqual(im.size,(320,240))
+            self.assertEqual(im.getpixel((290,60)),(19,87,155))
+            self.assertEqual(im.getpixel((290,180)),(179,75,33))
+            return data
+        pixels(self.session_call(p,2,'browser_inspect_html',dict(html=html,width=320,height=240,actions=actions,screenshot=True)))
+        opened=self.session_call(p,3,'browser_session_open',dict(html=html,width=320,height=240))
+        self.assertFalse(opened['isError']);identity=opened['structuredContent']['session_id'];scope,pids=self.scope(p)
+        stepped=pixels(self.session_call(p,4,'browser_session_step',dict(session_id=identity,revision=0,actions=actions,screenshot=True)))
+        self.assertEqual(stepped['revision'],1)
+        viewed=pixels(self.session_call(p,5,'browser_session_view',dict(session_id=identity,revision=1,screenshot=True)))
+        self.assertEqual(viewed['revision'],2);self.assertFalse(viewed['application_settled'])
+        self.assertFalse(self.session_call(p,6,'browser_session_close',dict(session_id=identity))['isError'])
+        self.empty(scope,pids)
+
     def test_viewport_screenshot_and_pixel_content(self):
         import base64
         import io
