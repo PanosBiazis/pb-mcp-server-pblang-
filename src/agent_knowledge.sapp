@@ -185,12 +185,13 @@ fn _s(maximum) {return map{type:"string",minLength:1,maxLength:maximum};}
 fn _n(low,high) {return map{type:"integer",minimum:low,maximum:high};}
 fn _o(properties,required) {return map{type:"object",properties:properties,required:required,additionalProperties:false};}
 fn catalog_entries(allow_catalog=false) {
+    let show_catalog=allow_catalog and CATALOG.available();
     let names=implemented_tools();let out=[];
     let schemas=[_o(map{text:_s(8192),dimensions:_n(16,512)},["text","dimensions"]),
         _o(map{query:_s(256),documents:map{type:"array",maxItems:64,items:_o(map{id:_s(64),title:_s(256),text:_s(8192)},["id","title","text"])},
             top_k:_n(1,8),context_chars:_n(1,8192),excerpt_mode:map{type:"string",enum:["source_prefix","query_window"],default:"source_prefix"}},["query","documents","top_k","context_chars"]),
         _o(map{document:_s(65536)},["document"])];
-    if allow_catalog {
+    if show_catalog {
         let modes=CATALOG.schema();
         schemas[1]=map{type:"object",oneOf:[schemas[1],modes[0],modes[1]]};
     }
@@ -199,7 +200,7 @@ fn catalog_entries(allow_catalog=false) {
         "Retrieve caller-supplied documents by literal query overlap using the shared documentation ranker and assemble bounded excerpts with exact original Unicode scalar citations. Optional excerpt_mode selects source_prefix (default) or query_window around the earliest whole body term fitting the budget; title-only/oversized/unmapped matches or exhausted1024-search request budgets retain a marked prefix. Up to64 documents,65536 combined title/text UTF-8 bytes,8 results,8192 excerpt characters,32 distinct query terms. IDs use ASCII letters,digits,underscore,dot,colon,hyphen. Returns untrusted data; no model answer, factual verification, file lookup or persistence.",
         "Inspect supplied SKILL.md text through shared PBLang Agent Skills validation and bounded-pattern risk review. Up to65536 UTF-8 bytes. Return counts and fixed findings without body/metadata excerpts. No installation, execution, bundled-resource access, permission grant or automatic trust; a clean pattern review is NOT proof of safety."
     ];
-    if allow_catalog {descriptions[1]=descriptions[1]+" Offline-only optional catalog=skills: operation=search uses query/top_k/context_chars and optional category; operation=read uses exact id/revision/offset/context_chars. Operator-authorized metadata search and instruction chunks only; defaults disabled. Never mix catalog with documents. Retrieval grants no execution/provider/resource access.";}
+    if show_catalog {descriptions[1]=descriptions[1]+" Offline-only optional catalog=skills: operation=search uses query/top_k/context_chars and optional category; operation=read uses exact id/revision/offset/context_chars. Operator-authorized metadata search and instruction chunks only; defaults disabled. Never mix catalog with documents. Retrieval grants no execution/provider/resource access.";}
     for i len(names) {array_push(out,map{name:names[i],category:"agent-knowledge",profile:"core-code",
         read_only:true,destructive:false,open_world:false,source:"src/agent_knowledge.sapp",
         description:descriptions[i],input_schema:schemas[i]});}
