@@ -37,7 +37,7 @@ FILES = {"pblang", "pblang.toml", "pblang.lock", "src/browser_inspection.sapp", 
     "transport/browser_worker.py", "transport/documentation_child.py", "transport/browser_live.py", "transport/browser_live_session.py", "transport/browser_https.py",
     "src/browser_visit.sapp", "src/browser_navigation.sapp", "tools/browser_live_stdio.sapp"}
 
-SESSION_TOOLS = {"browser_session_open_url", "browser_session_open", "browser_session_step", "browser_session_close"}
+SESSION_TOOLS = {"browser_session_open_url", "browser_session_open", "browser_session_step", "browser_session_close", "browser_session_view"}
 SESSION_SECONDS = 300
 IDLE_SECONDS = 30
 
@@ -117,8 +117,10 @@ class Sessions:
             if self.scope is None or params.get("session_id") != self.identifier: raise G.FrameError()
             if time.monotonic() >= self.expires: raise G.FrameError()
             if method == "PB.session.resume":
-                if job.tool != "browser_session_step" or job.phase is not None: raise G.FrameError()
-                if type(original) is not dict or not set(original) <= {"session_id", "revision", "actions", "screenshot"}: raise G.FrameError()
+                if job.tool not in ("browser_session_step", "browser_session_view") or job.phase is not None: raise G.FrameError()
+                allowed = {"session_id", "revision", "screenshot"}
+                if job.tool == "browser_session_step": allowed.add("actions")
+                if type(original) is not dict or not set(original) <= allowed: raise G.FrameError()
                 expected = dict(original, actions=original.get("actions", []), screenshot=original.get("screenshot", False))
                 if not S.same_json(params, expected) or type(params.get("revision")) not in (int, float) or params["revision"] != self.revision: raise G.FrameError()
                 self.scope.deadline = min(job.deadline, self.expires)

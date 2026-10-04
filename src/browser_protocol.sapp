@@ -25,12 +25,13 @@ fn _allowed(name, session, visitor) {
     // Exact names: caller arguments, environment and broad catalog metadata
     // cannot grant a new capability to this deployment.
     return name == "browser_inspect_html" or (visitor != nil and (name == "browser_visit_url" or (session != nil and name == "browser_session_open_url"))) or (session != nil and
-        (name == "browser_session_open" or name == "browser_session_step" or name == "browser_session_close"));
+        (name == "browser_session_open" or name == "browser_session_step" or name == "browser_session_close" or name == "browser_session_view"));
 }
 fn _call(name, args, request, session, visitor) {
     if name == "browser_session_open_url" { return session.open_url(args); }
     if name == "browser_session_open" { return session.open(args); }
     if name == "browser_session_step" { return session.step(args); }
+    if name == "browser_session_view" { return session.view(args); }
     if name == "browser_session_close" { return session.close(args); }
     if session != nil and session.active() { throw "close the active session before stateless inspection"; }
     if name == "browser_visit_url" { return visitor(args); }
@@ -77,7 +78,7 @@ fn handle(message, request, session = nil, visitor = nil) {
                 opening.description = "Open an operator-approved HTTPS page retained across browser_session_step calls. Background requests use the same origin policy and cumulative quotas. Expires after 30 seconds idle or 5 minutes total. No personal profile or credentials; never retry uncertain actions automatically.";
                 array_push(entries, opening);
                 for entry in entries {
-                    if entry.name == "browser_session_step" or entry.name == "browser_session_close" { entry.open_world = true; }
+                    if entry.name == "browser_session_step" or entry.name == "browser_session_close" or entry.name == "browser_session_view" { entry.open_world = true; }
                 }
             }
         }
@@ -86,7 +87,7 @@ fn handle(message, request, session = nil, visitor = nil) {
             if not _allowed(e.name, session, visitor) { throw "browser catalog and allowlist disagree"; }
             descriptors[len(descriptors)] = map{ name: e.name, description: e.description,
                 inputSchema: e.input_schema,
-                annotations: map{ readOnlyHint: false, destructiveHint: false, openWorldHint: e.open_world } };
+                annotations: map{ readOnlyHint: e.name == "browser_session_view", destructiveHint: false, openWorldHint: e.open_world } };
         }
         return _result(id, map{ tools: descriptors });
     }
@@ -95,7 +96,7 @@ fn handle(message, request, session = nil, visitor = nil) {
         if not _allowed(try params.name catch nil, session, visitor) { return _error(id, -32601, "Tool unavailable in browser deployment"); }
         let args = try params.arguments catch map{};
         let result = try _call(params.name, args, request, session, visitor) catch nil;
-        if result == nil { return _result(id, map{ isError: true, content: [map{ type: "text", text: "Invalid input or browser operation failed. An action may have occurred; do not replay automatically." }] }); }
+        if result == nil { return _result(id, map{ isError: true, content: [map{ type: "text", text: if params.name == "browser_session_view" { "Invalid input or browser observation failed; the session may have been closed. No input action is dispatched by a view." } else { "Invalid input or browser operation failed. An action may have occurred; do not replay automatically." } }] }); }
         let image = try result.image_data catch nil;
         if image != nil { map_remove(result, "image_data"); }
         let content = [map{ type: "text", text: json_stringify(result) }];

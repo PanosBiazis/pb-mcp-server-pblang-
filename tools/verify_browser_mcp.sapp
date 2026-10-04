@@ -173,6 +173,53 @@ class BrowserMCPTests(unittest.TestCase):
         self.assertNotEqual(next_open['structuredContent']['session_id'],identity)
         self.assertTrue(self.session_call(p,12,'browser_session_close',{'session_id':identity})['isError'])
 
+    def test_retained_read_only_view_revision_image_and_next_step(self):
+        p=self.launch()
+        html="<button style='width:150px;height:60px' onclick='this.textContent=String(Number(this.textContent)+1)'>0</button><input type='password' value='PRIVATE_VIEW_VALUE'>"
+        opened=self.session_call(p,2,'browser_session_open',{'html':html,'javascript':True,'width':200,'height':100})
+        self.assertFalse(opened['isError']);identity=opened['structuredContent']['session_id'];scope,pids=self.scope(p)
+        first=self.session_call(p,3,'browser_session_view',{'session_id':identity,'revision':0})
+        self.assertFalse(first['isError']);data=first['structuredContent']
+        self.assertEqual(data['revision'],1);self.assertTrue(data['observation_only']);self.assertEqual(data['actions_dispatched'],0)
+        self.assertFalse(data['atomic_snapshot']);self.assertFalse(data['application_settled'])
+        self.assertEqual([n['name'] for n in data['nodes'] if n['role']=='button'],['0'])
+        self.assertEqual([c['type'] for c in first['content']],['text']);self.assertNotIn('PRIVATE_VIEW_VALUE',json.dumps(first))
+        for i,extra in enumerate([{'actions':[]},{'actions':[{'type':'click','x':30,'y':30}]},
+                {'url':'https://PRIVATE_VIEW_MARKER'},{'javascript':True},{'screenshot':1},
+                {'revision':0},{'revision':True},{'revision':-1},{'revision':1.5},{'session_id':'f'*32}]):
+            time.sleep(.14)
+            bad=self.session_call(p,4+i,'browser_session_view',dict({'session_id':identity,'revision':1},**extra))
+            self.assertTrue(bad['isError']);self.assertNotIn('PRIVATE_VIEW_MARKER',json.dumps(bad))
+        image=self.session_call(p,14,'browser_session_view',{'session_id':identity,'revision':1,'screenshot':True})
+        self.assertFalse(image['isError']);self.assertEqual(image['structuredContent']['revision'],2)
+        self.assertEqual([c['type'] for c in image['content']],['text','image'])
+        self.assertEqual(image['content'][1]['mimeType'],'image/png')
+        self.assertEqual([n['name'] for n in image['structuredContent']['nodes'] if n['role']=='button'],['0'])
+        acted=self.session_call(p,15,'browser_session_step',{'session_id':identity,'revision':2,'actions':[{'type':'click','x':30,'y':30}]})
+        self.assertFalse(acted['isError']);self.assertEqual(acted['structuredContent']['revision'],3)
+        after=self.session_call(p,16,'browser_session_view',{'session_id':identity,'revision':3})
+        self.assertFalse(after['isError']);self.assertEqual(after['structuredContent']['revision'],4)
+        self.assertEqual([n['name'] for n in after['structuredContent']['nodes'] if n['role']=='button'],['1'])
+        self.assertFalse(self.session_call(p,17,'browser_session_close',{'session_id':identity})['isError']);self.empty(scope,pids)
+        self.assertTrue(self.session_call(p,18,'browser_session_view',{'session_id':identity,'revision':4})['isError'])
+
+    def test_view_foreign_connection_idle_and_absolute_expiry(self):
+        first=self.launch();second=self.launch()
+        opened=self.session_call(first,2,'browser_session_open',{'html':'<h1>Owned view</h1>'})
+        identity=opened['structuredContent']['session_id'];scope,pids=self.scope(first)
+        self.assertTrue(self.session_call(second,2,'browser_session_view',{'session_id':identity,'revision':0})['isError'])
+        self.assertFalse(self.session_call(first,3,'browser_session_view',{'session_id':identity,'revision':0})['isError'])
+        self.assertFalse(self.session_call(first,4,'browser_session_close',{'session_id':identity})['isError']);self.empty(scope,pids)
+        for idle,lifetime in [(1,300),(30,2)]:
+            p=self.launch(idle=idle,lifetime=lifetime)
+            opened=self.session_call(p,2,'browser_session_open',{'html':'<h1>Expiry view</h1>'})
+            identity=opened['structuredContent']['session_id'];scope,pids=self.scope(p)
+            self.assertFalse(self.session_call(p,3,'browser_session_view',{'session_id':identity,'revision':0})['isError'])
+            self.empty(scope,pids)
+            self.assertTrue(self.session_call(p,4,'browser_session_view',{'session_id':identity,'revision':1})['isError'])
+            fresh=self.session_call(p,5,'browser_session_open',{'html':'<h1>Fresh</h1>'})
+            self.assertFalse(fresh['isError']);self.assertNotEqual(fresh['structuredContent']['session_id'],identity)
+
     def test_retained_idle_expiry_and_fresh_admission(self):
         p=self.launch(idle=.5)
         opened=self.session_call(p,2,'browser_session_open',{'html':'<button>Idle</button>'})
@@ -286,7 +333,7 @@ class BrowserMCPTests(unittest.TestCase):
         p = self.launch()
         self.send(p, {'jsonrpc': '2.0', 'id': 2, 'method': 'tools/list'})
         tools = self.read(p)['result']['tools']
-        self.assertEqual([t['name'] for t in tools], ['browser_inspect_html', 'browser_session_open', 'browser_session_step', 'browser_session_close'])
+        self.assertEqual([t['name'] for t in tools], ['browser_inspect_html', 'browser_session_open', 'browser_session_step', 'browser_session_close', 'browser_session_view'])
         html = "<button id='b'>Before</button><input type='password' value='PRIVATE_FORM_VALUE'><script>document.getElementById('b').textContent='After'</script>"
         for identifier, js, expected in [(3, False, 'Before'), (4, True, 'After')]:
             self.call(p, identifier, html, js)
