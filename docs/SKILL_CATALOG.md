@@ -76,6 +76,8 @@ the returned document can of course literally contain instruction text.
 `tools/skill_catalog_pack.sapp` accepts an explicit JSON configuration on stdin,
 validates it, and emits a PBLang configuration module to stdout. It does not read
 source paths, execute the instructions, write/install files, or create a manifest.
+The stdin limit is checked after `read_line` allocates its input; this is an
+operator build helper, not a hostile-stream preallocation boundary.
 Double JSON quoting makes document quotes, backslashes and code fences inert data.
 The host must redirect only to a new private candidate, verify original revisions,
 retain licenses/provenance, assemble the fixed closure and manifest, and test from
@@ -91,7 +93,10 @@ that a hosted model successfully discovered/read the skill.
 
 The general router retains its exact original descriptor and caller-document-only
 dispatcher: it cannot read the private catalog, even if the module is populated.
-Only the fixed offline protocol passes the trusted internal catalog opt-in. This
+Only the fixed offline protocol passes the trusted internal catalog opt-in.
+It advertises the extended descriptor only for a valid enabled catalog with
+readable records. Disabled, invalid and empty catalogs retain the exact legacy
+description and schema, avoiding a new client schema requirement by default. This
 keeps the general router's stateless/multi-user classification honest. The optional
 third function argument is not an MCP field and cannot be supplied by a client.
 
