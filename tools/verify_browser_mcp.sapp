@@ -131,7 +131,21 @@ class BrowserMCPTests(unittest.TestCase):
             self.fail('browser guard cleanup deadline')
         self.assertEqual(err, b'', 'unexpected guard diagnostics')
 
+    def pace_requests(self, available=16.0):
+        # Client-only budget matching serve(): burst 16, refill 8 requests/s.
+        self.request_budget = [available, time.monotonic()]
+
     def send(self, p, message):
+        budget = getattr(self, 'request_budget', None)
+        if budget is not None and 'id' in message:
+            while True:
+                now = time.monotonic()
+                budget[0] = min(16.0, budget[0] + (now - budget[1]) * 8.0)
+                budget[1] = now
+                if budget[0] >= 1.0:
+                    budget[0] -= 1.0
+                    break
+                time.sleep((1.0 - budget[0]) / 8.0)
         p.stdin.write(json.dumps(message).encode() + b'\n'); p.stdin.flush()
 
     def read(self, p):
@@ -139,6 +153,10 @@ class BrowserMCPTests(unittest.TestCase):
         raw = p.stdout.readline(4194305)
         self.assertTrue(raw.endswith(b'\n') and len(raw) <= 4194304)
         reply = json.loads(raw); self.assertNotIn('kind', reply)
+        if getattr(self, 'request_budget', None) is not None:
+            # Conservatively discard transit/worker time: server admission
+            # predates this acknowledgement, whose timing the client knows.
+            self.request_budget[1] = time.monotonic()
         return reply
 
     def call(self, p, identifier=2, html='<button>Before</button>', javascript=False):
@@ -153,6 +171,7 @@ class BrowserMCPTests(unittest.TestCase):
         return reply['result']
 
     def test_repeated_action_view_close_lifecycle(self):
+        self.pace_requests()  # Includes the initialize request in launch().
         p=self.launch();identifier=2;previous=None
         def call(name,args):
             nonlocal identifier
@@ -174,6 +193,31 @@ class BrowserMCPTests(unittest.TestCase):
             self.assertFalse(viewed['isError']);self.assertEqual([n['name'] for n in viewed['structuredContent']['nodes'] if n['role']=='button'],['4'])
             self.assertFalse(call('browser_session_close',dict(session_id=identity))['isError']);self.empty(scope,pids)
             self.assertTrue(call('browser_session_close',dict(session_id=identity))['structuredContent']['already_closed']);previous=identity
+
+    def test_burst_rate_rejection_preserves_page_and_recovers(self):
+        # Deliberately unpaced, bounded burst; stop at the first rate rejection.
+        p=self.launch()
+        opened=self.session_call(p,2,'browser_session_open',dict(html="<button style='width:150px;height:60px' onclick='this.textContent=String(Number(this.textContent)+1)'>0</button>",javascript=True,width=320,height=240))
+        self.assertFalse(opened['isError']);identity=opened['structuredContent']['session_id'];scope,pids=self.scope(p)
+        revision=0;accepted=0;denied=False
+        for identifier in range(3,67):
+            self.send(p,{'jsonrpc':'2.0','id':identifier,'method':'tools/call','params':{'name':'browser_session_step','arguments':dict(session_id=identity,revision=revision,actions=[dict(type='click',x=30,y=30)])}})
+            reply=self.read(p);self.assertEqual(reply['id'],identifier)
+            if 'error' in reply:
+                self.assertEqual(reply['error'],{'code':-32000,'message':'Request rate exceeded'})
+                denied=True;break
+            self.assertIn('result',reply);result=reply['result'];self.assertFalse(result['isError'])
+            accepted+=1;revision+=1
+            self.assertEqual(result['structuredContent']['revision'],revision)
+            self.assertEqual([n['name'] for n in result['structuredContent']['nodes'] if n['role']=='button'],[str(accepted)])
+        self.assertTrue(denied,'bounded burst did not observe a rate rejection')
+        # Start with no credit at the denial acknowledgement; the next token
+        # comes from the documented refill, without replaying the denied click.
+        self.pace_requests(available=0.0)
+        viewed=self.session_call(p,100,'browser_session_view',dict(session_id=identity,revision=revision))
+        self.assertFalse(viewed['isError']);self.assertEqual(viewed['structuredContent']['revision'],revision+1)
+        self.assertEqual([n['name'] for n in viewed['structuredContent']['nodes'] if n['role']=='button'],[str(accepted)])
+        self.assertFalse(self.session_call(p,101,'browser_session_close',dict(session_id=identity))['isError']);self.empty(scope,pids)
 
     def test_page_self_close_between_actions_and_recovery(self):
         p=self.launch()
