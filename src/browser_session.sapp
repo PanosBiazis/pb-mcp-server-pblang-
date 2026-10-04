@@ -120,6 +120,16 @@ fn new(exchange, live = nil) {
         }
         return result;
     }
+    fn view(args) {
+        // A separate closed schema prevents a caller from disguising actions as a view.
+        _fields(args, ["session_id", "revision", "screenshot"]);
+        let result = step(map{ session_id: try args.session_id catch nil,
+            revision: try args.revision catch nil, screenshot: try args.screenshot catch false, actions: [] });
+        result.observation_only = true; result.actions_dispatched = 0;
+        // AX, metrics and optional PNG are sequential reads, not an atomic DOM snapshot.
+        result.atomic_snapshot = false; result.application_settled = false;
+        return result;
+    }
     fn close_prepared(prepared, target) {
         if (try prepared.closing catch false) != true { throw "browser session close refused"; }
         return K._call(exchange, "Target.closeTarget", map{ targetId: target });
@@ -146,7 +156,7 @@ fn new(exchange, live = nil) {
         return map{ session_id: id, session_closed: true, already_closed: false };
     }
     fn active() { return state.current != nil; }
-    return map{ open: open, open_url: open_url, step: step, close: close, active: active, abort: abort_session };
+    return map{ open: open, open_url: open_url, step: step, view: view, close: close, active: active, abort: abort_session };
 }
 fn catalog_entries() {
     let opening = K.catalog_entries()[0];
@@ -161,6 +171,11 @@ fn catalog_entries() {
     let closing = map{ name: "browser_session_close", open_world: false,
         description: "Close the isolated page and release its browser. Only this connection's session may be closed.",
         input_schema: map{ type: "object", additionalProperties: false, required: ["session_id"], properties: map{ session_id: identity } } };
-    return [opening, step, closing];
+    let viewing = map{ name: "browser_session_view", open_world: false,
+        description: "Observe this connection's retained page at its current revision without click, text, key, navigation or reload. Returns accessibility names/roles, metrics and optional viewport PNG, with the next revision. Read-only page observation still advances the session lease; autonomous page activity may continue. Stale revisions are refused; errors may close the session.",
+        input_schema: map{ type: "object", additionalProperties: false, required: ["session_id", "revision"], properties: map{
+            session_id: identity, revision: map{ type: "integer", minimum: 0, maximum: 9007199254740990 },
+            screenshot: map{ type: "boolean", default: false } } } };
+    return [opening, step, closing, viewing];
 }
 export new, catalog_entries;

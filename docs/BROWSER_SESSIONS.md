@@ -2,9 +2,53 @@
 
 The PBLang controller in `src/browser_session.sapp` can open a page, act on the
 same page in later steps and close it. The browser profile exposes
-`browser_session_open`, `browser_session_step` and `browser_session_close`,
+`browser_session_open`, `browser_session_step`, `browser_session_close` and
+`browser_session_view`,
 alongside the existing fresh-page `browser_inspect_html` tool. One retained
 session belongs to one MCP connection. Close it before a stateless inspection.
+
+## Read-only view of a retained page
+
+`browser_session_view` accepts exactly `session_id`, `revision` and optional
+`screenshot` (boolean, default false). It observes the current connection-owned
+page without click/text/key input, navigation, reload or a new target. For example:
+
+```json
+{"session_id":"<returned identifier>","revision":0,"screenshot":false}
+```
+
+A successful view returns the existing normalized accessibility tree, selected
+metrics, session status and optional viewport PNG, plus `observation_only:true`,
+`actions_dispatched:0`, `atomic_snapshot:false` and `application_settled:false`.
+It advances the session revision **exactly once**; use the returned revision for
+the next view or action. This revision serializes admitted operations, not DOM
+changes. Autonomous JavaScript, timers and already admitted background network
+work may continue, and AX/metrics/PNG are sequential observations rather than one
+atomic snapshot. `readOnlyHint:true` describes absence of dispatched user input,
+not an inactive page or a stateless operation. Do not automatically replay errors.
+
+Both the PBLang controller and independent owner reject `actions` (even empty),
+URL, JavaScript policy and unknown fields. A forged internal nonempty action plan
+cannot match the independently reconstructed empty plan. Stale, foreign, closed
+or expired sessions cannot be observed. Invalid arguments/stale revisions are
+rejected before observation; observation or commit failure reaches the existing
+cleanup path, and unconfirmed cleanup blocks subsequent admission.
+
+A view inherits the original viewport, script policy, origin grants and cumulative
+resource quotas. It refreshes idle activity but does not extend the five-minute
+absolute lease. No new network origin, credential, personal browser profile or
+arbitrary CDP method becomes available. The HTML profile has five tools; with the
+existing explicit live-origin configuration it has seven. The six older tool
+descriptors retain their previous contents. Only the new view has a read-only hint;
+its open-world hint follows the existing live capability.
+
+The existing response bounds still apply: at most 2,048 AX nodes, 4,096 name
+characters per node, 131,072 aggregate name characters, depth 128 and a bounded
+4 MiB transport frame. Viewport limits remain 32..1920 by 32..1080, with optional
+PNG validation. Screenshot and accessibility names can contain visible sensitive
+page text even though raw form-value fields and browser handles are omitted.
+
+## Acting and closing
 
 Open with the existing HTML/viewport/script arguments, then use the returned
 `session_id` and `revision` in each step:
@@ -126,7 +170,7 @@ With explicit operator origin grants, the profile also exposes
 screenshot options as `browser_visit_url`. It returns a session identity and
 revision; use the existing step and close tools afterwards. It shares the
 one-session-per-connection rule with HTML sessions. Without grants the catalog
-remains the four HTML tools. The granted catalog has six tools.
+has five HTML tools including view. The granted catalog has seven tools.
 
 `transport/browser_live_session.sapp` provides one persistent CDP reader per
 live session. It handles background resource events even between MCP calls,
