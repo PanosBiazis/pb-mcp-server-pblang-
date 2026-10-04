@@ -608,15 +608,19 @@ class BrowserPolicyTests(unittest.TestCase):
 
     def test_screenshot_requires_explicit_grant_and_exact_viewport(self):
         command = {"method": "Page.captureScreenshot", "params": {"format": "png", "fromSurface": True,
-                   "captureBeyondViewport": False, "clip": {"x": 0, "y": 0, "width": 1024, "height": 768, "scale": 1}}, "sessionId": "session"}
+                   "captureBeyondViewport": False}, "sessionId": "session"}
         scope = self.fake(); scope.step = 10; scope.session = "session"
         with self.assertRaises(ValueError): scope.exchange(command, 11)
         self.assertEqual(scope.started, 0)
         scope.args["screenshot"] = True
         scope.methods = S.METHODS[:-1] + ["Page.captureScreenshot"] + S.METHODS[-1:]
         for params in (dict(command["params"], captureBeyondViewport=True), dict(command["params"], format="jpeg"),
+                       dict(command["params"], fromSurface=False), dict(command["params"], optimizeForSpeed=True),
+                       dict(command["params"], clip={"x": 0, "y": 0, "width": 1024, "height": 768, "scale": 1}),
                        dict(command["params"], clip={"x": 0, "y": 0, "width": 1920, "height": 1080, "scale": 1})):
             with self.assertRaises(ValueError): scope.exchange(dict(command, params=params), 11)
+        self.assertEqual(scope.started, 0)
+        self.assertEqual(scope.step, 10)
         scope.exchange(command, 11)
         self.assertEqual(scope.step, 11)
         with self.assertRaises(ValueError): scope.exchange(command, 12)
