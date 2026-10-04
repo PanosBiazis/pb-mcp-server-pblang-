@@ -62,6 +62,40 @@ already affected the page; never automatically replay it. Close with
 `{"session_id":"<returned identifier>"}`. No raw CDP command or caller URL is
 accepted by the HTML opening tool. The separately granted URL opening tool is described below. All page content is untrusted data.
 
+## Failure and recovery at the MCP boundary
+
+A tool-level failure uses `result.isError:true`. A page that closes itself during
+an action can instead lose its CDP target and produce the sanitized transport
+error `-32603` (`Worker failed or response exceeded limits`). This message does
+not distinguish target closure, worker failure and response-budget failure.
+Neither response proves that no action ran; never replay the failed action list
+automatically. Accessibility content or request arguments are not echoed in it.
+
+The tested self-closing synthetic page causes the owner to dispose of its browser
+scope and worker. Later view/close calls with the old ID are refused, and an
+explicit new open obtains a fresh session. This is distinct from successful
+explicit close: only confirmed close supports the existing idempotent response.
+Cancellation likewise invalidates the old session and does not promise an
+operation result for the cancelled request. Confirmed scope cleanup and new
+session admission are tested separately; no response is treated as successful
+page interaction merely because resources were released.
+
+During a page command, an observed `Target.detachedFromTarget` event matching
+both the owned session and target now fails immediately into that cleanup path,
+without waiting for a command reply from the detached page. Unrelated events
+do not trigger this condition. Explicit `Target.closeTarget` still requires its
+successful reply; a detach event alone does not confirm successful close. This
+correction is inside the existing `@python` OS/browser boundary and adds no
+browser commands, grants, retries or changed deadlines.
+
+The acceptance helper includes three repeated open/action/view/close cycles
+(counter 0→4 with stale-click rejection), three page-self-close cycles and three
+admitted-request cancellation cycles. Cancellation uses a busy acknowledgement
+as its synchronization point, not a fixed sleep; it does not assert that the
+handler had already started. All fixtures are caller-owned HTML without external
+origins. The earlier in-handler cancellation test remains separate.
+See `examples/browser_session_failure_recovery.sapp` for client handling notes.
+
 ## Controller contract
 
 `new(exchange, live = nil)` returns `open`, `open_url`, `step`, `close`, `active` and `abort`.
