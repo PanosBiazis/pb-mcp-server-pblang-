@@ -43,10 +43,16 @@ profile. There is no caller URL, arbitrary CDP method, existing browser profile,
 account credential or desktop-control argument. Rendering does not wait for
 arbitrary timers or asynchronous page activity to settle.
 
-The normalized result excludes raw browser handles, form-value fields and URL
+The normalized result excludes raw browser handles, CDP `node.value` fields and URL
 fields. Accessible names remain untrusted page content, not instructions. A
-page can place sensitive text into its own labels: field omission does not
-provide universal secret redaction. Callers should supply only intended HTML.
+page can place sensitive text into its own labels, and Chromium can expose input,
+textarea and contenteditable text through accessibility names. Raw CDP value-field
+omission does not provide universal secret redaction. Results now use
+`cdp_value_fields_returned:false` and
+`accessibility_names_may_contain_form_values:true` in place of the ambiguous
+`form_values_returned:false`; see the
+[response-field migration](BROWSER_INSPECTION.md#internal-contract). Callers should
+supply only intended HTML.
 See [BROWSER_INSPECTION.md](BROWSER_INSPECTION.md) for the core result contract.
 
 Optional ordered input actions are documented in [BROWSER_ACTIONS.md](BROWSER_ACTIONS.md).

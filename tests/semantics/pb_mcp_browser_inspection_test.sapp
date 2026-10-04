@@ -17,7 +17,23 @@ fn transport(command) {
 let result = B.inspect(map{ html: "<button>Go α</button>" }, transport);
 expect(len(calls) == 11 and calls[4].params.value and calls[7].params.frameId == "frame", "ordered commands with scripts disabled by default");
 expect(result.nodes[1].parent == 0 and result.nodes[1].name == "Go α" and result.metrics.Nodes == 2, "normalized tree and metrics");
-expect(not str_contains(json_stringify(result), "PRIVATE_FORM_VALUE") and not map_has(result.nodes[1], "nodeId"), "minimal output excludes form values and raw IDs");
+expect(not str_contains(json_stringify(result), "PRIVATE_FORM_VALUE") and not map_has(result.nodes[1], "nodeId"), "minimal output excludes raw CDP value fields and IDs");
+expect(not map_has(result, "form_values_returned"), "ambiguous form-value promise removed");
+expect(type(result.cdp_value_fields_returned) == "bool" and not result.cdp_value_fields_returned
+    and type(result.accessibility_names_may_contain_form_values) == "bool" and result.accessibility_names_may_contain_form_values,
+    "projection metadata distinguishes raw values from accessible names");
+let original_fixture = nodes;
+nodes = [map{ nodeId: "root", ignored: false, role: map{ value: "RootWebArea" } },
+    map{ nodeId: "field", parentId: "root", ignored: false, role: map{ value: "textbox" },
+        name: map{ value: "Useful label" }, value: map{ value: "RAW_VALUE_ONLY" } },
+    map{ nodeId: "text", parentId: "field", ignored: false, role: map{ value: "StaticText" },
+        name: map{ value: "VISIBLE_FIELD_TEXT" } }];
+let editable = B.inspect(map{ html: "synthetic editable fixture" }, transport);
+expect(editable.nodes[1].name == "Useful label" and editable.nodes[2].name == "VISIBLE_FIELD_TEXT",
+    "useful labels and editable descendant text remain page data");
+expect(not str_contains(json_stringify(editable), "RAW_VALUE_ONLY") and not map_has(editable.nodes[1], "value"),
+    "raw CDP value omitted independently of descendant names");
+nodes = original_fixture;
 let before = len(calls);
 for bad in [nil, map{}, map{ html: "x", url: "https://localhost" }, map{ html: "x", width: true },
     map{ html: "x", width: 1 }, map{ html: "x", height: 1081 }, map{ html: "x", javascript: 1 }, map{ html: "x", screenshot: 1 },
