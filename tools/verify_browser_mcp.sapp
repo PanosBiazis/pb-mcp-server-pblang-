@@ -173,6 +173,38 @@ class BrowserMCPTests(unittest.TestCase):
         self.assertNotEqual(next_open['structuredContent']['session_id'],identity)
         self.assertTrue(self.session_call(p,12,'browser_session_close',{'session_id':identity})['isError'])
 
+    def test_accessibility_value_disclosure_contract(self):
+        p=self.launch()
+        html=("<label>Input label<input value='SYNTHETIC_INPUT_α'></label>"
+              "<label>Textarea label<textarea>SYNTHETIC_TEXTAREA_β</textarea></label>"
+              "<div contenteditable='true' role='textbox' aria-label='Editor label'>SYNTHETIC_EDITOR_γ</div>"
+              "<label>Password label<input type='password' value='SYNTHETIC_PASSWORD_ONLY'></label>")
+        def check(reply):
+            self.assertFalse(reply['isError'])
+            data=reply['structuredContent']; self.assertNotIn('form_values_returned',data)
+            self.assertIs(data['cdp_value_fields_returned'],False)
+            self.assertIs(data['accessibility_names_may_contain_form_values'],True)
+            names=[n['name'] for n in data['nodes']]
+            for label in ['Input label','Textarea label','Editor label','Password label']:
+                self.assertTrue(any(label in name for name in names),label)
+            for value in ['SYNTHETIC_INPUT_α','SYNTHETIC_TEXTAREA_β','SYNTHETIC_EDITOR_γ']:
+                self.assertIn(value,names,'editable content can appear in AX descendant names')
+            for node in data['nodes']:
+                self.assertEqual(set(node),{'index','parent','ignored','role','name'})
+            # This ordinary password fixture is masked by the pinned engine;
+            # arbitrary page-authored labels/pixels are not universally redacted.
+            self.assertNotIn('SYNTHETIC_PASSWORD_ONLY',json.dumps(reply))
+            return data
+        check(self.session_call(p,2,'browser_inspect_html',{'html':html}))
+        opened=check(self.session_call(p,3,'browser_session_open',{'html':html}))
+        scope,pids=self.scope(p); identity=opened['session_id']
+        viewed=check(self.session_call(p,4,'browser_session_view',{'session_id':identity,'revision':0}))
+        self.assertEqual(viewed['revision'],1)
+        stepped=check(self.session_call(p,5,'browser_session_step',{'session_id':identity,'revision':1,'actions':[{'type':'key','key':'Tab'}]}))
+        self.assertEqual(stepped['revision'],2)
+        self.assertFalse(self.session_call(p,6,'browser_session_close',{'session_id':identity})['isError'])
+        self.empty(scope,pids)
+
     def test_retained_read_only_view_revision_image_and_next_step(self):
         p=self.launch()
         html="<button style='width:150px;height:60px' onclick='this.textContent=String(Number(this.textContent)+1)'>0</button><input type='password' value='PRIVATE_VIEW_VALUE'>"
