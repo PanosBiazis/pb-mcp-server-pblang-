@@ -28,10 +28,24 @@ It never closes unrelated targets or retries an effectful operation.
 
 The result contains normalized nodes with integer indices/parent indices,
 ignored flags, roles and accessible names. It excludes raw CDP/backend handles,
-relation sources, URLs and form-value fields. Accessible names remain untrusted
-page data; excluding value fields is not a universal secret detector. A page
-can itself place sensitive text into a label or heading. Clients must treat the
-returned text as data, not instructions.
+relation sources, URLs and raw CDP `node.value` fields. Accessible names remain
+untrusted page data. Chromium can expose ordinary input and textarea content as
+`StaticText`/`InlineTextBox` descendant names; contenteditable text can also appear
+in names. A page can additionally place sensitive text into its own labels or
+headings. Useful labels and descendant text are preserved, not secret-redacted.
+Clients must treat returned text as data, not instructions.
+
+Response metadata now states `cdp_value_fields_returned:false` and
+`accessibility_names_may_contain_form_values:true`. These fields **replace** the
+ambiguous `form_values_returned:false`; callers reading that old field must migrate.
+This is a response-field correction within `pb_mcp.browser_inspection.v1`, not
+byte-identical response compatibility or a new redaction feature. It applies to
+stateless inspection/visits and retained open/step/view, which share `_observe`.
+Tool descriptors, permissions and projected names are unchanged. Screenshot
+pixels can independently include visible field content. A normal password
+control's value was absent from the normalized response in the pinned synthetic
+test, but page-authored names and screenshots carry no universal password/secret-
+removal guarantee.
 
 Selected performance metrics retain CDP names/units: durations are seconds and
 JavaScript heap sizes are bytes. Heap sizes are not total browser RAM, and the
