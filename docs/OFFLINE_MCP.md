@@ -190,6 +190,8 @@ blocked live device adapters are outside the offline package.
 
 `module_contract_plan` validates caller-supplied composition declarations using the shared PBLang resolver. It never loads modules or grants runtime capabilities; see [MODULARITY_TOOLS.md](MODULARITY_TOOLS.md).
 
+`sensory_series_review` validates a strict caller-supplied sensory envelope, checks relative cadence, applies a supplied linear transform and replays a prefix into minimized statistics. No acquisition or interpretation; see [SENSORY_SERIES.md](SENSORY_SERIES.md). This source adds one tool (42 total) to the historical 0.11.1 package below.
+
 `research_windows_review` computes caller-supplied relative-time window statistics through the shared PBLang research core (up to 256 rows/32 windows). It returns aggregate statistics and relative grid boundaries, with no raw rows or subject IDs and no acquisition or monitoring; see [RESEARCH_WINDOWS_TOOLS.md](RESEARCH_WINDOWS_TOOLS.md). Offline package 0.11.1 advertises 41 tools, including the ten agent helpers below.
 
 ## Agent helpers (introduced in 0.11.0)
