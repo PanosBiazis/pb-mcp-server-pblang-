@@ -8,6 +8,7 @@ import json
 import copy
 import math
 import random
+import itertools
 import sys
 import os
 import re
@@ -325,11 +326,16 @@ class NeuralTrainingTests(unittest.TestCase):
             universe=['item'+str(i) for i in range(30)]
             rankings=[rng.sample(universe,rng.randint(0,30)) for _ in range(rng.randint(1,16))]
             constant=rng.randint(1,10000);k=rng.randint(1,40)
-            scores={};counts={}
+            contributions={};counts={}
             for ranking in rankings:
                 for rank,identifier in enumerate(ranking,1):
-                    scores[identifier]=scores.get(identifier,0.0)+1/(constant+rank)
+                    contributions.setdefault(identifier,[]).append(rank)
                     counts[identifier]=counts.get(identifier,0)+1
+            scores={}
+            for identifier,ranks in contributions.items():
+                score=0.0
+                for rank in sorted(ranks): score+=1/(constant+rank)
+                scores[identifier]=score
             expected=sorted(scores,key=lambda identifier:-scores[identifier])[:k]
             reply=self.client.call('ai_rank_fusion',{'rankings':rankings,'rank_constant':constant,'top_k':k})
             self.assertFalse(reply['isError']);value=reply['structuredContent']
@@ -343,6 +349,29 @@ class NeuralTrainingTests(unittest.TestCase):
             reply=self.client.call('ai_rank_fusion',bad)
             self.assertTrue(reply['isError']);self.assertNotIn('PRIVATE_FUSION_MARKER',json.dumps(reply))
         self.assertEqual(self.client.call('ai_rank_fusion',good)['structuredContent']['results'][0]['id'],'a')
+
+    def test_rank_fusion_equal_rank_multisets_and_source_permutations(self):
+        rankings=[['α','😀','filler1'],['filler2','α','😀'],['😀','filler3','α']]
+        snapshot=copy.deepcopy(rankings)
+        baseline_score=None
+        for order in itertools.permutations(range(3)):
+            sources=[rankings[i] for i in order]
+            expected='😀' if order[0]==2 else 'α'
+            for limit in (1,2):
+                reply=self.client.call('ai_rank_fusion',dict(rankings=sources,rank_constant=2,top_k=limit))
+                self.assertFalse(reply['isError']);value=reply['structuredContent']
+                self.assertEqual(value['results'][0]['id'],expected)
+                if baseline_score is None: baseline_score=value['results'][0]['score']
+                for row in value['results']:
+                    self.assertEqual(row['score'],baseline_score)
+                    self.assertEqual(row['source_count'],3)
+                self.assertFalse(value['persisted']);self.assertFalse(value['network_used'])
+                self.assertFalse(value['effect_performed']);self.assertFalse(value['instructions_from_data'])
+        self.assertEqual(rankings,snapshot)
+        rejected=self.client.call('ai_rank_fusion',dict(rankings=[rankings[0],['PRIVATE_FUSION_MARKER']*2],rank_constant=2,top_k=1))
+        self.assertTrue(rejected['isError']);self.assertNotIn('PRIVATE_FUSION_MARKER',json.dumps(rejected))
+        recovered=self.client.call('ai_rank_fusion',dict(rankings=rankings,rank_constant=2,top_k=1))
+        self.assertEqual(recovered['structuredContent']['results'][0]['id'],'α')
 
     def test_vector_search_independent_reference_and_recovery(self):
         rng=random.Random(9271)

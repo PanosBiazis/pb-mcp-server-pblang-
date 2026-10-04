@@ -22,11 +22,18 @@ preserve first-seen order across the supplied lists; map enumeration order is
 irrelevant. Empty sources contribute nothing. Repeated *source lists* are allowed:
 source independence and truthfulness are not verified. Scores are floating-point
 ranking signals, not probabilities, confidence, authorization or relevance proof.
-The supplied source order determines floating-point summation order.
+Contributions are accumulated in increasing rank order. Consequently, identical
+rank multisets have exactly equal computed scores even if the sources arrive in
+a different order. Source order still determines the first-seen tie break.
+This corrects source-order roundoff that could reverse top-k selection; for
+example, with constant 2, ranks 1,2,3 and 2,3,1 previously produced different
+floating scores. Existing scores may change in their final floating-point bits.
+No epsilon merges close scores, and this is not exact rational arithmetic:
+different rank multisets with equal mathematical sums are not guaranteed to tie.
 
 Output includes top-k IDs/scores/source counts, evaluated unique count and total
 ranked entries. Only k result records are retained; all unique IDs still need
-score/count tracking. Time is O(entries + unique IDs × k), auxiliary space
+score/count tracking. Time is O(entries + sources × longest source + unique IDs × k), auxiliary space
 O(unique IDs + largest source + k). No documents, scores from external systems,
 files, models or executable expressions are loaded. No data is persisted and
 identifiers remain untrusted caller data.
@@ -38,7 +45,27 @@ apply source/version/access filters before supplying lists, and provide accurate
 context costs. This is not complete document ingestion, embedding generation,
 model inference or an end-to-end RAG system.
 
-## Validation and resource observations
+`examples/rank_fusion_stability.sapp` demonstrates equal-rank sources returning
+the first-seen document under a top-1 limit. Validation includes all six source
+permutations, Unicode identifiers, unchanged input, rejected final-source
+duplicates, private-error diagnostics and subsequent request recovery through
+the local MCP transport. These checks do not install or update a running client.
+
+## Current validation (2026-10-04)
+
+The canonical-summation change passes the native rank-fusion regression,
+self-hosted smoke test, shared knowledge tests and both runnable examples.
+All 11 tests in `tests/transport/test_offline_release.sapp` pass, including
+48 seeded rank-fusion comparisons and the permutation/privacy/recovery case.
+The native regression also covers a 4,096-entry source, a one-entry source and
+14 empty sources together, exercising the 65,536 source/rank traversal bound.
+These are local runtime/package checks; no hosted-CI, installation or performance
+improvement is implied.
+
+## Historical validation and resource observations (2026-09-19)
+
+The following test/tool counts and measurements predate canonical summation.
+They describe the earlier source-order implementation, not current performance.
 
 - Focused native tests cover ties, overlap, input preservation, Unicode,
   special map keys, malformed input, 16 sources, 16,384 entries and overflow.

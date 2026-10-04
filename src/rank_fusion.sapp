@@ -10,10 +10,11 @@ fn fuse(args) {
         or args.top_k != num_floor(args.top_k) { throw "invalid fusion result count"; }
     // Validate every source before allocating score records. A repeated ID in
     // one source is ambiguous and must not manufacture additional votes.
-    let total = 0;
+    let total = 0; let longest = 0;
     for ranking in args.rankings {
         if type(ranking) != "array" or len(ranking) > 4096 { throw "invalid ranking list"; }
         total = total+len(ranking);
+        if len(ranking)>longest { longest=len(ranking); }
         if total > 16384 { throw "rank fusion work budget exceeded"; }
         let seen = map{};
         for id in ranking {
@@ -26,8 +27,19 @@ fn fuse(args) {
         for i len(ranking) {
             let id = ranking[i];
             if not map_has(scores,id) { scores[id] = 0.0; counts[id] = 0; array_push(order,id); }
-            scores[id] = scores[id]+1.0/(args.rank_constant+i+1);
             counts[id] = counts[id]+1;
+        }
+    }
+    // Accumulate in increasing rank order, independent of source-list order.
+    // Equal rank multisets now receive exactly equal floating scores; no epsilon
+    // merges distinct scores. Preserve source-order first-seen ties above.
+    // At most 4096 ranks * 16 sources; no per-ID contribution arrays are needed.
+    for i longest {
+        let contribution=1.0/(args.rank_constant+i+1);
+        for ranking in args.rankings {
+            if i<len(ranking) {
+                let id=ranking[i];scores[id]=scores[id]+contribution;
+            }
         }
     }
     // Iterate explicit first-seen order; map enumeration order is irrelevant.
