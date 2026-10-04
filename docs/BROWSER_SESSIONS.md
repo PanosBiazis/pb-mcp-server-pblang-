@@ -96,6 +96,22 @@ handler had already started. All fixtures are caller-owned HTML without external
 origins. The earlier in-handler cancellation test remains separate.
 See `examples/browser_session_failure_recovery.sapp` for client handling notes.
 
+The stdio owner admits a burst of 16 requests and refills 8 requests per second.
+Requests with IDs, including `initialize` and `tools/list`, consume this budget;
+notifications do not. A rejected request returns `-32000` / `Request rate exceeded`
+before worker dispatch. It is distinct from the same code with `One request is
+already running`, which is checked before the rate budget.
+
+The repeated healthy lifecycle test uses a conservative client token budget with
+those same limits, including initialization. It waits only for calculated missing
+credit and does not credit time spent in transit or awaiting a reply. Its 39 tool
+calls and assertions remain unchanged; the three lifecycle cases still total 64
+tool calls. A separate bounded unpaced burst tests actual rate rejection, then
+waits for documented refill and observes the existing page/revision. The denied
+click must not change the counter and is never replayed. These checks validate
+admission and recovery, not runtime performance; production rate limits and
+request/reply deadlines are unchanged.
+
 ## Controller contract
 
 `new(exchange, live = nil)` returns `open`, `open_url`, `step`, `close`, `active` and `abort`.
