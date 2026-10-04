@@ -1773,3 +1773,10 @@ Exact supplied-text edits can be checked with [`text_edit_preview`](docs/AGENT_E
 [Revision-bound acceptance checking](docs/AGENT_ACCEPTANCE.md) distinguishes current declared checks from stale or missing observations; it does not execute or authenticate tests. [Client portability](docs/CLIENT_TOOL_PORTABILITY.md) explains the limits of tool parity.
 
 `diagnostics_compare` compares exact-ID diagnostic snapshots without running a compiler or treating missing findings as proven fixes; see [the offline contract](docs/OFFLINE_MCP.md#diagnostic-snapshot-comparison-0110).
+
+### Optional instruction catalog
+
+The offline `ai_rag_context` tool can discover and read an operator-installed private
+skill catalog using bounded, revision-bound chunks. It adds no tool names or execution
+rights and ships disabled. External providers remain external dependencies. See
+[the catalog contract](docs/SKILL_CATALOG.md); original caller-document RAG remains supported.

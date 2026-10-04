@@ -1,0 +1,19 @@
+let K=import("src/agent_knowledge.sapp");
+let F=import("src/functional_registry.sapp");
+let R=import("src/router.sapp");
+let O=import("src/offline_protocol.sapp");
+fn check(value,label) {if not value {throw "catalog surface: "+label;}}
+let args=map{catalog:"skills",operation:"search",query:"fixture",top_k:1,context_chars:64};
+check((try K.call_knowledge("ai_rag_context",args) catch nil)==nil,"generic dispatcher rejects private catalog");
+check(not F.validate_arguments("ai_rag_context",args).ok,"generic schema rejects catalog");
+check(not R.call("ai_rag_context",args).ok,"generic router rejects catalog");
+let ordinary=K.catalog_entries()[1].input_schema;
+let offline=K.catalog_entries(true)[1].input_schema;
+check(ordinary==offline,"disabled catalog retains exact original schema");
+check(K.catalog_entries()==K.catalog_entries(true),"disabled catalog retains exact original descriptors");
+let legacy=map{query:"x",documents:[],top_k:1,context_chars:1};
+check(F.validate_arguments("ai_rag_context",legacy).ok,"legacy general schema accepts input");
+check(R.call("ai_rag_context",legacy).ok,"legacy general route works");
+let response=O.handle(map{jsonrpc:"2.0",id:1,method:"tools/call",params:map{name:"ai_rag_context",arguments:args}});
+check(response.result.isError,"empty shipped offline catalog fails closed");
+print "skill catalog surface isolation: PASS";
