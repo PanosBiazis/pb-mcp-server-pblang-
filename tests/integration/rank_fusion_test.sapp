@@ -8,6 +8,26 @@ check(r.evaluated==3 and r.ranked_entries==4 and not r.score_is_probability);
 check(json_stringify(rankings)==before);
 let tie=F.fuse(map{rankings:[["z","a"],["a","z"]],rank_constant:60,top_k:1});
 check(tie.results[0].id=="z");
+// Equal rank multisets must tie even when floating additions arrive in a
+// different source order: 1/3+1/4+1/5 differs from 1/4+1/5+1/3 in f64.
+let equal_ranks=[["a","b","filler1"],["filler2","a","b"],["b","filler3","a"]];
+let canonical=F.fuse(map{rankings:equal_ranks,rank_constant:2,top_k:2});
+check(canonical.results[0].id=="a" and canonical.results[1].id=="b");
+check(canonical.results[0].score==canonical.results[1].score);
+let unchanged=json_stringify(equal_ranks);
+for permutation in [[0,1,2],[0,2,1],[1,0,2],[1,2,0],[2,0,1],[2,1,0]] {
+    let sources=[];for index in permutation {array_push(sources,equal_ranks[index]);}
+    let result=F.fuse(map{rankings:sources,rank_constant:2,top_k:2});
+    let first=if permutation[0]==2 {"b"} else {"a"};
+    check(result.results[0].id==first and result.results[0].score==canonical.results[0].score);
+    check(result.results[1].score==canonical.results[0].score and result.results[0].source_count==3);
+    check(F.fuse(map{rankings:sources,rank_constant:2,top_k:1}).results[0].id==first);
+}
+check(json_stringify(equal_ranks)==unchanged);
+// Failed validation of the final source must not yield partial fused output.
+let rejected=try F.fuse(map{rankings:[equal_ranks[0],["PRIVATE_FUSION_MARKER","PRIVATE_FUSION_MARKER"]],rank_constant:2,top_k:1}) catch "invalid";
+check(rejected=="invalid");
+check(F.fuse(map{rankings:equal_ranks,rank_constant:2,top_k:1}).results[0].id=="a");
 check(F.fuse(map{rankings:[[],[]],rank_constant:60,top_k:100}).results==[]);
 check(F.fuse(map{rankings:[["Ελληνικά","__proto__","constructor"]],rank_constant:10000,top_k:100}).evaluated==3);
 for bad in [nil,map{},map{rankings:[],rank_constant:60,top_k:1},
@@ -29,6 +49,14 @@ for bad in [nil,map{},map{rankings:[],rank_constant:60,top_k:1},
 let source=[];for i 4096 { array_push(source,str(i)); }
 let full=F.fuse(map{rankings:[source,source,source,source],rank_constant:60,top_k:100});
 check(full.ranked_entries==16384 and full.evaluated==4096 and full.results[99].id=="99");
+// Maximum rank traversal with highly uneven lengths and empty source lists:
+// 4096 ranks by 16 sources, but only 4097 admitted entries.
+let uneven=[source,["4095"]];
+while len(uneven)<16 {array_push(uneven,[]);}
+let sparse=F.fuse(map{rankings:uneven,rank_constant:10000,top_k:2});
+check(sparse.source_count==16 and sparse.ranked_entries==4097 and sparse.evaluated==4096);
+check(sparse.results[0].id=="4095" and sparse.results[0].source_count==2);
+check(sparse.results[1].id=="0");
 check((try F.fuse(map{rankings:[source,source,source,source,["x"]],rank_constant:60,top_k:1}) catch nil)==nil);
 array_push(source,"overflow");
 check((try F.fuse(map{rankings:[source],rank_constant:60,top_k:1}) catch nil)==nil);
