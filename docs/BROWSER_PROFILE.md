@@ -9,16 +9,17 @@ request-bound CDP sequence and normalizes results. Optional screenshots and the 
 polyglot source layout are documented in [BROWSER_IMAGES.md](BROWSER_IMAGES.md). `browser_protocol.sapp` exposes it
 through MCP; Python remains the temporary OS/process and framing boundary.
 
-The same profile also exposes `browser_session_open`, `browser_session_step`
-and `browser_session_close` for retaining a page across requests. See
+The same profile also exposes `browser_session_open`, `browser_session_step`,
+`browser_session_close` and read-only `browser_session_view` for retaining and
+observing a page across requests. See
 [BROWSER_SESSIONS.md](BROWSER_SESSIONS.md) for revision handling and expiry.
 
 When the local launcher has explicit `--origin=https://example.org` grants,
 it also exposes `browser_visit_url` for a fresh HTTPS page and
 `browser_session_open_url` for a retained page using the existing step/close
-tools. The granted catalog has six tools. The browser remains
+tools. The granted catalog has seven tools. The browser remains
 network-isolated; the separate [HTTPS mediator](BROWSER_NETWORK.md) fetches only
-granted resources. With no origin flags, the catalog remains four tools and
+granted resources. With no origin flags, the catalog has five tools and
 HTML rendering gains no external network access.
 
 This profile is installed locally as `pb-mcp-browser` in Codex. It uses stdio

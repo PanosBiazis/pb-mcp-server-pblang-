@@ -8,7 +8,7 @@ fn exchange(command) {
     if command.method == fail { throw "PRIVATE_MARKER"; }
     if command.method == "PB.session.open" {
         admissions = admissions + 1; generation = generation + 1;
-        return map{ session_id: str_repeat("a", 31) + str(generation) };
+        return map{ session_id: str_repeat("a", 30) + (if generation < 10 { "0"+str(generation) } else { str(generation) }) };
     }
     if command.method == "PB.session.resume" { return map{ ready: true }; }
     if command.method == "PB.session.commit" { return map{ kept: true }; }
@@ -109,4 +109,44 @@ let recovered = S.new(fn(command) {
 });
 expect(rejected(fn() { recovered.open(map{ html: "x" }); }), "malformed lease cleaned up");
 expect(rejected(fn() { recovered.open(map{ html: "x" }); }) and len(recovered_calls) == 4, "confirmed cleanup permits explicit later admission");
+// Read-only observation shares the lease but never dispatches input or reloads.
+let viewing = S.new(exchange);
+result = viewing.open(map{html:"<button>View</button>"});let view_id=result.session_id;
+before=len(calls);let view_clicks=clicks;
+for bad in [nil,map{},map{session_id:view_id,revision:true},map{session_id:view_id,revision:-1},
+    map{session_id:view_id,revision:0.5},map{session_id:view_id,revision:1},
+    map{session_id:str_repeat("f",32),revision:0},map{session_id:view_id,revision:0,screenshot:1},
+    map{session_id:view_id,revision:0,actions:[]},map{session_id:view_id,revision:0,url:"PRIVATE_MARKER"},
+    map{session_id:view_id,revision:0,javascript:true}] {
+    expect(rejected(fn(){viewing.view(bad);}),"view closed schema and stale identity");
+}
+expect(len(calls)==before and clicks==view_clicks,"invalid view has no exchange");
+result=viewing.view(map{session_id:view_id,revision:0});
+expect(result.revision==1 and result.observation_only and result.actions_dispatched==0,"view advances exactly once");
+expect(not result.atomic_snapshot and not result.application_settled,"observation is not an atomic settled page");
+expect(len(calls)==before+4 and calls[before]=="PB.session.resume" and calls[before+1]=="Accessibility.getFullAXTree"
+    and calls[before+2]=="Performance.getMetrics" and calls[before+3]=="PB.session.commit","view sends only admitted observations");
+expect(clicks==view_clicks and result.nodes[0].name=="Clicks "+str(clicks),"view cannot click");
+before=len(calls);
+expect(rejected(fn(){viewing.view(map{session_id:view_id,revision:0});}),"repeated stale view rejected");
+expect(len(calls)==before,"stale view does not read page");
+result=viewing.step(map{session_id:view_id,revision:1,actions:[map{type:"click",x:10,y:10}]});
+expect(result.revision==2 and clicks==view_clicks+1,"next step after view uses new revision");
+result=viewing.view(map{session_id:view_id,revision:2,screenshot:false});
+expect(result.revision==3 and clicks==view_clicks+1,"view observes changed page without replay");
+viewing.close(map{session_id:view_id});before=len(calls);
+expect(rejected(fn(){viewing.view(map{session_id:view_id,revision:3});}) and len(calls)==before,"closed view refused");
+// Observe and commit failures both reach the same independent cleanup path.
+for failure in ["Accessibility.getFullAXTree","PB.session.commit"] {
+    let checked=S.new(exchange);result=checked.open(map{html:"view failure"});let prior=clicks;
+    fail=failure;
+    expect(rejected(fn(){checked.view(map{session_id:result.session_id,revision:0});}),"failed view cannot succeed");
+    expect(not checked.active() and clicks==prior and calls[len(calls)-1]=="PB.session.end","failed view closes without input");
+    fail="";
+}
+let uncertain=S.new(exchange);result=uncertain.open(map{html:"uncertain view cleanup"});
+fail="Performance.getMetrics";fail_end=true;
+expect(rejected(fn(){uncertain.view(map{session_id:result.session_id,revision:0});}),"view cleanup uncertainty refuses result");
+fail="";fail_end=false;before=len(calls);
+expect(rejected(fn(){uncertain.open(map{html:"blocked"});}) and len(calls)==before,"unconfirmed view cleanup blocks readmission");
 print "pb_mcp_browser_session_pass";
