@@ -88,6 +88,32 @@ def generated_transport():
 
 
 class BrowserPolyglotTests(unittest.TestCase):
+    def test_browser_client_budget_charges_requests_and_preserves_burst(self):
+        from io import BytesIO
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        spec=importlib.util.spec_from_file_location('client_budget_test',helper_path('verify_browser_mcp.py'))
+        client=importlib.util.module_from_spec(spec);spec.loader.exec_module(client)
+        case=client.BrowserMCPTests('runTest');now=[0.0];waits=[]
+        def wait(seconds): waits.append(seconds);now[0]+=seconds
+        process=SimpleNamespace(stdin=BytesIO(),stdout=None)
+        with patch.object(client.time,'monotonic',side_effect=lambda:now[0]),patch.object(client.time,'sleep',side_effect=wait),patch.object(client.select,'select',return_value=([1],[],[])):
+            case.pace_requests()
+            for identifier in range(1,17):
+                method='initialize' if identifier==1 else ('tools/list' if identifier==2 else 'ping')
+                case.send(process,{'jsonrpc':'2.0','id':identifier,'method':method})
+                if identifier==1:now[0]+=1.0  # Startup time must not create client credit.
+                process.stdout=BytesIO(json.dumps({'jsonrpc':'2.0','id':identifier,'result':{}}).encode()+b'\n')
+                case.read(process)
+            self.assertEqual(waits,[]);self.assertEqual(case.request_budget[0],0.0)
+            case.send(process,{'jsonrpc':'2.0','method':'notifications/initialized'})
+            self.assertEqual(case.request_budget[0],0.0)
+            case.send(process,{'jsonrpc':'2.0','id':17,'method':'ping'})
+            self.assertEqual(waits,[.125]);self.assertEqual(case.request_budget[0],0.0)
+            now[0]+=100.0
+            case.send(process,{'jsonrpc':'2.0','id':18,'method':'ping'})
+            self.assertEqual(case.request_budget[0],15.0)
+
     def test_maintenance_bootstrap_and_output_preservation(self):
         with tempfile.TemporaryDirectory(prefix='pb-maintenance-contract-') as temporary:
             stage = Path(temporary); native = stage / 'native'; native.mkdir()
