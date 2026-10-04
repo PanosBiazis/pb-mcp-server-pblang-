@@ -1,0 +1,84 @@
+let S=import("src/sensory_series.sapp");
+let T=import("src/sensory_tools.sapp");
+let P=import("src/offline_protocol.sapp");
+fn fixture() {return map{modality:"temperature",unit:"degF",summary_unit:"degC",provenance:"synthetic",
+    sample_rate_hz:2,calibration:map{scale:2,offset:32},range:map{minimum:0,maximum:10},
+    samples:[map{sequence:0,time_us:0,value:0},map{sequence:1,time_us:500000,value:9},map{sequence:2,time_us:1000000,value:18}],replay_count:3};}
+fn args(doc) {return map{series_json:json_stringify(doc)};}
+fn call(value) {return T.call_sensory("sensory_series_review",value);}
+fn protocol(value) {return P.handle(map{jsonrpc:"2.0",id:1,method:"tools/call",params:map{name:"sensory_series_review",arguments:value}});}
+fn reject(value) {
+    assert((try call(value) catch nil)==nil,"invalid series rejected");
+    let out=protocol(value);
+    if map_has(out,"result") {assert(out.result.isError and not map_has(out.result,"structuredContent"),"no partial output");}
+    else {assert(map_has(out,"error"),"request refused");}
+    assert(not str_contains(json_stringify(out),"PRIVATE_SENSORY_CANARY"),"fixed errors");
+}
+// pb_mcp_sensory:numerical: independent hand oracle: 0,9,18 ->32,50,68F ->0,10,20C.
+let d=fixture();let before=json_stringify(d);let out=call(args(d));
+assert(out.metrics==map{minimum:0,maximum:20,mean:10},"calibrate before affine unit conversion");
+assert(out.quality.outside_supplied_range==1 and out.quality.equal_adjacent_pairs==0,"range includes endpoints");
+assert(out.relative_span_seconds==1 and out.remaining_samples==0,"time-span counts intervals");
+assert(json_stringify(out)==json_stringify(S.review(d)),"core adapter parity");
+assert(json_stringify(protocol(args(d)).result.structuredContent)==json_stringify(out),"offline parity");
+assert(json_stringify(d)==before,"input unchanged");
+d.replay_count=1;let first=call(args(d));
+assert(first.metrics.mean==0 and first.relative_span_seconds==0 and first.remaining_samples==2,"one sample replay");
+d.replay_count=2;assert(call(args(d)).metrics.mean==5,"prefix replay");
+d.samples[2].time_us=1000001;reject(args(d));
+d=fixture();d.calibration.scale=-2;d.calibration.offset=68;
+assert(call(args(d)).metrics==map{minimum:0,maximum:20,mean:10},"negative scale reverses values, not range");
+d=fixture();d.range.minimum=10;d.range.maximum=10;assert(call(args(d)).quality.outside_supplied_range==2,"equal range endpoints accepted");
+for pair in [["pressure","kPa","Pa",1,1000],["gas_resistance","kohm","ohm",2,2000],
+    ["taste_voltage","mV","V",3,0.003],["eeg_voltage","V","mV",0.004,4],["emg_voltage","mV","V",5,0.005]] {
+    d=fixture();d.modality=pair[0];d.unit=pair[1];d.summary_unit=pair[2];d.calibration=map{scale:1,offset:0};
+    for i len(d.samples) {d.samples[i].value=pair[3];}
+    let r=call(args(d));assert(num_abs(r.metrics.mean-pair[4])<0.000000001,"independent scale oracle");
+    assert(r.quality.constant_prefix and r.quality.equal_adjacent_pairs==2,"constant descriptor");
+}
+for pair in [["temperature","degC",20],["pressure","Pa",101325],["gas_resistance","ohm",1000],["eeg_voltage","mV",0.01]] {
+    d=fixture();d.modality=pair[0];d.unit=pair[1];d.summary_unit=pair[1];d.calibration=map{scale:1,offset:0};
+    for i len(d.samples) {d.samples[i].value=pair[2];}
+    let r=call(args(d));assert(r.metrics.minimum==pair[2] and r.metrics.maximum==pair[2],"identity conversion preserves samples");
+}
+for provenance in ["synthetic","imported","measured"] {
+    d=fixture();d.provenance=provenance;let r=call(args(d));
+    assert(r.declared_provenance==provenance and not r.provenance_verified and not r.acquisition_performed,"provenance is assertion only");
+}
+// pb_mcp_sensory:bounds-privacy
+for bad in [nil,[],map{},map{series_json:nil},map{series_json:1},map{series_json:"{}",PRIVATE_SENSORY_CANARY:true},
+    map{series_json:str_repeat(" ",65537)},map{series_json:str_repeat("é",32769)}] {reject(bad);}
+for text in ["{PRIVATE_SENSORY_CANARY","null","[]","{}","{\"x\":1,\"x\":2}",str_repeat("[",8)+"0"+str_repeat("]",8),
+    str_replace_all(json_stringify(fixture()),"\"value\":9","\"value\":NaN"),
+    str_replace_all(json_stringify(fixture()),"\"value\":9","\"value\":Infinity"),
+    str_replace_all(json_stringify(fixture()),"\"value\":9","\"value\":1e999") ] {reject(map{series_json:text});}
+let text=json_stringify(fixture());assert(call(map{series_json:text+str_repeat(" ",65536-len(text))}).replayed_samples==3,"exact byte bound");
+for key in map_keys(fixture()) {d=fixture();map_remove(d,key);reject(args(d));}
+for key in ["modality","unit","summary_unit","provenance"] {d=fixture();d[key]="PRIVATE_SENSORY_CANARY";reject(args(d));}
+for value in [true,nil,"2",0,-1,3,10001,2.5] {d=fixture();d.sample_rate_hz=value;reject(args(d));}
+for value in [true,nil,0,-1,4,1.5] {d=fixture();d.replay_count=value;reject(args(d));}
+for value in [true,nil,"9",1000001,-1000001] {d=fixture();d.samples[2].value=value;d.replay_count=1;reject(args(d));}
+for value in [0,-1,1.5,true,256] {d=fixture();d.samples[2].sequence=value;reject(args(d));}
+for value in [-1,true,1000000.5,999999,255000001] {d=fixture();d.samples[2].time_us=value;reject(args(d));}
+for target in ["calibration","range"] {d=fixture();d[target].PRIVATE_SENSORY_CANARY=true;reject(args(d));}
+d=fixture();d.samples[0].PRIVATE_SENSORY_CANARY=true;reject(args(d));
+d=fixture();d.PRIVATE_SENSORY_CANARY=true;reject(args(d));
+for key in ["scale","offset"] {for value in [nil,true,"1",1000001,-1000001] {d=fixture();d.calibration[key]=value;reject(args(d));}}
+for key in ["minimum","maximum"] {for value in [nil,true,"1",1000001,-1000001] {d=fixture();d.range[key]=value;reject(args(d));}}
+d=fixture();d.calibration.scale=0;reject(args(d));
+d=fixture();d.calibration.scale=1000000;reject(args(d));
+d=fixture();d.calibration.offset=-1000;reject(args(d));
+d=fixture();d.range.minimum=11;reject(args(d));
+d=fixture();d.unit="mV";reject(args(d));
+d=fixture();d.modality="strain";reject(args(d));
+d=fixture();d.modality="gas_resistance";d.unit="ohm";d.summary_unit="ohm";d.calibration.offset=-100;reject(args(d));
+for count in [0,1,257] {d=fixture();d.samples=[];for i count {push(d.samples,map{sequence:i,time_us:i*500000,value:0});}reject(args(d));}
+for rate in [1,10000] {
+    d=fixture();d.samples=[];d.sample_rate_hz=rate;d.replay_count=256;
+    for i 256 {push(d.samples,map{sequence:i,time_us:i*1000000/rate,value:0});}
+    let r=call(args(d));assert(r.validated_samples==256 and r.relative_span_seconds==255/rate,"max series and cadence endpoints");
+}
+for _flag in ["safe_to_log","persisted","contains_raw_samples","contains_identifiers","acquisition_performed","effect_performed","network_used","model_loaded","permission_granted","clinical_interpretation","calibration_verified","physical_clock_verified"] {assert(not out[_flag],"honest boundary _flag");}
+for _field in ["\"samples\":","\"value\":","\"time_us\":","\"sequence\":","\"offset\":","\"scale\":"] {assert(not str_contains(json_stringify(out),_field),"minimized result");}
+assert(call(args(fixture())).metrics.mean==10,"recovery and no retained caller state");
+print "pb_mcp_sensory_pass";
