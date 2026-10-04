@@ -509,6 +509,47 @@ class BrowserPolicyTests(unittest.TestCase):
         self.assertFalse(scope.args["javascript"])
         with self.assertRaises(ValueError): scope.begin_step({})
 
+    def test_owned_detach_fails_without_waiting_for_another_reply(self):
+        scope = self.retained_ready(); scope.begin_step({"actions": [{"type": "text", "text": "fixture"}]})
+        event = {"method": "Target.detachedFromTarget", "params": {"sessionId": "session", "targetId": "owned"}}
+        scope.receive = Mock(side_effect=[event, AssertionError("must not wait after owned detach")])
+        with self.assertRaisesRegex(ValueError, "^owned browser target detached$"):
+            scope.exchange({"method": "Input.insertText", "params": {"text": "fixture"}, "sessionId": "session"}, 1)
+        self.assertEqual(scope.receive.call_count, 1)
+        self.assertFalse(scope.closed, "detach is not confirmed explicit close")
+
+    def test_unrelated_detach_does_not_abort_owned_command(self):
+        events = [
+            {"method": "Target.detachedFromTarget", "params": {"sessionId": "foreign", "targetId": "owned"}},
+            {"method": "Target.detachedFromTarget", "params": {"sessionId": "session", "targetId": "foreign"}},
+            {"method": "Target.detachedFromTarget", "sessionId": "foreign", "params": {"sessionId": "session", "targetId": "owned"}},
+            {"method": "Target.detachedFromTarget", "params": {"sessionId": "session"}},
+            {"method": "Target.detachedFromTarget", "params": []},
+        ]
+        for event in events:
+            with self.subTest(event=event):
+                scope = self.retained_ready(); scope.begin_step({}); reply = scope.receive
+                scope.receive = Mock(side_effect=lambda: event if scope.receive.call_count == 1 else reply())
+                self.assertEqual(scope.exchange({"method": "Accessibility.getFullAXTree", "params": {}, "sessionId": "session"}, 1), {})
+                self.assertEqual(scope.receive.call_count, 2)
+        scope = self.fake(); reply = scope.receive
+        scope.receive = Mock(side_effect=lambda: {"method": "Target.detachedFromTarget", "params": {}} if scope.receive.call_count == 1 else reply())
+        scope.exchange({"method": "Browser.getVersion", "params": {}}, 1)
+        self.assertEqual(scope.receive.call_count, 2)
+
+    def test_explicit_close_requires_reply_even_after_owned_detach(self):
+        for success in [True, False]:
+            with self.subTest(success=success):
+                scope = self.retained_ready(); scope.begin_step({})
+                event = {"method": "Target.detachedFromTarget", "params": {"sessionId": "session", "targetId": "owned"}}
+                scope.receive = Mock(side_effect=lambda: event if scope.receive.call_count == 1 else {"id": scope.sent["id"], "result": {"success": success}})
+                command = {"method": "Target.closeTarget", "params": {"targetId": "owned"}}
+                if success:
+                    self.assertEqual(scope.exchange(command, 1), {"success": True})
+                else:
+                    with self.assertRaisesRegex(ValueError, "browser target close failed"): scope.exchange(command, 1)
+                self.assertEqual(scope.receive.call_count, 2); self.assertEqual(scope.closed, success)
+
     def test_retained_admission_preserves_state_on_invalid_input(self):
         scope = self.retained_ready()
         for value in (None, {"html": "replacement"}, {"javascript": True}, {"width": 50},
