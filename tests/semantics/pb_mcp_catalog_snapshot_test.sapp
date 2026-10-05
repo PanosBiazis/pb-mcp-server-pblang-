@@ -1,0 +1,135 @@
+let S=import("src/catalog_snapshot.sapp");
+fn expect(value,label){if not value {throw "FAIL catalog snapshot: "+label;}}
+fn rejects(value,label){expect((try {S.review(value);false} catch true),label);}
+fn tool(name){return map{name:name,inputSchema:map{type:"object"}};}
+fn page(id,tools){return map{request:map{jsonrpc:"2.0",id:id,method:"tools/list"},
+    response:map{jsonrpc:"2.0",id:id,result:map{tools:tools}}};}
+fn transcript(){return map{protocol_version:"2025-06-18",pages:[page(1,[tool("alpha")])]};}
+fn empty(){return map{protocol_version:"2025-06-18",pages:[page(1,[])]};}
+fn chain(cursor){let t=transcript();t.pages[0].response.result.nextCursor=cursor;
+    let second=page("1",[tool("beta")]);second.request.params=map{cursor:cursor};
+    array_push(t.pages,second);return t;}
+
+let t=chain("opaque/α==");t.required_tools=["beta","absent","alpha"];
+let out=S.review(t);
+expect(out.format=="pb_mcp.catalog_snapshot.v1" and out.complete and not out.compatible,"format and coverage");
+expect(out.page_count==2 and out.tool_names==["alpha","beta"] and out.tool_count==2,"ordered names");
+expect(out.present_required==["beta","alpha"] and out.missing_required==["absent"],"required order");
+expect(not out.safe_to_log and out.provenance=="caller-supplied-unverified" and out.metadata_only
+    and not out.external_calls and not out.authentication_performed and not out.tools_executed
+    and not out.schemas_evaluated,"honest effect boundary");
+expect(S.review(chain("")).complete and S.review(chain("01")).complete
+    and S.review(chain("\nopaque\t")).complete,"opaque cursors are not normalized");
+let escaped=chain("😀");escaped.pages[0].response.result.tools[0].name="Greek.Εργαλείο-1";
+expect(S.review(escaped).tool_count==2,"names are not lowercase-only identifiers");
+let zero=empty();zero.pages[0].request.id="";zero.pages[0].response.id="";
+expect(S.review(zero).compatible,"empty string ID and empty catalog");
+
+let rich=transcript();let d=rich.pages[0].response.result.tools[0];
+d.title="Display title";d.description="PRIVATE_SYNTHETIC\nnot instructions";
+d.inputSchema.properties=map{item:map{type:"string"}};d.inputSchema.required=["item"];
+d.outputSchema=map{type:"object"};d.annotations=map{title:"Label",readOnlyHint:true,
+    destructiveHint:false,idempotentHint:true,openWorldHint:false};
+d._meta=map{private:"PRIVATE_SYNTHETIC"};rich.pages[0].request.params=map{_meta:map{private:"PRIVATE_SYNTHETIC"}};
+rich.pages[0].response.result._meta=map{private:"PRIVATE_SYNTHETIC"};
+let projected=S.review(rich);
+expect(not str_contains(json_stringify(projected),"PRIVATE_SYNTHETIC")
+    and not map_has(projected,"annotations") and not map_has(projected,"inputSchema"),"no content projection");
+rich.pages[0].response.result.tools[0].name="changed";
+array_push(projected.tool_names,"caller-change");
+expect(S.review(rich).tool_names==["changed"] and S.review(transcript()).tool_names==["alpha"],"detached outputs and no session state");
+let first_limits=S.limits();first_limits.pages=999;expect(S.limits().pages==16,"fresh limits map");
+
+let bad=transcript();bad.protocol_version="future";rejects(bad,"unsupported version");
+bad=transcript();bad.extra=true;rejects(bad,"unknown top field");
+bad=transcript();bad.pages=[];rejects(bad,"missing pages");
+bad=transcript();bad.pages[0].request.method="tools/call";rejects(bad,"no dispatch method");
+bad=transcript();bad.pages[0].request.jsonrpc="1.0";rejects(bad,"request version");
+bad=transcript();bad.pages[0].response.jsonrpc="1.0";rejects(bad,"response version");
+bad=transcript();bad.pages[0].response.id="1";rejects(bad,"type-sensitive correlation");
+bad=transcript();bad.pages[0].request.params=map{cursor:""};rejects(bad,"first cursor forbidden");
+bad=chain("next");bad.pages[1].request.params.cursor=" next";rejects(bad,"cursor mismatch");
+bad=chain("next");bad.pages[1].request.params=map{};rejects(bad,"continuation missing cursor");
+bad=chain("next");bad.pages[0].response.result=map{tools:[]};rejects(bad,"page after terminal");
+bad=transcript();bad.pages[0].response.result.nextCursor="";rejects(bad,"empty final cursor is incomplete");
+bad=transcript();bad.pages[0].response.result.nextCursor=nil;rejects(bad,"null final cursor is malformed");
+bad=chain("loop");bad.pages[1].response.result.nextCursor="loop";rejects(bad,"continuation loop");
+bad=chain("next");bad.pages[1].request.id=1;bad.pages[1].response.id=1;rejects(bad,"duplicate request ID");
+bad=chain("next");bad.pages[0].request.id=0;bad.pages[0].response.id=0;
+bad.pages[1].request.id=parse_number("-0");bad.pages[1].response.id=parse_number("-0");rejects(bad,"numeric zero ID aliases");
+bad=chain("next");bad.pages[1].response.result.tools=[tool("alpha")];rejects(bad,"cross-page duplicate name");
+bad=transcript();array_push(bad.pages[0].response.result.tools,tool("alpha"));rejects(bad,"same-page duplicate name");
+bad=transcript();bad.required_tools=["alpha","alpha"];rejects(bad,"duplicate required tool");
+bad=transcript();bad.pages[0].response.error=map{code:-1,message:"PRIVATE_SYNTHETIC"};rejects(bad,"error plus result");
+bad=transcript();bad.pages[0].response=map{jsonrpc:"2.0",id:1,error:map{code:-1,message:"PRIVATE_SYNTHETIC"}};rejects(bad,"error response unsupported");
+
+for id in [parse_number("NaN"),parse_number("inf"),parse_number("-inf"),nil,true,1.5,9007199254740992,-9007199254740992,[],map{},"bad\nID"] {
+    bad=transcript();bad.pages[0].request.id=id;bad.pages[0].response.id=id;rejects(bad,"invalid ID");
+}
+for id in [-9007199254740991,9007199254740991,str_repeat("α",64)] {
+    let good=transcript();good.pages[0].request.id=id;good.pages[0].response.id=id;
+    expect(S.review(good).complete,"ID exact boundary");
+}
+bad=transcript();bad.pages[0].request.id=str_repeat("α",65);bad.pages[0].response.id=bad.pages[0].request.id;rejects(bad,"UTF8 ID byte bound");
+for name in ["","bad\nname","bad"+bytes_to_str([127])+"name",nil,17,true] {
+    bad=transcript();bad.pages[0].response.result.tools[0].name=name;rejects(bad,"invalid name");
+}
+let unicode=transcript();unicode.pages[0].response.result.tools[0].name=str_repeat("😀",32);
+expect(S.review(unicode).tool_count==1,"name exact UTF8 boundary");
+unicode.pages[0].response.result.tools[0].name=str_repeat("😀",33);rejects(unicode,"name above UTF8 boundary");
+expect(S.review(chain(str_repeat("😀",256))).complete,"cursor exact UTF8 boundary");
+rejects(chain(str_repeat("😀",257)),"cursor above UTF8 boundary");
+for descriptor in [map{name:"x"},map{name:"x",inputSchema:nil},map{name:"x",inputSchema:map{type:"array"}},
+    map{name:"x",inputSchema:map{type:"object"},outputSchema:map{}},
+    map{name:"x",inputSchema:map{type:"object"},annotations:map{readOnlyHint:"true"}},
+    map{name:"x",inputSchema:map{type:"object"},annotations:map{unsupported:true}},
+    map{name:"x",inputSchema:map{type:"object"},unsupported:true},
+    map{name:"x",inputSchema:map{type:"object"},_meta:nil}] {
+    bad=empty();bad.pages[0].response.result.tools=[descriptor];rejects(bad,"descriptor subset");
+}
+bad=transcript();bad.pages[0].request.params=map{url:"https://invalid.example"};rejects(bad,"no URL arguments");
+bad=transcript();bad.pages[0].response.result._meta=fn(){return 1;};rejects(bad,"non-JSON value");
+
+let many=empty();for i 256 {array_push(many.pages[0].response.result.tools,tool("t"+str(i)));}
+expect(S.review(many).tool_count==256,"tool cap exact");
+array_push(many.pages[0].response.result.tools,tool("excess"));rejects(many,"tool cap exceeded");
+let requirements=empty();requirements.required_tools=[];
+for i 128 {array_push(requirements.required_tools,"r"+str(i));}
+expect(len(S.review(requirements).missing_required)==128,"required cap exact");
+array_push(requirements.required_tools,"excess");rejects(requirements,"required cap exceeded");
+let pages=empty();pages.pages=[];
+for i 16 {
+    let item=page(i,[]);
+    if i>0 {item.request.params=map{cursor:"p"+str(i)};}
+    if i<15 {item.response.result.nextCursor="p"+str(i+1);}
+    array_push(pages.pages,item);
+}
+expect(S.review(pages).page_count==16,"page cap exact");
+array_push(pages.pages,page(17,[]));rejects(pages,"page cap exceeded");
+
+fn nested(count){let box=map{value:nil};for _level count {box.value=[box.value];}return box.value;}
+// root0 -> pages1 -> page2 -> response3 -> result4 -> _meta5 -> padding6.
+let depth=empty();depth.pages[0].response.result._meta=map{padding:nested(26)};
+expect(S.review(depth).complete,"depth32 exact");
+depth.pages[0].response.result._meta.padding=nested(27);rejects(depth,"depth33 rejected");
+let cycle=[];array_push(cycle,cycle);bad=empty();bad.pages[0].response.result._meta=map{cycle:cycle};
+rejects(bad,"array cycle terminates");
+let mapcycle=map{};mapcycle.self=mapcycle;bad=empty();bad.pages[0].response.result._meta=mapcycle;
+rejects(bad,"map cycle terminates");
+let wide=empty();wide.pages[0].response.result._meta=map{padding:[]};
+for i 8193 {array_push(wide.pages[0].response.result._meta.padding,nil);}
+rejects(wide,"cumulative entries bounded before walking");
+let huge=empty();huge.pages[0].response.result._meta=map{padding:str_repeat("😀",65537)};
+rejects(huge,"aggregate UTF8 strings bounded");
+// This empty transcript plus metadata has 109 UTF-8 string bytes and 14
+// container entries before padding. Check exact and +1 admission, not truncation.
+let exact_bytes=empty();exact_bytes.pages[0].response.result._meta=map{padding:str_repeat("x",262144-109)};
+expect(S.review(exact_bytes).complete,"aggregate string exact limit");
+exact_bytes.pages[0].response.result._meta.padding=exact_bytes.pages[0].response.result._meta.padding+"x";
+rejects(exact_bytes,"aggregate string one byte over");
+let exact_entries=empty();exact_entries.pages[0].response.result._meta=map{padding:[]};
+for i (8192-14) {array_push(exact_entries.pages[0].response.result._meta.padding,nil);}
+expect(S.review(exact_entries).complete,"aggregate entries exact limit");
+array_push(exact_entries.pages[0].response.result._meta.padding,nil);
+rejects(exact_entries,"aggregate entries one over");
+print "pb_mcp_catalog_snapshot_pass";
