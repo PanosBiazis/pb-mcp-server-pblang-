@@ -106,3 +106,25 @@ uses the same compensated inner-product kernel for query relevance and candidate
 redundancy. A small positive similarity must not become an artificial zero tie:
 this can change both the initial seed and later diversity choices. API and work
 limits remain unchanged; floating-point/exactness limitations remain explicit.
+
+### Already-normalized dot products
+
+The internal MMR cosine path uses `vector_dot.unit` after `_unit` normalizes
+both operands. It retains the same Neumaier accumulation order as
+`scaled(left, right, 1)` while omitting the redundant per-component division
+by one. Input validation, work quotas, ties, selection scores and
+`pair_comparisons` are unchanged. This is still floating-point arithmetic:
+compensation does not recover underflowed products or promise exact results.
+Native regression tests compare serialized results with the previous scaled
+kernel across cancellation permutations and signed-zero/underflow cases;
+source-hidden MCP tests separately check cancellation against a Decimal oracle.
+
+A bounded Linux comparison of the installed compensated kernel and this path
+used the existing 256-item, 16-dimension, top-16 workload (weight 0.5), five
+alternating request pairs, and identical full MCP results. Median elapsed
+request time was 45.172 ms before and 45.344 ms after (3/5 pairs faster).
+This removes 63,616 divisions by one in that workload but does **not** establish
+a practical speedup. Search control workloads were mixed, including a higher
+median for the unchanged 4,096-item search path; these measurements are not a
+universal performance claim or evidence that the earlier compensation cost
+has been recovered.
