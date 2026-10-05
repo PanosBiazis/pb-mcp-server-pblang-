@@ -1,0 +1,127 @@
+let C=import("src/catalog_changes.sapp");
+fn expect(value,label){if not value{throw "FAIL catalog changes: "+label;}}
+fn rejects(value,label){expect((try {C.review(value);false} catch true),label);}
+fn tool(name){return map{name:name,inputSchema:map{type:"object"}};}
+fn page(id,tools){return map{request:map{jsonrpc:"2.0",id:id,method:"tools/list"},
+    response:map{jsonrpc:"2.0",id:id,result:map{tools:tools}}};}
+fn snapshot(tools){return map{protocol_version:"2025-06-18",pages:[page(1,tools)]};}
+fn pair(){return map{before:snapshot([tool("alpha")]),after:snapshot([tool("alpha")])};}
+fn changed(value,labels,label){let r=C.review(value);expect(r.changed==[map{name:"alpha",fields:labels}]
+    and r.added==[] and r.removed==[] and r.unchanged==[] and r.changes_detected,label);}
+
+let same=C.review(pair());
+expect(same.format=="pb_mcp.catalog_changes.v1" and not same.changes_detected
+    and same.unchanged==["alpha"] and same.added==[] and same.removed==[] and same.changed==[],"identical");
+expect(same.compatibility=="not_evaluated" and not map_has(same,"breaking") and not map_has(same,"compatible")
+    and same.provenance=="caller-supplied-unverified" and not same.safe_to_log and same.metadata_only
+    and not same.external_calls and not same.authentication_performed and not same.tools_executed
+    and not same.schemas_evaluated and not same.authorization_granted,"no inferred authority or compatibility");
+let empty=C.review(map{before:snapshot([]),after:snapshot([])});
+expect(not empty.changes_detected and empty.before.tool_count==0,"empty catalogs");
+let reorder=map{before:snapshot([tool("a"),tool("b")]),after:snapshot([tool("b")])};
+reorder.after.pages[0].request.id="new";reorder.after.pages[0].response.id="new";
+reorder.after.pages[0].response.result.nextCursor="PRIVATE_CURSOR_CANARY\nα";
+let second=page(2,[tool("a")]);second.request.params=map{cursor:"PRIVATE_CURSOR_CANARY\nα"};
+array_push(reorder.after.pages,second);
+reorder.after.pages[0].response.result._meta=map{secret:"PRIVATE_METADATA_CANARY"};
+let reordered=C.review(reorder);
+expect(not reordered.changes_detected and reordered.unchanged==["b","a"]
+    and reordered.before.page_count==1 and reordered.after.page_count==2,"pagination IDs and order are not descriptor changes");
+let coverage=map{before:snapshot([tool("removed"),tool("kept")]),after:snapshot([tool("added"),tool("kept")])};
+coverage.before.required_tools=["removed","not_before"];coverage.after.required_tools=["added","not_after","kept"];
+let covered=C.review(coverage);
+expect(covered.added==["added"] and covered.removed==["removed"] and covered.unchanged==["kept"]
+    and covered.before.present_required==["removed"] and covered.before.missing_required==["not_before"]
+    and covered.after.present_required==["added","kept"] and covered.after.missing_required==["not_after"]
+    and covered.before.required_count==2 and covered.after.required_count==3,"each side keeps its own requirements");
+
+let field_cases=["inputSchema","outputSchema","title","description","annotations","_meta"];
+for field in field_cases {
+    let p=pair();let d=p.after.pages[0].response.result.tools[0];
+    if field=="inputSchema" {d.inputSchema.properties=map{item:map{type:"string"}};}
+    elif field=="outputSchema" {d.outputSchema=map{type:"object"};}
+    elif field=="title" {d.title="PRIVATE_TITLE_CANARY";}
+    elif field=="description" {d.description="PRIVATE_DESCRIPTION_CANARY";}
+    elif field=="annotations" {d.annotations=map{readOnlyHint:false};}
+    else {d._meta=map{private:"PRIVATE_METADATA_CANARY"};}
+    changed(p,[field],"each field identified without values");
+}
+let all=pair();let d=all.after.pages[0].response.result.tools[0];
+d.inputSchema.extra=nil;d.outputSchema=map{type:"object"};d.title="private";d.description="private";
+d.annotations=map{};d._meta=map{};changed(all,field_cases,"fixed field label order");
+let omission=pair();omission.after.pages[0].response.result.tools[0].inputSchema.optional=nil;
+changed(omission,["inputSchema"],"missing nested field differs from explicit null");
+let keyorder=pair();let ordered=map{};ordered.zz=map{b:2,a:1};ordered.type="object";
+keyorder.before.pages[0].response.result.tools[0].inputSchema=map{type:"object",zz:map{a:1,b:2}};
+keyorder.after.pages[0].response.result.tools[0].inputSchema=ordered;
+expect(not C.review(keyorder).changes_detected,"object key insertion order ignored");
+let arrays=pair();arrays.before.pages[0].response.result.tools[0].inputSchema.enum=[1,2];
+arrays.after.pages[0].response.result.tools[0].inputSchema.enum=[2,1];
+changed(arrays,["inputSchema"],"schema arrays compared structurally not semantically");
+
+// Every admitted JSON kind pair, nested below maps/arrays; no composite operator dispatch.
+let values=[nil,false,0,"0",[],map{__eq__:1,__ne__:"data"}];
+for i len(values){for j len(values){
+    let p=pair();p.before.pages[0].response.result.tools[0]._meta=map{value:[values[i]]};
+    p.after.pages[0].response.result.tools[0]._meta=map{value:[values[j]]};
+    expect(C.review(p).changes_detected==(i!=j),"nested JSON kind matrix");
+}}
+let inert=pair();inert.before.pages[0].response.result.tools[0]._meta=map{__eq__:1,__ne__:"data"};
+inert.after.pages[0].response.result.tools[0]._meta=map{__ne__:"data",__eq__:1};
+expect(not C.review(inert).changes_detected,"operator-looking JSON keys remain inert");
+let hits=map{count:0};let callable=pair();
+callable.after.pages[0].response.result._meta=map{__eq__:fn(self,other){hits.count=hits.count+1;return false;}};
+rejects(callable,"native callable metadata rejected");expect(hits.count==0,"validation never invokes input callbacks");
+let root=map{__eq__:fn(self,other){hits.count=hits.count+1;return false;}};
+rejects(root,"closed outer root before value comparison");expect(hits.count==0,"root metadata inert");
+
+let private=pair();private.before.pages[0].response.result.tools[0].description="PRIVATE_DESCRIPTION_CANARY";
+private.after.pages[0].response.result.tools[0].inputSchema.private="PRIVATE_SCHEMA_CANARY";
+let encoded_before=json_stringify(private);let result=C.review(private);let encoded_result=json_stringify(result);
+expect(not str_contains(encoded_result,"PRIVATE_") and json_stringify(private)==encoded_before,"no payload echo or input mutation");
+array_push(result.changed[0].fields,"mutated");array_push(result.before.missing_required,"mutated");
+expect(C.review(private).changed[0].fields==["inputSchema","description"]
+    and C.review(private).before.missing_required==[],"returned containers are detached");
+let alias=tool("alpha");let shared=snapshot([alias]);
+expect(not C.review(map{before:shared,after:shared}).changes_detected,"shared valid input aliases accepted");
+let bad=pair();bad.after.pages[0].response.result.nextCursor="PRIVATE_INCOMPLETE_CANARY";
+rejects(bad,"valid first snapshot never yields a partial comparison");
+bad=pair();bad.before.pages[0].response.id=2;rejects(bad,"first snapshot fully validated");
+bad=pair();bad.extra=true;rejects(bad,"unknown outer keys");
+rejects(map{before:snapshot([])},"both snapshots required");
+rejects(map{before:same,after:same},"projected summaries are not complete transcripts");
+let cycle=[];array_push(cycle,cycle);bad=pair();bad.after.pages[0].response.result.tools[0]._meta=map{cycle:cycle};
+rejects(bad,"cycle rejected before equality");
+
+// Admit the maximum independently on both sides, rather than sharing one-side budgets.
+let left=[];let right=[];for i 256 {array_push(left,tool("old"+str(i)));array_push(right,tool("new"+str(i)));}
+let full=map{before:snapshot(left),after:snapshot(right)};let maxed=C.review(full);
+expect(len(maxed.added)==256 and len(maxed.removed)==256,"512 bounded classification names");
+array_push(right,tool("excess"));rejects(full,"second-side tool limit remains strict");
+fn padded(){let t=snapshot([]);t.pages[0].response.result._meta=map{padding:str_repeat("x",262144-109)};return t;}
+let large=map{before:padded(),after:padded()};expect(not C.review(large).changes_detected,"two independent aggregate byte budgets");
+large.after.pages[0].response.result._meta.padding=large.after.pages[0].response.result._meta.padding+"x";
+rejects(large,"either side one byte above budget fails");
+let unicode=map{before:snapshot([tool(str_repeat("😀",32))]),after:snapshot([])};
+expect(C.review(unicode).removed==[str_repeat("😀",32)],"exact non-BMP UTF8 name boundary");
+unicode.before.pages[0].response.result.tools[0].name=str_repeat("😀",33);rejects(unicode,"non-BMP name over byte limit");
+let limit=C.limits();limit.per_snapshot.tools=999;
+expect(C.limits().per_snapshot.tools==256 and C.limits().snapshots==2,"fresh composed limits");
+// Different declared requirements alone change coverage, never descriptor state.
+let req=pair();req.before.required_tools=[];req.after.required_tools=[];
+for i 128 {array_push(req.before.required_tools,"before"+str(i));array_push(req.after.required_tools,"after"+str(i));}
+let reqout=C.review(req);expect(not reqout.changes_detected and len(reqout.before.missing_required)==128
+    and len(reqout.after.missing_required)==128,"256 independent required-coverage names");
+array_push(req.after.required_tools,"excess");rejects(req,"either-side requirement bound");
+fn nested(count,leaf){let box=map{value:leaf};for i count {box.value=[box.value];}return box.value;}
+// root0/pages1/page2/response3/result4/tools5/tool6/_meta7/padding8 +24 =32.
+let deep=pair();deep.before.pages[0].response.result.tools[0]._meta=map{padding:nested(24,nil)};
+deep.after.pages[0].response.result.tools[0]._meta=map{padding:nested(24,nil)};
+expect(not C.review(deep).changes_detected,"deepest admitted matching descriptors");
+deep.after.pages[0].response.result.tools[0]._meta.padding=nested(24,"different");
+changed(deep,["_meta"],"deepest admitted primitive difference");
+deep.after.pages[0].response.result.tools[0]._meta.padding=nested(25,nil);rejects(deep,"depth33 rejected before comparison");
+let exact=pair();exact.before.pages[0].response.result.tools[0]._meta=map{value:9007199254740991};
+exact.after.pages[0].response.result.tools[0]._meta=map{value:9007199254740990};
+changed(exact,["_meta"],"distinct admitted native safe integers stay distinct");
+print "pb_mcp_catalog_changes_pass";
