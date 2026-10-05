@@ -48,6 +48,16 @@ contextual changes fall back rather than guessing offsets. Matching uses the
 whole document's lowercase context; there is no Unicode normalization, grapheme
 segmentation, word/sentence boundary guarantee or semantic passage extraction.
 
+ASCII query windows use a verified identity-offset path: equality of UTF-8 byte
+count and Unicode scalar count establishes that every source scalar is ASCII.
+The byte count is reused from document admission rather than allocating another
+byte array during excerpt selection.
+ASCII lowercase preserves scalar positions, so this path omits the per-scalar
+casing/origin table. Non-ASCII text keeps the verified expansion/context mapping
+above. Search ordering, the shared 1,024-attempt budget, fallback reasons and
+original-source citations are unchanged. This optimization does not change
+ranking, embeddings or compensated vector arithmetic.
+
 Query-window rows additionally return `body_match_included` and `excerpt_reason`:
 `body_match` identifies a selected complete source match; `title_only` means that
 ranking found no body occurrence; `body_match_exceeds_budget` means that no whole
@@ -95,3 +105,43 @@ requests against an operator-owned immutable catalog. The default package leaves
 it disabled. Caller-document inputs/results above are unchanged; catalog requests
 cannot contain `documents`. See [SKILL_CATALOG.md](SKILL_CATALOG.md) for category
 restrictions, revision-bound Unicode chunks, exact schemas and non-execution limits.
+
+
+## Bounded ASCII excerpt cost check (2026-10-05)
+
+The ASCII identity-offset path reuses the byte count from admission. Native
+`pb_mcp_rag_ascii_test.sapp` covers all 128 ASCII scalars, edge clamping, maximum
+source size and mixed Unicode boundaries. The existing knowledge regression
+retains lowercase expansion, Greek final sigma, exact citations, default prefix
+behavior, input immutability, quota and refusal checks.
+
+A Linux guarded-stdio comparison used five alternating request pairs per fixed
+synthetic workload, excluding pacing sleep. All full results and all 45 tool
+descriptors matched the installed baseline. Times are elapsed request medians,
+not CPU-only measurements or universal runtime guarantees.
+
+| Workload | Installed ms | Candidate ms | Candidate faster |
+| --- | ---: | ---: | ---: |
+| ascii_256 | 1.770 | 1.164 | 4/5 |
+| ascii_8192 | 117.681 | 1.351 | 5/5 |
+| unicode_7007_bytes | 45.015 | 56.936 | 3/5 |
+| prefix_8192_control | 1.165 | 1.236 | 2/5 |
+| repetitive_1536 | 8.890 | 4.550 | 5/5 |
+| mmr_256_control | 39.214 | 38.397 | 4/5 |
+
+ASCII wins are scoped to these cases. Unicode had a higher median despite 3/5
+pairs being faster and broad per-request variation; no Unicode cost-neutrality
+or general speedup is established. Prefix and MMR are controls, not new speedup
+claims. An initial implementation allocated an extra byte array and also showed
+a higher Unicode median (31.496 -> 37.199 ms); reusing admission metadata removed
+that allocation but did not establish a timing fix for Unicode. Both batches
+are retained in local receipts. The compensated vector kernel is unchanged.
+
+For that Unicode workload, candidate/installed ratios in request-pair order were
+0.991, 0.877, 0.664, 1.426 and 1.129. Median paired change was -0.92%, whereas
+the ratio of separately computed medians was +26.48%. Installed requests ranged
+37.892–86.225 ms and candidate requests 37.542–75.618 ms. These are different
+summaries of five variable pairs, not proof of a 26% branch-induced regression
+or proof of no regression. Per-stage/CPU timing was not collected. The original
+non-ASCII expansion/context verification loop remains byte-identical; the new
+private metadata and identity-offset conditional still add surrounding work.
