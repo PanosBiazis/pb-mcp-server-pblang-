@@ -21,4 +21,12 @@ for bad in [[0,0,0],[true,1,1],[1,1],[1000000000001,1,1]] {
     check((try V.diversify(map{query:query,items:[map{id:"bad",vector:bad}],top_k:1,relevance_weight:1}) catch nil)==nil);
 }
 check(json_stringify(items[1].vector)==json_stringify([1,0.00000000000000001,-1]));
+
+// Fused and separate compensated paths must produce identical serialized scores.
+let DOT=import("src/vector_dot.sapp");
+for v in [[1,0.00000000000000001,-1],[1,-0.00000000000000001,-1],[1,-1,0],[3,2,7]] {
+    let maximum=0;for value in v {if num_abs(value)>maximum {maximum=num_abs(value);}}let square=0;for value in v {let x=value/maximum;square=square+x*x;}
+    let separate=(DOT.scaled(query,v,maximum)/num_sqrt(3))/num_sqrt(square);
+    check(json_stringify(DOT.cosine(query,num_sqrt(3),v,maximum))==json_stringify(separate));
+}
 print "vector_cancellation_pass";
