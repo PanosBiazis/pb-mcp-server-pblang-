@@ -37,7 +37,7 @@ class OfflineReleaseTests(unittest.TestCase):
                 release = root / "first"
                 manifest = (release / "SHA256.json").read_bytes()
                 inventory = json.loads(manifest)
-                self.assertEqual(len(inventory), 62)
+                self.assertEqual(len(inventory), 63)
                 self.assertEqual(set(inventory) | {"SHA256.json"},
                                  {p.relative_to(release).as_posix() for p in release.rglob("*") if p.is_file()})
                 lock = tomllib.loads((release / "pblang.lock").read_text())
@@ -265,7 +265,7 @@ class ResearchWindowsTransportTests(unittest.TestCase):
                     target = language / name; target.parent.mkdir(parents=True, exist_ok=True)
                     shutil.copy2(ROOT.parent / "pblang" / name, target)
                 report = builder.build(release, products)
-                self.assertEqual(report["files"], 62)
+                self.assertEqual(report["files"], 63)
                 shutil.rmtree(products)
                 self.assertFalse(products.exists())
                 inventory = json.loads((release / "SHA256.json").read_text())
@@ -632,6 +632,67 @@ class TurnBudgetTransportTests(unittest.TestCase):
             hidden.rename(source)
         self.assertEqual(process.returncode, 0); self.assertEqual(error, b"")
         type(self).verified = dict(calls=calls, largest_wire_bytes=largest, source_hidden=True, clean_exit=True, package=type(self).package)
+
+
+class VectorCancellationTransportTests(unittest.TestCase):
+    def test_source_hidden_compensated_cosine_and_mmr(self):
+        from decimal import Decimal, localcontext
+        spec = importlib.util.spec_from_file_location("vector_client", helper_path("verify_source_graph.py"))
+        clients = importlib.util.module_from_spec(spec); spec.loader.exec_module(clients)
+        with tempfile.TemporaryDirectory(prefix="pb-vector-cancellation-") as temporary:
+            root = Path(temporary); release = root / "release"; package = builder.build(release)
+            source = ROOT / "src"; hidden = ROOT / "vector-cancellation-source-hidden"
+            self.assertFalse(hidden.exists()); client = None; calls = 0
+            source.rename(hidden)
+            try:
+                client = clients.Client(release)
+                def call(name, args):
+                    nonlocal calls
+                    calls += 1; return client.call(name, args)
+                listing = client.rpc("tools/list", {})["result"]["tools"]
+                self.assertEqual(len(listing), 43)
+                query = [1, 1, 1]
+                items = [dict(id="orthogonal", vector=[1, -1, 0]),
+                         dict(id="positive", vector=[1, 1e-17, -1]),
+                         dict(id="negative", vector=[1, -1e-17, -1])]
+                with localcontext() as context:
+                    context.prec = 90
+                    def oracle(vector):
+                        v = [Decimal.from_float(float(x)) for x in vector]
+                        return float(sum(v) / (Decimal(3).sqrt() * sum(x*x for x in v).sqrt()))
+                    expected = {x["id"]: oracle(x["vector"]) for x in items}
+                for permutation in itertools.permutations(range(3)):
+                    permuted = [dict(id=x["id"], vector=[x["vector"][i] for i in permutation]) for x in items]
+                    result = call("ai_vector_search", dict(query=query, items=permuted, top_k=3))
+                    self.assertFalse(result["isError"])
+                    rows = result["structuredContent"]["results"]
+                    self.assertEqual([r["id"] for r in rows], ["positive", "orthogonal", "negative"])
+                    for row in rows: self.assertTrue(math.isclose(row["score"], expected[row["id"]], rel_tol=1e-14, abs_tol=0))
+                self.assertEqual(call("ai_vector_search", dict(query=query, items=items, top_k=1))["structuredContent"]["results"][0]["id"], "positive")
+                mmr = call("ai_vector_diversify", dict(query=query, items=items, top_k=3, relevance_weight=1))["structuredContent"]
+                self.assertEqual([x["id"] for x in mmr["results"]], ["positive", "orthogonal", "negative"])
+                redundancy = [dict(id="seed", vector=query), items[1], items[0]]
+                selected = call("ai_vector_diversify", dict(query=query, items=redundancy, top_k=2, relevance_weight=0))["structuredContent"]["results"]
+                self.assertEqual([x["id"] for x in selected], ["seed", "orthogonal"])
+                tied = [items[0], dict(id="same", vector=[0, 1, -1])]
+                self.assertEqual(call("ai_vector_search", dict(query=query, items=tied, top_k=1))["structuredContent"]["results"][0]["id"], "orthogonal")
+                for vector in [[0,0,0], [True,1,1], [1,1], [1e12+1,1,1]]:
+                    for tool in ["ai_vector_search", "ai_vector_diversify"]:
+                        args = dict(query=query, items=[dict(id="private_marker", vector=vector)], top_k=1)
+                        if tool.endswith("diversify"): args["relevance_weight"] = .5
+                        rejected = call(tool, args); self.assertTrue(rejected["isError"])
+                        self.assertNotIn("private_marker", json.dumps(rejected))
+                large = [dict(id=str(i), vector=[1]*16) for i in range(4096)]
+                accepted = call("ai_vector_search", dict(query=[1]*16, items=large, top_k=100))
+                self.assertEqual(len(accepted["structuredContent"]["results"]), 100)
+                self.assertTrue(call("ai_vector_search", dict(query=[1]*17, items=[dict(id=x["id"], vector=[1]*17) for x in large], top_k=1))["isError"])
+                self.assertEqual(client.rpc("ping", {})["result"], {})
+                type(self).verified = dict(tool_calls=calls, source_hidden=True, package=package,
+                    descriptor_count=len(listing), decimal_precision=90, permutations=6)
+            finally:
+                if client is not None: client.close()
+                hidden.rename(source)
+                for base, dirs, files in os.walk(root): Path(base).chmod(0o700)
 
 
 if __name__ == "__main__": unittest.main()
