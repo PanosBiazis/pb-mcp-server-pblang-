@@ -1,0 +1,40 @@
+let C=import("src/client_acceptance.sapp");
+fn fixture() {
+    let observations=[];
+    for name in ["initialize","successful_call","malformed_call","connection_closed"] {
+        push(observations,map{check:name,revision:"release1",status:"passed"});
+    }
+    return map{revision:"release1",discovery:map{revision:"release1",transcript:map{
+        protocol_version:"2025-06-18",required_tools:["ai_rag_context"],pages:[map{
+            request:map{jsonrpc:"2.0",id:1,method:"tools/list"},
+            response:map{jsonrpc:"2.0",id:1,result:map{tools:[map{name:"ai_rag_context",
+                description:"PRIVATE_METADATA",inputSchema:map{type:"object"}}]}}}]}},observations:observations};
+}
+fn reject(args) {assert((try C.review(args) catch nil)==nil,"invalid client evidence rejected");}
+let args=fixture();let before=json_stringify(args);let out=C.review(args);
+assert(out.ready and out.counts.passed==5 and out.catalog_tool_count==1,"complete current declarations");
+assert(not out.checks_executed and not out.evidence_authenticated and not out.client_integration_verified and not out.safe_to_log,"no attestation");
+assert(not str_contains(json_stringify(out),"PRIVATE_METADATA"),"metadata not reflected");
+assert(json_stringify(args)==before,"no input mutation");
+args.discovery.revision="old";out=C.review(args);
+assert(not out.ready and out.checks[0].status=="stale" and out.catalog_compatible,"old compatible discovery is not current acceptance");
+args=fixture();args.discovery.transcript.required_tools=["missing"];
+out=C.review(args);assert(not out.ready and out.checks[0].status=="failed" and out.catalog_missing_required==["missing"],"missing required tool");
+for status in ["failed","inconclusive"] {
+    args=fixture();args.observations[1].status=status;out=C.review(args);
+    assert(not out.ready and out.checks[2].status==status,"declared call outcome retained");
+}
+args=fixture();array_pop(args.observations);out=C.review(args);
+assert(not out.ready and out.checks[4].status=="missing","connection closure required");
+args=fixture();args.observations[0].revision="old";assert(not C.review(args).ready,"stale initialization");
+args=fixture();args.discovery.transcript.required_tools=[];reject(args);
+args=fixture();args.discovery.transcript.pages[0].response.result.nextCursor="PRIVATE_CURSOR";reject(args);
+args=fixture();args.discovery.transcript.pages[0].response.id=2;reject(args);
+args=fixture();push(args.observations,map{check:"catalog",revision:"old",status:"passed"});reject(args);
+args=fixture();push(args.observations,map{check:"unrelated",revision:"release1",status:"invalid_PRIVATE"});reject(args);
+args=fixture();args.discovery.revision=true;reject(args);
+args=fixture();args.discovery.extra="PRIVATE";reject(args);
+args=fixture();args.observations=[];for i 255 {push(args.observations,map{check:"extra"+str(i),revision:"release1",status:"passed"});}
+out=C.review(args);assert(not out.ready and out.observation_count==256 and out.ignored_observations==255,"bounded observations include internal catalog record");
+push(args.observations,map{check:"overflow",revision:"release1",status:"passed"});reject(args);
+print "client_acceptance_pass";

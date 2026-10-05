@@ -38,3 +38,50 @@ See [Antigravity tools](https://antigravity.google/docs/sdk/tools/),
 [MCP integration](https://antigravity.google/docs/mcp) for the documented client
 surface. Product documentation changes; local installed-client acceptance remains
 a separate requirement.
+
+## Combined discovery and client acceptance
+
+`src/client_acceptance.sapp::review` is a pure source-library helper. It combines
+`catalog_snapshot.review` with the existing revision-bound `ai_acceptance_check`
+contract; it is **not** a new public MCP tool, installed launcher or transport
+client. Existing tool names/schemas remain unchanged. Import it from PBLang and
+pass exactly:
+
+- `revision`: the target opaque revision, using the acceptance contract's
+  1..64 ASCII identifier rules. A verified package manifest hash is a useful
+  caller convention, but the helper does not authenticate that binding.
+- `discovery`: exactly `{revision, transcript}`. The transcript is the existing
+  complete MCP 2025-06-18 snapshot input. At least one `required_tools` name is
+  mandatory; existing pagination, correlation, schema-metadata and quota checks
+  apply. Empty or omitted required-tool coverage is refused.
+- `observations`: up to255 existing `{check, revision, status}` records. The four
+  required check IDs are `initialize`, `successful_call`, `malformed_call`, and
+  `connection_closed`. Status is `passed`, `failed`, or `inconclusive`.
+
+The helper reserves a fifth check ID, `catalog`, generated from discovery.
+Caller-supplied `catalog` observations are rejected as duplicates, even when
+stale. A compatible catalog at an older revision produces a stale check; missing
+required tools produce a failed check. Incomplete discovery is refused rather
+than treated as a complete catalog with absent tools. Missing, stale, failed or
+inconclusive required observations all prevent `ready`.
+
+The result retains acceptance counts/statuses and adds catalog counts, coverage
+and missing required names. It omits descriptions, schemas, cursors and tool
+result bodies. `safe_to_log:false` still applies because revisions and tool names
+can be private. Input is not mutated; no discovery, tool call, check execution,
+package authentication, evidence authentication or permission grant occurs.
+`client_integration_verified:false` remains explicit even when `ready:true`:
+readiness describes the supplied declarations, not independent attestation.
+
+The caller must perform and validate the four checks, including correlation,
+expected successful output, the expected malformed-input refusal and clean
+connection closure. A single successful smoke call does not establish every
+tool's behavior. Supply `connection_closed:passed` only after closing the tested
+connection. A refreshed package/discovery needs observations for that same
+revision; already-running clients may still retain older processes.
+
+See `examples/client_acceptance.sapp` for a synthetic stale-discovery refusal and
+`tests/semantics/pb_mcp_client_acceptance_test.sapp` for coverage, lifecycle,
+revision, duplicate, metadata-privacy and boundary cases. Native direct and
+isolated source-hidden tests do not establish Codex/Antigravity UI integration,
+on-demand tool injection, configuration changes, or universal client parity.
