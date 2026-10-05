@@ -1,0 +1,27 @@
+// Exact original-source citations for ASCII and Unicode fallback boundaries.
+let K=import("src/agent_knowledge.sapp");
+fn window(text,query,count) {
+    return K.call_knowledge("ai_rag_context",map{query:query,
+        documents:[map{id:"source",title:"Guide",text:text}],top_k:1,
+        context_chars:count,excerpt_mode:"query_window"}).results[0];
+}
+// Include every ASCII scalar, including control characters and DEL. The query
+// occurs only after the prefix, so an offset error cannot pass by case folding.
+let ascii="";for i 128 {ascii=ascii+strfromcharcode(i);}
+let source=ascii+" TARGET suffix";let result=window(source,"target",6);
+assert(result.text=="TARGET" and result.citation.start==129 and result.citation.end==135,"full ASCII range exact citation");
+assert(result.body_match_included and result.excerpt_reason=="body_match","ASCII body evidence");
+for prefix in ["ABC ","İ ","é ","ΟΣ ","😀 ","é "] {
+    let text=prefix+"TARGET tail";let row=window(text,"target",6);
+    assert(row.text=="TARGET" and row.citation.start==len(prefix) and row.citation.end==len(prefix)+6,"original scalar positions across ASCII boundary");
+    assert(row.text==str_slice(text,row.citation.start,row.citation.end),"unchanged original slice");
+}
+let maximum=str_repeat("x",8186)+"TARGET";let last=window(maximum,"target",6);
+assert(last.citation.start==8186 and last.citation.end==8192 and last.text=="TARGET","maximum ASCII source late hit");
+let starts=window("TARGET tail","target",9);assert(starts.citation.start==0 and starts.citation.end==9,"left clamp");
+let ends=window("prefix TARGET","target",9);assert(ends.citation.start==4 and ends.citation.end==13,"right clamp");
+let competing=window("longword then X","longword x",1);assert(competing.text=="X" and competing.body_match_included,"whole fitting term retained");
+let fallback=window("prefix TARGET","target",3);assert(fallback.text=="pre" and fallback.excerpt_reason=="body_match_exceeds_budget","oversized term unchanged");
+let repeated=window(str_repeat("a",1536),"aa aaa aaaa aaaaa",1);
+assert(repeated.excerpt_reason=="search_budget_exhausted" and repeated.text=="a" and not repeated.body_match_included,"shared search quota retained");
+print "rag_ascii_citations_pass";
