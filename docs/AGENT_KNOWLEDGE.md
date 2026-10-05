@@ -136,3 +136,12 @@ claims. An initial implementation allocated an extra byte array and also showed
 a higher Unicode median (31.496 -> 37.199 ms); reusing admission metadata removed
 that allocation but did not establish a timing fix for Unicode. Both batches
 are retained in local receipts. The compensated vector kernel is unchanged.
+
+For that Unicode workload, candidate/installed ratios in request-pair order were
+0.991, 0.877, 0.664, 1.426 and 1.129. Median paired change was -0.92%, whereas
+the ratio of separately computed medians was +26.48%. Installed requests ranged
+37.892–86.225 ms and candidate requests 37.542–75.618 ms. These are different
+summaries of five variable pairs, not proof of a 26% branch-induced regression
+or proof of no regression. Per-stage/CPU timing was not collected. The original
+non-ASCII expansion/context verification loop remains byte-identical; the new
+private metadata and identity-offset conditional still add surrounding work.
