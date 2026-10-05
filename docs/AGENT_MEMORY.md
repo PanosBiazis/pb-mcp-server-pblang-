@@ -20,6 +20,34 @@ Text contains 1–2,048 UTF-8 bytes. `replace` is a required boolean: an existin
 namespace/id is rejected unless it is true. Replacement preserves insertion
 position. Updating or deleting a record never mutates a previously returned result.
 
+### Optional current-value precondition
+
+`ai_memory_put` and `ai_memory_forget` also accept optional `expected_text`, with
+the same 1–2,048 UTF-8 byte bound as stored text. It must exactly equal the current
+text at the requested namespace/id. No trimming, case folding, newline conversion
+or Unicode normalization is applied. Empty strings, invalid types and oversized
+values are rejected. A guarded put also requires `replace:true`; it cannot create
+a missing record. A guarded forget of a missing record is an error.
+
+Mismatch, missing record, invalid input or quota failure leaves contents, order
+and counts unchanged. Responses and errors never return the expected/current text;
+only explicit search returns stored content. Successful guarded mutations return
+the existing result shape; replacing identical text remains a logical no-op.
+The expected value is not stored or charged against the stored payload quota.
+Omitting this field preserves the existing unconditional behavior, including
+`replace:true` insertion and missing-record forget as a no-op.
+
+For example, after reading `draft`, replace it with `reviewed` using
+`expected_text:"draft"`. If another operation has changed the text, re-read and
+decide what to do; do not silently retry without the precondition. See the runnable
+`examples/memory_precondition.sapp` and `tests/semantics/pb_mcp_memory_precondition_test.sapp`.
+
+This is a same-worker value check within one synchronous mutation, **not a version
+or history check**. A → B → A satisfies an expectation of A (no ABA protection).
+It does not provide user identity, authorization, transactions across calls or
+clients, durable memory, or synchronization across independent workers. Namespace
+filtering and worker lifetime/isolation are unchanged.
+
 The entire process has at most **64 records and 65,536 payload bytes**, shared
 across every namespace. Payload is the UTF-8 byte sum of namespace, id and text
 for each record. This is an application payload quota, not a bound on runtime

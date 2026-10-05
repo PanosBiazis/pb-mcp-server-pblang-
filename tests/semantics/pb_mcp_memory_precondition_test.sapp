@@ -1,0 +1,72 @@
+let M=import("src/agent_memory.sapp");
+let F=import("src/functional_registry.sapp");
+let P=import("src/offline_protocol.sapp");
+fn call(name,args) {return M.call_memory("ai_memory_"+name,args);}
+fn status() {return call("status",map{namespace:"guard"});}
+fn current() {return call("search",map{namespace:"guard",query:"note",limit:8});}
+fn put(text,expected) {return call("put",map{namespace:"guard",id:"note",text:text,replace:true,expected_text:expected});}
+fn denied(name,args) {
+    let before=json_stringify(status());let content=json_stringify(current());let issue:any=nil;
+    try {call(name,args);} catch error {issue=str(error);}
+    assert(type(issue)=="string" and len(issue)<128,"fixed bounded failure");
+    assert(str_index_of(issue,"PRIVATE_")<0,"no expected or stored content in failure");
+    assert(json_stringify(status())==before and json_stringify(current())==content,"rejection preserves content, counts and order");
+}
+let original="PRIVATE_α😀\r\né";let updated="PRIVATE_β😀\nέ";
+call("put",map{namespace:"guard",id:"note",text:original,replace:false});
+call("put",map{namespace:"other",id:"note",text:"PRIVATE_OTHER",replace:false});
+let args=map{namespace:"guard",id:"note",text:updated,replace:true,expected_text:original};
+let before=json_stringify(args);let accepted=call("put",args);
+assert(accepted.effect_performed and accepted.changed_count==1,"matching precondition replaces");
+assert(json_stringify(args)==before and current().results[0].text==updated,"input preserved and replacement searchable");
+assert(str_index_of(json_stringify(accepted),"PRIVATE_")<0,"metadata-only success");
+denied("put",args);denied("forget",map{namespace:"guard",id:"note",expected_text:original});
+denied("put",map{namespace:"guard",id:"missing",text:"new",replace:true,expected_text:updated});
+denied("forget",map{namespace:"guard",id:"missing",expected_text:updated});
+denied("put",map{namespace:"guard",id:"note",text:"new",replace:false,expected_text:updated});
+denied("put",map{namespace:"guard",id:"missing",text:"new",replace:false,expected_text:updated});
+denied("forget",map{namespace:"guard",id:"note",expected_text:"PRIVATE_OTHER"});
+for invalid in [nil,true,1,[],map{},"",str_repeat("x",2049),str_repeat("é",1025)] {
+    denied("put",map{namespace:"guard",id:"note",text:"new",replace:true,expected_text:invalid});
+    denied("forget",map{namespace:"guard",id:"note",expected_text:invalid});
+}
+denied("forget",map{namespace:"guard",id:"note",expected_text:updated,PRIVATE_KEY:true});
+assert(not put(updated,updated).effect_performed,"matching identical replacement is a no-op");
+put("é",updated);
+denied("forget",map{namespace:"guard",id:"note",expected_text:"é"});
+assert(call("forget",map{namespace:"guard",id:"note",expected_text:"é"}).found,"exact Unicode match deletes");
+assert(not call("forget",map{namespace:"guard",id:"note"}).found,"legacy missing forget remains a no-op");
+
+// This compares the current value, not history: A -> B -> A satisfies A.
+call("put",map{namespace:"guard",id:"note",text:"A",replace:true});
+put("B","A");put("A","B");assert(put("C","A").changed_count==1,"ABA is explicitly not detected");
+let maximum=str_repeat("é",1024);put(maximum,"C");
+assert(not put(maximum,maximum).effect_performed,"2048-byte expected value accepted without extra quota charge");
+call("forget",map{namespace:"guard",id:"note",expected_text:maximum});
+call("clear",map{namespace:"other"});
+
+// Guard success cannot bypass the original payload quota; admission is atomic.
+for i 31 {call("put",map{namespace:"guard",id:"r"+str(i),text:str_repeat("x",2048),replace:false});}
+let room=65536-status().total_payload_bytes-9;let tail=str_repeat("t",room);
+call("put",map{namespace:"guard",id:"note",text:tail,replace:false});
+assert(status().total_payload_bytes==65536,"exact global payload quota");
+denied("put",map{namespace:"guard",id:"note",text:tail+"t",replace:true,expected_text:tail});
+put("short",tail);call("clear",map{namespace:"guard"});
+
+// Catalog/registry/offline dispatch share the optional field and private errors.
+for entry in M.catalog_entries() {
+    let schema=entry.input_schema;let guarded=entry.name=="ai_memory_put" or entry.name=="ai_memory_forget";
+    assert(map_has(schema.properties,"expected_text")==guarded,"only two mutation schemas change");
+    if guarded {
+        assert(schema.properties.expected_text.maxLength==2048,"schema scalar bound");
+        for key in schema.required {assert(key!="expected_text","precondition remains optional");}
+    }
+}
+let valid=map{namespace:"guard",id:"note",text:"new",replace:true,expected_text:"PRIVATE_MISSING"};
+assert(F.validate_arguments("ai_memory_put",valid).ok,"functional registry admits optional field");
+let response=P.handle(map{jsonrpc:"2.0",id:7,method:"tools/call",params:map{name:"ai_memory_put",arguments:valid}});
+assert(response.id==7 and response.result.isError,"offline guarded missing record refused");
+assert(response.result.content[0].text=="Invalid or unsupported tool input","fixed wire error");
+assert(str_index_of(json_stringify(response),"PRIVATE_")<0,"wire error omits expected value");
+assert(status().total_record_count==0,"test leaves empty memory");
+print "pb_mcp_memory_precondition_pass";
