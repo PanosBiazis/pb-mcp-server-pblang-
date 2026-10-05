@@ -89,3 +89,21 @@ SHA-256 `e6f844d5c10adaec4345bfbfff3edb41c31a304bbd63eec4f7cc2a0ffaec3318`.
 The numerical implementation is PBLang, while the retained executable and
 guarded OS transport still have foreign implementation boundaries. Reconnecting
 an existing client is required to load a changed local snapshot.
+
+## Cancellation correction (2026-10-05)
+
+The shared pure-PBLang `src/vector_dot.sapp` now uses Neumaier compensated
+summation for scaled inner products. For query `[1,1,1]`, the vector
+`[1,1e-17,-1]` has a small positive cosine. Ordinary left-to-right accumulation
+previously rounded that score to zero, tying it with `[1,-1,0]` and potentially
+returning the orthogonal item as top1. The correction retains the signed residual
+across cancellation. Search and MMR relevance/redundancy reuse the same kernel.
+Exact computed-score ties still preserve input order. No schema, descriptor,
+work quota, model loading, persistence or retrieval authority changes.
+
+This remains floating-point cosine: products can still round or underflow, and
+compensation does not promise exact arithmetic or universal permutation invariance.
+The regression covers six permutations of the specific cancellation fixture,
+an independent 90-digit decimal oracle, MMR relevance and redundancy, existing
+invalid-input behavior, the 65,536-cell boundary and actual source-hidden MCP.
+The additional summation work is measured separately; no speedup is claimed.
