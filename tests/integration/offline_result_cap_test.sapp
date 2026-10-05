@@ -1,0 +1,23 @@
+let M=import("src/offline_protocol.sapp");
+fn check(ok){if not ok{throw "offline final output cap regression";}}
+let limit=M.output_limit_bytes();
+// Exact complete wrapper boundary, including LF, for 1-, 2-, and 4-byte scalars.
+for unit in ["a","α","😀"] {
+    let base=map{jsonrpc:"2.0",id:"όριο😀",result:""};
+    let overhead=len(str_to_bytes(json_stringify(base)))+1;
+    let width=len(str_to_bytes(unit));
+    let available=limit-overhead;
+    base.result=str_repeat(unit,num_floor(available/width))+str_repeat("x",available%width);
+    let accepted=M.encode_response(base);
+    check(len(str_to_bytes(accepted))+1==limit);
+    check(json_parse(accepted).result==base.result);
+    base.result=base.result+"x";
+    let refused=M.encode_response(base);let error=json_parse(refused);
+    check(error.id=="όριο😀" and error.error.code==-32603);
+    check(len(str_to_bytes(refused))+1<limit and not map_has(error,"result"));
+}
+// An oversized scalar sequence is rejected before the generated-text parse.
+let large=map{jsonrpc:"2.0",id:7,result:str_repeat("x",1048577)};
+check(json_parse(M.encode_response(large)).error.code==-32603);
+check(json_parse(M.encode_response(map{jsonrpc:"2.0",id:8,result:map{ok:true}})).result.ok);
+print "pb_mcp_offline_result_cap_pass";

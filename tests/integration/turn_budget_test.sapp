@@ -1,0 +1,30 @@
+let B=import("src/agent_budget.sapp");
+let M=import("src/offline_protocol.sapp");
+fn check(ok){if not ok{throw "turn budget integration regression";}}
+let prices=map{input:2,output:5,cache_read:1,cache_write:3};
+let tokens=map{input:10,output:4,cache_read:6,cache_write:2};
+let args=map{operation:"cost",prices:prices,tokens:tokens};
+let c=B.call_budget("ai_turn_budget",args);
+check(c.result.total_units==52 and c.result.categories.output==20);
+check(not c.billing_enforced and not c.provider_verified and not c.persisted);
+check(B.call_budget("other",args)==nil);
+check(B.call_budget("ai_turn_budget",map{operation:"forecast",prices:prices,tokens:tokens,remaining_units:51}).result.shortfall_units==1);
+let prompt=map{input:10,output:0,cache_read:6,cache_write:2};
+check(B.call_budget("ai_turn_budget",map{operation:"affordable_output",prices:prices,tokens:prompt,remaining_units:51,output_cap:100}).result.output_tokens==3);
+let a=B.call_budget("ai_turn_budget",map{operation:"account",prices:prices,tokens:tokens,budget_units:50,spent_units:7}).result;
+check(a.spent_units==59 and a.excess_units==9 and not a.within_budget);
+for bad in [map{},map{operation:"cost",prices:prices,tokens:tokens,extra:true},
+    map{operation:"account",prices:prices,tokens:tokens,budget_units:50},
+    map{operation:"affordable_output",prices:prices,tokens:tokens,remaining_units:100,output_cap:100},
+    map{operation:"account",prices:prices,tokens:tokens,budget_units:9007199254740991,spent_units:9007199254740990}] {
+    check((try B.call_budget("ai_turn_budget",bad) catch nil)==nil);
+}
+for invalid in [-1,0.5,true,"1",nil,1000000001] {
+    let bad=map{input:invalid,output:0,cache_read:0,cache_write:0};
+    check((try B.call_budget("ai_turn_budget",map{operation:"cost",prices:prices,tokens:bad}) catch nil)==nil);
+}
+let reply=M.handle(map{jsonrpc:"2.0",id:"κόστος😀",method:"tools/call",params:map{name:"ai_turn_budget",arguments:args}});
+check(reply.id=="κόστος😀" and reply.result.structuredContent.result.total_units==52);
+check(json_parse(M.encode_response(reply)).result.isError==false);
+check(M.handle(map{jsonrpc:"2.0",method:"tools/call",params:map{name:"ai_turn_budget",arguments:args}})==nil);
+print "pb_mcp_turn_budget_pass";
