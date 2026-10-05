@@ -10,7 +10,7 @@ The normal server also has a separate, explicitly enabled
 [live documentation adapter](DOCUMENTATION_RETRIEVAL.md); it is outside this
 offline profile.
 
-Twenty-eight independently implemented PBLang tools are available in the normal server
+Forty-three independently implemented PBLang tools are available in the normal server
 catalog and through `tools/offline_stdio.sapp`. The latter uses the fixed protocol/knowledge/neural modules and lazily loads
 `src/source_graph.sapp` plus two self-hosted compiler modules for AST extraction.
 See [SOURCE_GRAPH.md](SOURCE_GRAPH.md). It does not
@@ -18,6 +18,7 @@ import the normal router, provider modules, database drivers or desktop bridges.
 
 | Tool | Actual behavior | Request bounds |
 | --- | --- | --- |
+| `ai_turn_budget` | Caller-priced cost, forecast, affordable output and accounting; no billing authority | Four counts/rates ≤1e9; total/spending ≤2^53−1 |
 | `gps_nmea_summary` | Supplied GPS sentences, coordinates opt-in only |32 sentences,84 chars each |
 | `microcontroller_catalog` | Offline board descriptors and compiler coverage |No hardware discovery |
 | `microcontroller_inspect` | Board/pin capabilities and warnings |64/32 character IDs |
@@ -243,3 +244,5 @@ MCP expose the same contract; all invalid-input paths return fixed errors.
 ### Diagnostic comparison maintenance in 0.11.1
 
 The exact-ID/output/validation contract remains v1. Classification now avoids temporary changed-field arrays for unchanged records and the temporary field-iteration array for changed records. Both snapshots still validate completely before output. See [measurements and limits](../bench/DIAGNOSTICS.md). This offline update does not update the separate desktop Live View installation.
+
+The 0.12.0 profile adds [turn budget arithmetic and a complete UTF-8 response cap](AI_TURN_BUDGET.md). All serialized offline responses, including LF, are at most 1 MiB.
