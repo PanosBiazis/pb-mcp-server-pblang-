@@ -100,3 +100,9 @@ This computation adds no polyglot block or dependency. The existing stdio/proces
 guard and retained host remain foreign boundaries. Full PBLang-only server,
 HTTPS, Rust/AI parity, desktop broker, general memory cleanup and wider platform
 verification remain open. See [local intake and backlog](IDEA_INTAKE_2026-09-20.md).
+
+The [2026-10-05 cancellation correction](VECTOR_SEARCH.md#cancellation-correction-2026-10-05)
+uses the same compensated inner-product kernel for query relevance and candidate
+redundancy. A small positive similarity must not become an artificial zero tie:
+this can change both the initial seed and later diversity choices. API and work
+limits remain unchanged; floating-point/exactness limitations remain explicit.

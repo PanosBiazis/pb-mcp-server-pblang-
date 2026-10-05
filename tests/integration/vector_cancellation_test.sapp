@@ -1,0 +1,24 @@
+let V=import("src/vector_search.sapp");
+fn check(ok){if not ok {throw "compensated cosine regression";}}
+let query=[1,1,1];
+let items=[map{id:"orthogonal",vector:[1,-1,0]},map{id:"positive",vector:[1,0.00000000000000001,-1]},map{id:"negative",vector:[1,-0.00000000000000001,-1]}];
+let result=V.search(map{query:query,items:items,top_k:3});
+check(result.results[0].id=="positive" and result.results[0].score>0);
+check(result.results[1].id=="orthogonal" and result.results[1].score==0);
+check(result.results[2].id=="negative" and result.results[2].score<0);
+let mmr=V.diversify(map{query:query,items:items,top_k:3,relevance_weight:1});
+check(mmr.results[0].id=="positive" and mmr.results[1].id=="orthogonal" and mmr.results[2].id=="negative");
+for permutation in [[0,1,2],[0,2,1],[1,0,2],[1,2,0],[2,0,1],[2,1,0]] {
+    let permuted=[];
+    for item in items {let v=[];for i in permutation {push(v,item.vector[i]);}push(permuted,map{id:item.id,vector:v});}
+    let ranked=V.search(map{query:query,items:permuted,top_k:3});
+    check(ranked.results[0].id=="positive" and ranked.results[2].id=="negative");
+}
+let ties=[map{id:"first",vector:[1,-1,0]},map{id:"second",vector:[0,1,-1]}];
+check(V.search(map{query:query,items:ties,top_k:1}).results[0].id=="first");
+for bad in [[0,0,0],[true,1,1],[1,1],[1000000000001,1,1]] {
+    check((try V.search(map{query:query,items:[map{id:"bad",vector:bad}],top_k:1}) catch nil)==nil);
+    check((try V.diversify(map{query:query,items:[map{id:"bad",vector:bad}],top_k:1,relevance_weight:1}) catch nil)==nil);
+}
+check(json_stringify(items[1].vector)==json_stringify([1,0.00000000000000001,-1]));
+print "vector_cancellation_pass";
