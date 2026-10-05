@@ -10,9 +10,10 @@ The normal server also has a separate, explicitly enabled
 [live documentation adapter](DOCUMENTATION_RETRIEVAL.md); it is outside this
 offline profile.
 
-The fixed offline profile exposes forty-four PBLang tools through
+The fixed offline profile exposes forty-five PBLang tools through
 `tools/offline_stdio.sapp`. The normal server has a separate catalog; the new
-`mcp_catalog_snapshot_review` is currently integrated in this offline profile only. The latter uses the fixed protocol/knowledge/neural modules and lazily loads
+`mcp_catalog_snapshot_review` and `mcp_catalog_changes_review` are currently
+integrated in this offline profile only. The profile uses fixed protocol/knowledge/neural modules and lazily loads
 `src/source_graph.sapp` plus two self-hosted compiler modules for AST extraction.
 See [SOURCE_GRAPH.md](SOURCE_GRAPH.md). It does not
 import the normal router, provider modules, database drivers or desktop bridges.
@@ -54,6 +55,16 @@ Tools validate aggregate and shape constraints directly before returning any
 result. For the dense forward layer, input and weight magnitudes are at most 1,000,000; biases at
 most 1,000,000,000,000. Unsupported values fail with a fixed error.
 
+Incoming frames use the PBLang `stdlib:json.sapp` decoder, with
+`stdlib/json_decode.sapp` included in the fixed release inventory. Original JSON
+syntax and range validation precedes conversion of numeric lexemes. This avoids
+the retained host's decimal-spelling conversion error: `9007199254740991.0`
+remains distinct from `9007199254740990.0`, and matches `9007199254740991`.
+Ordinary binary64 rounding still applies; this is not arbitrary-precision JSON.
+The transport retains its duplicate-key rejection, frame and output limits,
+request deadlines, fixed error messages and request-ID validation. The stricter
+opt-in `parse_exact` API is not used for ordinary MCP requests.
+
 The `documentation_search` tool uses title weight 3 and body weight 1 for each distinct literal term.
 It does not download current documentation, infer a compatible version or
 provide semantic/vector search. Document IDs must be unique across the batch.
@@ -75,7 +86,7 @@ text grants permissions or overrides client instructions.
 ## Direct stdio profile (superseded for the Codex installation)
 
 The historical direct profile used three modules, an entrypoint and the retained
-runtime without package dependencies. The current twenty-eight-tool release uses
+runtime without package dependencies. The current fixed offline release uses
 `tools/build_offline_release.sapp`, including a fixed compiler dependency and
 portable lock; see GUARDED_STDIO.md.
 It runs PBLang source on the retained host; it is not a Rust-free runtime.
@@ -93,7 +104,7 @@ installation now uses the guarded profile described in GUARDED_STDIO.md:
 
 This is one command; placeholders are replaced by local absolute paths during
 installation. Do not use `--allow-all` or inherit legacy effect-enabling
-variables. The server-owned twenty-eight-name allowlist covers discovery and calls;
+variables. The server-owned forty-five-name allowlist covers discovery and calls;
 client-side filtering alone is not an authorization boundary. No principal is
 read from the environment. Unknown methods/tools, malformed IDs, additional
 tool properties and unsupported shapes fail without echoing argument values
