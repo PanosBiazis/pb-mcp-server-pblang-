@@ -107,3 +107,8 @@ The regression covers six permutations of the specific cancellation fixture,
 an independent 90-digit decimal oracle, MMR relevance and redundancy, existing
 invalid-input behavior, the 65,536-cell boundary and actual source-hidden MCP.
 The additional summation work is measured separately; no speedup is claimed.
+
+The search kernel also fuses norm and compensated-dot accumulation into one
+pass, sharing the scaled component instead of repeating its division. A direct
+regression checks identical serialized scores against the separate compensated path;
+MMR retains its already normalized inner-product path.
