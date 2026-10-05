@@ -54,7 +54,7 @@ pass exactly:
   complete MCP 2025-06-18 snapshot input. At least one `required_tools` name is
   mandatory; existing pagination, correlation, schema-metadata and quota checks
   apply. Empty or omitted required-tool coverage is refused.
-- `observations`: up to255 existing `{check, revision, status}` records. The four
+- `observations`: up to 255 existing `{check, revision, status}` records. The four
   required check IDs are `initialize`, `successful_call`, `malformed_call`, and
   `connection_closed`. Status is `passed`, `failed`, or `inconclusive`.
 
@@ -85,3 +85,41 @@ See `examples/client_acceptance.sapp` for a synthetic stale-discovery refusal an
 revision, duplicate, metadata-privacy and boundary cases. Native direct and
 isolated source-hidden tests do not establish Codex/Antigravity UI integration,
 on-demand tool injection, configuration changes, or universal client parity.
+
+## Offline public tool: `mcp_client_acceptance_review`
+
+The cycle13 wrapper exposes the source helper through ordinary `tools/list` and
+`tools/call`, and through the existing catalog, functional registry and stateless
+router. There is one additive descriptor; existing tool contracts are unchanged.
+A prepared package includes the helper and wrapper, but source publication alone
+is not proof that a client's active process has loaded the new tool. Reconnect or
+activation belongs to the operator, not this review operation.
+
+The `arguments` shape is exactly the library input documented above. The public
+schema requires `discovery.transcript.required_tools` with 1..128 unique names and
+limits caller observations to 255. `catalog` is reserved for the internally
+computed observation. Required check IDs remain `initialize`, `successful_call`,
+`malformed_call`, `connection_closed`; missing and stale observations block ready.
+No new optional grants or live-probe mode exist. The operator's existing app
+access policy still controls visibility and calls; non-object arguments are
+rejected by that gate before dispatch. Malformed admitted tool inputs produce
+the existing fixed `Invalid or unsupported tool input` result, without echoing
+private observations or cursors. The standard final-response cap still applies.
+
+`examples/client_acceptance_tool.sapp` demonstrates stale discovery through the
+offline protocol using synthetic observations. Transport acceptance instead
+opens a real probe connection, validates successful/malformed RAG calls, closes
+it, and submits the captured discovery and observations through a separate
+review connection. That test establishes the tested stdio behavior, not evidence
+authentication, UI integration, model tool recall or automatic on-demand injection.
+
+Results retain `safe_to_log:false`, `checks_executed:false`,
+`evidence_authenticated:false`, `effects_performed:false`,
+`permission_granted:false`, `client_integration_verified:false`, and
+`package_identity_authenticated:false`, including when `ready:true`.
+
+A descriptor-byte comparison with the previous 45-tool catalog is a bounded
+context-cost proxy only. Adding this tool increases discovery payload size; it
+must not be described as token savings or proof that a client model remembers
+or selects the tool. Existing descriptions/schemas are compared independently
+of catalog insertion order.
