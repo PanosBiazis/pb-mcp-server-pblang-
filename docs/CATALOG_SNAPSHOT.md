@@ -221,9 +221,11 @@ and installed-profile verification are separate integration evidence.
 ### Decoded numeric values
 
 Comparison operates on admitted runtime values, not the original JSON number
-spelling or arbitrary-precision decimals. The retained transport decoder can
-round a value such as `9007199254740991.0` to `9007199254740990` before this module
-runs. Native values with those two distinct numbers are detected as different;
-values already collapsed by decoding cannot be recovered by catalog review.
+spelling or arbitrary-precision decimals. The guarded offline transport now uses
+the corrected PBLang JSON facade, preserving the distinction between
+`9007199254740991.0` and `9007199254740990.0`. Direct callers of the unchanged
+retained `json_parse` builtin can still lose that distinction before this module
+runs. Values already collapsed by a different decoder cannot be recovered by
+catalog review. Ordinary binary64 rounding remains part of the numeric contract.
 Use strings for exact identifiers/decimal metadata when the producer's schema
 permits them. This module does not repair or certify the general JSON decoder.

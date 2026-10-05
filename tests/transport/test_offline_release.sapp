@@ -37,7 +37,7 @@ class OfflineReleaseTests(unittest.TestCase):
                 release = root / "first"
                 manifest = (release / "SHA256.json").read_bytes()
                 inventory = json.loads(manifest)
-                self.assertEqual(len(inventory), 66)
+                self.assertEqual(len(inventory), 67)
                 self.assertEqual(set(inventory) | {"SHA256.json"},
                                  {p.relative_to(release).as_posix() for p in release.rglob("*") if p.is_file()})
                 lock = tomllib.loads((release / "pblang.lock").read_text())
@@ -265,7 +265,7 @@ class ResearchWindowsTransportTests(unittest.TestCase):
                     target = language / name; target.parent.mkdir(parents=True, exist_ok=True)
                     shutil.copy2(ROOT.parent / "pblang" / name, target)
                 report = builder.build(release, products)
-                self.assertEqual(report["files"], 66)
+                self.assertEqual(report["files"], 67)
                 shutil.rmtree(products)
                 self.assertFalse(products.exists())
                 inventory = json.loads((release / "SHA256.json").read_text())
@@ -809,6 +809,70 @@ class CatalogChangesTransportTests(unittest.TestCase):
             finally:
                 if client is not None:client.close()
                 for base,dirs,files in os.walk(root):Path(base).chmod(0o700)
+
+
+class NumericCatalogTransportTests(unittest.TestCase):
+    def test_numeric_spellings_preserve_catalog_changes_and_correlation(self):
+        import subprocess, select, time
+        with tempfile.TemporaryDirectory(prefix="pb-numeric-catalog-") as temporary:
+            root=Path(temporary);release=root/"release";builder.build(release)
+            process=None;pending=b"";last=0
+            try:
+                process=subprocess.Popen(["/usr/bin/python3","-I","-B",str(release/"transport/stdio_guard.py")],
+                    cwd=release,env={},stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE)
+                def raw(frame):
+                    nonlocal pending,last
+                    time.sleep(max(0,.13-(time.monotonic()-last)));last=time.monotonic()
+                    process.stdin.write(frame+b"\n");process.stdin.flush();end=time.monotonic()+32
+                    while b"\n" not in pending:
+                        self.assertTrue(select.select([process.stdout],[],[],max(0,end-time.monotonic()))[0])
+                        part=os.read(process.stdout.fileno(),65536);self.assertTrue(part);pending+=part
+                        self.assertLessEqual(len(pending),1048576)
+                    line,pending=pending.split(b"\n",1);return json.loads(line)
+                def snapshot(value):
+                    return dict(protocol_version="2025-06-18",pages=[dict(
+                        request=dict(jsonrpc="2.0",id=1,method="tools/list"),
+                        response=dict(jsonrpc="2.0",id=1,result=dict(tools=[dict(
+                            name="synthetic",inputSchema=dict(type="object",minimum=value))])))])
+                pairs=[("9007199254740991","9007199254740990",True),
+                    ("9007199254740991.0","9007199254740990.0",True),
+                    ("-9007199254740991.0","-9007199254740990.0",True),
+                    ("9007199254740991e0","9007199254740990e0",True),
+                    ("9007199254740991.00","9007199254740991",False),
+                    ("90071992547409910e-1","9007199254740991",False),
+                    ("0.1","0.10000000000000002",True),
+                    ("123.25","12325e-2",False),("0","-0.0",False)]
+                for before,after,changed in pairs:
+                    frame=json.dumps(dict(jsonrpc="2.0",id="numeric",method="tools/call",params=dict(
+                        name="mcp_catalog_changes_review",arguments=dict(before=snapshot("BEFORENUMBER"),after=snapshot("AFTERNUMBER")))))
+                    frame=frame.replace('"BEFORENUMBER"',before).replace('"AFTERNUMBER"',after)
+                    reply=raw(frame.encode());self.assertEqual(reply["id"],"numeric")
+                    result=reply["result"];self.assertFalse(result["isError"])
+                    value=result["structuredContent"]
+                    self.assertEqual(value["changes_detected"],changed,(before,after))
+                    self.assertEqual(value["changed"],[dict(name="synthetic",fields=["inputSchema"])] if changed else [])
+                    self.assertEqual(json.loads(result["content"][0]["text"]),value)
+                    self.assertNotIn("minimum",json.dumps(value))
+                for spelling in ["9007199254740991.0","-9007199254740991.0","9007199254740991e0"]:
+                    reply=raw(('{"jsonrpc":"2.0","id":'+spelling+',"method":"ping","params":{}}').encode())
+                    self.assertIs(type(reply["id"]),int)
+                    self.assertEqual(reply,{"jsonrpc":"2.0","id":int(float(spelling)),"result":{}})
+                for malformed in [b'{"jsonrpc":"2.0","id":1,"method":"ping","params":{"x":1e309}}',
+                    b'{"jsonrpc":"2.0","id":1,"method":"ping","params":{"x":01}}',
+                    b'{"jsonrpc":"2.0","id":1,"method":"ping","params":{"x":1.}}',
+                    b'{"jsonrpc":"2.0","id":1,"method":"ping","params":{"PRIVATE_NUMERIC_CANARY":1e}}']:
+                    refusal=raw(malformed)
+                    self.assertIn("error",refusal)
+                    self.assertNotIn("PRIVATE_NUMERIC_CANARY",json.dumps(refusal))
+                self.assertEqual(raw(b'{"jsonrpc":"2.0","id":1,"method":"ping","params":{}}')["result"],{})
+            finally:
+                if process is not None:
+                    process.stdin.close()
+                    try:process.wait(timeout=8)
+                    except subprocess.TimeoutExpired:process.kill();process.wait(timeout=3)
+                    error=process.stderr.read();process.stdout.close();process.stderr.close()
+                for base,dirs,files in os.walk(root):Path(base).chmod(0o700)
+            self.assertEqual(process.returncode,0);self.assertEqual(error,b"")
 
 
 if __name__ == "__main__": unittest.main()
