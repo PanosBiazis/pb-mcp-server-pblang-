@@ -258,3 +258,20 @@ not instructions or authority. Output excludes descriptions, schemas and cursors
 returned tool names can still be private (`safe_to_log:false`). This does not
 prove that a remote connector is installed, authenticated, functional or trusted.
 See [the bounded supported-subset contract](CATALOG_SNAPSHOT.md).
+
+
+## Review connector catalog changes
+
+`mcp_catalog_changes_review` accepts exactly `before` and `after`, each a complete
+snapshot-review input described in [CATALOG_SNAPSHOT.md](CATALOG_SNAPSHOT.md).
+It returns added/removed names and changed descriptor field labels. Both sides
+must pass their own existing data budgets before comparison; no partial diff is
+returned for an invalid side. Required-tool coverage is reported separately for
+each side. Map and discovery order changes are ignored, array order is retained.
+
+This is structural review, not JSON-Schema compatibility or trust verification.
+`compatibility` is always `not_evaluated`. No field values, schemas, descriptions,
+IDs or cursors are returned; names themselves may be private (`safe_to_log:false`).
+Nothing is executed, authenticated, connected or approved. The offline allowlist
+is unchanged apart from this explicitly registered pure operation. Clients already
+running an older process do not acquire it until that process is refreshed.

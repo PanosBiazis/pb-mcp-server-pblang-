@@ -1,0 +1,41 @@
+let W=import("src/catalog_snapshot_tools.sapp");
+let P=import("src/offline_protocol.sapp");
+fn expect(ok,label){if not ok {throw "FAIL catalog changes tools: "+label;}}
+fn call(args){return P.handle(map{jsonrpc:"2.0",id:"changes",method:"tools/call",params:map{name:"mcp_catalog_changes_review",arguments:args}});}
+fn snapshot(tools){return map{protocol_version:"2025-06-18",pages:[map{request:map{jsonrpc:"2.0",id:1,method:"tools/list"},response:map{jsonrpc:"2.0",id:1,result:map{tools:tools}}}]};}
+let entries=W.catalog_entries();let entry=entries[1];
+expect(entry.name=="mcp_catalog_changes_review" and entry.read_only and not entry.destructive and not entry.open_world,"descriptor effects");
+let schema=entry.input_schema;
+expect(schema.type=="object" and not schema.additionalProperties and schema.required==["before","after"],"closed pair schema");
+expect(schema.properties.before==entries[0].input_schema and schema.properties.after==entries[0].input_schema,"reuse exact snapshot contract");
+let listed=P.handle(map{jsonrpc:"2.0",id:1,method:"tools/list",params:map{}}).result.tools;
+// Preserve admitted native numbers exactly. The retained JSON decoder can round
+// 9007199254740991.0 down by one, so a JSON roundtrip is not an exact clone.
+fn copy_value(value) {
+    if type(value)=="map" {
+        let out=map{};for key in map_keys(value){out[key]=copy_value(value[key]);}return out;
+    }
+    if type(value)=="array" {
+        let out=[];for item in value {array_push(out,copy_value(item));}return out;
+    }
+    return value;
+}
+let original=snapshot(listed);let modified=copy_value(original);
+modified.pages[0].response.result.tools[0].description="PRIVATE_DIFF_CANARY";
+let result=call(map{before:original,after:modified});
+expect(not result.result.isError,"actual complete catalog pair fits budgets");
+let value=result.result.structuredContent;
+expect(value.before.tool_count==len(listed) and value.after.tool_count==len(listed)
+    and value.changed==[map{name:listed[0].name,fields:["description"]}]
+    and value.compatibility=="not_evaluated" and not value.safe_to_log,"field-only classification");
+expect(json_parse(result.result.content[0].text)==value and not str_contains(P.encode_response(result),"PRIVATE_DIFF_CANARY"),"wire parity and redaction");
+modified.pages[0].response.result.nextCursor="PRIVATE_DIFF_CANARY";
+let rejected=call(map{before:original,after:modified});
+expect(rejected.result.isError and rejected.result.content==[map{type:"text",text:"Invalid or unsupported tool input"}]
+    and not map_has(rejected.result,"structuredContent") and not str_contains(P.encode_response(rejected),"PRIVATE_DIFF_CANARY"),"no partial report on incomplete after");
+let denied=call(nil);expect(denied.error==map{code:-32001,message:"Application access denied"},"existing gate before dispatch");
+let recovered=call(map{before:original,after:original});
+expect(not recovered.result.isError and not recovered.result.structuredContent.changes_detected,"recovery after refusal");
+expect(P.handle(map{jsonrpc:"2.0",method:"tools/call",params:map{name:"mcp_catalog_changes_review",arguments:map{before:original,after:modified}}})==nil,"notifications inert");
+expect(W.call_snapshot("unknown",nil)==nil,"unknown name no dispatch");
+print "pb_mcp_catalog_changes_tools_pass tools="+str(len(listed));
