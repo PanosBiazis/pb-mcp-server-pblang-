@@ -6,7 +6,7 @@ The local offline profile now includes four [bounded native archive tools](docs/
 
 # pb-mcp-server for pblang
 
-The local offline package **0.12.0** exposes **43 tools**, including bounded helpers for people and language-model agents:
+The local offline package **0.12.0** exposes **62 tools**, including bounded helpers for people and language-model agents:
 
 
 - [Caller-priced turn budgets and the complete 1 MiB offline response cap](docs/AI_TURN_BUDGET.md)

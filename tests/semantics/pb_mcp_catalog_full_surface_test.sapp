@@ -1,0 +1,45 @@
+let W=import("src/catalog_snapshot_tools.sapp");
+let P=import("src/mcp_protocol.sapp");
+let O=import("src/offline_protocol.sapp");
+let F=import("src/functional_registry.sapp");
+let R=import("src/router.sapp");
+fn call(name,args){return P.handle(map{jsonrpc:"2.0",id:1,method:"tools/call",params:map{name:name,arguments:args}}).value;}
+fn snapshot(description){return map{protocol_version:"2025-06-18",pages:[map{
+    request:map{jsonrpc:"2.0",id:1,method:"tools/list"},response:map{jsonrpc:"2.0",id:1,result:map{tools:[map{
+        name:"example",description:description,inputSchema:map{type:"object"}}]}}}]};}
+let before=snapshot("PRIVATE_BEFORE");let after=snapshot("PRIVATE_AFTER");
+let listed=[];let params=map{};let pages=0;
+while true {
+    let page=P.handle(map{jsonrpc:"2.0",id:1,method:"tools/list",params:params}).value.result;
+    for item in page.tools {push(listed,item);}pages=pages+1;
+    assert(pages<=32,"bounded full catalog pagination");
+    if not map_has(page,"nextCursor") {break;}
+    params=map{cursor:page.nextCursor};
+}
+let offline=O.handle(map{jsonrpc:"2.0",id:1,method:"tools/list",params:map{}}).result.tools;
+for entry in W.catalog_entries(){
+    let found=0;let shared=nil;
+    for item in offline {if item.name==entry.name {shared=item;}}
+    for item in listed {if item.name==entry.name {found=found+1;assert(item.inputSchema==shared.inputSchema,"shared exact schema");}}
+    assert(found==1,"full catalog unique registration");
+    assert(F.classify(entry.name,true).status=="complete","functional registry admission");
+    assert(R.required_permission(entry.name)=="tools.read","read-only organization permission");
+    assert(R.multi_user_classification(entry.name)=="stateless","pure caller-data classification");
+    let args=if entry.name=="mcp_catalog_snapshot_review" {before} else {map{before:before,after:after}};
+    let good=call(entry.name,args);
+    assert(not good.result.isError,"full protocol executes review");
+    assert(good.result.structuredContent==W.call_snapshot(entry.name,args),"full dispatch agrees with actual computation");
+    assert(not str_contains(json_stringify(good),"PRIVATE_"),"descriptor values omitted from result");
+    for bad in [map{PRIVATE_KEY:"PRIVATE_VALUE"},map{pages:"PRIVATE_VALUE"},map{before:before,after:map{}}] {
+        let denied=call(entry.name,bad);
+        assert(denied.error==map{code:-32602,message:"tools/call refused: Invalid agent tool arguments"},"fixed schema refusal");
+        assert(not str_contains(json_stringify(denied),"PRIVATE_"),"schema refusal omits caller keys and values");
+        assert(not map_has(denied,"result"),"no partial result");
+    }
+    let incomplete=snapshot("PRIVATE_INCOMPLETE");incomplete.pages[0].response.result.nextCursor="PRIVATE_CURSOR";
+    let malformed=if entry.name=="mcp_catalog_snapshot_review" {incomplete} else {map{before:before,after:incomplete}};
+    let denied=call(entry.name,malformed);
+    assert(denied.result.isError and not str_contains(json_stringify(denied),"PRIVATE_"),"core refusal through full router");
+    assert(call(entry.name,args).result.structuredContent==good.result.structuredContent,"recovery after refusal");
+}
+print "pb_mcp_catalog_full_surface_pass catalog="+str(len(listed))+" tools=2";
