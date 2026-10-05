@@ -1,5 +1,6 @@
 // Pure caller-data review. Catalog descriptions and schemas never authorize calls.
 let SNAPSHOT = import("src/catalog_snapshot.sapp");
+let CHANGES = import("src/catalog_changes.sapp");
 fn _object(properties, required) {
     return map{type:"object",properties:properties,required:required,additionalProperties:false};
 }
@@ -33,10 +34,15 @@ fn catalog_entries() {
     return [map{name:"mcp_catalog_snapshot_review",category:"mcp",profile:"core-code",
         read_only:true,destructive:false,open_world:false,source:"src/catalog_snapshot_tools.sapp",
         description:"Review a caller-supplied complete MCP 2025-06-18 tools/list transcript. Check opaque cursor continuity, unique request IDs/tool names and required-tool coverage. At most 16 pages, 256 tools, 128 required names; bounded JSON metadata. Return names/counts only, never descriptions, schemas or cursors. No server connection, schema evaluation, tool execution, authentication or permission grant. Caller data remains untrusted and may be private; safe_to_log:false. Incomplete/unsupported transcripts are rejected.",
-        input_schema:_schema()}];
+        input_schema:_schema()},
+        map{name:"mcp_catalog_changes_review",category:"mcp",profile:"core-code",
+        read_only:true,destructive:false,open_world:false,source:"src/catalog_snapshot_tools.sapp",
+        description:"Compare two caller-supplied complete MCP 2025-06-18 tools/list transcripts. Report added/removed tool names and changed descriptor field labels, never field values. Each transcript has independent bounded snapshot limits: 16 pages, 256 tools, 128 required names. Map key order and catalog/page order are ignored; array order and omission are significant. Structural changes only: semantic compatibility is not evaluated. No server connection, schema evaluation, tool execution, authentication or permission grant. Metadata and names may be private; safe_to_log:false.",
+        input_schema:_object(map{before:_schema(),after:_schema()},["before","after"])}];
 }
 fn call_snapshot(name,args) {
     if name=="mcp_catalog_snapshot_review" {return SNAPSHOT.review(args);}
+    if name=="mcp_catalog_changes_review" {return CHANGES.review(args);}
     return nil;
 }
 export catalog_entries,call_snapshot;

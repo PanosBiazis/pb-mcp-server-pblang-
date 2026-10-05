@@ -132,4 +132,20 @@ for i (8192-14) {array_push(exact_entries.pages[0].response.result._meta.padding
 expect(S.review(exact_entries).complete,"aggregate entries exact limit");
 array_push(exact_entries.pages[0].response.result._meta.padding,nil);
 rejects(exact_entries,"aggregate entries one over");
+// Direct PBLang callers may supply non-JSON values. Rejection must not invoke
+// user operators; wire JSON metadata may also use the same names as inert keys.
+let effects=map{calls:0};
+fn comparison_hook(left,right){effects.calls=effects.calls+1;return false;}
+for place in ["root","version","metadata"] {
+    let inert=transcript();
+    if place=="root" {inert.__eq__=comparison_hook;}
+    if place=="version" {inert.protocol_version=map{__ne__:comparison_hook};}
+    if place=="metadata" {inert.pages[0].response.result._meta=map{__eq__:comparison_hook};}
+    rejects(inert,"callable metadata rejected without operator dispatch");
+    expect(effects.calls==0,"untrusted comparison hook never called");
+}
+let inert_data=transcript();
+inert_data.pages[0].response.result._meta=map{__eq__:1,__ne__:nil,nested:map{__eq__:false}};
+expect(S.review(inert_data).complete,"JSON operator-shaped keys remain inert metadata");
+expect(effects.calls==0,"no hooks across recovery");
 print "pb_mcp_catalog_snapshot_pass";
