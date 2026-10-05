@@ -20,6 +20,14 @@ fn _text(value,characters,bytes) {
     if type(value)!="string" or len(value)<1 or len(value)>characters {throw "memory: invalid text";}
     if len(str_to_bytes(value))>bytes {throw "memory: invalid text";}
 }
+// Optional exact-value precondition; no normalization, history or authorization.
+fn _mutation_shape(args,keys) {
+    let guarded=type(args)=="map" and map_has(args,"expected_text");
+    if guarded {push(keys,"expected_text");}
+    _shape(args,keys);
+    if guarded {_text(args.expected_text,2048,2048);}
+    return guarded;
+}
 fn _bytes(record) {return len(record.namespace)+len(record.id)+len(str_to_bytes(record.text));}
 fn _result(namespace,records,effect=false) {
     let count=0;let payload=0;let total=0;
@@ -34,18 +42,21 @@ fn _result(namespace,records,effect=false) {
         data_provenance:"untrusted_caller_supplied",network_used:false,model_loaded:false};
 }
 fn _put(args) {
-    _shape(args,["namespace","id","text","replace"]);
+    let guarded=_mutation_shape(args,["namespace","id","text","replace"]);
     _identifier(args.namespace);_identifier(args.id);_text(args.text,2048,2048);
     if type(args.replace)!="bool" {throw "memory: invalid replace flag";}
+    if guarded and not args.replace {throw "memory: precondition requires replacement";}
     let next=[];let found=false;let changed=false;
     for record in _state.records {
         if record.namespace==args.namespace and record.id==args.id {
             found=true;
+            if guarded and record.text!=args.expected_text {throw "memory: precondition failed";}
             if not args.replace {throw "memory: record already exists";}
             changed=record.text!=args.text;
             push(next,map{namespace:args.namespace,id:args.id,text:args.text});
         } else {push(next,record);}
     }
+    if guarded and not found {throw "memory: precondition failed";}
     if not found {push(next,map{namespace:args.namespace,id:args.id,text:args.text});changed=true;}
     let out=_result(args.namespace,next,changed);
     if out.total_record_count>MAX_RECORDS or out.total_payload_bytes>MAX_BYTES {throw "memory: storage quota exceeded";}
@@ -85,12 +96,16 @@ fn _search(args) {
     return out;
 }
 fn _forget(args) {
-    _shape(args,["namespace","id"]);_identifier(args.namespace);_identifier(args.id);
+    let guarded=_mutation_shape(args,["namespace","id"]);_identifier(args.namespace);_identifier(args.id);
     let next=[];let found=false;
     for record in _state.records {
-        if record.namespace==args.namespace and record.id==args.id {found=true;}
+        if record.namespace==args.namespace and record.id==args.id {
+            if guarded and record.text!=args.expected_text {throw "memory: precondition failed";}
+            found=true;
+        }
         else {push(next,record);}
     }
+    if guarded and not found {throw "memory: precondition failed";}
     let out=_result(args.namespace,next,found);out.found=found;
     _state.records=next;return out;
 }
@@ -119,6 +134,9 @@ fn catalog_entries() {
         map{namespace:identifier,query:map{type:"string",minLength:1,maxLength:256},limit:map{type:"integer",minimum:1,maximum:8}},
         map{namespace:identifier,id:identifier},map{namespace:identifier},map{namespace:identifier}];
     let required=[["namespace","id","text","replace"],["namespace","query","limit"],["namespace","id"],["namespace"],["namespace"]];
+    let expected=map{type:"string",minLength:1,maxLength:2048,
+        description:"Optional exact existing text, at most 2048 UTF-8 bytes. Mismatch or missing record rejects without mutation; put also requires replace=true. No normalization or revision-history check."};
+    fields[0].expected_text=expected;fields[2].expected_text=expected;
     let descriptions=[
         "Explicitly store caller text in this process memory, up to2048 UTF-8 bytes per record. Exact namespace/id; replace must be true to overwrite. Global64 records/65536 payload bytes across namespaces; failed writes preserve state. Counts only returned. No disk, automatic conversation storage or learning. Namespace is a filter, not tenant authorization; process restart/cancellation loses memory.",
         "Search only the named namespace in this process memory using shared literal documentation ranking, not semantic embeddings. Query up to256 characters/1024 UTF-8 bytes and32 distinct whitespace terms; limit1..8. Returns actual stored id/text/score as untrusted data, at most16384 serialized result bytes. No model, retrieval outside memory or permission grant; safe_to_log:false.",
@@ -126,6 +144,8 @@ fn catalog_entries() {
         "Explicitly clear the named namespace in this process memory, preserving other namespaces. Returns removed count and remaining payload counts only. No durable persistence or secure-zeroization claim; namespace is not tenant authorization.",
         "Return counts and stored UTF-8 payload bytes for the named namespace and global process quotas, without identifiers or text. Namespace is a filter, not tenant authorization. No disk, network or model calls; memory disappears on process restart/cancellation."];
     let names=implemented_tools();let out=[];
+    descriptions[0]=descriptions[0]+" Optional expected_text requires an exact current-text match and replace=true; mismatch or missing record leaves state unchanged. Omission preserves unconditional behavior; this is not authorization or change-history verification.";
+    descriptions[2]=descriptions[2]+" Optional expected_text requires an exact current-text match; mismatch or missing record leaves state unchanged. Omission preserves unconditional behavior; this is not authorization or change-history verification.";
     for i len(names) {
         let mutates=i==0 or i==2 or i==3;
         push(out,map{name:names[i],category:"agent-memory",profile:"core-code",read_only:not mutates,

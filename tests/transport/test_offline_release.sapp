@@ -934,5 +934,79 @@ class ClientAcceptanceTransportTests(unittest.TestCase):
                 hidden.rename(source)
                 for base,dirs,files in os.walk(root):Path(base).chmod(0o700)
 
+class MemoryPreconditionTransportTests(unittest.TestCase):
+    def test_source_hidden_value_checks_privacy_recovery_and_isolation(self):
+        spec=importlib.util.spec_from_file_location("precondition_client",helper_path("verify_source_graph.py"))
+        clients=importlib.util.module_from_spec(spec);spec.loader.exec_module(clients)
+        with tempfile.TemporaryDirectory(prefix="pb-memory-precondition-") as temporary:
+            root=Path(temporary);release=root/"release";package=builder.build(release)
+            source=ROOT/"src";hidden=ROOT/"memory-precondition-source-hidden"
+            self.assertFalse(hidden.exists());first=None;second=None;calls=0;protocol_calls=0
+            source.rename(hidden)
+            try:
+                first=clients.Client(release);second=clients.Client(release)
+                def rpc(client,method,args):
+                    nonlocal protocol_calls
+                    protocol_calls+=1;return client.rpc(method,args)
+                for client in [first,second]:self.assertEqual(rpc(client,"initialize",dict(protocolVersion="2025-06-18"))["result"]["protocolVersion"],"2025-06-18")
+                listing=rpc(first,"tools/list",{})["result"]["tools"];self.assertEqual(len(listing),46)
+                for name in ["ai_memory_put","ai_memory_forget"]:
+                    descriptor=next(t for t in listing if t["name"]==name)
+                    self.assertIn("expected_text",descriptor["inputSchema"]["properties"])
+                    self.assertNotIn("expected_text",descriptor["inputSchema"]["required"])
+                    self.assertTrue(descriptor["annotations"]["destructiveHint"])
+                def raw(name,args,client=None):
+                    nonlocal calls
+                    calls+=1;return (client or first).call("ai_memory_"+name,args)
+                def good(name,args,client=None):
+                    result=raw(name,args,client);self.assertFalse(result["isError"])
+                    data=result["structuredContent"]
+                    for flag in ["persistent","safe_to_log","permission_granted","namespace_is_authorization"]:self.assertFalse(data[flag])
+                    if name!="search":self.assertNotIn("PRIVATE_",json.dumps(data))
+                    return data
+                def put(text,**extra):return good("put",dict(namespace="guard",id="note",text=text,replace=True,**extra))
+                def search():return good("search",dict(namespace="guard",query="note",limit=8))
+                old="PRIVATE_α😀\r\né";new="PRIVATE_β😀\nέ"
+                put(old);put(new,expected_text=old)
+                before=good("status",dict(namespace="guard"));stored=search()
+                self.assertEqual(stored["results"][0]["text"],new)
+                self.assertEqual(good("status",dict(namespace="guard"),second)["record_count"],0)
+                invalid=[("put",dict(namespace="guard",id="note",text="PRIVATE_NEW",replace=True,expected_text=old)),
+                    ("forget",dict(namespace="guard",id="note",expected_text=old)),
+                    ("put",dict(namespace="guard",id="absent",text="x",replace=True,expected_text=new)),
+                    ("forget",dict(namespace="guard",id="absent",expected_text=new)),
+                    ("put",dict(namespace="guard",id="note",text="x",replace=False,expected_text=new))]
+                for expected in ["",None,True,7,[],{},"x"*2049,"é"*1025]:
+                    invalid.extend([("put",dict(namespace="guard",id="note",text="x",replace=True,expected_text=expected)),("forget",dict(namespace="guard",id="note",expected_text=expected))])
+                invalid.append(("forget",dict(namespace="guard",id="note",expected_text=new,PRIVATE_KEY="PRIVATE_VALUE")))
+                for name,args in invalid:
+                    result=raw(name,args);self.assertEqual(result,dict(isError=True,content=[dict(type="text",text="Invalid or unsupported tool input")]))
+                    self.assertNotIn("PRIVATE_",json.dumps(result))
+                self.assertEqual(good("status",dict(namespace="guard")),before)
+                self.assertEqual(search(),stored)
+                self.assertEqual(rpc(first,"ping",{})["result"],{})
+                self.assertFalse(put(new,expected_text=new)["effect_performed"])
+                put("é",expected_text=new)
+                refused=raw("forget",dict(namespace="guard",id="note",expected_text="é"));self.assertTrue(refused["isError"])
+                self.assertEqual(search()["results"][0]["text"],"é")
+                self.assertTrue(good("forget",dict(namespace="guard",id="note",expected_text="é"))["found"])
+                self.assertFalse(good("forget",dict(namespace="guard",id="note"))["found"])
+                put("A");put("B",expected_text="A");put("A",expected_text="B");put("C",expected_text="A")
+                maximum="é"*1024;put(maximum,expected_text="C")
+                self.assertFalse(put(maximum,expected_text=maximum)["effect_performed"])
+                self.assertTrue(good("forget",dict(namespace="guard",id="note",expected_text=maximum))["found"])
+                self.assertEqual(good("status",dict(namespace="guard"))["total_record_count"],0)
+                put("PRIVATE_SESSION_ONLY");first.close();first=None
+                first=clients.Client(release)
+                self.assertEqual(rpc(first,"initialize",dict(protocolVersion="2025-06-18"))["result"]["protocolVersion"],"2025-06-18")
+                self.assertEqual(good("status",dict(namespace="guard"))["record_count"],0)
+                self.assertEqual(rpc(first,"ping",{})["result"],{})
+                type(self).verified=dict(package=package,tool_calls=calls,protocol_calls=protocol_calls,source_hidden=True,descriptors=46,negative_cases=len(invalid)+1,post_error_recovery=True,second_worker_empty=True,reconnected_worker_empty=True)
+            finally:
+                if second is not None:second.close()
+                if first is not None:first.close()
+                hidden.rename(source)
+                for base,dirs,files in os.walk(root):Path(base).chmod(0o700)
+
 if __name__ == "__main__": unittest.main()
 }
