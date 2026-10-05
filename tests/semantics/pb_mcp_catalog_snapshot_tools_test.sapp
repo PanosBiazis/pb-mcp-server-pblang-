@@ -1,0 +1,110 @@
+let W=import("src/catalog_snapshot_tools.sapp");
+let P=import("src/offline_protocol.sapp");
+fn expect(value,label){if not value {throw "FAIL catalog snapshot tools: "+label;}}
+fn dispatch(args,id){return P.handle(map{jsonrpc:"2.0",id:id,method:"tools/call",
+    params:map{name:"mcp_catalog_snapshot_review",arguments:args}});}
+fn page(id,tools){return map{request:map{jsonrpc:"2.0",id:id,method:"tools/list"},
+    response:map{jsonrpc:"2.0",id:id,result:map{tools:tools}}};}
+fn empty(){return map{protocol_version:"2025-06-18",pages:[page(1,[])]};}
+fn fixed_error(args){
+    // Exception rendering belongs to the host runtime. The wire diagnostic below
+    // is the caller-visible contract and is checked exactly, including no echo.
+    expect((try {W.call_snapshot("mcp_catalog_snapshot_review",args);false} catch true),
+        "direct wrapper rejects malformed transcript");
+    let response=dispatch(args,"invalid");
+    expect(response.id=="invalid" and response.result.isError
+        and response.result.content==[map{type:"text",text:"Invalid or unsupported tool input"}]
+        and not map_has(response.result,"structuredContent"),"fixed protocol diagnostic");
+    expect(not str_contains(P.encode_response(response),"PRIVATE_CURSOR_CANARY"),"invalid cursor never echoed");
+}
+
+// The wrapper describes one bounded pure operation, not permission to execute tools.
+let entries=W.catalog_entries();expect(len(entries)==1,"one wrapper descriptor");
+let entry=entries[0];let schema=entry.input_schema;
+expect(entry.name=="mcp_catalog_snapshot_review" and entry.category=="mcp"
+    and entry.profile=="core-code" and entry.read_only and not entry.destructive
+    and not entry.open_world,"descriptor identity and effects");
+expect(str_contains(entry.description,"safe_to_log:false")
+    and str_contains(entry.description,"No server connection"),"descriptor discloses trust boundary");
+expect(schema.type=="object" and not schema.additionalProperties
+    and schema.required==["protocol_version","pages"]
+    and schema.properties.protocol_version.enum==["2025-06-18"],"closed versioned input");
+let pages=schema.properties.pages;let pair=pages.items;
+let request=pair.properties.request;let response=pair.properties.response;
+let result=response.properties.result;let descriptor=result.properties.tools.items;
+expect(pages.minItems==1 and pages.maxItems==16 and not pair.additionalProperties
+    and pair.required==["request","response"],"page bounds and exact envelope");
+expect(not request.additionalProperties and request.required==["jsonrpc","id","method"]
+    and request.properties.method.enum==["tools/list"]
+    and request.properties.jsonrpc.enum==["2.0"]
+    and request.properties.id.anyOf[0].maxLength==128
+    and request.properties.id.anyOf[1].minimum==-9007199254740991
+    and request.properties.id.anyOf[1].maximum==9007199254740991,"request schema and ID bounds");
+expect(not request.properties.params.additionalProperties
+    and request.properties.params.required==[]
+    and request.properties.params.properties.cursor.maxLength==1024
+    and result.properties.nextCursor.maxLength==1024,"opaque optional cursors");
+expect(not response.additionalProperties and response.required==["jsonrpc","id","result"]
+    and not result.additionalProperties and result.required==["tools"]
+    and result.properties.tools.maxItems==256,"complete response schema");
+expect(not descriptor.additionalProperties and descriptor.required==["name","inputSchema"]
+    and descriptor.properties.name.minLength==1 and descriptor.properties.name.maxLength==128
+    and descriptor.properties.inputSchema.properties.type.enum==["object"]
+    and descriptor.properties.outputSchema.properties.type.enum==["object"],"bounded descriptor subset");
+expect(schema.properties.required_tools.maxItems==128 and schema.properties.required_tools.uniqueItems,
+    "bounded unique requirements");
+entry.input_schema.properties.pages.maxItems=999;
+expect(W.catalog_entries()[0].input_schema.properties.pages.maxItems==16,"catalog results do not mutate later schemas");
+expect(W.call_snapshot("unknown",nil)==nil and W.call_snapshot("tools/list",map{})==nil,
+    "unknown names never dispatch");
+
+// Exercise the complete actual offline catalog, including this tool's deep schema.
+let list_request=map{jsonrpc:"2.0",id:"catalog",method:"tools/list",params:map{}};
+let listing=P.handle(list_request);
+expect(not map_has(listing,"error") and not map_has(listing.result,"nextCursor"),"actual catalog terminal response");
+let names=[];let self_count=0;
+for tool in listing.result.tools {
+    array_push(names,tool.name);
+    if tool.name=="mcp_catalog_snapshot_review" {
+        self_count=self_count+1;
+        expect(tool.inputSchema==W.catalog_entries()[0].input_schema
+            and tool.annotations==map{readOnlyHint:true,destructiveHint:false,openWorldHint:false},
+            "tools/list preserves wrapper schema and hints");
+    }
+}
+expect(self_count==1 and len(names)>1,"self appears once alongside existing tools");
+let transcript=map{protocol_version:"2025-06-18",
+    pages:[map{request:list_request,response:listing}],required_tools:names};
+let serialized=json_stringify(transcript);
+let reviewed=W.call_snapshot("mcp_catalog_snapshot_review",json_parse(serialized));
+expect(reviewed.complete and reviewed.compatible and reviewed.tool_count==len(names)
+    and reviewed.tool_names==names and reviewed.present_required==names
+    and reviewed.missing_required==[],"all available schemas fit depth and aggregate budgets");
+let called=dispatch(json_parse(serialized),"review");
+expect(not called.result.isError and called.result.structuredContent==reviewed
+    and json_parse(called.result.content[0].text)==reviewed,"actual protocol dispatch parity");
+expect(json_parse(P.encode_response(called)).result.structuredContent==reviewed,
+    "successful response survives final encoder");
+expect(json_stringify(transcript)==serialized,"review leaves caller transcript unchanged");
+
+// A valid opaque cursor and private description are accepted but not returned.
+let private=empty();private.pages[0].response.result.nextCursor="PRIVATE_CURSOR_CANARY\nα==";
+let second=page(2,[map{name:"public_tool",description:"PRIVATE_CURSOR_CANARY",
+    inputSchema:map{type:"object",description:"PRIVATE_CURSOR_CANARY"}}]);
+second.request.params=map{cursor:"PRIVATE_CURSOR_CANARY\nα=="};array_push(private.pages,second);
+let accepted=dispatch(private,"private");
+expect(not accepted.result.isError and accepted.result.structuredContent.tool_names==["public_tool"]
+    and not accepted.result.structuredContent.safe_to_log
+    and not str_contains(P.encode_response(accepted),"PRIVATE_CURSOR_CANARY"),"private metadata projection");
+private.pages[1].request.params.cursor="PRIVATE_CURSOR_CANARY-mismatch";fixed_error(private);
+let unfinished=empty();unfinished.pages[0].response.result.nextCursor="PRIVATE_CURSOR_CANARY";
+fixed_error(unfinished);
+expect((try {W.call_snapshot("mcp_catalog_snapshot_review",nil);false} catch true),
+    "direct wrapper rejects non-object arguments");
+let denied=dispatch(nil,"non-object");
+expect(denied.id=="non-object" and denied.error==map{code:-32001,message:"Application access denied"},
+    "existing application gate rejects non-object arguments before tool dispatch");
+expect(not dispatch(empty(),"recovery").result.isError,"invalid requests do not poison later dispatch");
+expect(P.handle(map{jsonrpc:"2.0",method:"tools/call",
+    params:map{name:"mcp_catalog_snapshot_review",arguments:private}})==nil,"notification has no result");
+print "pb_mcp_catalog_snapshot_tools_pass tools="+str(len(names));
