@@ -695,5 +695,47 @@ class VectorCancellationTransportTests(unittest.TestCase):
                 for base, dirs, files in os.walk(root): Path(base).chmod(0o700)
 
 
+class VectorCutoffTransportTests(unittest.TestCase):
+    def test_stable_cutoff_full_sort_reference_and_invalid_tail(self):
+        spec = importlib.util.spec_from_file_location("cutoff_client", helper_path("verify_source_graph.py"))
+        clients = importlib.util.module_from_spec(spec); spec.loader.exec_module(clients)
+        with tempfile.TemporaryDirectory(prefix="pb-vector-cutoff-") as temporary:
+            root=Path(temporary); release=root/"release"; package=builder.build(release)
+            source=ROOT/"src"; hidden=ROOT/"vector-cutoff-source-hidden"
+            self.assertFalse(hidden.exists()); client=None; calls=0
+            source.rename(hidden)
+            try:
+                client=clients.Client(release)
+                def search(args):
+                    nonlocal calls
+                    calls+=1;return client.call("ai_vector_search",args)
+                # Independent full stable sorting of simple exact cosine classes.
+                rng=random.Random(9031)
+                for case in range(16):
+                    count=rng.randrange(1,97); k=rng.randrange(1,101)
+                    classes=[rng.choice([-1,0,1]) for _ in range(count)]
+                    items=[dict(id=str(i),vector=([v,0] if v else [0,1])) for i,v in enumerate(classes)]
+                    expected=sorted(range(count),key=lambda i:-classes[i])[:k]
+                    result=search(dict(query=[1,0],items=items,top_k=k))
+                    self.assertFalse(result["isError"])
+                    self.assertEqual([x["id"] for x in result["structuredContent"]["results"]],[str(i) for i in expected])
+                    self.assertEqual(result["structuredContent"]["evaluated"],count)
+                lead=dict(id="first",vector=[1,0])
+                bads=[lead,dict(id="PRIVATE_CUTOFF",vector=[0,0]),dict(id="PRIVATE_CUTOFF",vector=[True,0]),
+                      dict(id="PRIVATE_CUTOFF",vector=[1]),dict(id="PRIVATE_CUTOFF",vector=[1e12+1,0]),
+                      dict(id="PRIVATE_CUTOFF",vector=[0,1],extra=True)]
+                for bad in bads:
+                    result=search(dict(query=[1,0],items=[lead,bad],top_k=1));self.assertTrue(result["isError"])
+                    self.assertNotIn("PRIVATE_CUTOFF",json.dumps(result))
+                winner=search(dict(query=[1,0],items=[dict(id="low",vector=[0,1]),lead,dict(id="equal",vector=[2,0])],top_k=1))
+                self.assertEqual(winner["structuredContent"]["results"][0]["id"],"first")
+                self.assertEqual(client.rpc("ping",{})["result"],{})
+                type(self).verified=dict(tool_calls=calls,source_hidden=True,seed=9031,reference_cases=16,package=package)
+            finally:
+                if client is not None:client.close()
+                hidden.rename(source)
+                for base,dirs,files in os.walk(root):Path(base).chmod(0o700)
+
+
 if __name__ == "__main__": unittest.main()
 }
