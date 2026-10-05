@@ -1,0 +1,35 @@
+let W=import("src/client_acceptance_tools.sapp");
+let A=import("src/agent_acceptance.sapp");let S=import("src/catalog_snapshot_tools.sapp");
+let O=import("src/offline_protocol.sapp");let P=import("src/mcp_protocol.sapp");
+let C=import("src/catalog.sapp");let R=import("src/router.sapp");let F=import("src/functional_registry.sapp");
+let name="mcp_client_acceptance_review";
+fn request(args){return map{jsonrpc:"2.0",id:"review",method:"tools/call",params:map{name:name,arguments:args}};}
+let before=json_stringify([A.catalog_entries(),S.catalog_entries()]);
+let entry=W.catalog_entries()[0];let schema=entry.input_schema;
+assert(entry.name==name and entry.read_only and not entry.destructive and not entry.open_world,"pure descriptor");
+assert(schema.required==["revision","discovery","observations"] and not schema.additionalProperties,"closed schema");
+assert(schema.properties.observations.maxItems==255 and schema.properties.discovery.properties.transcript.properties.required_tools.minItems==1,"non-vacuous bounded schema");
+assert(schema.properties.discovery.properties.transcript.required==["protocol_version","pages","required_tools"],"explicit discovery requirements");
+assert(json_stringify([A.catalog_entries(),S.catalog_entries()])==before,"existing schemas unchanged");
+schema.properties.observations.maxItems=999;assert(W.catalog_entries()[0].input_schema.properties.observations.maxItems==255,"fresh schemas");
+let listing_request=map{jsonrpc:"2.0",id:"list",method:"tools/list"};let listing=O.handle(listing_request);let found=0;
+for tool in listing.result.tools {if tool.name==name {found=found+1;assert(tool.inputSchema==W.catalog_entries()[0].input_schema,"wire schema parity");}}
+assert(found==1,"one offline descriptor");
+let args=map{revision:"r1",discovery:map{revision:"r1",transcript:map{protocol_version:"2025-06-18",required_tools:[name],pages:[map{request:listing_request,response:listing}]}},observations:[]};
+for check in ["initialize","successful_call","malformed_call","connection_closed"] {push(args.observations,map{check:check,revision:"r1",status:"passed"});}
+let result=W.call_client(name,args);assert(result.ready and not result.client_integration_verified and not result.evidence_authenticated,"caller declarations only");
+assert(C.find_tool(name).public_mcp and C.find_tool(name).functional_status=="complete" and R.multi_user_classification(name)=="stateless","registry and multi-user admission");
+assert(F.validate_arguments(name,args).ok,"valid schema admission");
+let routed=R.call(name,args);let full=P.handle(request(args));let offline=O.handle(request(args));
+assert(routed.ok and routed.value==result and full.value.result.structuredContent==result and offline.result.structuredContent==result,"all dispatch paths agree");
+for bad in [map{PRIVATE_CANARY:"value"},map{revision:"r1",discovery:map{},observations:[]}] {
+    let validated=F.validate_arguments(name,bad);assert(not validated.ok and validated.error=="Invalid agent tool arguments","fixed registry diagnostic");
+    for response in [R.call(name,bad),P.handle(request(bad)),O.handle(request(bad))] {assert(str_index_of(json_stringify(response),"PRIVATE_CANARY")<0,"no rejected input echo");}
+}
+args.discovery.revision="old";assert(not O.handle(request(args)).result.structuredContent.ready,"stale discovery on wire");
+args.discovery.revision="r1";args.discovery.transcript.pages[0].response.result.nextCursor="PRIVATE_CANARY";
+let denied=O.handle(request(args));assert(denied.result.isError and denied.result.content==[map{type:"text",text:"Invalid or unsupported tool input"}],"fixed incomplete transcript refusal");
+assert(not str_contains(O.encode_response(denied),"PRIVATE_CANARY"),"private cursor omitted");
+assert(O.handle(request(nil)).error.code==-32001,"application gate retained");
+assert(W.call_client("unknown",nil)==nil,"unknown dispatch refused");
+print "client_acceptance_tools_pass";

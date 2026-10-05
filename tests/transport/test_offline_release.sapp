@@ -37,7 +37,7 @@ class OfflineReleaseTests(unittest.TestCase):
                 release = root / "first"
                 manifest = (release / "SHA256.json").read_bytes()
                 inventory = json.loads(manifest)
-                self.assertEqual(len(inventory), 67)
+                self.assertEqual(len(inventory), 69)
                 self.assertEqual(set(inventory) | {"SHA256.json"},
                                  {p.relative_to(release).as_posix() for p in release.rglob("*") if p.is_file()})
                 lock = tomllib.loads((release / "pblang.lock").read_text())
@@ -71,7 +71,7 @@ class SensoryTransportTests(unittest.TestCase):
                 source.rename(hidden)
                 client = clients.Client(release)
                 tools = client.rpc("tools/list", {})["result"]["tools"]
-                self.assertEqual(len(tools), 45)
+                self.assertEqual(len(tools), 46)
                 descriptor = next(t for t in tools if t["name"] == "sensory_series_review")
                 self.assertFalse(descriptor["inputSchema"]["additionalProperties"])
                 def request(document):
@@ -127,7 +127,7 @@ class AgentKnowledgeTransportTests(unittest.TestCase):
                 init = first.rpc("initialize", {"protocolVersion": "2025-06-18"})["result"]
                 self.assertEqual(init["serverInfo"]["version"], "0.12.0")
                 listing = first.rpc("tools/list", {})["result"]["tools"]
-                self.assertEqual(len(listing), 45)
+                self.assertEqual(len(listing), 46)
                 entries = {x["name"]: x for x in listing}
                 for name in ("ai_memory_put", "ai_memory_forget", "ai_memory_clear"):
                     self.assertFalse(entries[name]["annotations"]["readOnlyHint"])
@@ -265,7 +265,7 @@ class ResearchWindowsTransportTests(unittest.TestCase):
                     target = language / name; target.parent.mkdir(parents=True, exist_ok=True)
                     shutil.copy2(ROOT.parent / "pblang" / name, target)
                 report = builder.build(release, products)
-                self.assertEqual(report["files"], 67)
+                self.assertEqual(report["files"], 69)
                 shutil.rmtree(products)
                 self.assertFalse(products.exists())
                 inventory = json.loads((release / "SHA256.json").read_text())
@@ -287,7 +287,7 @@ class ResearchWindowsTransportTests(unittest.TestCase):
                     initialized = client.rpc("initialize", {"protocolVersion": "2025-06-18"})["result"]
                     self.assertEqual(initialized["serverInfo"]["version"], "0.12.0")
                     listed = client.rpc("tools/list", {})["result"]["tools"]
-                    self.assertEqual(len(listed), 45)
+                    self.assertEqual(len(listed), 46)
                     descriptors = [x for x in listed if x["name"] == "research_windows_review"]
                     self.assertEqual(len(descriptors), 1)
                     schema = descriptors[0]["inputSchema"]
@@ -582,7 +582,7 @@ class TurnBudgetTransportTests(unittest.TestCase):
                 return rpc("tools/call", dict(name="ai_turn_budget", arguments=args))["result"]
             self.assertEqual(rpc("initialize", dict(protocolVersion="2025-06-18"))["result"]["serverInfo"]["version"], "0.12.0")
             listed = rpc("tools/list", {})["result"]["tools"]
-            self.assertEqual(len(listed), 45)
+            self.assertEqual(len(listed), 46)
             self.assertEqual(sum(t["name"] == "ai_turn_budget" for t in listed), 1)
             prices = dict(input=2, output=5, cache_read=1, cache_write=3)
             tokens = dict(input=10, output=4, cache_read=6, cache_write=2)
@@ -650,7 +650,7 @@ class VectorCancellationTransportTests(unittest.TestCase):
                     nonlocal calls
                     calls += 1; return client.call(name, args)
                 listing = client.rpc("tools/list", {})["result"]["tools"]
-                self.assertEqual(len(listing), 45)
+                self.assertEqual(len(listing), 46)
                 query = [1, 1, 1]
                 items = [dict(id="orthogonal", vector=[1, -1, 0]),
                          dict(id="positive", vector=[1, 1e-17, -1]),
@@ -747,7 +747,7 @@ class CatalogSnapshotTransportTests(unittest.TestCase):
             try:
                 client=clients.Client(release)
                 tools=client.rpc("tools/list",{})["result"]["tools"]
-                self.assertEqual(len(tools),45)
+                self.assertEqual(len(tools),46)
                 request=dict(protocol_version="2025-06-18",pages=[dict(
                     request=dict(jsonrpc="2.0",id=1,method="tools/list"),
                     response=dict(jsonrpc="2.0",id=1,result=dict(tools=tools)))],
@@ -755,7 +755,7 @@ class CatalogSnapshotTransportTests(unittest.TestCase):
                 result=client.call("mcp_catalog_snapshot_review",request)
                 self.assertFalse(result["isError"])
                 report=result["structuredContent"]
-                self.assertEqual(report["tool_count"],45)
+                self.assertEqual(report["tool_count"],46)
                 self.assertEqual(report["missing_required"],["synthetic-missing"])
                 self.assertFalse(report["safe_to_log"])
                 request["pages"][0]["response"]["result"]["nextCursor"]="PRIVATE_SNAPSHOT_CANARY"
@@ -779,7 +779,7 @@ class CatalogChangesTransportTests(unittest.TestCase):
             try:
                 client=clients.Client(release)
                 tools=client.rpc("tools/list",{})["result"]["tools"]
-                self.assertEqual(len(tools),45)
+                self.assertEqual(len(tools),46)
                 before=dict(protocol_version="2025-06-18",pages=[dict(
                     request=dict(jsonrpc="2.0",id=1,method="tools/list"),
                     response=dict(jsonrpc="2.0",id=1,result=dict(tools=tools)))])
@@ -874,6 +874,65 @@ class NumericCatalogTransportTests(unittest.TestCase):
                 for base,dirs,files in os.walk(root):Path(base).chmod(0o700)
             self.assertEqual(process.returncode,0);self.assertEqual(error,b"")
 
+
+
+class ClientAcceptanceTransportTests(unittest.TestCase):
+    def test_source_hidden_lifecycle_review_refusals_and_cap_recovery(self):
+        import hashlib
+        spec=importlib.util.spec_from_file_location("acceptance_client",helper_path("verify_source_graph.py"))
+        clients=importlib.util.module_from_spec(spec);spec.loader.exec_module(clients)
+        with tempfile.TemporaryDirectory(prefix="pb-client-acceptance-") as temporary:
+            root=Path(temporary);release=root/"release";package=builder.build(release)
+            source=ROOT/"src";hidden=ROOT/"client-acceptance-tool-source-hidden"
+            self.assertFalse(hidden.exists());probe=None;client=None;calls=0
+            source.rename(hidden)
+            try:
+                probe=clients.Client(release)
+                self.assertEqual(probe.rpc("initialize",dict(protocolVersion="2025-06-18"))["result"]["protocolVersion"],"2025-06-18")
+                listing_id=probe.identifier+1;listing=probe.rpc("tools/list",{})
+                self.assertEqual(len(listing["result"]["tools"]),46)
+                good=dict(query="target",documents=[dict(id="probe",title="Guide",text="prefix TARGET end")],top_k=1,context_chars=6,excerpt_mode="query_window")
+                positive=probe.call("ai_rag_context",good);calls+=1
+                self.assertEqual(positive["structuredContent"]["results"][0]["text"],"TARGET")
+                bad=dict(good,context_chars=0);bad["documents"]=[dict(id="probe",title="Guide",text="PRIVATE_PROBE")]
+                negative=probe.call("ai_rag_context",bad);calls+=1;self.assertTrue(negative["isError"]);self.assertNotIn("PRIVATE_PROBE",json.dumps(negative))
+                self.assertEqual(probe.rpc("ping",{})["result"],{})
+                probe.close();probe=None
+                revision=package["manifest_sha256"]
+                args=dict(revision=revision,discovery=dict(revision=revision,transcript=dict(protocol_version="2025-06-18",required_tools=["ai_rag_context","mcp_client_acceptance_review"],pages=[dict(request=dict(jsonrpc="2.0",id=listing_id,method="tools/list",params={}),response=listing)])),observations=[dict(check=n,revision=revision,status="passed") for n in ["initialize","successful_call","malformed_call","connection_closed"]])
+                client=clients.Client(release)
+                self.assertEqual(client.rpc("initialize",dict(protocolVersion="2025-06-18"))["result"]["protocolVersion"],"2025-06-18")
+                def review(request):
+                    nonlocal calls
+                    calls+=1;return client.call("mcp_client_acceptance_review",request)
+                ready=review(args);self.assertFalse(ready["isError"]);self.assertTrue(ready["structuredContent"]["ready"])
+                for flag in ["checks_executed","evidence_authenticated","effects_performed","permission_granted","client_integration_verified","safe_to_log"]:self.assertFalse(ready["structuredContent"][flag])
+                stale=copy.deepcopy(args);stale["discovery"]["revision"]="previous"
+                self.assertEqual(review(stale)["structuredContent"]["checks"][0]["status"],"stale")
+                missing=copy.deepcopy(args);missing["discovery"]["transcript"]["required_tools"].append("synthetic_missing")
+                self.assertFalse(review(missing)["structuredContent"]["ready"])
+                closure=copy.deepcopy(args);closure["observations"].pop();self.assertFalse(review(closure)["structuredContent"]["ready"])
+                invalid=[]
+                x=copy.deepcopy(args);x["observations"][0]["status"]="PRIVATE_STATUS";invalid.append(x)
+                x=copy.deepcopy(args);x["observations"].append(dict(check="catalog",revision=revision,status="passed"));invalid.append(x)
+                x=copy.deepcopy(args);x["discovery"]["transcript"]["pages"][0]["response"]["result"]["nextCursor"]="PRIVATE_CURSOR";invalid.append(x)
+                x=copy.deepcopy(args);x["discovery"]["transcript"]["required_tools"]=[];invalid.append(x)
+                for x in invalid:
+                    refused=review(x);self.assertEqual(refused,dict(isError=True,content=[dict(type="text",text="Invalid or unsupported tool input")]))
+                    self.assertNotIn("PRIVATE_",json.dumps(refused))
+                self.assertEqual(client.rpc("ping",{})["result"],{})
+                self.assertTrue(review(args)["structuredContent"]["ready"])
+                items=[dict(id=str(i)+"😀"*120,cost=0,required=False) for i in range(1200)]
+                capped=client.rpc("tools/call",dict(name="ai_context_budget",arguments=dict(items=items,budget=0,reserve=0)));calls+=1
+                self.assertEqual(capped["error"],dict(code=-32603,message="Offline response exceeds output limit"))
+                self.assertEqual(client.rpc("ping",{})["result"],{})
+                self.assertTrue(review(args)["structuredContent"]["ready"])
+                type(self).verified=dict(package=package,tool_calls=calls,protocol_calls=6,source_hidden=True,probe_closed_before_review=True,descriptors=46,post_error_recovery=True,response_cap_recovery=True)
+            finally:
+                if probe is not None:probe.close()
+                if client is not None:client.close()
+                hidden.rename(source)
+                for base,dirs,files in os.walk(root):Path(base).chmod(0o700)
 
 if __name__ == "__main__": unittest.main()
 }
