@@ -112,3 +112,19 @@ The search kernel also fuses norm and compensated-dot accumulation into one
 pass, sharing the scaled component instead of repeating its division. A direct
 regression checks identical serialized scores against the separate compensated path;
 MMR retains its already normalized inner-product path.
+
+## Full top-k cutoff (2026-10-05, cycle 9)
+
+Once the retained list contains k results, a later score at or below its tail
+cannot enter the list. Search now rejects that candidate before scanning the
+insertion positions. An equal score loses to the already retained earlier item,
+so stable ties are preserved. Better scores still follow the original insertion
+path. Every record is validated and scored first: a late duplicate ID, invalid
+vector or nonfinite value still rejects the request even after top-k is full.
+
+The compensated numerical kernel, MMR, descriptors, work quotas and result shape
+are unchanged. This only removes unnecessary selection work for noncompetitive
+candidates; it does not skip vector validation or approximate the cosine.
+Improving-score streams may gain little or incur the extra cutoff comparison.
+See `examples/vector_topk.sapp`, `tests/integration/vector_cutoff_test.sapp` and
+the real MCP cutoff regression for ties, late winners and invalid tails.

@@ -1,0 +1,21 @@
+let V=import("src/vector_search.sapp");
+fn check(ok){if not ok {throw "vector cutoff regression";}}
+let rows=[map{id:"first",vector:[1,0]},map{id:"lower",vector:[0,1]},map{id:"later_equal",vector:[2,0]},map{id:"negative",vector:[-1,0]}];
+let before=json_stringify(rows);
+check(V.search(map{query:[1,0],items:rows,top_k:1}).results[0].id=="first");
+let two=V.search(map{query:[1,0],items:rows,top_k:2});
+check(two.results[0].id=="first" and two.results[1].id=="later_equal" and two.evaluated==4);
+let late=[map{id:"zero",vector:[0,1]},map{id:"negative",vector:[-1,0]},map{id:"winner",vector:[1,0]}];
+check(V.search(map{query:[1,0],items:late,top_k:1}).results[0].id=="winner");
+check(len(V.search(map{query:[1,0],items:rows,top_k:100}).results)==4);
+check(json_stringify(rows)==before);
+let ties=[];for i 4096 {push(ties,map{id:str(i),vector:[1,0]});}
+let selected=V.search(map{query:[1,0],items:ties,top_k:100});
+check(len(selected.results)==100 and selected.evaluated==4096);
+for i 100 {check(selected.results[i].id==str(i));}
+// A saturated top-k must not bypass identity, shape or finite/nonzero checks.
+for bad in [map{id:"first",vector:[0,1]},map{id:"bad",vector:[0,0]},map{id:"bad",vector:[true,1]},
+    map{id:"bad",vector:[1]},map{id:"bad",vector:[1000000000001,0]},map{id:"bad",vector:[0,1],extra:"PRIVATE_CUTOFF"}] {
+    let invalid=[rows[0],bad];check((try V.search(map{query:[1,0],items:invalid,top_k:1}) catch nil)==nil);
+}
+print "vector_cutoff_pass";
