@@ -60,8 +60,12 @@ fn _query_terms(query) {
 // lowercase offset directly: e.g. U+0130 expands to i + combining dot. Verify
 // each expansion against whole-text casing. Contextual Greek final sigma has
 // the same scalar width; any other unsupported context change fails closed.
-fn _source_case_map(text) {
-    let folded=str_lower(text);let origins=[];let offset=0;
+fn _source_case_map(text,ascii) {
+    let folded=str_lower(text);
+    // UTF-8 uses one byte per scalar exactly for ASCII. Lowercasing ASCII
+    // preserves every scalar position, so no per-scalar origin map is needed.
+    if ascii {return map{text:folded,origins:[],identity:true};}
+    let origins=[];let offset=0;
     for i len(text) {
         let original=str_slice(text,i,i+1);let lowered=str_lower(original);let width=len(lowered);
         if width<1 or offset+width>len(folded) {return nil;}
@@ -71,13 +75,13 @@ fn _source_case_map(text) {
         offset=offset+width;
     }
     if offset!=len(folded) {return nil;}
-    return map{text:folded,origins:origins};
+    return map{text:folded,origins:origins,identity:false};
 }
 
-fn _query_excerpt(text,terms,count,search_budget) {
+fn _query_excerpt(text,terms,count,search_budget,ascii) {
     let fallback=map{start:0,end:count,reason:"title_only",body_match_included:false};
     if search_budget[0]<=0 {fallback.reason="search_budget_exhausted";return fallback;}
-    let mapped=_source_case_map(text);
+    let mapped=_source_case_map(text,ascii);
     if mapped==nil {fallback.reason="case_mapping_unavailable";return fallback;}
     let best:any=nil;let matched=false;
     // At most32 terms,8192 source bytes. For each term, stop at its earliest
@@ -93,8 +97,9 @@ fn _query_excerpt(text,terms,count,search_budget) {
             search_budget[0]=search_budget[0]-1;
             let relative=str_index_of(str_slice(mapped.text,offset,len(mapped.text)),term);
             if relative<0 {break;}
-            let at=offset+relative;let start=mapped.origins[at];
-            let end=mapped.origins[at+len(term)-1]+1;matched=true;
+            let at=offset+relative;
+            let start=if mapped.identity {at} else {mapped.origins[at]};
+            let end=if mapped.identity {at+len(term)} else {mapped.origins[at+len(term)-1]+1};matched=true;
             if best!=nil and start>=best.start {break;}
             if end-start<=count {best=map{start:start,end:end};break;}
             offset=at+1;
@@ -130,9 +135,12 @@ fn rag_context(args,allow_catalog=false) {
         _object(document,["id","title","text"]);_id(document.id);
         _text(document.title,256);_text(document.text,8192);
         if map_has(originals,document.id) {throw "duplicate document identifier";}
-        total=total+len(str_to_bytes(document.title))+len(str_to_bytes(document.text));
+        let text_bytes=len(str_to_bytes(document.text));
+        total=total+len(str_to_bytes(document.title))+text_bytes;
         if total>65536 {throw "document byte budget exceeded";}
-        originals[document.id]=document;
+        // Reuse the admission byte count; do not allocate another byte array
+        // merely to decide whether source offsets are an identity mapping.
+        originals[document.id]=map{text:document.text,ascii:text_bytes==len(document.text)};
         array_push(docs,map{id:document.id,title:document.title,text:document.text,library:"caller",version:"supplied"});
     }
     let ranked=KNOWLEDGE.documentation_search(map{query:args.query,documents:docs,limit:args.top_k});
@@ -143,7 +151,7 @@ fn rag_context(args,allow_catalog=false) {
         let document=originals[match.id];let count=len(document.text);
         if count>remaining {count=remaining;}
         let window:any=map{start:0,end:count};
-        if mode=="query_window" {window=_query_excerpt(document.text,terms,count,search_budget);}
+        if mode=="query_window" {window=_query_excerpt(document.text,terms,count,search_budget,document.ascii);}
         let row=map{id:match.id,score:match.score,text:str_slice(document.text,window.start,window.end),
             citation:map{document_id:match.id,start:window.start,end:window.end,offset_unit:"unicode_scalar"},
             truncated:count<len(document.text),trusted:false};
