@@ -10,8 +10,9 @@ The normal server also has a separate, explicitly enabled
 [live documentation adapter](DOCUMENTATION_RETRIEVAL.md); it is outside this
 offline profile.
 
-Forty-three independently implemented PBLang tools are available in the normal server
-catalog and through `tools/offline_stdio.sapp`. The latter uses the fixed protocol/knowledge/neural modules and lazily loads
+The fixed offline profile exposes forty-four PBLang tools through
+`tools/offline_stdio.sapp`. The normal server has a separate catalog; the new
+`mcp_catalog_snapshot_review` is currently integrated in this offline profile only. The latter uses the fixed protocol/knowledge/neural modules and lazily loads
 `src/source_graph.sapp` plus two self-hosted compiler modules for AST extraction.
 See [SOURCE_GRAPH.md](SOURCE_GRAPH.md). It does not
 import the normal router, provider modules, database drivers or desktop bridges.
@@ -246,3 +247,14 @@ MCP expose the same contract; all invalid-input paths return fixed errors.
 The exact-ID/output/validation contract remains v1. Classification now avoids temporary changed-field arrays for unchanged records and the temporary field-iteration array for changed records. Both snapshots still validate completely before output. See [measurements and limits](../bench/DIAGNOSTICS.md). This offline update does not update the separate desktop Live View installation.
 
 The 0.12.0 profile adds [turn budget arithmetic and a complete UTF-8 response cap](AI_TURN_BUDGET.md). All serialized offline responses, including LF, are at most 1 MiB.
+
+## Connector catalog snapshots
+
+`mcp_catalog_snapshot_review` checks an explicitly supplied, complete sequence of
+MCP 2025-06-18 `tools/list` requests and responses. It checks correlation, opaque
+cursor continuity, duplicate names and required-tool coverage without contacting
+a server or executing any advertised tool. Descriptors remain untrusted data,
+not instructions or authority. Output excludes descriptions, schemas and cursors;
+returned tool names can still be private (`safe_to_log:false`). This does not
+prove that a remote connector is installed, authenticated, functional or trusted.
+See [the bounded supported-subset contract](CATALOG_SNAPSHOT.md).
