@@ -136,3 +136,94 @@ including this tool's nested descriptor, without opening a remote connection.
 Tests use synthetic metadata only. No corporate files, provider accounts, or
 credentials are fixtures. Local checks and installed-profile acceptance must be
 reported separately; this document makes no hosted-CI or performance claim.
+
+## Comparing two complete snapshots
+
+`src/catalog_changes.sapp` composes the snapshot reviewer for an offline before/after
+comparison. Its API is:
+
+```text
+Changes.review({before: snapshot_review_args, after: snapshot_review_args})
+Changes.limits()
+```
+
+Both keys are required and no other outer keys are accepted. Each side uses the
+existing `Snapshot.review` input contract, including its own optional
+`required_tools`. Both complete graphs must pass validation before descriptors
+are compared; a projected `tool_names` result is not a substitute for a transcript.
+A malformed second snapshot never produces a partial comparison of the first.
+Failure throws `catalog changes: invalid or unsupported snapshots` without payloads.
+
+Tools are matched by exact names. Added, changed and unchanged tools follow the
+`after` discovery order; removed tools follow the `before` discovery order.
+Changing pagination, request IDs, cursors, tool order or request/response metadata
+alone does not change a tool descriptor. A rename is reported as removal plus
+addition, without guessing identity.
+
+Matched descriptors are compared only at these fixed top-level fields, in order:
+`inputSchema`, `outputSchema`, `title`, `description`, `annotations`, `_meta`.
+A change reports the field label, never its old/new values or nested property
+paths. Missing fields differ from present fields, including explicit nested JSON
+null. Map insertion order is irrelevant; array order is significant; scalar JSON
+kinds are distinct. PBLang has one numeric kind, so `1` and `1.0` are the same
+number and positive/negative zero compare equal.
+
+This is **structural comparison**, not JSON Schema semantic compatibility.
+Reordering a schema `required` or `enum` array is reported as a structural change
+without claiming that accepted arguments changed. A description-only change is
+reported without calling it breaking. Annotation changes remain unverified hints,
+never permission grants. No references, commands, URLs or schemas are executed.
+
+The `pb_mcp.catalog_changes.v1` result contains:
+
+- `before` and `after`: `page_count`, `tool_count`, `required_count`,
+  `present_required`, `missing_required`;
+- `added` and `removed` name arrays, `unchanged` names, and
+  `changed: [{name, fields: [fixed_field_labels]}]`;
+- `changes_detected`, true only for descriptor additions, removals or changes;
+- `compatibility: "not_evaluated"`, `provenance: "caller-supplied-unverified"`,
+  `safe_to_log: false`, `metadata_only: true`;
+- `external_calls`, `authentication_performed`, `tools_executed`,
+  `schemas_evaluated`, `authorization_granted`, all false.
+
+Required coverage is reported separately for each side's declared requirements.
+It does not imply the two requirement lists were identical or that either catalog
+is operationally compatible, trusted, fresh or authorized. Changing only those
+requirements can change coverage while `changes_detected` remains false.
+Names may be private even though schemas, descriptions, cursors, IDs and metadata
+values are excluded. Results are detached and input containers are not mutated.
+
+Each side has the existing full reviewer budget, independently. Across two sides
+this allows at most 32 pages, 512 tools, 256 required names, 32,768 visited values,
+16,384 entries and 524,288 UTF-8 string/key bytes, with depth 32 per side. Aliases
+count on every validation traversal. The comparison has an explicit depth-32
+guard and only visits fields of admitted descriptors. Output has at most 512
+classification names and 256 required-coverage names (98,304 UTF-8 name bytes),
+plus bounded fixed fields, labels and JSON overhead. The existing offline final
+response cap still applies. These are logical bounds, not peak RSS or latency
+measurements; the caller's transport must bound input before decoding.
+
+The local structural comparator checks kinds before values and compares maps by
+keys, arrays by positions and primitives directly. JSON keys such as `__eq__` and
+`__ne__` remain data. It deliberately avoids the general JSON equality helper's
+mixed-kind composite operator fallback. Callable/native non-JSON metadata is
+rejected by snapshot admission rather than invoked. Such callbacks can appear in
+direct PBLang values; raw JSON cannot carry a function. The wire case still
+treats operator-looking JSON keys as ordinary metadata.
+
+`examples/catalog_changes.sapp` prints synthetic summary counts. The focused
+`tests/semantics/pb_mcp_catalog_changes_test.sapp` checks field classification,
+per-side coverage, reorder/pagination invariance, nested kind distinctions,
+operator-looking metadata, callbacks remaining inert, cycles, aliasing,
+independent budgets, Unicode, privacy and input/output ownership. Public wrapper
+and installed-profile verification are separate integration evidence.
+
+### Decoded numeric values
+
+Comparison operates on admitted runtime values, not the original JSON number
+spelling or arbitrary-precision decimals. The retained transport decoder can
+round a value such as `9007199254740991.0` to `9007199254740990` before this module
+runs. Native values with those two distinct numbers are detected as different;
+values already collapsed by decoding cannot be recovered by catalog review.
+Use strings for exact identifiers/decimal metadata when the producer's schema
+permits them. This module does not repair or certify the general JSON decoder.
