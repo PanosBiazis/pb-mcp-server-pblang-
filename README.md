@@ -44,17 +44,19 @@ the parts that can run safely and correctly in pblang today:
 
 - generated catalog of the Rust `#[tool]` handler surface
 - native pblang catalog/status/search APIs
-- native pblang versioned product-health reporting, available as the read-only
-  `pblang_product_health` tool and discoverable from the normal catalog
+- native pblang versioned product-health source implementation;
+  `pblang_product_health` remains unavailable through full MCP pending its functional contract
 - native pblang resource-budget evaluation through `pblang_resource_budget`;
   it accepts only known profiles/metrics, performs no work, and returns remaining
   capacity, violations, pressure, and adaptive backpressure actions
 - native pblang lifecycle-policy evaluation through `pblang_resilience_policy`;
   it returns bounded attempts/backoff/deadline/cancellation/circuit contracts,
-  fails closed on unknown profiles or misspelled options, and never executes or sleeps
-- read-only `pblang_execution_plan` publication of the shared bounded
-  interpreter limits and platform backend plan; MCP calls cannot compile or
-  execute supplied source through this tool
+  fails closed on unknown profiles or misspelled options, and never executes or sleeps.
+  Both public policy contracts and their source-versus-installed boundaries are in
+  [Runtime policy tools](docs/RUNTIME_POLICY_TOOLS.md)
+- read-only `pblang_execution_plan` source implementation of the shared bounded
+  interpreter limits and platform backend plan; its full MCP contract remains
+  pending and it cannot compile or execute supplied source
 - shared pblang product-runtime admission around every public tool dispatch;
   worker/token reservations and memory lifetimes are released on every result,
   and `server_runtime_status` exposes a defensive diagnostic snapshot
