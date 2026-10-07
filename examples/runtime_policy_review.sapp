@@ -1,0 +1,10 @@
+// Run in this checkout with the normal PBLang dependency lock.
+// Pure full-MCP calls: caller-supplied data, no resources allocated or retries run.
+let MCP=import("src/mcp_protocol.sapp");
+fn review(name,args){return MCP.handle(map{jsonrpc:"2.0",id:1,method:"tools/call",params:map{name:name,arguments:args}}).value.result.structuredContent;}
+let load=review("pblang_resource_budget",map{profile:"micro",usage:map{memory_bytes:65537}});
+assert(not load.evaluation.allowed and load.evaluation.violations[0].excess==1,"one byte above micro budget");
+print json_stringify(map{allowed:load.evaluation.allowed,violations:load.evaluation.violations,actions:load.adaptive.actions});
+let retry=review("pblang_resilience_policy",map{profile:"untrusted",started_ms:100,options:map{max_attempts:3,timeout_ms:5000}});
+assert(retry.policy.max_attempts==3 and retry.policy.timeout_ms==5000 and retry.decision.allowed,"bounded initial retry decision");
+print json_stringify(map{attempts:retry.policy.max_attempts,timeout_ms:retry.policy.timeout_ms,decision:retry.decision,executes_work:false});
