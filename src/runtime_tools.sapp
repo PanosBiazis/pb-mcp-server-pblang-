@@ -1,3 +1,4 @@
+let POLICY_CONTRACT=import("src/runtime_policy_contract.sapp");
 // Runtime/performance status tools for the pblang pb-mcp-server port.
 
 let jit = import("stdlib:jit.sapp");
@@ -153,14 +154,17 @@ fn pblang_resilience_policy(args) {
 }
 
 fn catalog_entries() {
-    return [
+    let contracts=POLICY_CONTRACT.schemas();
+    let entries=[
         map{ name: "pblang_runtime_status", category: "runtime", profile: "core-code", read_only: true, destructive: false, open_world: false, source: "src/runtime_tools.sapp", description: "Read-only pblang runtime and JIT availability status." },
         map{ name: "pblang_machine_code_plan", category: "runtime", profile: "core-code", read_only: true, destructive: false, open_world: false, source: "src/runtime_tools.sapp", description: "Read-only machine-code optimization plan with explicit safety boundary." },
         map{ name: "pblang_product_health", category: "runtime", profile: "core-code", read_only: true, destructive: false, open_world: false, source: "src/runtime_tools.sapp", description: "Versioned, bounded product-health report for the pblang pb-mcp-server." },
         map{ name: "pblang_execution_plan", category: "runtime", profile: "core-code", read_only: true, destructive: false, open_world: false, source: "src/runtime_tools.sapp", description: "Plan a bounded pblang backend and portable fallback without compiling or executing code." },
-        map{ name: "pblang_resource_budget", category: "runtime", profile: "core-code", read_only: true, destructive: false, open_world: false, source: "src/runtime_tools.sapp", description: "Evaluate bounded pblang resource usage and adaptive backpressure without starting work." },
-        map{ name: "pblang_resilience_policy", category: "runtime", profile: "core-code", read_only: true, destructive: false, open_world: false, source: "src/runtime_tools.sapp", description: "Build a bounded retry, deadline, cancellation, and circuit-recovery policy without executing work." }
+        map{ name: "pblang_resource_budget", category: "runtime", profile: "core-code", read_only: true, destructive: false, open_world: false, source: "src/runtime_tools.sapp", description: "Evaluate caller-supplied nonnegative finite quantities against a named resource profile; report remaining capacity, violations, pressure and suggested backpressure. Values at most 1e15, 13 known metrics. Only metrics with a profile limit are enforced in this calculation. Does not measure, reserve, allocate resources or start work; admission is advice, not authorization." },
+        map{ name: "pblang_resilience_policy", category: "runtime", profile: "core-code", read_only: true, destructive: false, open_world: false, source: "src/runtime_tools.sapp", description: "Compute a bounded retry policy and its initial state/decision from caller options and an optional timestamp. Closed integer option ranges; timestamps 0..1e15. max_delay is raised to base_delay and failure_threshold capped to max_attempts. Does not replay failures, read a clock, retry, sleep, cancel work or enforce a circuit." }
     ];
+    for entry in entries {if map_has(contracts,entry.name){entry.input_schema=contracts[entry.name];}}
+    return entries;
 }
 
 fn call_runtime(tool, args) {

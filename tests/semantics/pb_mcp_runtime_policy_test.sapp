@@ -1,0 +1,69 @@
+let P=import("src/mcp_protocol.sapp");
+let C=import("src/catalog.sapp");
+let F=import("src/functional_registry.sapp");
+let R=import("src/router.sapp");
+let T=import("src/runtime_tools.sapp");
+let K=import("src/runtime_policy_contract.sapp");
+fn call(name,args){return P.handle(map{jsonrpc:"2.0",id:1,method:"tools/call",params:map{name:name,arguments:args}}).value;}
+fn value(name,args){let r=call(name,args);assert(not r.result.isError,"real full MCP computation");return r.result.structuredContent;}
+fn refuse(name,args){
+    let r=call(name,args);
+    assert(r.error==map{code:-32602,message:"tools/call refused: Invalid runtime policy arguments"},"fixed refusal without caller data");
+    assert(not str_contains(json_stringify(r),"PRIVATE_"),"no private keys or values in refusal");
+    assert(not R.preflight_call(name,args).ok,"isolated worker preflight agrees");
+}
+let names=["pblang_resource_budget","pblang_resilience_policy"];
+let contracts=K.schemas();let listed=[];let params=map{};let pages=0;
+while pages<32 {
+    let page=P.handle(map{jsonrpc:"2.0",id:2,method:"tools/list",params:params}).value.result;
+    for entry in page.tools {push(listed,entry);}pages=pages+1;
+    assert(pages<=32,"bounded discovery");if not map_has(page,"nextCursor"){break;}params=map{cursor:page.nextCursor};
+}
+assert(pages<32,"complete discovery within page budget");
+assert(len(C.tool_catalog())==715,"no catalog name inflation");
+for name in names {
+    let found=0;for entry in listed {if entry.name==name {found=found+1;assert(entry.inputSchema==contracts[name],"shared exact schema");}}
+    assert(found==1 and F.classify(name,true).status=="complete","one executable public descriptor");
+    assert(C.find_tool(name).input_schema==contracts[name],"catalog contract agrees");
+    assert(R.required_permission(name)=="tools.read" and R.multi_user_classification(name)=="stateless","pure caller-data classification");
+    assert(R.preflight_call(name,map{}).ok,"worker preflight now admits existing computation");
+    for profile in ["interactive","batch","server","untrusted","micro"] {
+        let args=map{profile:profile};let out=value(name,args);
+        assert(out.ok and out.profile==profile and out==T.call_runtime(name,args),"all profiles agree with existing direct implementation");
+    }
+    refuse(name,map{PRIVATE_KEY:"PRIVATE_VALUE"});
+    for bad in [nil,true,3,"PRIVATE_PROFILE",[],map{}] {refuse(name,map{profile:bad});}
+    assert(value(name,map{}).ok,"recovery after rejected calls");
+}
+let budget="pblang_resource_budget";let retry="pblang_resilience_policy";
+let nominal=value(budget,map{usage:map{memory_bytes:1024,workers:1}});
+assert(nominal.evaluation.allowed and nominal.evaluation.remaining.memory_bytes==67107840 and nominal.evaluation.remaining.workers==1,"independent remaining capacities");
+let at_limit=value(budget,map{profile:"micro",usage:map{memory_bytes:65536}});
+assert(at_limit.evaluation.allowed and at_limit.evaluation.pressure=="critical" and at_limit.evaluation.remaining.memory_bytes==0,"exact limit is admitted but critical");
+let above=value(budget,map{profile:"micro",usage:map{memory_bytes:65537}});
+assert(not above.evaluation.allowed and above.evaluation.violations[0]==map{metric:"memory_bytes",used:65537,limit:65536,excess:1},"one byte excess rejected by policy");
+let network=value(budget,map{usage:map{network_bytes:1}});
+assert(not network.evaluation.allowed and network.evaluation.pressure=="blocked","untrusted profile zero network budget");
+assert(value(budget,map{usage:map{frame_ms:1.5}}).usage.values.frame_ms==1.5,"fractional resource quantity retained");
+assert(value(budget,map{usage:map{memory_bytes:1000000000000000}}).usage.values.memory_bytes==1000000000000000,"public quantity maximum");
+refuse(budget,map{usage:map{PRIVATE_METRIC:1}});
+for bad in [-1,1000000000000001,nil,true,"PRIVATE_QUANTITY",[],map{}] {refuse(budget,map{usage:map{memory_bytes:bad}});}
+for bad in [nil,true,4,"PRIVATE_USAGE",[]] {refuse(budget,map{usage:bad});}
+let normal=value(retry,map{started_ms:123});
+assert(normal.policy.max_attempts==2 and normal.policy.timeout_ms==10000 and normal.state.started_ms==123 and normal.decision.allowed and normal.decision.reason=="admitted","independent default initial policy");
+let cross=value(retry,map{options:map{base_delay_ms:200,max_delay_ms:100,max_attempts:2,failure_threshold:3}});
+assert(cross.policy.max_delay_ms==200 and cross.policy.failure_threshold==2,"documented cross-option normalization");
+let high=map{max_attempts:100,base_delay_ms:60000,multiplier:16,max_delay_ms:300000,timeout_ms:3600000,failure_threshold:100,recovery_ms:3600000,jitter_percent:50};
+assert(value(retry,map{options:high,started_ms:1000000000000000}).state.started_ms==1000000000000000,"exact public timestamp and option maxima");
+let specs=contracts[retry].properties.options.properties;
+for key in map_keys(specs) {
+    for bad in [specs[key].minimum-1,specs[key].maximum+1,1.5,nil,true,"PRIVATE_OPTION",[],map{}] {
+        let options=map{};options[key]=bad;refuse(retry,map{options:options});
+    }
+}
+refuse(retry,map{options:map{PRIVATE_OPTION:1}});
+for bad in [nil,true,4,"PRIVATE_OPTIONS",[]] {refuse(retry,map{options:bad});}
+for bad in [-1,1000000000000001,1.5,nil,true,"PRIVATE_TIME"] {refuse(retry,map{started_ms:bad});}
+assert(value(budget,map{}).evaluation.allowed and value(retry,map{}).decision.allowed,"both tools recover after all refusals");
+for name in ["pblang_runtime_status","pblang_machine_code_plan","pblang_product_health","pblang_execution_plan"] {assert(F.classify(name,true).status=="missing","other four gaps remain explicit");}
+print "pb_mcp_runtime_policy_pass tools=2 catalog=715 public="+str(len(listed));

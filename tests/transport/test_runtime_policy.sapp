@@ -1,0 +1,78 @@
+// Export with pblang build-polyglot; run the generated Python with ROOT BINARY.
+let boundary_language="python";
+export boundary_language;
+@python {
+"""Real full MCP stdio regression for the two runtime policy tools."""
+import json
+import os
+from pathlib import Path
+import signal
+import subprocess
+import sys
+
+root=Path(sys.argv[1]).resolve()
+binary=Path(sys.argv[2]).resolve()
+messages=[]
+def request(method,params=None):
+    rid=len(messages)+1
+    messages.append(dict(jsonrpc="2.0",id=rid,method=method,params=params or {}))
+    return rid
+def call(name,args):return request("tools/call",dict(name=name,arguments=args))
+request("initialize",dict(protocolVersion="2025-06-18",capabilities={},clientInfo=dict(name="runtime-policy-test",version="1")))
+positives=[]
+for profile in ["interactive","batch","server","untrusted","micro"]:
+    for name in ["pblang_resource_budget","pblang_resilience_policy"]:
+        positives.append(call(name,dict(profile=profile)))
+resource=call("pblang_resource_budget",dict(profile="micro",usage=dict(memory_bytes=65537)))
+resilience=call("pblang_resilience_policy",dict(started_ms=123,options=dict(base_delay_ms=200,max_delay_ms=100,max_attempts=2,failure_threshold=3)))
+negatives=[]
+for name,args in [
+    ("pblang_resource_budget",dict(PRIVATE_KEY="PRIVATE_VALUE")),
+    ("pblang_resource_budget",dict(usage=dict(PRIVATE_METRIC=1))),
+    ("pblang_resource_budget",dict(usage=dict(memory_bytes=-1))),
+    ("pblang_resource_budget",dict(usage=dict(memory_bytes=1000000000000001))),
+    ("pblang_resource_budget",dict(usage=dict(memory_bytes=True))),
+    ("pblang_resource_budget",dict(usage=dict(memory_bytes="PRIVATE_NUMBER"))),
+    ("pblang_resilience_policy",dict(options=dict(PRIVATE_OPTION=1))),
+    ("pblang_resilience_policy",dict(options=dict(max_attempts=101))),
+    ("pblang_resilience_policy",dict(options=dict(max_attempts=1.5))),
+    ("pblang_resilience_policy",dict(options=None)),
+    ("pblang_resilience_policy",dict(started_ms=1000000000000001)),
+    ("pblang_resilience_policy",dict(profile="PRIVATE_PROFILE"))]:
+    negatives.append(call(name,args))
+maximum=call("pblang_resource_budget",dict(usage=dict(memory_bytes=1000000000000000)))
+recovered=call("pblang_resilience_policy",{})
+ping=request("ping")
+# A parse refusal is followed by a valid ping in the same stream.
+malformed='{"jsonrpc":"2.0","id":999,"method":'
+wire='\n'.join(json.dumps(m,separators=(',',':')) for m in messages[:-1])+ '\n'+malformed+'\n'+json.dumps(messages[-1])+'\n'
+flags=['--deny-exec','--deny-ffi','--deny-net','--deny-fs','--deny-http','--deny-sqlite','--deny-spawn','--deny-gfx','--deny-env','--allow-import']
+env={k:v for k,v in os.environ.items() if not k.startswith('PB_MCP_')}
+child=subprocess.Popen([str(binary),'run','tests/fixtures/runtime_policy_stdio.sapp',*flags],cwd=root,env=env,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True,start_new_session=True)
+try:
+    stdout,stderr=child.communicate(wire,timeout=30)
+finally:
+    if child.poll() is None:
+        os.killpg(child.pid,signal.SIGKILL)
+        child.communicate(timeout=5)
+assert child.returncode==0,(child.returncode,stderr[:500])
+rows=[json.loads(line) for line in stdout.splitlines()]
+assert len(rows)==len(messages)+1
+replies={row['id']:row for row in rows if row['id'] is not None}
+assert len(replies)==len(messages)
+for rid in positives:
+    result=replies[rid]['result'];assert not result['isError'] and result['structuredContent']['ok']
+    assert json.loads(result['content'][0]['text'])==result['structuredContent']
+b=replies[resource]['result']['structuredContent']
+assert not b['evaluation']['allowed'] and b['evaluation']['violations']==[dict(metric='memory_bytes',used=65537,limit=65536,excess=1)]
+p=replies[resilience]['result']['structuredContent']
+assert p['policy']['max_delay_ms']==200 and p['policy']['failure_threshold']==2 and p['state']['started_ms']==123
+for rid in negatives:
+    assert replies[rid]['error']==dict(code=-32602,message='tools/call refused: Invalid runtime policy arguments')
+    assert 'PRIVATE_' not in json.dumps(replies[rid])
+assert replies[maximum]['result']['structuredContent']['usage']['values']['memory_bytes']==1000000000000000
+assert replies[recovered]['result']['structuredContent']['decision']['allowed']
+assert replies[ping]['result']=={}
+assert [r['error']['code'] for r in rows if r['id'] is None]==[-32700]
+print(json.dumps(dict(status='pass',tool_calls=len(messages)-2,protocol_calls=2,parse_refusals=1,total_responses=len(rows),schema_refusals=len(negatives),profiles=5,exact_numeric_boundary=True,post_error_recovery=True,host_effects_denied=True,exit_code=child.returncode)))
+}
