@@ -1,0 +1,32 @@
+let OFF=import("src/offline_text_tools.sapp");
+let FULL=import("src/mcp_protocol.sapp");
+let P=import("src/offline_protocol.sapp");
+let NAME="summarize_rank_lines_by_keywords";
+fn call(args){return P.handle(map{jsonrpc:"2.0",id:1,method:"tools/call",params:map{name:NAME,arguments:args}}).result;}
+fn good(args,expected){
+    let result=call(args);assert(not result.isError and result.structuredContent==map{value:expected},"offline ranking oracle");
+    let full=FULL.handle(map{jsonrpc:"2.0",id:1,method:"tools/call",params:map{name:NAME,arguments:args}}).value.result;
+    assert(not full.isError and full.structuredContent==result.structuredContent,"existing full dispatch parity");
+}
+fn bad(args){let result=call(args);assert(result.isError and result.content[0].text=="Invalid or unsupported tool input","fixed refusal");assert(not str_contains(json_stringify(result),"PRIVATE"),"private invalid data omitted");}
+let sample=map{text:"noise\nparser failed\nparser cache PARSER\nα parser β\nparsers",keywords:["parser","PARSER"]};
+let expected=[map{line:3,score:2,text:"parser cache PARSER"},map{line:2,score:1,text:"parser failed"},map{line:4,score:1,text:"α parser β"}];
+good(sample,expected);
+good(map{text:"",keywords:["x"]},[]);
+good(map{text:"xxx\nparser",keywords:["parser"],max_chars:4},[]);
+good(map{text:"parserMORE",keywords:["parser"],max_chars:6},[map{line:1,score:1,text:"parser"}]);
+good(map{text:"one_two\nONE_TWO\none two",keywords:["one_two"],top_lines:1},[map{line:1,score:1,text:"one_two"}]);
+for keywords in [nil,true,1,"x",[],[1],[true],[nil],[""],["a b"],["a-b"],["α"],["x\n"],["x\r"],["x\x00"],[str_repeat("x",129)]] {bad(map{text:"PRIVATE",keywords:keywords});}
+bad(map{text:"PRIVATE"});bad(map{text:"PRIVATE",keywords:["x"],PRIVATE_KEY:true});
+for limit in [nil,true,1.5,0,201] {bad(map{text:"PRIVATE",keywords:["x"],top_lines:limit});}
+let keys=[];for i 100 {push(keys,"x");}
+good(map{text:"x",keywords:keys},[map{line:1,score:1,text:"x"}]);push(keys,"x");bad(map{text:"PRIVATE",keywords:keys});
+let long=str_repeat("x",128);good(map{text:long,keywords:[long]},[map{line:1,score:1,text:long}]);
+bad(map{text:str_repeat("é",8193),keywords:["x"]});bad(map{text:str_repeat("\n",2048),keywords:["x"]});
+good(map{text:str_repeat("é",8192),keywords:["x"]},[]);good(map{text:str_repeat("\n",2047),keywords:["x"]},[]);
+let line_text="";let rows=[];for i 200 {line_text=line_text+"x\n";push(rows,map{line:i+1,score:1,text:"x"});}
+good(map{text:line_text,keywords:["x"],top_lines:200},rows);
+good(sample,expected);
+let entries=OFF.catalog_entries();let found=0;for e in entries {if e.name==NAME {found=found+1;assert(e.input_schema.required==["text","keywords"] and not e.input_schema.additionalProperties,"required closed schema");assert(e.input_schema.properties.keywords.maxItems==100 and e.input_schema.properties.top_lines.maximum==200,"bounds in schema");}}
+assert(found==1 and len(entries)==17,"exact additive surface");
+print "pb_mcp_offline_keyword_pass shared_full_offline_parity=true";

@@ -10,10 +10,10 @@ The normal server also has a separate, explicitly enabled
 [live documentation adapter](DOCUMENTATION_RETRIEVAL.md); it is outside this
 offline profile.
 
-The fixed offline profile exposes sixty-two PBLang tools through
+The fixed offline profile exposes sixty-three PBLang tools through
 `tools/offline_stdio.sapp`. The normal server has a separate catalog;
 `mcp_catalog_snapshot_review` and `mcp_catalog_changes_review` share their
-implementation and schemas across both profiles. Sixteen existing pure text
+implementation and schemas across both profiles. Seventeen existing pure text
 operations are now available here; see [Offline text tools](OFFLINE_TEXT_TOOLS.md). The profile uses fixed protocol/knowledge/neural modules and lazily loads
 `src/source_graph.sapp` plus two self-hosted compiler modules for AST extraction.
 See [SOURCE_GRAPH.md](SOURCE_GRAPH.md). It does not
