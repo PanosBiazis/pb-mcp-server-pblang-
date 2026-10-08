@@ -1,0 +1,61 @@
+let P=import("src/mcp_protocol.sapp");
+let C=import("src/catalog.sapp");
+let F=import("src/functional_registry.sapp");
+let R=import("src/router.sapp");
+let K=import("src/runtime_status_contract.sapp");
+let J=import("stdlib:jit.sapp");
+fn call(name,args){return P.handle(map{jsonrpc:"2.0",id:1,method:"tools/call",params:map{name:name,arguments:args}}).value;}
+fn value(name,args){let r=call(name,args);assert(not r.result.isError,"real MCP result");assert(json_parse(r.result.content[0].text)==r.result.structuredContent,"content agreement");return r.result.structuredContent;}
+fn refuse(name,args){let r=call(name,args);assert(r.error==map{code:-32602,message:"tools/call refused: Invalid runtime status arguments"},"fixed private refusal");assert(not str_contains(json_stringify(r),"PRIVATE_"),"caller fields omitted");assert(not R.preflight_call(name,args).ok,"worker preflight agrees");}
+let listed=[];let params=map{};let pages=0;
+while pages<32 {let page=P.handle(map{jsonrpc:"2.0",id:2,method:"tools/list",params:params}).value.result;for item in page.tools {push(listed,item);}pages=pages+1;if not map_has(page,"nextCursor"){break;}params=map{cursor:page.nextCursor};}
+assert(pages<32 and len(C.tool_catalog())==715,"complete discovery and no new catalog names");
+for name in K.names() {
+ let expected="complete";if name=="pblang_machine_code_plan" or name=="pblang_execution_plan" {expected="plan-only";}
+ assert(F.classify(name,true).status==expected,"honest functional class");
+ let found=0;for item in listed {if item.name==name {found=found+1;assert(item.inputSchema==K.schemas()[name],"shared public schema");}}
+ assert(found==1 and C.find_tool(name).input_schema==K.schemas()[name],"unique catalog and discovery contract");
+ assert(R.required_permission(name)=="tools.read" and R.multi_user_classification(name)=="stateless","read classification");
+ assert(R.preflight_call(name,map{}).ok,"worker preflight admits bounded contract");
+ let first=value(name,map{});refuse(name,map{PRIVATE_KEY:"PRIVATE_VALUE"});assert(value(name,map{})==first,"post-refusal deterministic recovery");
+}
+let status=value("pblang_runtime_status",map{});
+assert(status.runtime=="pblang" and status.jit_available_flag==J.is_available() and not status.jit_activation_verified and not status.benchmark_executed,"library flag not VM attestation");
+assert(not str_contains(status.recommended_run,"--allow-all"),"status does not suggest blanket launch permission");
+let roadmap=value("pblang_machine_code_plan",map{});assert(roadmap.plan_only and not roadmap.executed and not roadmap.benchmark_executed,"roadmap never runs work");
+let health="pblang_product_health";let plan="pblang_execution_plan";
+let local=value(health,map{});assert(local.required_failed==0 and local.performance_source=="contract-self-check" and not local.measurements_collected and not local.deployment_verified,"health self-check provenance");
+fn sample(candidate){return map{baseline:map{latency_ms:10},candidate:map{latency_ms:candidate},budgets:[map{metric:"latency_ms",max_regression_percent:5}],source:"PRIVATE_SOURCE"};}
+let passing=value(health,map{performance:sample(10.5)});assert(passing.required_failed==0 and passing.performance_source=="caller-supplied-unverified","exact five percent accepted as caller data");
+let failed=value(health,map{performance:sample(12)});assert(failed.status=="blocked" and failed.required_failed==1 and not str_contains(json_stringify(failed),"PRIVATE_SOURCE"),"regression fails health without source echo");
+let missing=sample(10);missing.candidate=map{};assert(value(health,map{performance:missing}).status=="blocked","missing sample metric is a computed health failure");
+let zero=sample(1);zero.baseline.latency_ms=0;assert(value(health,map{performance:zero}).status=="blocked","changed zero baseline fails");
+for bad in [nil,true,1,"PRIVATE_SAMPLE",[],map{},map{baseline:map{},candidate:map{},budgets:[]}] {refuse(health,map{performance:bad});}
+let bad=sample(10);bad.budgets[0].PRIVATE_KEY="PRIVATE_VALUE";refuse(health,map{performance:bad});
+for n in [-1,1000000000001,nil,true,"PRIVATE_NUMBER"] {let malformed=sample(10);malformed.baseline.latency_ms=n;refuse(health,map{performance:malformed});}
+let oversized=sample(10);oversized.source=str_repeat("x",129);refuse(health,map{performance:oversized});
+let many=sample(10);for i 17 {many.baseline["metric"+str(i)]=1;}refuse(health,map{performance:many});
+let edge=map{baseline:map{},candidate:map{},budgets:[],source:str_repeat("x",128)};
+for i 16 {let metric="m"+str(i);edge.baseline[metric]=1000000000000;edge.candidate[metric]=1000000000000;push(edge.budgets,map{metric:metric,max_regression_percent:1000,lower_is_better:false});}
+assert(value(health,map{performance:edge}).required_failed==0,"exact 16 metrics/budgets and numeric/source maxima");
+push(edge.budgets,map{metric:"extra",max_regression_percent:0});refuse(health,map{performance:edge});
+let invalid_metric=sample(10);invalid_metric.budgets[0].metric="PRIVATE/key";refuse(health,map{performance:invalid_metric});
+let linux=value(plan,map{os:"linux",version:"6.0",arch:"amd64"});assert(linux.ok and linux.plan.target=="x86_64-linux" and linux.plan_only and not linux.executed and not linux.platform_execution_verified and not linux.limits.allow_syscalls,"bounded Linux model, no execution");
+assert(value(plan,map{os:"macos",version:"14",arch:"arm64"}).plan.target=="c99","portable fallback");
+assert(value(plan,map{os:"wasi",version:"1",arch:"wasm32"}).plan.target=="wasm32","WASI model");
+assert(not value(plan,map{os:"windows",version:"5.1",arch:"arm64"}).ok,"incompatible platform is computed rejection");
+assert(not value(plan,map{os:"unknown-os"}).ok,"unknown modeled OS is not executable support");
+assert(value(plan,map{options:map{libc:"musl"}}).plan.profile.libc=="musl","explicit libc metadata");
+let options=K.schemas()[plan].properties.options.properties;
+for key in map_keys(options) {
+ if map_has(options[key],"maximum") {
+  let max=map{};max[key]=options[key].maximum;assert(value(plan,map{options:max}).limits[key]==options[key].maximum,"exact pipeline limit");
+  for bad in [0,options[key].maximum+1,1.5,nil,true,"PRIVATE_LIMIT"] {let invalid=map{};invalid[key]=bad;refuse(plan,map{options:invalid});}
+ }
+}
+refuse(plan,map{options:map{allow_syscalls:true}});refuse(plan,map{options:map{PRIVATE_OPTION:1}});
+for bad in [nil,true,3,"PRIVATE_OPTIONS",[]] {refuse(plan,map{options:bad});}
+for bad in ["", "1.2.3.4.5","1.x","1000000","PRIVATE_VERSION",nil,4] {refuse(plan,map{version:bad});}
+refuse(plan,map{os:str_repeat("a",33)});refuse(plan,map{arch:"PRIVATE/path"});
+assert(value(health,map{}).required_failed==0 and value(plan,map{}).ok,"final recovery");
+print "pb_mcp_runtime_contracts_pass catalog=715 public="+str(len(listed))+" missing=0 complete=2 plan_only=2";
