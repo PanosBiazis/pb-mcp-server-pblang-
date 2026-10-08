@@ -5,6 +5,7 @@ fn _integer(value,low,high) {
 }
 fn _specs() {
     return [
+        map{name:"summarize_rank_lines_by_keywords",detail:"Select lines by counts of whole ASCII keyword tokens, case-insensitive, descending score with source-order ties. Duplicate/case-equivalent keywords do not multiply scores. max_chars clips the input prefix before scoring and may cut a token/line; line numbers are one-based. Not semantic retrieval or factual validation.",options:map{top_lines:map{type:"integer",minimum:1,maximum:200,default:40}}},
         map{name:"compress_ws_collapse",detail:"Collapse spaces/tabs/CR and trim each line while preserving LF line structure.",options:map{}},
         map{name:"compress_simplify_whitespace",detail:"Collapse spaces/tabs/CR/LF to single spaces and trim the result.",options:map{}},
         map{name:"compress_markdown_links",detail:"Replace simple Markdown image/link syntax with visible labels using fixed patterns; not a full Markdown parser.",options:map{}},
@@ -27,11 +28,20 @@ fn implemented_tools() {let names=[];for spec in _specs() {push(names,spec.name)
 fn _admit(args,spec) {
     if type(args)!="map" or not map_has(args,"text") {throw "invalid offline text arguments";}
     for key in map_keys(args) {
-        if key=="text" or key=="max_chars" or map_has(spec.options,key) {continue;}
+        if key=="text" or key=="max_chars" or (spec.name=="summarize_rank_lines_by_keywords" and key=="keywords") or map_has(spec.options,key) {continue;}
         throw "invalid offline text arguments";
     }
     if type(args.text)!="string" or len(args.text)>16384 or len(str_to_bytes(args.text))>16384 {throw "offline text input limit";}
     if len(str_split(args.text,"\n"))>2048 {throw "offline text line limit";}
+    if spec.name=="summarize_rank_lines_by_keywords" {
+        let keywords=try args.keywords catch nil;
+        if type(keywords)!="array" or len(keywords)<1 or len(keywords)>100 {throw "invalid offline keywords";}
+        for keyword in keywords {
+            if type(keyword)!="string" or len(keyword)<1 or len(keyword)>128 {throw "invalid offline keyword";}
+            // Full alphabet scan also excludes trailing newlines accepted by some regex anchors.
+            if regex_replace_all(keyword,"[A-Za-z0-9_]","")!="" {throw "invalid offline keyword";}
+        }
+    }
     if map_has(args,"max_chars") {_integer(args.max_chars,1,8192);}
     for key in map_keys(spec.options) {if map_has(args,key) {_integer(args[key],spec.options[key].minimum,spec.options[key].maximum);}}
 }
@@ -39,6 +49,7 @@ fn call_offline_text(name,args) {
     let selected:any=nil;for spec in _specs() {if spec.name==name {selected=spec;}}
     if selected==nil {return nil;}
     _admit(args,selected);let maximum=try args.max_chars catch 4000;let result:any=nil;
+    if name=="summarize_rank_lines_by_keywords" {result=TEXT.summarize_rank_lines_by_keywords(args.text,args.keywords,try args.top_lines catch 40,maximum);}
     if name=="compress_ws_collapse" {result=TEXT.compress_ws_collapse(args.text,maximum);}
     if name=="compress_simplify_whitespace" {result=TEXT.compress_simplify_whitespace(args.text,maximum);}
     if name=="compress_markdown_links" {result=TEXT.compress_markdown_links(args.text,maximum);}
@@ -66,9 +77,14 @@ fn catalog_entries() {
         let props=map{text:map{type:"string",maxLength:16384,description:"At most 16384 UTF-8 bytes and 2048 LF-separated logical lines; empty input is allowed."},
             max_chars:map{type:"integer",minimum:1,maximum:8192,default:4000}};
         for key in map_keys(spec.options) {props[key]=spec.options[key];}
+        let required=["text"];
+        if spec.name=="summarize_rank_lines_by_keywords" {
+            props.keywords=map{type:"array",minItems:1,maxItems:100,items:map{type:"string",minLength:1,maxLength:128,pattern:"^[A-Za-z0-9_]+$"},description:"Whole ASCII tokens only; no whitespace, punctuation or controls. Duplicates are allowed and do not increase scores."};
+            push(required,"keywords");
+        }
         push(entries,map{name:spec.name,category:"offline-text",profile:"core-code",read_only:true,destructive:false,open_world:false,
             source:"src/text_compute.sapp",description:spec.detail+" Inline caller data only: 16384 UTF-8 input bytes, 2048 logical lines, max_chars 1..8192 (default 4000). Result capped at 65536 serialized UTF-8 bytes. Unicode scalar budgets; lossy transformations can remove content. Strings/arrays return under value; maps retain their fields. No files, network, model, execution or trust grant. Returned content may be private; safe_to_log:false.",
-            input_schema:map{type:"object",required:["text"],properties:props,additionalProperties:false}});
+            input_schema:map{type:"object",required:required,properties:props,additionalProperties:false}});
     }
     return entries;
 }
