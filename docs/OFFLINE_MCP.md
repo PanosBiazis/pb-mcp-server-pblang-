@@ -10,7 +10,7 @@ The normal server also has a separate, explicitly enabled
 [live documentation adapter](DOCUMENTATION_RETRIEVAL.md); it is outside this
 offline profile.
 
-The fixed offline profile exposes sixty-three PBLang tools through
+The fixed offline profile exposes sixty-four PBLang tools through
 `tools/offline_stdio.sapp`. The normal server has a separate catalog;
 `mcp_catalog_snapshot_review` and `mcp_catalog_changes_review` share their
 implementation and schemas across both profiles. Seventeen existing pure text
@@ -287,3 +287,5 @@ IDs or cursors are returned; names themselves may be private (`safe_to_log:false
 Nothing is executed, authenticated, connected or approved. The offline allowlist
 is unchanged apart from this explicitly registered pure operation. Clients already
 running an older process do not acquire it until that process is refreshed.
+
+The0.14.0 profile adds existing `text_token_jaccard` computation for bounded inline context overlap; see [exact semantics and limitations](OFFLINE_SIMILARITY.md).
