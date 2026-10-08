@@ -6,9 +6,10 @@ The local offline profile now includes four [bounded native archive tools](docs/
 
 # pb-mcp-server for pblang
 
-The local offline package **0.16.0** exposes **68 tools**, including bounded helpers for people and language-model agents:
+The local offline package **0.17.0** exposes **70 tools**, including bounded helpers for people and language-model agents:
 
 
+- [Bounded lexical term and identifier frequencies](docs/OFFLINE_FREQUENCY.md)
 - [Inline line analysis: repetitions, lengths and prefixes](docs/OFFLINE_LINE_ANALYSIS.md)
 - [Unicode edit distance for short inline texts](docs/OFFLINE_DISTANCE.md)
 - [Inline text overlap for context comparison](docs/OFFLINE_SIMILARITY.md)
@@ -906,28 +907,40 @@ correctness and bounded memory behavior matter more than raw register-level
 codegen. Low-level runtime optimization belongs in `pl-dev/pblang` once a
 measured pblang benchmark shows the VM/JIT is the blocker.
 
-`pblang run main.sapp --allow-all -- status` reports:
+### Capability counts and evidence
 
-- `generated_tool_count: 556`
-- `native_catalog_tool_count: 556` for Rust-parity accounting. The larger
-  `native_tool_catalog_count` is currently `635` because it also includes
-  additional PBLang-only tools such as native diagnostics, project analysis,
-  test orchestration, bounded media inspection, and 30 deterministic
-  desktop/device contracts, 20 portable computer-use contracts, and the 12 MCP
-  interoperability operations. There are `644` routed handlers. Anonymous MCP
-  discovery exposes `363` least-privilege public tools; authenticated discovery
-  exposes `670` unique routable names, including the 635 catalog entries plus
-  dedicated server, identity/organization, and native-extension router tools.
-  Private discovery never grants execution by itself: organization
-  `tools.execute`, exact schemas, trusted profiles, and each named capability
-  gate remain mandatory. Dedicated identity and router-native operations explain
-  why authenticated discovery exceeds the 635-entry catalog. Regenerate this
-  inventory with `tools/catalog_inventory.sapp`; the result is machine-readable.
+A source review at `5c941be5d1dfd2f6c42329d3263c81812b7ecfc7`
+(2026-10-08) found the following distinct quantities. The cycle21 changes below
+add offline admission for two existing names; the full catalogue is unchanged.
+
+| Quantity | Count | What it establishes |
+|---|---:|---|
+| Generated reference names | 556 | Reference catalogue scope, not current runtime replay |
+| Distinct full catalogue names | 715 | Statically assembled names |
+| Declared implementation names | 724 | Name declarations, including nine outside the catalogue and metadata aliases; not a working-tool total |
+| Handler callbacks | 70 | Dispatcher functions; each may serve several names |
+| Accepted offline baseline 0.16.0 | 68 | Previously installed profile; does not cover all full-server routes |
+| Qualified offline candidate 0.17.0 | 70 | Old 68 descriptors preserved plus two existing frequency routes; activation remains separate |
+| Current full discovery / fully working / entirely PBLang totals | Not established | Require scoped runtime evidence, including principal, platform and adapter dependencies |
+
+The 647 catalogue names outside the **68-tool baseline** are outside that
+minimal profile, not necessarily unimplemented. Aliases do not count as separate
+semantic capabilities. `pblang_machine_code_plan` and `pblang_execution_plan` are
+explicitly plan-only. A `native_pblang` declaration does not prove absence of
+Python, FFI or retained runtime boundaries. See [capability evidence](docs/CAPABILITY_EVIDENCE.md).
+The old README discovery counts are withdrawn pending a current scoped inventory;
+`tools/catalog_inventory.sapp` can generate that inventory in an appropriate environment.
+Discovery never grants execution by itself: organization permissions, schemas,
+trusted profiles and capability gates still apply.
+
+The following generated-reference and release measurements are **historical
+2026-08-14 evidence**, not new cycle21 execution or a current all-product verdict:
+
 - `catalog_routing_coverage_percent: 100` (`catalog_completion_percent` remains
   a backward-compatible alias for routing coverage, not functional completion)
 - `functional_completion_measured: true`
 - `functional_classification_coverage_percent: 100`
-- Current generated registry (2026-08-14):
+- Historical generated registry (2026-08-14):
   `556 complete`, `0 plan-only`, `0 blocked`, and `0 missing`, for
   `100%` measured generated-reference functional completion and `0` remaining
   reference tools. This is Rust-catalog parity, not a claim that every product
@@ -944,7 +957,7 @@ measured pblang benchmark shows the VM/JIT is the blocker.
   is current physical Windows x86-64 execution evidence for the exact stdlib,
   runtime, bridge, and canonical test digests. Unsupported hosts still fail
   closed; lexical or path-reopened `CreateFileW` checks are not substitutes.
-- Current clean release evidence (2026-08-14): the bounded semantic matrix
+- Historical clean release evidence (2026-08-14): the bounded semantic matrix
   passes `235/235` with zero failures and `production_gate_passed=true` for the
   tested Linux implementation. The report binds 382 PBLang source, semantic
   test, fixture, release-tool, and lock inputs to SHA-256
