@@ -1,0 +1,31 @@
+let L=import("src/offline_line_analysis.sapp");let P=import("src/offline_protocol.sapp");let FULL=import("src/mcp_protocol.sapp");
+fn call(name,args){return P.handle(map{jsonrpc:"2.0",id:1,method:"tools/call",params:map{name:name,arguments:args}}).result;}
+fn good(name,args){
+    let result=call(name,args);assert(not result.isError,"valid line analysis");
+    let full_reply=FULL.handle(map{jsonrpc:"2.0",id:1,method:"tools/call",params:map{name:name,arguments:args}}).value.result;
+    assert(not full_reply.isError,"full route exists");
+    let expected=full_reply.structuredContent;
+    if name!="summarize_line_histogram" {expected=expected.value;}
+    assert(result.structuredContent.value==expected,"shared full/offline result parity");
+    assert(not result.structuredContent.safe_to_log and not result.structuredContent.automatic_deletion,"privacy and no deletion");
+    return result.structuredContent;
+}
+fn bad(name,args){let result=call(name,args);assert(result.isError and result.content[0].text=="Invalid or unsupported tool input","fixed private error");assert(not str_contains(json_stringify(result),"PRIVATE"),"no rejected input echo");}
+for name in L.implemented_tools(){
+    good(name,map{text:"WARN α\nINFO β\nWARN α\n"});good(name,map{text:""});good(name,map{text:"α\r\n😀\n"});
+    good(name,map{text:str_repeat("é",8192),max_chars:8192});good(name,map{text:str_repeat("\n",2047)});
+    for value in [nil,true,1,[],map{}]{bad(name,map{text:value});}
+    for value in [nil,true,0,8193,1.5,"1"]{bad(name,map{text:"PRIVATE",max_chars:value});}
+    for args in [map{},map{text:"PRIVATE",PRIVATE_FIELD:true},map{text:str_repeat("é",8193)},map{text:str_repeat("\n",2048)}]{bad(name,args);}
+}
+let duplicates=good("summarize_duplicate_lines",map{text:"long\nlong\nx\nx",max_chars:1});assert(duplicates.value==[] and not duplicates.input_truncated,"stop at first row that will not fit");
+let counts=good("summarize_duplicate_lines",map{text:"b\na\nb\na\n \n ",max_entries:1});assert(counts.value==[map{line:"a",count:2}],"lexical ties and whitespace exclusion");
+let histogram=good("summarize_line_histogram",map{text:"α\nβ",max_chars:2});assert(histogram.value==map{empty:1,short:1,medium:0,long:0} and histogram.input_truncated,"prefix creates trailing empty line");
+let groups=good("summarize_line_prefix_groups",map{text:"αx\nαy\n",prefix_len:1,max_groups:1});assert(groups.value==[map{prefix:"α",count:2}],"Unicode prefix grouping");
+for value in [nil,true,1,2049,2.5,"2"]{bad("summarize_duplicate_lines",map{text:"PRIVATE",min_occurrences:value});}
+for value in [nil,true,0,201,1.5,"1"]{bad("summarize_duplicate_lines",map{text:"PRIVATE",max_entries:value});bad("summarize_line_prefix_groups",map{text:"PRIVATE",max_groups:value});}
+for value in [nil,true,0,97,1.5,"1"]{bad("summarize_line_prefix_groups",map{text:"PRIVATE",prefix_len:value});}
+assert(L.call_lines("unknown",nil)==nil,"exact names only");
+let listed=P.handle(map{jsonrpc:"2.0",id:2,method:"tools/list",params:map{}}).result.tools;assert(len(listed)==68,"three existing tools newly offline");
+for entry in L.catalog_entries(){let count=0;for d in listed{if d.name==entry.name{count=count+1;assert(d.inputSchema==entry.input_schema,"actual schema");}}assert(count==1,"unique name");}
+print "pb_mcp_offline_line_analysis_pass tools=3 full_offline_parity=true";
