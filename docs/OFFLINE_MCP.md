@@ -293,3 +293,5 @@ The0.14.0 profile adds existing `text_token_jaccard` computation for bounded inl
 The0.15.0 profile adds existing `text_levenshtein_distance` for short Unicode text comparison; see [bounds, clipping flags and exact semantics](OFFLINE_DISTANCE.md).
 
 The0.16.0 profile adds three existing line-analysis operations: [duplicates, length histogram and prefix groups](OFFLINE_LINE_ANALYSIS.md), with explicit input-versus-result budgets.
+
+The0.17.0 profile adds existing [term and identifier frequency tools](OFFLINE_FREQUENCY.md), with explicit ASCII-only coverage and private-output metadata.
