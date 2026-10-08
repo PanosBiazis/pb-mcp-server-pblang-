@@ -297,3 +297,5 @@ The0.16.0 profile adds three existing line-analysis operations: [duplicates, len
 The 0.17.0 profile adds existing [term and identifier frequency tools](OFFLINE_FREQUENCY.md), with explicit ASCII-only coverage and private-output metadata.
 
 The 0.18.0 profile adds existing [JSON structure and literal first-line header previews](OFFLINE_STRUCTURE.md), with explicit shape budgets, collision-safe omission keys and private-output metadata.
+
+The 0.19.0 profile adds two new [caller-data comparisons](DATA_COMPARISON.md): typed JSON path differences and positional numeric tolerance checks, with complete counts and bounded detail output.
