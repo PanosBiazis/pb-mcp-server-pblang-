@@ -1,0 +1,32 @@
+// Real full-MCP stream; synthetic inputs only and all host effects denied.
+let boundary_language="python";
+export boundary_language;
+@python {
+import json,os,signal,subprocess,sys
+from pathlib import Path
+root=Path(sys.argv[1]).resolve();binary=Path(sys.argv[2]).resolve();messages=[]
+def request(method,params):
+    rid=len(messages)+1;messages.append(dict(jsonrpc='2.0',id=rid,method=method,params=params));return rid
+def call(name,args):return request('tools/call',dict(name=name,arguments=args))
+request('initialize',dict(protocolVersion='2025-06-18'))
+j=call('data_compare_json',dict(baseline={'x/y':False},current={'x/y':0}))
+n=call('data_compare_numeric',dict(baseline=[1,2],current=[1,2.5],absolute_tolerance=.5))
+negative=[]
+for name in ['data_compare_json','data_compare_numeric']:
+    for args in [dict(baseline=[],current=[],PRIVATE_FIELD='PRIVATE_VALUE'),dict(baseline=[],current=[],max_changes=None),dict(baseline=[])]:negative.append(call(name,args))
+runtime=[call('data_compare_json',dict(baseline='PRIVATE'+'x'*2048,current=None)),call('data_compare_numeric',dict(baseline=[True],current=[]))]
+recovery=call('data_compare_json',dict(baseline=None,current=None));ping=request('ping',{})
+flags=['--deny-exec','--deny-ffi','--deny-net','--deny-fs','--deny-http','--deny-sqlite','--deny-spawn','--deny-gfx','--deny-env','--allow-import']
+child=subprocess.Popen([str(binary),'run','tests/fixtures/runtime_policy_stdio.sapp',*flags],cwd=root,env={},stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True,start_new_session=True)
+try:out,err=child.communicate(''.join(json.dumps(m)+'\n' for m in messages),timeout=45)
+finally:
+    if child.poll() is None:os.killpg(child.pid,signal.SIGKILL);child.communicate(timeout=5)
+assert child.returncode==0,(child.returncode,err[:500]);rows=[json.loads(x) for x in out.splitlines()];assert len(rows)==len(messages);replies={x['id']:x for x in rows}
+assert replies[j]['result']['structuredContent']['changes']==[dict(path='/x~1y',kind='type_changed',before_type='bool',after_type='number')]
+assert replies[n]['result']['structuredContent']['within_tolerance']
+for rid in negative:assert replies[rid]['error']==dict(code=-32602,message='tools/call refused: Invalid comparison arguments'),replies[rid]
+for rid in runtime:assert ('error' in replies[rid] or replies[rid]['result']['isError'])
+for rid in negative+runtime:assert 'PRIVATE' not in json.dumps(replies[rid])
+assert replies[recovery]['result']['structuredContent']['equal'] and replies[ping]['result']=={}
+print(json.dumps(dict(passed=True,tool_calls=len(messages)-2,rpc_calls=len(messages),schema_refusals=len(negative),runtime_refusals=len(runtime),post_error_recovery=True,exit=child.returncode,stderr=err)))
+}

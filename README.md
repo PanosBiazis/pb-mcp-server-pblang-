@@ -6,9 +6,10 @@ The local offline profile now includes four [bounded native archive tools](docs/
 
 # pb-mcp-server for pblang
 
-The local offline package **0.18.0** exposes **72 tools**, including bounded helpers for people and language-model agents:
+The local offline package **0.19.0** exposes **74 tools**, including bounded helpers for people and language-model agents:
 
 
+- [Typed JSON differences and numeric tolerance comparisons](docs/DATA_COMPARISON.md)
 - [JSON structure and literal header previews](docs/OFFLINE_STRUCTURE.md)
 - [Bounded lexical term and identifier frequencies](docs/OFFLINE_FREQUENCY.md)
 - [Inline line analysis: repetitions, lengths and prefixes](docs/OFFLINE_LINE_ANALYSIS.md)
@@ -910,29 +911,26 @@ measured pblang benchmark shows the VM/JIT is the blocker.
 
 ### Capability counts and evidence
 
-A source review at `5c941be5d1dfd2f6c42329d3263c81812b7ecfc7`
-(2026-10-08) found the following distinct quantities. The cycle21 changes below
-add offline admission for two existing names; the full catalogue is unchanged.
+A fresh source inventory for offline0.19.0 (2026-10-09) separates discovery,
+declarations and actual execution. Two new comparison implementations are added.
 
 | Quantity | Count | What it establishes |
 |---|---:|---|
-| Generated reference names | 556 | Reference catalogue scope, not current runtime replay |
-| Distinct full catalogue names | 715 | Statically assembled names |
-| Declared implementation names | 724 | Name declarations, including nine outside the catalogue and metadata aliases; not a working-tool total |
-| Handler callbacks | 70 | Dispatcher functions; each may serve several names |
-| Accepted offline baseline 0.16.0 | 68 | Previously installed profile; does not cover all full-server routes |
-| Offline candidate 0.18.0 | 72 | Old 70 descriptors preserved plus two existing structural-preview routes; qualification and activation remain separate |
-| Current full discovery / fully working / entirely PBLang totals | Not established | Require scoped runtime evidence, including principal, platform and adapter dependencies |
+| Generated reference names | 556.0 | Historical reference scope, not current replay |
+| Distinct full catalogue names | 717.0 | Current assembled inventory |
+| Declared implementation names | 726.0 | Name union, not proven working implementations |
+| Handler callbacks | 71 | One callback can serve multiple names |
+| Public / synthetic authenticated discovery | 427.0 / 753.0 | Source inventory under stated principal/policy; not deployed identity acceptance |
+| Accepted offline baseline0.18.0 | 72 | Existing active profile |
+| Qualified workspace candidate0.19.0 | 74 | Old72 descriptors unchanged; root staging/activation separate |
+| Fully working / end-to-end PBLang total | Unknown | Whole-catalogue runtime/adapter matrix not performed |
 
-The 647 catalogue names outside the **68-tool baseline** are outside that
-minimal profile, not necessarily unimplemented. Aliases do not count as separate
-semantic capabilities. `pblang_machine_code_plan` and `pblang_execution_plan` are
-explicitly plan-only. A `native_pblang` declaration does not prove absence of
-Python, FFI or retained runtime boundaries. See [capability evidence](docs/CAPABILITY_EVIDENCE.md).
-The old README discovery counts are withdrawn pending a current scoped inventory;
-`tools/catalog_inventory.sapp` can generate that inventory in an appropriate environment.
-Discovery never grants execution by itself: organization permissions, schemas,
-trusted profiles and capability gates still apply.
+Names outside the offline profile are not automatically unimplemented. Aliases
+are not separate semantic capabilities. Plan-only runtime tools remain plan-only;
+a native declaration does not prove absence of Python, FFI or retained runtime
+boundaries. See [capability evidence](docs/CAPABILITY_EVIDENCE.md) for concrete
+execution counts and limitations. Discovery does not grant execution: schemas,
+organization permissions, profiles and capability gates still apply.
 
 The following generated-reference and release measurements are **historical
 2026-08-14 evidence**, not new cycle21 execution or a current all-product verdict:
