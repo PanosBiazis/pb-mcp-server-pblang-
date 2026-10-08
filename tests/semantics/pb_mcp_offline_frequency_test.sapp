@@ -1,0 +1,27 @@
+let F=import("src/offline_frequency.sapp");let P=import("src/offline_protocol.sapp");let FULL=import("src/mcp_protocol.sapp");
+fn call(name,args){return P.handle(map{jsonrpc:"2.0",id:1,method:"tools/call",params:map{name:name,arguments:args}}).result;}
+fn good(name,args){let result=call(name,args);assert(not result.isError,"frequency accepted");
+    let full_reply=FULL.handle(map{jsonrpc:"2.0",id:1,method:"tools/call",params:map{name:name,arguments:args}}).value.result;
+    assert(not full_reply.isError,"full route exists");assert(result.structuredContent.value==full_reply.structuredContent.value,"full/offline parity");
+    assert(result.structuredContent.token_coverage=="ascii_only" and not result.structuredContent.safe_to_log and not result.structuredContent.semantic_analysis,"explicit coverage and privacy");return result.structuredContent;}
+fn bad(name,args){let result=call(name,args);assert(result.isError and result.content[0].text=="Invalid or unsupported tool input","fixed error");assert(not str_contains(json_stringify(result),"PRIVATE"),"no rejected private content");}
+for name in F.implemented_tools(){
+    good(name,map{text:"cache Cache 123cache _x αcacheβ"});good(name,map{text:""});
+    let greek=good(name,map{text:"ελληνικά 😀"});assert(greek.value==[] and not greek.ascii_tokens_present,"Greek-only excluded and disclosed");
+    good(name,map{text:str_repeat("é",4096),max_chars:4096});good(name,map{text:str_repeat("x",8192),max_chars:4096});
+    for value in [nil,true,1,[],map{}]{bad(name,map{text:value});}
+    for value in [nil,true,0,4097,1.5,"1"]{bad(name,map{text:"PRIVATE",max_chars:value});}
+    for args in [map{},map{text:"PRIVATE",PRIVATE_KEY:true},map{text:str_repeat("é",4097)}]{bad(name,args);}
+}
+let top=good("summarize_top_terms",map{text:"The the cache cache parser"});assert(top.value==[map{term:"cache",count:2},map{term:"parser",count:1}],"stopwords and ranking");
+let stop=good("summarize_top_terms",map{text:"and the"});assert(stop.ascii_tokens_present and stop.value==[],"presence before filters");
+let folded=good("summarize_identifier_frequency",map{text:"Cache cache 123cache",fold_case:true});assert(folded.value==[map{identifier:"cache",count:3}],"identifier scan and fold");
+let clip=good("summarize_identifier_frequency",map{text:"cache",max_chars:3});assert(clip.input_truncated and clip.value==[map{identifier:"cac",count:1}],"prefix can cut token");
+for value in [nil,true,1,33,2.5,"2"]{bad("summarize_top_terms",map{text:"PRIVATE",min_token_len:value});}
+for value in [nil,true,0,81,1.5,"1"]{bad("summarize_top_terms",map{text:"PRIVATE",max_terms:value});}
+for value in [nil,true,0,65,1.5,"1"]{bad("summarize_identifier_frequency",map{text:"PRIVATE",min_len:value});}
+for value in [nil,true,0,121,1.5,"1"]{bad("summarize_identifier_frequency",map{text:"PRIVATE",max_identifiers:value});}
+for value in [nil,0,1,"true",[],map{}]{bad("summarize_identifier_frequency",map{text:"PRIVATE",fold_case:value});}
+assert(F.call_frequency("unknown",nil)==nil,"exact names");let listed=P.handle(map{jsonrpc:"2.0",id:2,method:"tools/list",params:map{}}).result.tools;assert(len(listed)==70,"two existing tools offline");
+for entry in F.catalog_entries(){let count=0;for d in listed{if d.name==entry.name{count=count+1;assert(d.inputSchema==entry.input_schema,"schema");}}assert(count==1,"one descriptor");}
+print "pb_mcp_offline_frequency_pass tools=2 full_offline_parity=true";
