@@ -1,0 +1,12 @@
+// Full MCP contract calls; no compile, benchmark or deployment verification.
+let P=import("src/mcp_protocol.sapp");
+fn review(name,args){return P.handle(map{jsonrpc:"2.0",id:1,method:"tools/call",params:map{name:name,arguments:args}}).value.result.structuredContent;}
+let status=review("pblang_runtime_status",map{});
+assert(not status.jit_activation_verified,"library status is not activation evidence");
+let roadmap=review("pblang_machine_code_plan",map{});
+assert(roadmap.plan_only and not roadmap.executed,"roadmap only");
+let plan=review("pblang_execution_plan",map{os:"macos",version:"14",arch:"arm64"});
+assert(plan.plan.target=="c99" and not plan.executed,"portable plan without execution");
+let health=review("pblang_product_health",map{performance:map{baseline:map{latency_ms:10},candidate:map{latency_ms:12},budgets:[map{metric:"latency_ms",max_regression_percent:5}]}});
+assert(health.status=="blocked" and not health.deployment_verified,"caller-declared regression");
+print json_stringify(map{runtime_scope:status.observation_scope,roadmap_only:roadmap.plan_only,target:plan.plan.target,health:health.status,performance_source:health.performance_source});
