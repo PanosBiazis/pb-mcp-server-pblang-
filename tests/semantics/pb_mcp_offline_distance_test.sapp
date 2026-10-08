@@ -1,0 +1,30 @@
+let D=import("src/offline_distance.sapp");
+let P=import("src/offline_protocol.sapp");
+let FULL=import("src/mcp_protocol.sapp");
+let NAME="text_levenshtein_distance";
+fn call(args){return P.handle(map{jsonrpc:"2.0",id:1,method:"tools/call",params:map{name:NAME,arguments:args}}).result;}
+fn good(a,b,limit,expected){
+    let args=map{a:a,b:b,max_len:limit};let result=call(args);
+    assert(not result.isError and result.structuredContent.value==expected,"edit distance oracle");
+    let full=FULL.handle(map{jsonrpc:"2.0",id:1,method:"tools/call",params:map{name:NAME,arguments:args}}).value.result;
+    assert(not full.isError and full.structuredContent.value==expected,"full/offline numeric parity");
+    assert(result.structuredContent.unit=="unicode_scalar" and result.structuredContent.normalization=="none" and not result.structuredContent.semantic_similarity,"interpretation");
+}
+fn bad(args){let result=call(args);assert(result.isError and result.content[0].text=="Invalid or unsupported tool input","fixed error");assert(not str_contains(json_stringify(result),"PRIVATE"),"no invalid content echo");}
+good("kitten","sitting",128,3);good("γάτα","γάτες",128,2);good("😀","😃",128,1);
+good("é","é",128,2);good("ab","ba",128,2);good("A","a",128,1);
+good("","",128,0);good("","α😀",128,2);good("abc-one","abc-two",3,0);
+good(str_repeat("a",128),str_repeat("b",128),128,128);
+good(str_repeat("😀",128),"",128,128);
+let clipped=call(map{a:"abc-one",b:"abc-two",max_len:3}).structuredContent;
+assert(clipped.truncated_a and clipped.truncated_b and clipped.compared_length_a==3,"clipping disclosed");
+let defaults=call(map{a:str_repeat("x",129),b:str_repeat("x",128)}).structuredContent;
+assert(defaults.value==0 and defaults.truncated_a and not defaults.truncated_b and defaults.compared_length_a==128,"default prefix bound");
+for value in [nil,true,1,[],map{}] {bad(map{a:value,b:"PRIVATE"});bad(map{a:"PRIVATE",b:value});}
+for value in [nil,true,0,129,1.5,"1",[],map{}] {bad(map{a:"PRIVATE",b:"x",max_len:value});}
+for args in [map{},map{a:"PRIVATE"},map{b:"PRIVATE"},map{a:"PRIVATE",b:"x",max_len_each:2},map{a:str_repeat("x",513),b:"PRIVATE"},map{a:"PRIVATE",b:str_repeat("😀",129)}] {bad(args);}
+good("recovery","recovery",1,0);
+assert(D.call_distance("unknown",nil)==nil,"no alias routing");
+let listed=P.handle(map{jsonrpc:"2.0",id:2,method:"tools/list",params:map{}}).result.tools;let count=0;for d in listed {if d.name==NAME {count=count+1;assert(d.inputSchema==D.catalog_entries()[0].input_schema,"actual discovery schema");}}
+assert(count==1 and len(listed)==65,"single existing name added offline");
+print "pb_mcp_offline_distance_pass full_offline_numeric_parity=true";
