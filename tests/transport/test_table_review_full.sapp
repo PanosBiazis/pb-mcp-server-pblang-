@@ -1,0 +1,76 @@
+// Executable protocol acceptance; independent Python oracle is test-only.
+let boundary_language="python";export boundary_language;
+@python {
+import json,os,signal,subprocess,sys,importlib.util,hashlib,random
+from pathlib import Path
+root=Path(sys.argv[1]).resolve();binary=Path(sys.argv[2]).resolve();mode=sys.argv[3];messages=[];expected={};invalid=[]
+def call(name,args,want=None,bad=False):
+ rid=len(messages)+1;messages.append(dict(jsonrpc='2.0',id=rid,method='tools/call',params=dict(name=name,arguments=args)))
+ if bad:invalid.append(rid)
+ else:expected[rid]=(name,want)
+ return rid
+def doc(cells):return dict(format='pblang.sheet-document.v1',cells=cells)
+def quality(cells,header):
+ seen={};rows=[];blank=padded=duplicates=0
+ for i,row in enumerate(cells):
+  if header and i==0:continue
+  blanks=[c for c,v in enumerate(row) if not v.strip()];padding=[c for c,v in enumerate(row) if v.strip()!=v];key=tuple(row);duplicate=seen.get(key)
+  if duplicate is None:seen[key]=i
+  else:duplicates+=1
+  blank+=len(blanks);padded+=len(padding)
+  if blanks or padding or duplicate is not None:rows.append(dict(row=i,blank_columns=blanks,padded_columns=padding,duplicate_of=duplicate))
+ return dict(rows_checked=len(cells)-int(header),columns=len(cells[0]),flagged_rows=len(rows),blank_cells=blank,padded_cells=padded,duplicate_rows=duplicates,rows=rows,contains_cell_text=False,contains_headers=False)
+fixtures=[([['']],False),([['h']],True),([['h'],[''],[''],[' =1+2 ']],True),([['α','β'],['\t',''],['\t',''],['0','=SUM(A1)']],False),([['é'*128]*8]*4,False),([['x'*32]*8]*32,True),([['\x01'*256]*8]*4,False)]
+rng=random.Random(24)
+for _ in range(8):fixtures.append(([[rng.choice(['',' a ','α','=1+2','0']) for _ in range(3)] for _ in range(8)],bool(rng.randrange(2))))
+for cells,header in fixtures:
+ call('data_table_quality',dict(document=doc(cells),header=header),quality(cells,header))
+ indices=list(range(int(header),len(cells),2))
+ if indices:call('data_table_select_rows',dict(document=doc(cells),header=header,indices=indices),dict(document=doc(([cells[0]] if header else [])+[cells[i] for i in indices]),source_indices=indices,selected_data_rows=len(indices),source_rows=len(cells),contains_cell_text=True,contains_headers=header))
+base=doc([['h'],['a'],['b']])
+invalid_docs=[None,{},dict(format='PRIVATE',cells=[['x']]),dict(format=base['format'],cells=[['x']],PRIVATE='value'),doc([]),doc([[]]),doc([['a'],[]]),doc([['a'],['b','c']]),doc([[None]]),doc([[True]]),doc([[1]]),doc([['PRIVATE\x00']]),doc([['é'*129]]),doc([['x']]*33),doc([['x']*9]),doc([['x'*256]*8]*5)]
+for name in ['data_table_quality','data_table_select_rows']:
+ for d in invalid_docs:
+  args=dict(document=d)
+  if name.endswith('select_rows'):args['indices']=[0]
+  call(name,args,bad=True)
+ for a in [dict(document=base,header=None),dict(document=base,header=1),dict(document=base,PRIVATE='VALUE'),{}]:call(name,a,bad=True)
+for indices in [[],[0],[1,1],[2,1],[3],[-1],[1.5],[True],['1'],None]:call('data_table_select_rows',dict(document=base,header=True,indices=indices),bad=True)
+call('data_table_select_rows',dict(document=base),bad=True)
+call('data_table_quality',dict(document=base,indices=[1]),bad=True)
+call('data_table_quality',dict(document=base),quality(base['cells'],False))
+client=None;child=None;hidden=None;baseline_equal=False
+try:
+ if mode=='offline':
+  helper=Path(sys.argv[4]);sys.path.insert(0,str(helper));release=Path(sys.argv[5]);baseline=Path(sys.argv[6]);spec=importlib.util.spec_from_file_location('client',helper/'verify_source_graph.py');m=importlib.util.module_from_spec(spec);spec.loader.exec_module(m)
+  hidden=root/'table-review-test-source-hidden';assert not hidden.exists();(root/'src').rename(hidden)
+  client=m.Client(release);assert client.rpc('initialize',dict(protocolVersion='2025-06-18'))['result']['serverInfo']['version']=='0.20.0'
+  listed=client.rpc('tools/list',{})['result']['tools'];assert len(listed)==76 and len({t['name'] for t in listed})==76
+  old=m.Client(baseline)
+  try:
+   old.rpc('initialize',dict(protocolVersion='2025-06-18'));prior=old.rpc('tools/list',{})['result']['tools'];assert len(prior)==74
+   assert {t['name']:t for t in listed if not t['name'].startswith('data_table_')}=={t['name']:t for t in prior};baseline_equal=True
+  finally:old.close()
+  replies={req['id']:client.rpc(req['method'],req['params']) for req in messages}
+  assert client.rpc('ping',{})['result']=={}
+ else:
+  flags=['--deny-exec','--deny-ffi','--deny-net','--deny-fs','--deny-http','--deny-sqlite','--deny-spawn','--deny-gfx','--deny-env','--allow-import']
+  child=subprocess.Popen([str(binary),'run','tests/fixtures/runtime_policy_stdio.sapp',*flags],cwd=root,env={},stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True,start_new_session=True)
+  out,err=child.communicate(''.join(json.dumps(m)+'\n' for m in messages),timeout=45);assert child.returncode==0,(child.returncode,err[:500]);rows=[json.loads(x) for x in out.splitlines()];assert len(rows)==len(messages);replies={x['id']:x for x in rows}
+ for rid,(name,want) in expected.items():
+  row=replies[rid]['result'];assert not row['isError'],row;actual=row['structuredContent']
+  for key,value in want.items():assert actual[key]==value,(rid,key,actual[key],value)
+  assert actual['safe_to_log'] is False and actual['formulas_evaluated'] is False
+ for rid in invalid:
+  reply=replies[rid]
+  if mode=='offline':assert reply['result']==dict(isError=True,content=[dict(type='text',text='Invalid or unsupported tool input')]),reply
+  else:
+   if 'error' in reply:assert reply['error']==dict(code=-32602,message='tools/call refused: Invalid table arguments'),reply
+   else:assert reply['result']['isError'],reply
+  assert 'PRIVATE' not in json.dumps(reply),reply
+ print(json.dumps(dict(passed=True,mode=mode,tool_calls=len(messages),positive=len(expected),negative=len(invalid),old74_descriptors_equal=baseline_equal,source_hidden=mode=='offline',oracle='Independent Python literal row quality and selection',post_error_recovery=True)))
+finally:
+ if client is not None:client.close()
+ if child is not None and child.poll() is None:os.killpg(child.pid,signal.SIGKILL);child.communicate(timeout=5)
+ if hidden is not None and hidden.exists():hidden.rename(root/'src')
+}
