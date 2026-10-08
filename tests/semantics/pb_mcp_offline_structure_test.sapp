@@ -1,0 +1,56 @@
+let STRUCTURE=import("src/offline_structure.sapp");
+let OFFLINE=import("src/offline_protocol.sapp");
+let FULL=import("src/mcp_protocol.sapp");
+fn call(name,args) {
+    return OFFLINE.handle(map{jsonrpc:"2.0",id:1,method:"tools/call",params:map{name:name,arguments:args}}).result;
+}
+fn good(name,args) {
+    let response=call(name,args);
+    assert(not response.isError,"structure accepted");
+    let full=FULL.handle(map{jsonrpc:"2.0",id:1,method:"tools/call",params:map{name:name,arguments:args}}).value.result;
+    assert(not full.isError,"full route accepted");
+    let expected=if name=="summarize_json_structure" { full.structuredContent } else { full.structuredContent.value };
+    if name=="summarize_json_structure" { expected=map{root_type:expected.root_type,shape:expected.shape}; }
+    assert(response.structuredContent.value==expected,"full/offline structural parity");
+    assert(not response.structuredContent.safe_to_log and not response.structuredContent.automatic_deletion,"private result");
+    return response.structuredContent;
+}
+fn bad(name,args) {
+    let response=call(name,args);
+    assert(response==map{isError:true,content:[map{type:"text",text:"Invalid or unsupported tool input"}]},"fixed error");
+    assert(not str_contains(json_stringify(response),"PRIVATE"),"private errors");
+}
+let j="summarize_json_structure";let h="summarize_delimited_header";
+for text in ["null","true","12.25","\"α😀\"","[]","{}","{\"όνομα\":[1,\"later type\"]}","{\"...\":1,\"a\":true}"] {
+    good(j,map{text:text,max_keys_per_level:1});
+}
+let collision=good(j,map{text:"{\"...\":1,\"a\":true}",max_keys_per_level:1});
+assert(collision.value.shape["..."]=="number" and collision.value.shape["...."]=="1 more keys","real key preserved");
+let duplicate=good(j,map{text:"{\"x\":1,\"x\":true}"});assert(duplicate.value.shape.x=="bool","last key wins");
+good(j,map{text:str_repeat("[",16)+"0"+str_repeat("]",16),max_depth:8});
+good(j,map{text:"{\"brackets\":\"[[[\\\"[[[\"}"});
+for text in ["","{","[1,]","{\"PRIVATE\":NaN}",str_repeat("[",17)+"0"+str_repeat("]",17)] {bad(j,map{text:text});}
+for v in [nil,true,-1,9,1.5,"1"] {bad(j,map{text:"{}",max_depth:v});}
+for v in [nil,true,0,41,1.5,"1"] {bad(j,map{text:"{}",max_keys_per_level:v});}
+bad(j,map{text:"{}",max_chars:1});bad(j,map{text:"{}",max_lines:1});
+for delimiter in ["comma","tab","pipe","semicolon"] {good(h,map{text:" α , β \nPRIVATE_DATA",delimiter:delimiter});}
+let labels=good(h,map{text:"oversized,a,,β",delimiter:"comma",max_chars:2});
+assert(labels.value==["a","","β"] and labels.columns_seen==4 and labels.columns_omitted==1,"skip over-budget labels then continue");
+good(h,map{text:"",delimiter:"comma"});good(h,map{text:str_repeat(",",1023),delimiter:"comma"});
+bad(h,map{text:str_repeat(",",1024),delimiter:"comma"});bad(h,map{text:"PRIVATE"});
+for v in [nil,true,"",",","unknown"] {bad(h,map{text:"PRIVATE",delimiter:v});}
+for v in [nil,true,0,201,1.5,"1"] {bad(h,map{text:"PRIVATE",delimiter:"comma",max_columns:v});}
+for v in [nil,true,0,4097,1.5,"1"] {bad(h,map{text:"PRIVATE",delimiter:"comma",max_chars:v});}
+for name in [j,h] {
+    for v in [nil,true,1,[],map{}] {bad(name,map{text:v,delimiter:"comma"});}
+    bad(name,map{text:"PRIVATE",delimiter:"comma",PRIVATE_KEY:true});
+    bad(name,map{text:str_repeat("é",4097),delimiter:"comma"});
+}
+let listed=OFFLINE.handle(map{jsonrpc:"2.0",id:2,method:"tools/list",params:map{}}).result.tools;
+assert(len(listed)==72,"two existing routes enabled offline");
+for entry in STRUCTURE.catalog_entries() {
+    let matches=0;
+    for desc in listed {if desc.name==entry.name {matches=matches+1;assert(desc.inputSchema==entry.input_schema,"schema");}}
+    assert(matches==1,"one descriptor per name");
+}
+print "pb_mcp_offline_structure_pass tools=2";

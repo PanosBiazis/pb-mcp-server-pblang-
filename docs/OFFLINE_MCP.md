@@ -294,4 +294,6 @@ The0.15.0 profile adds existing `text_levenshtein_distance` for short Unicode te
 
 The0.16.0 profile adds three existing line-analysis operations: [duplicates, length histogram and prefix groups](OFFLINE_LINE_ANALYSIS.md), with explicit input-versus-result budgets.
 
-The0.17.0 profile adds existing [term and identifier frequency tools](OFFLINE_FREQUENCY.md), with explicit ASCII-only coverage and private-output metadata.
+The 0.17.0 profile adds existing [term and identifier frequency tools](OFFLINE_FREQUENCY.md), with explicit ASCII-only coverage and private-output metadata.
+
+The 0.18.0 profile adds existing [JSON structure and literal first-line header previews](OFFLINE_STRUCTURE.md), with explicit shape budgets, collision-safe omission keys and private-output metadata.

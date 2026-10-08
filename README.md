@@ -6,9 +6,10 @@ The local offline profile now includes four [bounded native archive tools](docs/
 
 # pb-mcp-server for pblang
 
-The local offline package **0.17.0** exposes **70 tools**, including bounded helpers for people and language-model agents:
+The local offline package **0.18.0** exposes **72 tools**, including bounded helpers for people and language-model agents:
 
 
+- [JSON structure and literal header previews](docs/OFFLINE_STRUCTURE.md)
 - [Bounded lexical term and identifier frequencies](docs/OFFLINE_FREQUENCY.md)
 - [Inline line analysis: repetitions, lengths and prefixes](docs/OFFLINE_LINE_ANALYSIS.md)
 - [Unicode edit distance for short inline texts](docs/OFFLINE_DISTANCE.md)
@@ -920,7 +921,7 @@ add offline admission for two existing names; the full catalogue is unchanged.
 | Declared implementation names | 724 | Name declarations, including nine outside the catalogue and metadata aliases; not a working-tool total |
 | Handler callbacks | 70 | Dispatcher functions; each may serve several names |
 | Accepted offline baseline 0.16.0 | 68 | Previously installed profile; does not cover all full-server routes |
-| Qualified offline candidate 0.17.0 | 70 | Old 68 descriptors preserved plus two existing frequency routes; activation remains separate |
+| Offline candidate 0.18.0 | 72 | Old 70 descriptors preserved plus two existing structural-preview routes; qualification and activation remain separate |
 | Current full discovery / fully working / entirely PBLang totals | Not established | Require scoped runtime evidence, including principal, platform and adapter dependencies |
 
 The 647 catalogue names outside the **68-tool baseline** are outside that
