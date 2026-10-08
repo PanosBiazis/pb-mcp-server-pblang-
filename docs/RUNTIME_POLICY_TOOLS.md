@@ -92,6 +92,6 @@ The test launches `tests/fixtures/runtime_policy_stdio.sapp` with host effects
 denied and checks numerical boundaries, fixed refusals, parse-error recovery,
 structured/text result agreement and clean EOF exit.
 
-The four other runtime registry gaps remain: `pblang_runtime_status`,
-`pblang_machine_code_plan`, `pblang_product_health`, and `pblang_execution_plan`.
-Their source functions/catalog entries are not proof of public MCP availability.
+The four other runtime names now have [separate public contracts](RUNTIME_STATUS_TOOLS.md):
+metadata and health evaluation are scoped checks; machine-code/execution plans
+remain explicitly plan-only. This does not qualify deployment or runtime execution.
