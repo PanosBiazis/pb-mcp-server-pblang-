@@ -1,0 +1,53 @@
+// Export with build-polyglot; execute generated Python with ROOT BINARY.
+let boundary_language="python";
+export boundary_language;
+@python {
+import json
+import os
+from pathlib import Path
+import signal
+import subprocess
+import sys
+root=Path(sys.argv[1]).resolve();binary=Path(sys.argv[2]).resolve()
+messages=[]
+def request(method,params=None):
+    rid=len(messages)+1;messages.append(dict(jsonrpc='2.0',id=rid,method=method,params=params or {}));return rid
+def call(name,args):return request('tools/call',dict(name=name,arguments=args))
+names=['pblang_runtime_status','pblang_machine_code_plan','pblang_product_health','pblang_execution_plan']
+request('initialize',dict(protocolVersion='2025-06-18',capabilities={},clientInfo=dict(name='runtime-contracts-test',version='1')))
+defaults={n:call(n,{}) for n in names}
+linux=call(names[3],dict(os='linux',version='6.0',arch='amd64',options=dict(max_frames=4096,libc='musl')))
+mac=call(names[3],dict(os='macos',version='14',arch='arm64'))
+impossible=call(names[3],dict(os='windows',version='5.1',arch='arm64'))
+sample=dict(baseline=dict(latency_ms=10),candidate=dict(latency_ms=12),budgets=[dict(metric='latency_ms',max_regression_percent=5)],source='PRIVATE_SOURCE')
+regressed=call(names[2],dict(performance=sample))
+passing=call(names[2],dict(performance=dict(baseline=dict(latency_ms=10),candidate=dict(latency_ms=10.5),budgets=sample['budgets'])))
+negative=[call(n,dict(PRIVATE_KEY='PRIVATE_VALUE')) for n in names]
+for n,args in [(names[3],dict(options=dict(allow_syscalls=True))),(names[3],dict(options=dict(max_frames=4097))),(names[3],dict(version='PRIVATE_VERSION')),(names[3],dict(options=None)),(names[2],dict(performance={})),(names[2],dict(performance=None)),(names[2],dict(performance=dict(baseline={},candidate={},budgets=[]))),(names[2],dict(performance=dict(baseline=dict(PRIVATE_METRIC=True),candidate={},budgets=sample['budgets'])))]:negative.append(call(n,args))
+recovery=[call(n,{}) for n in names]
+ping=request('ping')
+wire='\n'.join(json.dumps(m,separators=(',',':')) for m in messages[:-1])+'\n{INVALID\n'+json.dumps(messages[-1])+'\n'
+flags=['--deny-exec','--deny-ffi','--deny-net','--deny-fs','--deny-http','--deny-sqlite','--deny-spawn','--deny-gfx','--deny-env','--allow-import']
+env={k:v for k,v in os.environ.items() if not k.startswith('PB_MCP_')}
+child=subprocess.Popen([str(binary),'run','tests/fixtures/runtime_policy_stdio.sapp',*flags],cwd=root,env=env,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True,start_new_session=True)
+try:stdout,stderr=child.communicate(wire,timeout=30)
+finally:
+    if child.poll() is None:os.killpg(child.pid,signal.SIGKILL);child.communicate(timeout=5)
+assert child.returncode==0,(child.returncode,stderr[:500])
+rows=[json.loads(line) for line in stdout.splitlines()];assert len(rows)==len(messages)+1
+replies={x['id']:x for x in rows if x['id'] is not None};assert len(replies)==len(messages)
+def result(rid):
+    r=replies[rid]['result'];assert not r['isError'];assert json.loads(r['content'][0]['text'])==r['structuredContent'];return r['structuredContent']
+s=result(defaults[names[0]]);assert s['runtime']=='pblang' and not s['jit_activation_verified'] and not s['benchmark_executed']
+r=result(defaults[names[1]]);assert r['plan_only'] and not r['executed'] and not r['benchmark_executed']
+h=result(defaults[names[2]]);assert h['performance_source']=='contract-self-check' and not h['deployment_verified'] and not h['measurements_collected']
+e=result(defaults[names[3]]);assert e['plan_only'] and not e['executed'] and e['native_execution']=='disabled'
+e=result(linux);assert e['plan']['target']=='x86_64-linux' and e['limits']['max_frames']==4096 and not e['limits']['allow_syscalls'] and e['plan']['profile']['libc']=='musl'
+assert result(mac)['plan']['target']=='c99' and not result(impossible)['ok']
+h=result(regressed);assert h['status']=='blocked' and h['required_failed']==1 and h['performance_source']=='caller-supplied-unverified' and 'PRIVATE_SOURCE' not in json.dumps(h)
+assert result(passing)['required_failed']==0
+for rid in negative:assert replies[rid]['error']==dict(code=-32602,message='tools/call refused: Invalid runtime status arguments') and 'PRIVATE_' not in json.dumps(replies[rid])
+for rid in recovery:result(rid)
+assert replies[ping]['result']=={} and [x['error']['code'] for x in rows if x['id'] is None]==[-32700]
+print(json.dumps(dict(status='pass',tool_calls=len(messages)-2,protocol_calls=2,parse_refusals=1,total_responses=len(rows),schema_refusals=len(negative),plan_only_honesty=True,health_provenance=True,post_error_recovery=True,exit_code=child.returncode)))
+}

@@ -1,3 +1,4 @@
+let STATUS_CONTRACT=import("src/runtime_status_contract.sapp");
 let POLICY_CONTRACT=import("src/runtime_policy_contract.sapp");
 // Runtime/performance status tools for the pblang pb-mcp-server port.
 
@@ -14,22 +15,27 @@ fn pblang_runtime_status() {
         runtime: "pblang",
         machine_code_path: jit.runtime_mode(),
         jit_available_flag: jit.is_available(),
-        recommended_run: "PBLANG_JIT=1 pblang run main.sapp --allow-all -- serve 8090",
+        format: "pb-mcp.runtime_status.v1",
+        observation_scope: "stdlib metadata and library flag; not a VM activation probe",
+        jit_activation_verified: false, benchmark_executed: false,
+        recommended_run: "Use a separately authorized benchmark to verify JIT activation and performance",
         register_memory_boundary: "Do not add raw register/memory primitives to this server layer. Put low-level work in pl-dev/pblang VM/JIT after a benchmark proves it is the bottleneck.",
     };
 }
 
 fn pblang_machine_code_plan() {
     return map{
+        format: "pb-mcp.machine_code_plan.v1", plan_only: true, executed: false, benchmark_executed: false,
         goal: "make pblang run hot numeric kernels as machine code safely",
-        current: "transparent Cranelift VM JIT exists for eligible numeric bytecode functions when PBLANG_JIT=1",
+        current: "stdlib describes an opt-in transparent VM JIT path; availability and activation are not measured by this plan",
         next_steps: [
             "add benchmark cases for MCP text/catalog and pbAI tensor kernels",
             "measure interpreter vs PBLANG_JIT=1 before changing VM internals",
             "expose read-only JIT cache stats from the VM if profiling needs it",
             "keep raw register/memory APIs out of application code unless wrapped by safe stdlib modules",
         ],
-        not_needed_for_current_port: "current translated MCP handlers are string/JSON/filesystem dominated, not numeric register-bound loops",
+        not_needed_for_current_port: "Not determined; workload profiling is required",
+        performance_claim: "No bottleneck or speedup is established without measurements of the target workload",
     };
 }
 
@@ -43,12 +49,12 @@ fn pblang_product_health(args = nil) {
     let performance = try args.performance catch nil;
     let performance_result = PRODUCT_PERFORMANCE.resolve("pb-mcp-server", performance);
     let guarded_runtime = PRODUCT_RUNTIME.runtime("pb-mcp-server", "dispatch");
-    return PRODUCT_HEALTH.report("pb-mcp-server", "pblang-port", [
+    let report=PRODUCT_HEALTH.report("pb-mcp-server", "pblang-port", [
         PRODUCT_HEALTH.check("pblang_runtime", "ready",
             "server handlers execute in the pblang runtime",
             map{ required: true, category: "runtime" }),
         PRODUCT_HEALTH.check("machine_code_route", jit_status,
-            "runtime mode=" + str(mode) + "; interpreter fallback remains available",
+            "library JIT flag only; activation not probed; mode=" + str(mode.mode),
             map{ required: false, category: "performance" }),
         PRODUCT_HEALTH.check("read_only_health", "ready",
             "health collection performs no write, network, process, or privileged operation",
@@ -57,7 +63,7 @@ fn pblang_product_health(args = nil) {
             "tool dispatch catches handler failures and caches only successful ownership",
             map{ required: true, category: "reliability" }),
         PRODUCT_HEALTH.check("bounded_product_runtime", if guarded_runtime.ready { "ready" } else { "blocked" },
-            "every public dispatch reserves bounded workers/tokens and releases its scoped memory on success or failure",
+            "local runtime contract is ready; this health call does not exercise every dispatch or verify deployment",
             map{ required: true, category: "security", security_sensitive: true }),
         PRODUCT_HEALTH.check("bounded_execution_pipeline", "ready",
             "code-generation planning is read-only, bounded, syscall-denying, and never executes native artifacts",
@@ -74,6 +80,11 @@ fn pblang_product_health(args = nil) {
         capabilities: ["mcp-tools", "safe-dispatch", "bounded-product-runtime", "bounded-execution-pipeline", "runtime-status", "read-only-health", "resilience-policy", "performance-budget"],
         dependencies: []
     });
+    report.observation_scope="local contract checks and optional caller-supplied performance values";
+    report.deployment_verified=false;report.jit_activation_verified=false;
+    report.performance_source=if performance==nil {"contract-self-check"} else {"caller-supplied-unverified"};
+    report.measurements_collected=false;
+    return report;
 }
 
 fn pblang_execution_plan(args = nil) {
@@ -85,6 +96,7 @@ fn pblang_execution_plan(args = nil) {
     let plan = EXECUTION_PIPELINE.plan_platform(os, version, arch, options);
     return map{
         format: "pb-mcp.execution_plan.v1", ok: plan.ok, plan: plan,
+        plan_only:true,executed:false,platform_execution_verified:false,
         limits: EXECUTION_PIPELINE.limits(options), targets: EXECUTION_PIPELINE.targets(),
         bounded_interpreter: true,
         read_only: true, native_execution: "disabled",
@@ -155,11 +167,13 @@ fn pblang_resilience_policy(args) {
 
 fn catalog_entries() {
     let contracts=POLICY_CONTRACT.schemas();
+    let status_contracts=STATUS_CONTRACT.schemas();
+    for name in map_keys(status_contracts){contracts[name]=status_contracts[name];}
     let entries=[
-        map{ name: "pblang_runtime_status", category: "runtime", profile: "core-code", read_only: true, destructive: false, open_world: false, source: "src/runtime_tools.sapp", description: "Read-only pblang runtime and JIT availability status." },
-        map{ name: "pblang_machine_code_plan", category: "runtime", profile: "core-code", read_only: true, destructive: false, open_world: false, source: "src/runtime_tools.sapp", description: "Read-only machine-code optimization plan with explicit safety boundary." },
-        map{ name: "pblang_product_health", category: "runtime", profile: "core-code", read_only: true, destructive: false, open_world: false, source: "src/runtime_tools.sapp", description: "Versioned, bounded product-health report for the pblang pb-mcp-server." },
-        map{ name: "pblang_execution_plan", category: "runtime", profile: "core-code", read_only: true, destructive: false, open_world: false, source: "src/runtime_tools.sapp", description: "Plan a bounded pblang backend and portable fallback without compiling or executing code." },
+        map{ name: "pblang_runtime_status", category: "runtime", profile: "core-code", read_only: true, destructive: false, open_world: false, source: "src/runtime_tools.sapp", description: "Read library runtime/JIT metadata and its availability flag. Does not probe VM JIT activation, compile or benchmark; no arguments." },
+        map{ name: "pblang_machine_code_plan", category: "runtime", profile: "core-code", read_only: true, destructive: false, open_world: false, source: "src/runtime_tools.sapp", description: "Return a fixed machine-code investigation roadmap, classified plan-only. No arguments, compile, execution, profiling or speedup evidence." },
+        map{ name: "pblang_product_health", category: "runtime", profile: "core-code", read_only: true, destructive: false, open_world: false, source: "src/runtime_tools.sapp", description: "Evaluate local health contracts and optional caller-supplied performance comparisons (up to16 metrics/budgets). Omission performs a contract self-check. Values are not authenticated measurements; no benchmark, host survey or deployment attestation." },
+        map{ name: "pblang_execution_plan", category: "runtime", profile: "core-code", read_only: true, destructive: false, open_world: false, source: "src/runtime_tools.sapp", description: "Calculate a platform/backend plan and bounded interpreter limits; classified plan-only. Numeric versions up to four components; bounded OS/arch strings and closed options. Unsupported combinations return ok:false. No compilation, execution or verification on the requested platform; syscalls remain disabled." },
         map{ name: "pblang_resource_budget", category: "runtime", profile: "core-code", read_only: true, destructive: false, open_world: false, source: "src/runtime_tools.sapp", description: "Evaluate caller-supplied nonnegative finite quantities against a named resource profile; report remaining capacity, violations, pressure and suggested backpressure. Values at most 1e15, 13 known metrics. Only metrics with a profile limit are enforced in this calculation. Does not measure, reserve, allocate resources or start work; admission is advice, not authorization." },
         map{ name: "pblang_resilience_policy", category: "runtime", profile: "core-code", read_only: true, destructive: false, open_world: false, source: "src/runtime_tools.sapp", description: "Compute a bounded retry policy and its initial state/decision from caller options and an optional timestamp. Closed integer option ranges; timestamps 0..1e15. max_delay is raised to base_delay and failure_threshold capped to max_attempts. Does not replay failures, read a clock, retry, sleep, cancel work or enforce a circuit." }
     ];
