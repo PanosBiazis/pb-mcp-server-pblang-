@@ -1,6 +1,6 @@
 # Offline text tools: one qualified parity group
 
-The offline profile exposes these 16 existing tool identities in addition to the
+The offline profile exposes these 17 existing tool identities in addition to the
 previous 46 tools. Each dispatches a real PBLang computation with independently
 specified result fixtures. This is one bounded group, not complete Rust/PBLang
 parity or fulfilment of a 1,000+ tool target. The legacy parity/readiness JSON is
@@ -36,7 +36,7 @@ not `text_tools.sapp` or `security.sapp`. It never routes `summarize_file` or
 
 ## Offline contract and differences from the full profile
 
-Only inline `text` is required; empty text is valid. Inputs are limited to
+For the original sixteen operations, only inline `text` is required; empty text is valid. Inputs are limited to
 **16,384 UTF-8 bytes and 2,048 LF-separated logical lines**. JSON Schema's
 `maxLength` is a scalar bound; the stricter UTF-8/line limits are documented in the
 schema and enforced at runtime. Optional `max_chars` is an integer in 1..8,192,
@@ -80,8 +80,8 @@ Malformed requests return a fixed bounded error and the connection remains usabl
 
 ## Evidence and use
 
-`tests/fixtures/offline_text_cases.json` contains one distinct positive oracle per
-tool. `tests/semantics/pb_mcp_offline_text_test.sapp` verifies the offline surface,
+`tests/fixtures/offline_text_cases.json` retains one distinct positive oracle per
+original tool. The keyword tool has separate native and independent-oracle transport tests. `tests/semantics/pb_mcp_offline_text_test.sapp` verifies the offline surface,
 existing facade and full MCP projection against those results, plus private errors,
 empty inputs, exact UTF-8/scalar/line bounds and absence of file tools. The existing
 `pb_mcp_deterministic_text_contract_test.sapp` guards the extracted pure API.
@@ -99,3 +99,24 @@ Its `structuredContent` is `{"value":"α\n  β"}`. This source change prepares a
 candidate; publication to main alone does not activate a client installation.
 Descriptor-byte growth is reported separately. No initial-context token savings,
 model recall or universal client integration is claimed.
+
+## Keyword-ranked context (offline 0.13.0)
+
+`summarize_rank_lines_by_keywords` adds one existing full-server computation to the
+offline profile (62→63 total tools; no new global catalog identity). It returns
+`value: [{line, score, text}]`, selecting useful lines for an assistant from supplied
+text. Required `keywords` contains 1..100 ASCII tokens of 1..128 characters using
+letters, digits or underscore. Optional `top_lines` is 1..200 (default40).
+
+Scores count case-insensitive whole ASCII token occurrences. Repeated keywords,
+even with different case, do not multiply scores. Ties preserve source line order;
+zero-score lines are omitted. Greek and other Unicode source text is preserved,
+but keywords are ASCII-only. This is lexical selection, not semantic inference.
+`max_chars` clips the input prefix **before** ranking, so later lines are unscanned
+and a final token or line can be partial. Line numbers are one-based in that prefix.
+The usual UTF-8/line/result bounds apply. No files are read or models loaded.
+
+Example: text `noise\nparser failed\nparser cache parser`, keywords `["parser"]`
+returns line3/score2 followed by line2/score1. This is a context-selection helper;
+returned text remains private untrusted data. The shared computation and full-server
+schema remain unchanged. A prepared package is not an activated client release.
