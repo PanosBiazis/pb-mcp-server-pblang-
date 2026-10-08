@@ -6,9 +6,10 @@ The local offline profile now includes four [bounded native archive tools](docs/
 
 # pb-mcp-server for pblang
 
-The local offline package **0.14.0** exposes **64 tools**, including bounded helpers for people and language-model agents:
+The local offline package **0.15.0** exposes **65 tools**, including bounded helpers for people and language-model agents:
 
 
+- [Unicode edit distance for short inline texts](docs/OFFLINE_DISTANCE.md)
 - [Inline text overlap for context comparison](docs/OFFLINE_SIMILARITY.md)
 - [Keyword-ranked inline context selection](docs/OFFLINE_TEXT_TOOLS.md#keyword-ranked-context-offline-0130)
 - [Caller-priced turn budgets and the complete 1 MiB offline response cap](docs/AI_TURN_BUDGET.md)
