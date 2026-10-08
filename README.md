@@ -6,9 +6,10 @@ The local offline profile now includes four [bounded native archive tools](docs/
 
 # pb-mcp-server for pblang
 
-The local offline package **0.19.0** exposes **74 tools**, including bounded helpers for people and language-model agents:
+The local offline package **0.20.0** exposes **76 tools**, including bounded helpers for people and language-model agents:
 
 
+- [Literal table quality and explicit row previews](docs/TABLE_REVIEW.md)
 - [Typed JSON differences and numeric tolerance comparisons](docs/DATA_COMPARISON.md)
 - [JSON structure and literal header previews](docs/OFFLINE_STRUCTURE.md)
 - [Bounded lexical term and identifier frequencies](docs/OFFLINE_FREQUENCY.md)
@@ -911,19 +912,19 @@ measured pblang benchmark shows the VM/JIT is the blocker.
 
 ### Capability counts and evidence
 
-A fresh source inventory for offline0.19.0 (2026-10-09) separates discovery,
-declarations and actual execution. Two new comparison implementations are added.
+A fresh source inventory for offline0.20.0 (2026-10-09) separates discovery,
+declarations and execution. Two table-review implementations reuse shared libraries.
 
 | Quantity | Count | What it establishes |
 |---|---:|---|
-| Generated reference names | 556.0 | Historical reference scope, not current replay |
-| Distinct full catalogue names | 717.0 | Current assembled inventory |
-| Declared implementation names | 726.0 | Name union, not proven working implementations |
-| Handler callbacks | 71 | One callback can serve multiple names |
-| Public / synthetic authenticated discovery | 427.0 / 753.0 | Source inventory under stated principal/policy; not deployed identity acceptance |
-| Accepted offline baseline0.18.0 | 72 | Existing active profile |
-| Qualified workspace candidate0.19.0 | 74 | Old72 descriptors unchanged; root staging/activation separate |
-| Fully working / end-to-end PBLang total | Unknown | Whole-catalogue runtime/adapter matrix not performed |
+| Generated reference names | 556 | Historical reference scope, not current replay |
+| Distinct full catalogue names | 719 | Fresh assembled inventory |
+| Declared implementation names | 728 | Name union, not proven working implementations |
+| Handler callbacks | 72 | One callback can serve multiple names |
+| Public / synthetic authenticated discovery | 429 /755 | Complete source inventory; no deployed identity acceptance |
+| Installed offline baseline0.19.0 | 74 | Existing active profile; owner makes no config changes |
+| Qualified workspace candidate0.20.0 | 76 | Previous74 descriptors unchanged; staging/activation separate |
+| Fully working/end-to-end PBLang total | Unknown | Whole-catalogue runtime/adapter matrix not performed |
 
 Names outside the offline profile are not automatically unimplemented. Aliases
 are not separate semantic capabilities. Plan-only runtime tools remain plan-only;

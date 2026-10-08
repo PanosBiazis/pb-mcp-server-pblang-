@@ -299,3 +299,5 @@ The 0.17.0 profile adds existing [term and identifier frequency tools](OFFLINE_F
 The 0.18.0 profile adds existing [JSON structure and literal first-line header previews](OFFLINE_STRUCTURE.md), with explicit shape budgets, collision-safe omission keys and private-output metadata.
 
 The 0.19.0 profile adds two new [caller-data comparisons](DATA_COMPARISON.md): typed JSON path differences and positional numeric tolerance checks, with complete counts and bounded detail output.
+
+The 0.20.0 profile adds two [literal table review tools](TABLE_REVIEW.md): advisory quality coordinates and detached explicit row selection. The prior74 descriptors remain unchanged; qualification and activation are separate.
