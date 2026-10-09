@@ -1,0 +1,138 @@
+// Executable protocol acceptance; independent Python projection oracle is test-only.
+let boundary_language="python";export boundary_language;
+@python {
+import importlib.util,json,os,random,signal,subprocess,sys
+from pathlib import Path
+root=Path(sys.argv[1]).resolve();binary=Path(sys.argv[2]).resolve();mode=sys.argv[3]
+name='data_table_project_columns';messages=[];expected={};invalid=[];labels={}
+def doc(cells):return dict(format='pblang.sheet-document.v1',cells=cells)
+def column(name):return dict(name=name)
+def renamed(name,rename):return dict(name=name,rename=rename)
+def encoded(value):return json.dumps(value,ensure_ascii=False,sort_keys=True,separators=(',',':')).encode('utf-8')
+def sheet_bytes(cells):return sum(len(value.encode('utf-8')) for row in cells for value in row)
+def oracle(cells,columns):
+ headers=cells[0];assert headers and all(headers) and len(set(headers))==len(headers)
+ indices=[headers.index(entry['name']) for entry in columns]
+ final_headers=[entry.get('rename',entry['name']) for entry in columns]
+ assert len(indices)==len(set(indices)) and len(final_headers)==len(set(final_headers)) and all(final_headers)
+ projected=[final_headers]+[[row[index] for index in indices] for row in cells[1:]]
+ assert sheet_bytes(cells)<=8192 and sheet_bytes(projected)<=8192
+ assert all(len(value.encode('utf-8'))<=256 and '\x00' not in value for row in projected for value in row)
+ return dict(format='pb_mcp.'+name+'.v1',document=doc(projected),source_column_indices=indices,source_rows=len(cells),source_column_count=len(headers),selected_column_count=len(columns),data_rows=len(cells)-1,renamed_columns=sum(original!=final for original,final in zip([headers[index] for index in indices],final_headers)),header=True,index_base=0,matching='exact_header_name',normalization='none',contains_cell_text=True,contains_headers=True,safe_to_log=False,native_pblang=True,data_source='caller_supplied',effects_performed=False,network_used=False,model_loaded=False,automatic_deletion=False,formulas_evaluated=False)
+def call(args,want=None,bad=False,label=''):
+ rid=len(messages)+1;messages.append(dict(jsonrpc='2.0',id=rid,method='tools/call',params=dict(name=name,arguments=args)));labels[rid]=label
+ if bad:invalid.append(rid)
+ else:
+  assert len(encoded(args))<=65536,label
+  expected[rid]=want
+ return rid
+near_budget=[['a','b']]+[['x'*255,'y'*255] for _ in range(16)]
+exact_budget=[['a','b']]+[['x'*256,'y'*256] for _ in range(15)]+[['x'*255,'y'*255]]
+assert sheet_bytes(near_budget)==8162 and sheet_bytes(exact_budget)==8192
+control_headers=['\x01'*255+chr(65+i) for i in range(8)]
+control_cells=[control_headers]+[['\x01'*256]*8 for _ in range(3)]
+fixtures=[
+ ('header_only',[['a']],[column('a')]),
+ ('column_order_and_all_rows',[['a','b'],['1','2'],['3','4']],[column('b'),column('a')]),
+ ('same_name_rename',[['a','b'],['x','y']],[renamed('a','a')]),
+ ('whitespace_header',[[' '],[''],[' '],['\t']],[column(' ')]),
+ ('exact_unicode_case',[['é','e\u0301','É','a','A'],['1','2','3','4','5']],[column('A'),column('e\u0301'),column('é'),column('a'),column('É')]),
+ ('simultaneous_swap',[['a','b'],['x','y']],[renamed('a','b'),renamed('b','a')]),
+ ('rename_to_unselected_source',[['a','b'],['x','y']],[renamed('a','b')]),
+ ('simultaneous_cycle',[['a','b','c'],['x','y','z']],[renamed('c','a'),renamed('a','b'),renamed('b','c')]),
+ ('literal_names_and_values',[['a','b'],['=SUM(A1)','\x1f'],['','é']],[renamed('b',' '),renamed('a','=1+2')]),
+ ('maximum_rows_columns',[[str(i) for i in range(8)]]+[[str(row)+':'+str(i) for i in range(8)] for row in range(31)],[column(str(i)) for i in reversed(range(8))]),
+ ('utf8_name_boundary',[['é'*128],['😀'*64]],[renamed('é'*128,'😀'*64)]),
+ ('exact_output_byte_budget',near_budget,[renamed('a','z'*31),column('b')]),
+ ('exact_source_byte_budget',exact_budget,[column('b'),column('a')]),
+ ('escaped_control_byte_budget',control_cells,[renamed(control_headers[7],'\x02'*255+'a'),column(control_headers[0])]),
+ ('empty_literal_data',[['a','b'],['',''],[' ','']],[column('b')]),
+ ('no_trimming',[['a',' a ','a '],['1','2','3']],[column('a '),column(' a ')]),
+ ('supplementary_unicode',[['😀','𐀀','\ue000'],['x','y','z']],[renamed('𐀀','𐀁'),column('😀')]),
+]
+rng=random.Random(28)
+for case in range(8):
+ width=rng.randrange(1,9);headers=['h'+str(index) for index in range(width)]
+ cells=[headers]+[[rng.choice(['',' ','a','A','é','e\u0301','\x1f','=1+2']) for _ in headers] for _ in range(rng.randrange(1,16))]
+ selections=rng.sample(headers,rng.randrange(1,width+1))
+ columns=[renamed(header,'r'+str(case)+'_'+str(index)) if index%2 else column(header) for index,header in enumerate(selections)]
+ fixtures.append(('seeded_projection_'+str(case),cells,columns))
+for label,cells,columns in fixtures:call(dict(document=doc(cells),columns=columns),oracle(cells,columns),label=label)
+base=doc([['a','b'],['1','2'],['',' ']])
+invalid_docs=[None,{},dict(format='PRIVATE_FORMAT',cells=[['a']]),dict(format=base['format'],cells=[['a']],PRIVATE_FIELD='PRIVATE_VALUE'),doc([]),doc([[]]),doc([['a'],[]]),doc([['a'],['x','y']]),doc([['a'],[None]]),doc([['a'],[True]]),doc([['a'],[1]]),doc([['a'],[{}]]),doc([['a'],['PRIVATE\x00']]),doc([['a'],['é'*129]]),doc([['a']]+[['x']]*32),doc([[str(i) for i in range(9)]]),doc([['a','b','c','d','e','f','g','h']]+[['x'*256]*8 for _ in range(4)])]
+for index,document in enumerate(invalid_docs):call(dict(document=document,columns=[column('a')]),bad=True,label='invalid_document_'+str(index))
+bad_header_docs=[doc([['a','b','b'],['1','2','3']]),doc([['a',''],['1','2']]),doc([['a','a'],['1','2']]),doc([['','b'],['1','2']]),doc([['a','PRIVATE\x00'],['1','2']]),doc([['a',None],['1','2']]),doc([['a','é'*129],['1','2']])]
+for index,document in enumerate(bad_header_docs):call(dict(document=document,columns=[column('a')]),bad=True,label='invalid_all_headers_'+str(index))
+bad_columns=[None,{},[],1,'a',False,[None],[True],['a'],[{}],[dict(rename='x')],[dict(name='a',PRIVATE_FIELD='PRIVATE_VALUE')],[column('a'),column('a')],[renamed('a','x'),renamed('a','y')],[renamed('a','x'),renamed('b','x')],[renamed('a','b'),column('b')],[column('a')]*9]
+for index,columns in enumerate(bad_columns):call(dict(document=base,columns=columns),bad=True,label='invalid_columns_'+str(index))
+bad_names=['',None,True,1,{},[],'PRIVATE_UNKNOWN','A',' a ','PRIVATE\x00','é'*129]
+for index,value in enumerate(bad_names):call(dict(document=base,columns=[column(value)]),bad=True,label='invalid_name_'+str(index))
+bad_renames=['',None,True,1,{},[],'PRIVATE\x00','é'*129]
+for index,value in enumerate(bad_renames):call(dict(document=base,columns=[renamed('a',value)]),bad=True,label='invalid_rename_'+str(index))
+for label,cells,columns in [
+ ('no_unicode_normalization',[['é']],[column('e\u0301')]),
+ ('no_whitespace_normalization',[[' a ']],[column('a')]),
+ ('original_header_resolution',[['a','b']],[renamed('a','x'),column('x')]),
+ ('output_budget_by_one',near_budget,[renamed('a','z'*32),column('b')]),
+ ('output_budget_large',near_budget,[renamed('a','z'*256),renamed('b','w'*256)]),
+]:call(dict(document=doc(cells),columns=columns),bad=True,label=label)
+oversized_args=dict(document=doc(control_cells),columns=[renamed(header,'\x02'*255+chr(97+index)) for index,header in enumerate(control_headers)])
+assert len(encoded(oversized_args))>65536 and sheet_bytes(control_cells)==8192
+call(oversized_args,bad=True,label='serialized_arguments_budget')
+for index,args in enumerate([dict(document=base),dict(columns=[column('a')]),{},dict(document=base,columns=[column('a')],header=False),dict(document=base,columns=[column('a')],PRIVATE_FIELD='PRIVATE_VALUE'),dict(document=base,columns=[column('a')],PRIVATE_FIELD='PRIVATE_'+'x'*65536)]):call(args,bad=True,label='invalid_closed_arguments_'+str(index))
+# Final success must survive preceding schema, semantic and size failures.
+call(dict(document=base,columns=[renamed('b','a')]),oracle(base['cells'],[renamed('b','a')]),label='post_error_recovery')
+client=None;old=None;child=None;hidden=None;baseline_equal=False;source_restored=False;summary=None
+try:
+ if mode=='offline':
+  helper=Path(sys.argv[4]);sys.path.insert(0,str(helper));release=Path(sys.argv[5]);baseline=Path(sys.argv[6])
+  spec=importlib.util.spec_from_file_location('client',helper/'verify_source_graph.py');m=importlib.util.module_from_spec(spec);spec.loader.exec_module(m)
+  hidden=root/'table-columns-test-source-hidden';assert not hidden.exists();(root/'src').rename(hidden)
+  client=m.Client(release)
+  assert client.rpc('initialize',dict(protocolVersion='2025-06-18'))['result']['serverInfo']['version']=='0.23.0'
+  listed=client.rpc('tools/list',{})['result']['tools'];assert len(listed)==81 and len({tool['name'] for tool in listed})==81
+  old=m.Client(baseline)
+  try:
+   old.rpc('initialize',dict(protocolVersion='2025-06-18'));prior=old.rpc('tools/list',{})['result']['tools'];assert len(prior)==80
+   current_descriptors={tool['name']:tool for tool in listed if tool['name']!=name};prior_descriptors={tool['name']:tool for tool in prior}
+   assert current_descriptors==prior_descriptors and encoded(current_descriptors)==encoded(prior_descriptors);baseline_equal=True
+  finally:old.close();old=None
+  replies={req['id']:client.rpc(req['method'],req['params']) for req in messages}
+  assert client.rpc('ping',{})['result']=={}
+ else:
+  assert mode=='full',mode
+  flags=['--deny-exec','--deny-ffi','--deny-net','--deny-fs','--deny-http','--deny-sqlite','--deny-spawn','--deny-gfx','--deny-env','--allow-import']
+  child=subprocess.Popen([str(binary),'run','tests/fixtures/runtime_policy_stdio.sapp',*flags],cwd=root,env={},stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True,start_new_session=True)
+  out,err=child.communicate(''.join(json.dumps(message)+'\n' for message in messages),timeout=60)
+  assert child.returncode==0,(child.returncode,err[:500])
+  rows=[json.loads(line) for line in out.splitlines()];assert len(rows)==len(messages)
+  replies={row['id']:row for row in rows};assert len(replies)==len(messages)
+ for rid,want in expected.items():
+  row=replies[rid]['result'];assert row['isError'] is False,(rid,labels[rid],row)
+  actual=row['structuredContent'];assert actual==want,(rid,labels[rid],actual,want)
+  assert len(encoded(actual))<=65536,(rid,labels[rid])
+ for rid in invalid:
+  reply=replies[rid]
+  if mode=='offline':assert reply['result']==dict(isError=True,content=[dict(type='text',text='Invalid or unsupported tool input')]),(rid,labels[rid],reply)
+  elif 'error' in reply:assert reply['error']==dict(code=-32602,message='tools/call refused: Invalid named column projection arguments'),(rid,labels[rid],reply)
+  else:
+   result=reply['result'];assert result['isError'] is True and isinstance(result['content'],list) and result['content'],(rid,labels[rid],reply)
+  assert 'PRIVATE' not in json.dumps(reply),(rid,labels[rid],reply)
+  assert len(encoded(reply))<=65536,(rid,labels[rid])
+ summary=dict(passed=True,mode=mode,tool_calls=len(messages),positive=len(expected),negative=len(invalid),old80_descriptors_equal=baseline_equal,descriptor_parity_representation='canonical UTF8 JSON bytes per name',source_hidden=mode=='offline',oracle='Independent Python exact header lookup, simultaneous rename and row projection',post_error_recovery=True)
+finally:
+ try:
+  try:
+   if old is not None:old.close()
+  finally:
+   if client is not None:client.close()
+ finally:
+  try:
+   if child is not None and child.poll() is None:os.killpg(child.pid,signal.SIGKILL);child.communicate(timeout=5)
+  finally:
+   if hidden is not None and hidden.exists():hidden.rename(root/'src')
+   source_restored=(root/'src').is_dir() and (hidden is None or not hidden.exists())
+assert source_restored
+summary['source_restored']=source_restored
+print(json.dumps(summary))
+}
