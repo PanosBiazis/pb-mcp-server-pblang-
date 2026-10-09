@@ -1,3 +1,7 @@
+## Typed table ordering and exact integer groups
+
+Offline0.22.0 adds `data_table_sort_rows` and `data_table_group_integer_stats`, bringing the bounded offline profile to80 tools. Existing78 descriptors are unchanged. Explicit multi-key stable sorting and composite-key integer count/sum/min/max preserve literal caller data; numeric cells use strict signed integers up to1e9. See [the full contract](TABLE_ORDER.md) for limits, privacy, examples and verification boundaries.
+
 # Offline MCP preview
 
 For generated Python commands below, first [prepare the PBLang maintenance helpers](POLYGLOT_MAINTENANCE.md). Run them from the source checkout.

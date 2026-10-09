@@ -1,0 +1,156 @@
+// Executable protocol acceptance; independent Python oracle is test-only.
+let boundary_language="python";export boundary_language;
+@python {
+import functools,importlib.util,json,os,random,re,signal,subprocess,sys
+from pathlib import Path
+root=Path(sys.argv[1]).resolve();binary=Path(sys.argv[2]).resolve();mode=sys.argv[3]
+sort_name='data_table_sort_rows';stats_name='data_table_group_integer_stats';names=(sort_name,stats_name)
+messages=[];expected={};invalid=[]
+def doc(cells):return dict(format='pblang.sheet-document.v1',cells=cells)
+def key(column,kind='text',descending=None):
+ result=dict(column=column,type=kind)
+ if descending is not None:result['descending']=descending
+ return result
+def integer(text):
+ assert re.fullmatch(r'-?(0|[1-9][0-9]*)',text,flags=re.ASCII),repr(text)
+ result=int(text);assert abs(result)<=1000000000,repr(text)
+ return result
+def shared(name,header,rows):
+ return dict(format='pb_mcp.'+name+'.v1',rows_checked=rows-int(header),header=header,index_base=0,normalization='none',numeric_format='signed_integer_1e9',contains_cell_text=True,safe_to_log=False,native_pblang=True,data_source='caller_supplied',effects_performed=False,network_used=False,model_loaded=False,automatic_deletion=False,formulas_evaluated=False)
+def sort_oracle(cells,keys,header):
+ descriptors=[dict(column=entry['column'],type=entry['type'],descending=entry.get('descending',False)) for entry in keys]
+ values={row:[integer(cells[row][int(entry['column'])]) if entry['type']=='integer' else cells[row][int(entry['column'])] for entry in descriptors] for row in range(int(header),len(cells))}
+ def compare(left,right):
+  for index,entry in enumerate(descriptors):
+   a=values[left][index];b=values[right][index];order=(a>b)-(a<b)
+   if order:return -order if entry['descending'] else order
+  return 0
+ indices=sorted(values,key=functools.cmp_to_key(compare))
+ result=shared(sort_name,header,len(cells));result.update(document=doc(([list(cells[0])] if header else [])+[list(cells[row]) for row in indices]),source_indices=indices,keys=descriptors,stable=True,text_order='unicode_scalar',contains_headers=header)
+ return result
+def stats_oracle(cells,columns,value_column,header):
+ groups={}
+ for row in cells[int(header):]:groups.setdefault(tuple(row[int(column)] for column in columns),[]).append(integer(row[int(value_column)]))
+ entries=[dict(key=list(group),count=len(values),sum=sum(values),min=min(values),max=max(values)) for group,values in groups.items()]
+ result=shared(stats_name,header,len(cells));result.update(groups=entries,key_columns=list(columns),value_column=value_column,returned_group_count=len(entries),group_order='first_occurrence',matching='exact_string_tuple',contains_headers=False)
+ return result
+def call(name,args,want=None,bad=False):
+ rid=len(messages)+1;messages.append(dict(jsonrpc='2.0',id=rid,method='tools/call',params=dict(name=name,arguments=args)))
+ if bad:invalid.append(rid)
+ else:expected[rid]=(name,want)
+ return rid
+sort_fixtures=[
+ ([['']], [key(0)], False),
+ ([['not an integer header']], [key(0,'integer')], True),
+ ([[v] for v in ['é','e\u0301','É','a','A','',' ','😀','\ue000','𐀀']], [key(0)], False),
+ ([['b','first'],['a','second'],['b','third'],['a','fourth']], [key(0,descending=True)], False),
+ ([[v] for v in ['-0','0','1000000000','-1000000000','10','2','-2']], [key(0,'integer',True)], False),
+ ([['category','value'],['a','2'],['b','1'],['a','10'],['a','2']], [key(0),key(1,'integer',True)], True),
+ ([['b','2'],['a','2'],['b','-2'],['a','-2']], [key(1,'integer'),key(0,descending=True)], False),
+ ([['é'*128]*8]*4, [key(7),key(0,descending=True)], False),
+ ([[str(i)] for i in reversed(range(32))], [key(0,'integer')], False),
+ ([['\x1f'],['\x01'],['\n'],[''],['\x1f']], [key(0)], False),
+ ([['a']*8,['b']*8,['a']*8], [key(column,descending=bool(column%2)) for column in reversed(range(8))], False),
+ ([['header'],['=1+2'],['3'],['=1+2']], [key(0,descending=True)], True),
+]
+stats_fixtures=[
+ ([['','0']], [0], 1, False),
+ ([['key','not an integer header']], [0], 1, True),
+ ([['a','1000000000'],['a','-1000000000'],['a','-0'],['b','2']], [0], 1, False),
+ ([['same','1000000000']]*32, [0], 1, False),
+ ([['same','-1000000000']]*32, [0], 1, False),
+ ([[str(i),str(i-16)] for i in range(32)], [0], 1, False),
+ ([['a\x1fb','c','1'],['a','b\x1fc','2'],['a\x1fb','c','3']], [0,1], 2, False),
+ ([[v,str(i)] for i,v in enumerate(['',' ','é','e\u0301','É','é','=1+2',''])], [0], 1, False),
+ ([['0'],['-0'],['0'],['2'],['-2']], [0], 0, False),
+ ([['a','1','b'],['a','2','b'],['b','-1','a']], [2,0], 1, False),
+ ([['x'*256]*7+['0']]*4+[['y'*256]*3+['y'*251]+['']*3+['1']], [0], 7, False),
+ ([['\x01'*256,'1'],['\x1f','-1'],['\x01'*256,'2']], [0], 1, False),
+]
+rng=random.Random(27)
+for _ in range(6):
+ cells=[[rng.choice(['',' ','a','A','é','e\u0301','\x1f']),str(rng.randrange(-3,4)),rng.choice(['x','y',''])] for _ in range(12)]
+ header=bool(rng.randrange(2))
+ sort_fixtures.append((cells,[key(2,descending=bool(rng.randrange(2))),key(1,'integer',bool(rng.randrange(2))),key(0)],header))
+ stats_fixtures.append((cells,[2,0],1,header))
+for cells,keys,header in sort_fixtures:call(sort_name,dict(document=doc(cells),keys=keys,header=header),sort_oracle(cells,keys,header))
+for cells,columns,value_column,header in stats_fixtures:call(stats_name,dict(document=doc(cells),key_columns=columns,value_column=value_column,header=header),stats_oracle(cells,columns,value_column,header))
+base=doc([['1','2'],['1','3']])
+def valid_args(name,document=base):
+ return dict(document=document,keys=[key(0)]) if name==sort_name else dict(document=document,key_columns=[0],value_column=1)
+invalid_docs=[None,{},dict(format='PRIVATE_FORMAT',cells=[['x']]),dict(format=base['format'],cells=[['x']],PRIVATE_FIELD='PRIVATE_VALUE'),doc([]),doc([[]]),doc([['a'],[]]),doc([['a'],['b','c']]),doc([[None]]),doc([[True]]),doc([[1]]),doc([['PRIVATE\x00']]),doc([['é'*129]]),doc([['x']]*33),doc([['x']*9]),doc([['x'*256]*8]*5)]
+for name in names:
+ for document in invalid_docs:call(name,valid_args(name,document),bad=True)
+ for extra in [dict(header=None),dict(header=1),dict(PRIVATE_FIELD='PRIVATE_VALUE'),dict(PRIVATE_FIELD='PRIVATE_'+'x'*65536)]:call(name,dict(valid_args(name),**extra),bad=True)
+ missing_doc=valid_args(name);del missing_doc['document'];call(name,missing_doc,bad=True)
+ call(name,dict(document=base),bad=True);call(name,{},bad=True)
+bad_keys=[[],None,{},[{}],[None],[dict(column=0)],[dict(type='text')],[key(0,'PRIVATE_TYPE')],[key(True)],[key(0.5)],[key(-1)],[key(2)],[key('0')],[dict(column=0,type='text',descending=None)],[key(0,descending=1)],[dict(column=0,type='text',PRIVATE_FIELD='PRIVATE_VALUE')],[key(0),key(0,'integer')],[key(0),key(-0.0)],[key(i) for i in range(9)]]
+for keys in bad_keys:call(sort_name,dict(document=base,keys=keys),bad=True)
+for columns in [[],[0,0],[0,-0.0],[2],[-1],[0.5],[True],['0'],None,0,{},list(range(9))]:call(stats_name,dict(document=base,key_columns=columns,value_column=1),bad=True)
+for value_column in [None,True,-1,2,0.5,'1',{},[]]:call(stats_name,dict(document=base,key_columns=[0],value_column=value_column),bad=True)
+call(stats_name,dict(document=base,key_columns=[0]),bad=True)
+bad_numbers=['',' ','\t','+0','00','-00','01','-01','1.0','1e2','١','１２','NaN','Infinity','=1+2','-','1000000001','-1000000001','1\n',' 1','1 ','−1','PRIVATE_NUMBER']
+for value in bad_numbers:
+ # Singleton input must still validate; a comparator alone would never see it.
+ call(sort_name,dict(document=doc([[value]]),keys=[key(0,'integer')]),bad=True)
+ call(stats_name,dict(document=doc([[value]]),key_columns=[0],value_column=0),bad=True)
+# Valid calls after all invalid cases prove stream recovery and optional defaults.
+for column in [0,-0.0]:
+ keys=[key(column)];call(sort_name,dict(document=base,keys=keys),sort_oracle(base['cells'],keys,False))
+ call(stats_name,dict(document=base,key_columns=[column],value_column=1),stats_oracle(base['cells'],[column],1,False))
+client=None;old=None;child=None;hidden=None;baseline_equal=False;source_restored=False;summary=None
+try:
+ if mode=='offline':
+  helper=Path(sys.argv[4]);sys.path.insert(0,str(helper));release=Path(sys.argv[5]);baseline=Path(sys.argv[6])
+  spec=importlib.util.spec_from_file_location('client',helper/'verify_source_graph.py');m=importlib.util.module_from_spec(spec);spec.loader.exec_module(m)
+  hidden=root/'table-order-test-source-hidden';assert not hidden.exists();(root/'src').rename(hidden)
+  client=m.Client(release)
+  assert client.rpc('initialize',dict(protocolVersion='2025-06-18'))['result']['serverInfo']['version']=='0.22.0'
+  listed=client.rpc('tools/list',{})['result']['tools'];assert len(listed)==80 and len({t['name'] for t in listed})==80
+  old=m.Client(baseline)
+  try:
+   old.rpc('initialize',dict(protocolVersion='2025-06-18'));prior=old.rpc('tools/list',{})['result']['tools'];assert len(prior)==78
+   current_descriptors={t['name']:t for t in listed if t['name'] not in names};prior_descriptors={t['name']:t for t in prior}
+   assert current_descriptors==prior_descriptors
+   assert json.dumps(current_descriptors,ensure_ascii=False,sort_keys=True,separators=(',',':')).encode('utf-8')==json.dumps(prior_descriptors,ensure_ascii=False,sort_keys=True,separators=(',',':')).encode('utf-8')
+   baseline_equal=True
+  finally:old.close();old=None
+  replies={req['id']:client.rpc(req['method'],req['params']) for req in messages}
+  assert client.rpc('ping',{})['result']=={}
+ else:
+  assert mode=='full',mode
+  flags=['--deny-exec','--deny-ffi','--deny-net','--deny-fs','--deny-http','--deny-sqlite','--deny-spawn','--deny-gfx','--deny-env','--allow-import']
+  child=subprocess.Popen([str(binary),'run','tests/fixtures/runtime_policy_stdio.sapp',*flags],cwd=root,env={},stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True,start_new_session=True)
+  out,err=child.communicate(''.join(json.dumps(message)+'\n' for message in messages),timeout=60)
+  assert child.returncode==0,(child.returncode,err[:500])
+  rows=[json.loads(line) for line in out.splitlines()];assert len(rows)==len(messages)
+  replies={row['id']:row for row in rows};assert len(replies)==len(messages)
+ for rid,(name,want) in expected.items():
+  row=replies[rid]['result'];assert row['isError'] is False,(rid,row)
+  actual=row['structuredContent'];assert actual==want,(rid,name,actual,want)
+  assert len(json.dumps(actual,ensure_ascii=False,separators=(',',':')).encode('utf-8'))<=65536
+ for rid in invalid:
+  reply=replies[rid]
+  if mode=='offline':assert reply['result']==dict(isError=True,content=[dict(type='text',text='Invalid or unsupported tool input')]),(rid,reply)
+  elif 'error' in reply:assert reply['error']==dict(code=-32602,message='tools/call refused: Invalid table ordering or integer aggregation arguments'),(rid,reply)
+  else:
+   result=reply['result'];assert result['isError'] is True and isinstance(result['content'],list) and result['content'],(rid,reply)
+  assert 'PRIVATE' not in json.dumps(reply),(rid,reply)
+  assert len(json.dumps(reply,ensure_ascii=False).encode('utf-8'))<=65536
+ summary=dict(passed=True,mode=mode,tool_calls=len(messages),positive=len(expected),negative=len(invalid),old78_descriptors_equal=baseline_equal,descriptor_parity_representation='canonical UTF8 JSON bytes per name',source_hidden=mode=='offline',oracle='Independent Python ASCII integer grammar, stable comparator sort, tuple grouping and integer aggregates',post_error_recovery=True)
+finally:
+ try:
+  try:
+   if old is not None:old.close()
+  finally:
+   if client is not None:client.close()
+ finally:
+  try:
+   if child is not None and child.poll() is None:os.killpg(child.pid,signal.SIGKILL);child.communicate(timeout=5)
+  finally:
+   if hidden is not None and hidden.exists():hidden.rename(root/'src')
+   source_restored=(root/'src').is_dir() and (hidden is None or not hidden.exists())
+assert source_restored
+summary['source_restored']=source_restored
+print(json.dumps(summary))
+}
