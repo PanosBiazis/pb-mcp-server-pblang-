@@ -5,6 +5,7 @@ import importlib.util,json,os,random,signal,subprocess,sys
 from pathlib import Path
 root=Path(sys.argv[1]).resolve();binary=Path(sys.argv[2]).resolve();mode=sys.argv[3]
 names=('data_table_duplicate_groups','data_table_group_counts')
+new_profile_names=('data_table_sort_rows','data_table_group_integer_stats')
 messages=[];expected={};invalid=[]
 def doc(cells):return dict(format='pblang.sheet-document.v1',cells=cells)
 def call(name,args,want=None,bad=False):
@@ -60,12 +61,12 @@ try:
   spec=importlib.util.spec_from_file_location('client',helper/'verify_source_graph.py');m=importlib.util.module_from_spec(spec);spec.loader.exec_module(m)
   hidden=root/'table-groups-test-source-hidden';assert not hidden.exists();(root/'src').rename(hidden)
   client=m.Client(release)
-  assert client.rpc('initialize',dict(protocolVersion='2025-06-18'))['result']['serverInfo']['version']=='0.21.0'
-  listed=client.rpc('tools/list',{})['result']['tools'];assert len(listed)==78 and len({t['name'] for t in listed})==78
+  assert client.rpc('initialize',dict(protocolVersion='2025-06-18'))['result']['serverInfo']['version']=='0.22.0'
+  listed=client.rpc('tools/list',{})['result']['tools'];assert len(listed)==80 and len({t['name'] for t in listed})==80
   old=m.Client(baseline)
   try:
-   old.rpc('initialize',dict(protocolVersion='2025-06-18'));prior=old.rpc('tools/list',{})['result']['tools'];assert len(prior)==76
-   assert {t['name']:t for t in listed if t['name'] not in names}=={t['name']:t for t in prior};baseline_equal=True
+   old.rpc('initialize',dict(protocolVersion='2025-06-18'));prior=old.rpc('tools/list',{})['result']['tools'];assert len(prior)==78
+   assert {t['name']:t for t in listed if t['name'] not in new_profile_names}=={t['name']:t for t in prior};baseline_equal=True
   finally:
    old.close();old=None
   replies={req['id']:client.rpc(req['method'],req['params']) for req in messages}
@@ -90,7 +91,7 @@ try:
    result=reply['result'];assert result['isError'] is True and isinstance(result['content'],list) and result['content'],(rid,reply)
   assert 'PRIVATE' not in json.dumps(reply),(rid,reply)
   assert len(json.dumps(reply,ensure_ascii=False).encode('utf-8'))<=65536
- summary=dict(passed=True,mode=mode,tool_calls=len(messages),positive=len(expected),negative=len(invalid),old76_descriptors_equal=baseline_equal,source_hidden=mode=='offline',oracle='Independent Python exact tuple keys and insertion-ordered grouping',post_error_recovery=True)
+ summary=dict(passed=True,mode=mode,tool_calls=len(messages),positive=len(expected),negative=len(invalid),old78_descriptors_equal=baseline_equal,source_hidden=mode=='offline',oracle='Independent Python exact tuple keys and insertion-ordered grouping',post_error_recovery=True)
 finally:
  try:
   try:

@@ -1,0 +1,24 @@
+let T=import("src/table_order.sapp");let O=import("src/offline_protocol.sapp");let F=import("src/mcp_protocol.sapp");let R=import("src/router.sapp");let REG=import("src/functional_registry.sapp");
+fn doc(cells){return map{format:"pblang.sheet-document.v1",cells:cells};}
+fn good(name,args){let before=json_stringify(args);let direct=T.call_order(name,args);let req=map{jsonrpc:"2.0",id:1,method:"tools/call",params:map{name:name,arguments:args}};let offline=O.handle(req).result;let full=F.handle(req).value.result;assert(not offline.isError and not full.isError,"accepted");assert(direct==offline.structuredContent and direct==full.structuredContent,"route parity");assert(before==json_stringify(args),"input unchanged");assert(not direct.safe_to_log and not direct.formulas_evaluated and direct.contains_cell_text,"private literal");return direct;}
+fn bad(name,args){let req=map{jsonrpc:"2.0",id:1,method:"tools/call",params:map{name:name,arguments:args}};let offline=O.handle(req);let full=F.handle(req).value;assert(offline.result.isError,"offline refused");let refused=false;if map_has(full,"error"){refused=full.error.code== -32602;} else {refused=full.result.isError;}assert(refused,"full refused");assert(not str_contains(json_stringify(offline),"PRIVATE") and not str_contains(json_stringify(full),"PRIVATE"),"fixed errors");}
+let s="data_table_sort_rows";let g="data_table_group_integer_stats";
+let source=doc([["city","score"],["b","1"],["a","2"],["a","-0"],["a","0"],["a","2"]]);
+let keys=[map{column:0,type:"text"},map{column:1,type:"integer",descending:true}];
+let ordered=good(s,map{document:source,keys:keys,header:true});assert(ordered.source_indices==[2,5,3,4,1],"multikey stable descending ties");
+ordered.document.cells[0][0]="changed";ordered.document.cells[1][0]="changed";ordered.keys[0].column=1;ordered.source_indices[0]=1;
+assert(source.cells[0][0]=="city" and source.cells[2][0]=="a" and keys[0].column==0,"detached rows/header/metadata");
+let grouped=good(g,map{document:source,key_columns:[0],value_column:1,header:true});assert(grouped.groups==[map{key:["b"],count:1,sum:1,min:1,max:1},map{key:["a"],count:4,sum:4,min:0,max:2}],"integer group totals");grouped.groups[0].key[0]="changed";assert(source.cells[1][0]=="b","detached group keys");
+let collision=doc([["a\u001fb","c","3"],["a","b\u001fc","-2"],["a\u001fb","c","4"]]);assert(good(g,map{document:collision,key_columns:[0,1],value_column:2}).groups==[map{key:["a\u001fb","c"],count:2,sum:7,min:3,max:4},map{key:["a","b\u001fc"],count:1,sum:-2,min:-2,max:-2}],"composite boundaries");
+let zeros=good(g,map{document:doc([["-0"],["0"]]),key_columns:[0],value_column:0});assert(len(zeros.groups)==2 and zeros.groups[0].sum==0,"literal keys numeric zero distinct");
+let header=doc([["not numeric"]]);assert(good(s,map{document:header,keys:[map{column:0,type:"integer"}],header:true}).source_indices==[],"header-only sort");assert(good(g,map{document:header,key_columns:[0],value_column:0,header:true}).groups==[],"header-only groups");
+let rows=[];for _i 32{push(rows,["group","1000000000"]);}assert(good(g,map{document:doc(rows),key_columns:[0],value_column:1}).groups[0].sum==32000000000,"exact positive boundary");
+for row in rows{row[1]="-1000000000";}assert(good(g,map{document:doc(rows),key_columns:[0],value_column:1}).groups[0].sum== -32000000000,"exact negative boundary");
+for value in [""," ","+1","01","-00","1.0","1e2","١","PRIVATE","=1","1000000001","-1000000001"]{
+ let table=doc([["a",value]]);bad(s,map{document:table,keys:[map{column:0,type:"text"},map{column:1,type:"integer"}]});bad(g,map{document:table,key_columns:[0],value_column:1});
+}
+for name in T.implemented_tools(){assert(R.multi_user_classification(name)=="stateless" and R.required_permission(name)=="tools.read","read policy");assert(REG.classify(name,true).status=="complete","registry");bad(name,map{document:source,PRIVATE:"secret"});bad(name,map{});}
+bad(s,map{document:source,keys:[map{column:0,type:"text"},map{column:0,type:"integer"}]});bad(s,map{document:source,keys:[map{column:true,type:"text"}]});bad(s,map{document:source,keys:[map{column:0,type:"text",descending:nil}]});
+bad(g,map{document:source,key_columns:[0,0],value_column:1});bad(g,map{document:source,key_columns:[0],value_column:0.5});
+assert(T.call_order("unknown",nil)==nil,"exact names");assert(len(O.handle(map{jsonrpc:"2.0",id:1,method:"tools/list",params:map{}}).result.tools)==80,"offline80");
+print "pb_mcp_table_order_pass tools=2";
