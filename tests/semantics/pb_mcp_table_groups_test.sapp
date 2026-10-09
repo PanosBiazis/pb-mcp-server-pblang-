@@ -1,0 +1,19 @@
+let G=import("src/table_groups.sapp");let O=import("src/offline_protocol.sapp");let F=import("src/mcp_protocol.sapp");let R=import("src/router.sapp");let REG=import("src/functional_registry.sapp");
+fn good(name,args){let before=json_stringify(args);let direct=G.call_groups(name,args);let req=map{jsonrpc:"2.0",id:1,method:"tools/call",params:map{name:name,arguments:args}};let offline=O.handle(req).result;let full=F.handle(req).value.result;assert(not offline.isError and not full.isError,"accepted");assert(direct==offline.structuredContent and direct==full.structuredContent,"route parity");assert(before==json_stringify(args),"input unchanged");assert(not direct.safe_to_log and not direct.formulas_evaluated,"privacy literal");return direct;}
+fn bad(name,args){let req=map{jsonrpc:"2.0",id:1,method:"tools/call",params:map{name:name,arguments:args}};let offline=O.handle(req);let full=F.handle(req).value;assert(map_has(offline,"result") and offline.result.isError,"offline typed error");let refused=false;if map_has(full,"error"){refused=full.error.code== -32602;} else {refused=map_has(full,"result") and full.result.isError;}assert(refused,"full typed error");assert(not str_contains(json_stringify(offline),"PRIVATE") and not str_contains(json_stringify(full),"PRIVATE"),"fixed errors");}
+let d="data_table_duplicate_groups";let c="data_table_group_counts";
+let doc=map{format:"pblang.sheet-document.v1",cells:[["k","v"],["a\u001fb","c"],["a","b\u001fc"],["a\u001fb","c"],[""," "],[" ",""]]};
+let args=map{document:doc,key_columns:[0,1],header:true};
+let dup=good(d,args);assert(dup.distinct_key_count==4 and dup.duplicate_rows==1 and dup.rows_in_duplicate_groups==2,"exact composite identity");assert(dup.groups==[map{rows:[1,3],count:2}] and not dup.contains_cell_text,"coordinates only include first");
+let counts=good(c,args);assert(counts.groups[0]==map{key:["a\u001fb","c"],count:2} and len(counts.groups)==4,"stable exact counts");counts.groups[0].key[0]="changed";counts.key_columns[0]=1;assert(doc.cells[1][0]=="a\u001fb" and args.key_columns==[0,1],"detached keys and column metadata");
+let reverse=good(c,map{document:doc,key_columns:[1,0],header:true});assert(reverse.groups[0].key==["c","a\u001fb"],"caller key order");
+let header=map{format:doc.format,cells:[["h"]]};assert(good(d,map{document:header,key_columns:[0],header:true}).groups==[],"header-only duplicates empty");assert(good(c,map{document:header,key_columns:[0],header:true}).rows_checked==0,"header-only counts empty");
+let rows=[];for i 32{push(rows,[str(i)]);}assert(good(c,map{document:map{format:doc.format,cells:rows},key_columns:[0]}).distinct_key_count==32,"32 distinct groups supported");
+for name in G.implemented_tools(){
+ assert(R.multi_user_classification(name)=="stateless" and R.required_permission(name)=="tools.read","read policy");assert(REG.classify(name,true).status=="complete","registry");
+ for columns in [[],[0,0],[2],[-1],[0.5],[true],["0"],nil]{bad(name,map{document:doc,key_columns:columns});}
+ bad(name,map{document:doc,key_columns:[0],PRIVATE:"value"});bad(name,map{document:doc,key_columns:[0],header:nil});bad(name,map{document:doc});
+ bad(name,map{document:map{format:doc.format,cells:[["a"],[]]},key_columns:[0]});
+}
+assert(len(O.handle(map{jsonrpc:"2.0",id:1,method:"tools/list",params:map{}}).result.tools)==78,"offline discovery78");
+print "pb_mcp_table_groups_pass tools=2";
