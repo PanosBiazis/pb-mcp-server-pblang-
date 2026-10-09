@@ -1,3 +1,7 @@
+## Named column projection and simultaneous rename
+
+Offline0.23.0 adds `data_table_project_columns`: exact header-name selection, caller-ordered columns and simultaneous renaming with ambiguity/collision rejection. The bounded profile now exposes81 tools; all80 previous descriptors remain unchanged. Output byte limits include renamed headers, and caller text remains private (`safe_to_log:false`). See [the contract](TABLE_COLUMNS.md). Earlier versioned sections below retain historical evidence.
+
 ## Typed table ordering and exact integer groups
 
 Offline0.22.0 adds `data_table_sort_rows` and `data_table_group_integer_stats`, bringing the bounded offline profile to80 tools. Existing78 descriptors are unchanged. Explicit multi-key stable sorting and composite-key integer count/sum/min/max preserve literal caller data; numeric cells use strict signed integers up to1e9. See [the full contract](TABLE_ORDER.md) for limits, privacy, examples and verification boundaries.
