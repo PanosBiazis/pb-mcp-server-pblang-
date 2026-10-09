@@ -45,7 +45,7 @@ Verification sources:
   source immutability, detached selection, header behavior, policy and rejection.
 - `tests/transport/test_table_review_full.sapp`: real full and offline stdio,
   independent Python oracle (test-only), Unicode, formula text, limits, malformed
-  input and recovery; source-hidden candidate and previous74 descriptors equality.
+  input and recovery; source-hidden candidate and previous-profile descriptors equality.
 - `examples/table_review.sapp`: directly runnable PBLang usage.
 
 Production implementation is PBLang. Existing Python transport/build boundaries
