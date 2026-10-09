@@ -1,3 +1,7 @@
+## Typed table ordering and exact integer groups
+
+Offline0.22.0 adds `data_table_sort_rows` and `data_table_group_integer_stats`, bringing the bounded offline profile to80 tools. Existing78 descriptors are unchanged. Explicit multi-key stable sorting and composite-key integer count/sum/min/max preserve literal caller data; numeric cells use strict signed integers up to1e9. See [the full contract](TABLE_ORDER.md) for limits, privacy, examples and verification boundaries.
+
 # Capability evidence, not a single tool total
 
 Cycle25 source basis: `52f26aae31f978d6ca0dce6b04ed50f176aab13d` (2026-10-09).
