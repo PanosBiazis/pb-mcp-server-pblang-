@@ -301,3 +301,5 @@ The 0.18.0 profile adds existing [JSON structure and literal first-line header p
 The 0.19.0 profile adds two new [caller-data comparisons](DATA_COMPARISON.md): typed JSON path differences and positional numeric tolerance checks, with complete counts and bounded detail output.
 
 The 0.20.0 profile adds two [literal table review tools](TABLE_REVIEW.md): advisory quality coordinates and detached explicit row selection. The prior74 descriptors remain unchanged; qualification and activation are separate.
+
+The 0.21.0 profile adds two [exact composite-key table tools](TABLE_GROUPS.md): duplicate group coordinates and complete deterministic key counts. The prior76 descriptors are unchanged; source delivery and activation remain separate.
