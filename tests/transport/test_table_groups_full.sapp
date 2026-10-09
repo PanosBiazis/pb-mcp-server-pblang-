@@ -1,0 +1,110 @@
+// Executable protocol acceptance; independent Python tuple oracle is test-only.
+let boundary_language="python";export boundary_language;
+@python {
+import importlib.util,json,os,random,signal,subprocess,sys
+from pathlib import Path
+root=Path(sys.argv[1]).resolve();binary=Path(sys.argv[2]).resolve();mode=sys.argv[3]
+names=('data_table_duplicate_groups','data_table_group_counts')
+messages=[];expected={};invalid=[]
+def doc(cells):return dict(format='pblang.sheet-document.v1',cells=cells)
+def call(name,args,want=None,bad=False):
+ rid=len(messages)+1
+ messages.append(dict(jsonrpc='2.0',id=rid,method='tools/call',params=dict(name=name,arguments=args)))
+ if bad:invalid.append(rid)
+ else:expected[rid]=(name,want)
+ return rid
+def oracle(name,cells,columns,header):
+ groups={}
+ for row in range(int(header),len(cells)):
+  key=tuple(cells[row][column] for column in columns)
+  groups.setdefault(key,[]).append(row)
+ duplicate=[rows for rows in groups.values() if len(rows)>1]
+ counts=name=='data_table_group_counts'
+ entries=([dict(key=list(key),count=len(rows)) for key,rows in groups.items()] if counts else [dict(rows=rows,count=len(rows)) for rows in duplicate])
+ return dict(format='pb_mcp.'+name+'.v1',groups=entries,rows_checked=len(cells)-int(header),distinct_key_count=len(groups),returned_group_count=len(entries),duplicate_group_count=len(duplicate),duplicate_rows=sum(len(rows)-1 for rows in duplicate),rows_in_duplicate_groups=sum(map(len,duplicate)),key_columns=list(columns),header=header,index_base=0,group_order='first_occurrence',matching='exact_string_tuple',normalization='none',contains_cell_text=counts,contains_headers=False,safe_to_log=False,formulas_evaluated=False,network_used=False,native_pblang=True,data_source='caller_supplied',effects_performed=False,model_loaded=False,automatic_deletion=False)
+fixtures=[
+ ([['']], [0], False),
+ ([['header']], [0], True),
+ ([['same'],['same'],['other'],['same']], [0], True),
+ ([['a','x'],['b','y'],['a','x'],['b','y'],['a','z']], [0,1], False),
+ ([['a\x1fb','c'],['a','b\x1fc'],['a\x1fb','c'],['a','b\x1fc']], [0,1], False),
+ ([[''],[' '],[''],['\t'],[' '],['\n']], [0], False),
+ ([['é'],['e\u0301'],['É'],['é'],['=1+2'],['3'],['=1+2']], [0], False),
+ ([['a','unused','1'],['a','changed','1'],['b','unused','2'],['a','unused','2']], [2,0], False),
+ ([[str(i)] for i in range(32)], [0], False),
+ ([[str(i)] for i in range(32)], [0], True),
+ ([['é'*128]*8]*4, list(reversed(range(8))), False),
+ ([['x'*32]*8]*32, [7,0], True),
+ ([['\x01'*256]*8]*4, [0,7], False),
+]
+rng=random.Random(25)
+for _ in range(6):
+ fixtures.append(([[rng.choice(['',' ','a','A','é','e\u0301','=1+2','0','\x1f']) for _ in range(3)] for _ in range(12)],[2,0],bool(rng.randrange(2))))
+for cells,columns,header in fixtures:
+ for name in names:call(name,dict(document=doc(cells),key_columns=columns,header=header),oracle(name,cells,columns,header))
+base=doc([['h','v'],['a','1'],['a','1']])
+invalid_docs=[None,{},dict(format='PRIVATE_FORMAT',cells=[['x']]),dict(format=base['format'],cells=[['x']],PRIVATE_FIELD='PRIVATE_VALUE'),doc([]),doc([[]]),doc([['a'],[]]),doc([['a'],['b','c']]),doc([[None]]),doc([[True]]),doc([[1]]),doc([['PRIVATE\x00']]),doc([['é'*129]]),doc([['x']]*33),doc([['x']*9]),doc([['x'*256]*8]*5)]
+for name in names:
+ for document in invalid_docs:call(name,dict(document=document,key_columns=[0]),bad=True)
+ for columns in [[],[0,0],[0,-0.0],[2],[-1],[0.5],[True],['0'],None,0,{},list(range(9))]:call(name,dict(document=base,key_columns=columns),bad=True)
+ for args in [dict(document=base,key_columns=[0],header=None),dict(document=base,key_columns=[0],header=1),dict(document=base,key_columns=[0],PRIVATE_FIELD='PRIVATE_VALUE'),dict(document=base),dict(key_columns=[0]),{},dict(document=base,key_columns=[0],indices=[1]),dict(document=base,key_columns=[0],PRIVATE_FIELD='PRIVATE_'+'x'*65536)]:call(name,args,bad=True)
+ # A successful call after all malformed requests proves the stream remains usable.
+ call(name,dict(document=base,key_columns=[1,0]),oracle(name,base['cells'],[1,0],False))
+ # Negative zero denotes column zero; numeric equality also forbids [0,-0.0].
+ call(name,dict(document=base,key_columns=[-0.0]),oracle(name,base['cells'],[0],False))
+client=None;old=None;child=None;hidden=None;baseline_equal=False;source_restored=False
+summary=None
+try:
+ if mode=='offline':
+  helper=Path(sys.argv[4]);sys.path.insert(0,str(helper));release=Path(sys.argv[5]);baseline=Path(sys.argv[6])
+  spec=importlib.util.spec_from_file_location('client',helper/'verify_source_graph.py');m=importlib.util.module_from_spec(spec);spec.loader.exec_module(m)
+  hidden=root/'table-groups-test-source-hidden';assert not hidden.exists();(root/'src').rename(hidden)
+  client=m.Client(release)
+  assert client.rpc('initialize',dict(protocolVersion='2025-06-18'))['result']['serverInfo']['version']=='0.21.0'
+  listed=client.rpc('tools/list',{})['result']['tools'];assert len(listed)==78 and len({t['name'] for t in listed})==78
+  old=m.Client(baseline)
+  try:
+   old.rpc('initialize',dict(protocolVersion='2025-06-18'));prior=old.rpc('tools/list',{})['result']['tools'];assert len(prior)==76
+   assert {t['name']:t for t in listed if t['name'] not in names}=={t['name']:t for t in prior};baseline_equal=True
+  finally:
+   old.close();old=None
+  replies={req['id']:client.rpc(req['method'],req['params']) for req in messages}
+  assert client.rpc('ping',{})['result']=={}
+ else:
+  assert mode=='full',mode
+  flags=['--deny-exec','--deny-ffi','--deny-net','--deny-fs','--deny-http','--deny-sqlite','--deny-spawn','--deny-gfx','--deny-env','--allow-import']
+  child=subprocess.Popen([str(binary),'run','tests/fixtures/runtime_policy_stdio.sapp',*flags],cwd=root,env={},stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True,start_new_session=True)
+  out,err=child.communicate(''.join(json.dumps(message)+'\n' for message in messages),timeout=60)
+  assert child.returncode==0,(child.returncode,err[:500])
+  rows=[json.loads(line) for line in out.splitlines()];assert len(rows)==len(messages)
+  replies={row['id']:row for row in rows};assert len(replies)==len(messages)
+ for rid,(name,want) in expected.items():
+  row=replies[rid]['result'];assert row['isError'] is False,(rid,row)
+  actual=row['structuredContent'];assert actual==want,(rid,name,actual,want)
+  assert len(json.dumps(actual,ensure_ascii=False,separators=(',',':')).encode('utf-8'))<=65536
+ for rid in invalid:
+  reply=replies[rid]
+  if mode=='offline':assert reply['result']==dict(isError=True,content=[dict(type='text',text='Invalid or unsupported tool input')]),(rid,reply)
+  elif 'error' in reply:assert reply['error']==dict(code=-32602,message='tools/call refused: Invalid table grouping arguments'),(rid,reply)
+  else:
+   result=reply['result'];assert result['isError'] is True and isinstance(result['content'],list) and result['content'],(rid,reply)
+  assert 'PRIVATE' not in json.dumps(reply),(rid,reply)
+  assert len(json.dumps(reply,ensure_ascii=False).encode('utf-8'))<=65536
+ summary=dict(passed=True,mode=mode,tool_calls=len(messages),positive=len(expected),negative=len(invalid),old76_descriptors_equal=baseline_equal,source_hidden=mode=='offline',oracle='Independent Python exact tuple keys and insertion-ordered grouping',post_error_recovery=True)
+finally:
+ try:
+  try:
+   if old is not None:old.close()
+  finally:
+   if client is not None:client.close()
+ finally:
+  try:
+   if child is not None and child.poll() is None:
+    os.killpg(child.pid,signal.SIGKILL);child.communicate(timeout=5)
+  finally:
+   if hidden is not None and hidden.exists():hidden.rename(root/'src')
+   source_restored=(root/'src').is_dir() and (hidden is None or not hidden.exists())
+assert source_restored
+summary['source_restored']=source_restored
+print(json.dumps(summary))
+}
