@@ -1,3 +1,8 @@
+## Exact-header row append
+
+Offline 0.24.0 adds `data_table_append_rows`: concatenate two literal Sheets with identical ordered headers, retain one header, preserve row order and duplicates, and return detached rows. The bounded source profile exposes 82 tools. Both inputs together are limited to 8,192 UTF-8 cell bytes and the result to 32 rows including the header. Caller cells and headers remain private (`safe_to_log:false`). See [the contract](TABLE_APPEND.md). Source delivery and candidate verification do not activate an installed client.
+
+
 ## Named column projection and simultaneous rename
 
 Offline0.23.0 adds `data_table_project_columns`: exact header-name selection, caller-ordered columns and simultaneous renaming with ambiguity/collision rejection. The bounded profile now exposes81 tools; all80 previous descriptors remain unchanged. Output byte limits include renamed headers, and caller text remains private (`safe_to_log:false`). See [the contract](TABLE_COLUMNS.md). Earlier versioned sections below retain historical evidence.
