@@ -37,7 +37,7 @@ class OfflineReleaseTests(unittest.TestCase):
                 release = root / "first"
                 manifest = (release / "SHA256.json").read_bytes()
                 inventory = json.loads(manifest)
-                self.assertEqual(len(inventory), 85)
+                self.assertEqual(len(inventory), 87)
                 self.assertEqual(set(inventory) | {"SHA256.json"},
                                  {p.relative_to(release).as_posix() for p in release.rglob("*") if p.is_file()})
                 lock = tomllib.loads((release / "pblang.lock").read_text())
@@ -71,7 +71,7 @@ class SensoryTransportTests(unittest.TestCase):
                 source.rename(hidden)
                 client = clients.Client(release)
                 tools = client.rpc("tools/list", {})["result"]["tools"]
-                self.assertEqual(len(tools), 82)
+                self.assertEqual(len(tools), 83)
                 descriptor = next(t for t in tools if t["name"] == "sensory_series_review")
                 self.assertFalse(descriptor["inputSchema"]["additionalProperties"])
                 def request(document):
@@ -125,9 +125,9 @@ class AgentKnowledgeTransportTests(unittest.TestCase):
             try:
                 first = clients.Client(release); second = clients.Client(release)
                 init = first.rpc("initialize", {"protocolVersion": "2025-06-18"})["result"]
-                self.assertEqual(init["serverInfo"]["version"], "0.24.0")
+                self.assertEqual(init["serverInfo"]["version"], "0.25.0")
                 listing = first.rpc("tools/list", {})["result"]["tools"]
-                self.assertEqual(len(listing), 82)
+                self.assertEqual(len(listing), 83)
                 entries = {x["name"]: x for x in listing}
                 for name in ("ai_memory_put", "ai_memory_forget", "ai_memory_clear"):
                     self.assertFalse(entries[name]["annotations"]["readOnlyHint"])
@@ -285,9 +285,9 @@ class ResearchWindowsTransportTests(unittest.TestCase):
                 client = client_module.Client(release)
                 try:
                     initialized = client.rpc("initialize", {"protocolVersion": "2025-06-18"})["result"]
-                    self.assertEqual(initialized["serverInfo"]["version"], "0.24.0")
+                    self.assertEqual(initialized["serverInfo"]["version"], "0.25.0")
                     listed = client.rpc("tools/list", {})["result"]["tools"]
-                    self.assertEqual(len(listed), 82)
+                    self.assertEqual(len(listed), 83)
                     descriptors = [x for x in listed if x["name"] == "research_windows_review"]
                     self.assertEqual(len(descriptors), 1)
                     schema = descriptors[0]["inputSchema"]
@@ -580,9 +580,9 @@ class TurnBudgetTransportTests(unittest.TestCase):
                 self.assertEqual(result["id"], identifier); return result
             def call(args):
                 return rpc("tools/call", dict(name="ai_turn_budget", arguments=args))["result"]
-            self.assertEqual(rpc("initialize", dict(protocolVersion="2025-06-18"))["result"]["serverInfo"]["version"], "0.24.0")
+            self.assertEqual(rpc("initialize", dict(protocolVersion="2025-06-18"))["result"]["serverInfo"]["version"], "0.25.0")
             listed = rpc("tools/list", {})["result"]["tools"]
-            self.assertEqual(len(listed), 82)
+            self.assertEqual(len(listed), 83)
             self.assertEqual(sum(t["name"] == "ai_turn_budget" for t in listed), 1)
             prices = dict(input=2, output=5, cache_read=1, cache_write=3)
             tokens = dict(input=10, output=4, cache_read=6, cache_write=2)
@@ -650,7 +650,7 @@ class VectorCancellationTransportTests(unittest.TestCase):
                     nonlocal calls
                     calls += 1; return client.call(name, args)
                 listing = client.rpc("tools/list", {})["result"]["tools"]
-                self.assertEqual(len(listing), 82)
+                self.assertEqual(len(listing), 83)
                 query = [1, 1, 1]
                 items = [dict(id="orthogonal", vector=[1, -1, 0]),
                          dict(id="positive", vector=[1, 1e-17, -1]),
@@ -747,7 +747,7 @@ class CatalogSnapshotTransportTests(unittest.TestCase):
             try:
                 client=clients.Client(release)
                 tools=client.rpc("tools/list",{})["result"]["tools"]
-                self.assertEqual(len(tools),82)
+                self.assertEqual(len(tools),83)
                 request=dict(protocol_version="2025-06-18",pages=[dict(
                     request=dict(jsonrpc="2.0",id=1,method="tools/list"),
                     response=dict(jsonrpc="2.0",id=1,result=dict(tools=tools)))],
@@ -755,7 +755,7 @@ class CatalogSnapshotTransportTests(unittest.TestCase):
                 result=client.call("mcp_catalog_snapshot_review",request)
                 self.assertFalse(result["isError"])
                 report=result["structuredContent"]
-                self.assertEqual(report["tool_count"],82)
+                self.assertEqual(report["tool_count"],83)
                 self.assertEqual(report["missing_required"],["synthetic-missing"])
                 self.assertFalse(report["safe_to_log"])
                 request["pages"][0]["response"]["result"]["nextCursor"]="PRIVATE_SNAPSHOT_CANARY"
@@ -779,7 +779,7 @@ class CatalogChangesTransportTests(unittest.TestCase):
             try:
                 client=clients.Client(release)
                 tools=client.rpc("tools/list",{})["result"]["tools"]
-                self.assertEqual(len(tools),82)
+                self.assertEqual(len(tools),83)
                 before=dict(protocol_version="2025-06-18",pages=[dict(
                     request=dict(jsonrpc="2.0",id=1,method="tools/list"),
                     response=dict(jsonrpc="2.0",id=1,result=dict(tools=tools)))])
@@ -890,7 +890,7 @@ class ClientAcceptanceTransportTests(unittest.TestCase):
                 probe=clients.Client(release)
                 self.assertEqual(probe.rpc("initialize",dict(protocolVersion="2025-06-18"))["result"]["protocolVersion"],"2025-06-18")
                 listing_id=probe.identifier+1;listing=probe.rpc("tools/list",{})
-                self.assertEqual(len(listing["result"]["tools"]),82)
+                self.assertEqual(len(listing["result"]["tools"]),83)
                 good=dict(query="target",documents=[dict(id="probe",title="Guide",text="prefix TARGET end")],top_k=1,context_chars=6,excerpt_mode="query_window")
                 positive=probe.call("ai_rag_context",good);calls+=1
                 self.assertEqual(positive["structuredContent"]["results"][0]["text"],"TARGET")
@@ -927,7 +927,7 @@ class ClientAcceptanceTransportTests(unittest.TestCase):
                 self.assertEqual(capped["error"],dict(code=-32603,message="Offline response exceeds output limit"))
                 self.assertEqual(client.rpc("ping",{})["result"],{})
                 self.assertTrue(review(args)["structuredContent"]["ready"])
-                type(self).verified=dict(package=package,tool_calls=calls,protocol_calls=6,source_hidden=True,probe_closed_before_review=True,descriptors=82,post_error_recovery=True,response_cap_recovery=True)
+                type(self).verified=dict(package=package,tool_calls=calls,protocol_calls=6,source_hidden=True,probe_closed_before_review=True,descriptors=83,post_error_recovery=True,response_cap_recovery=True)
             finally:
                 if probe is not None:probe.close()
                 if client is not None:client.close()
@@ -949,7 +949,7 @@ class MemoryPreconditionTransportTests(unittest.TestCase):
                     nonlocal protocol_calls
                     protocol_calls+=1;return client.rpc(method,args)
                 for client in [first,second]:self.assertEqual(rpc(client,"initialize",dict(protocolVersion="2025-06-18"))["result"]["protocolVersion"],"2025-06-18")
-                listing=rpc(first,"tools/list",{})["result"]["tools"];self.assertEqual(len(listing),82)
+                listing=rpc(first,"tools/list",{})["result"]["tools"];self.assertEqual(len(listing),83)
                 for name in ["ai_memory_put","ai_memory_forget"]:
                     descriptor=next(t for t in listing if t["name"]==name)
                     self.assertIn("expected_text",descriptor["inputSchema"]["properties"])
@@ -1001,7 +1001,7 @@ class MemoryPreconditionTransportTests(unittest.TestCase):
                 self.assertEqual(rpc(first,"initialize",dict(protocolVersion="2025-06-18"))["result"]["protocolVersion"],"2025-06-18")
                 self.assertEqual(good("status",dict(namespace="guard"))["record_count"],0)
                 self.assertEqual(rpc(first,"ping",{})["result"],{})
-                type(self).verified=dict(package=package,tool_calls=calls,protocol_calls=protocol_calls,source_hidden=True,descriptors=82,negative_cases=len(invalid)+1,post_error_recovery=True,second_worker_empty=True,reconnected_worker_empty=True)
+                type(self).verified=dict(package=package,tool_calls=calls,protocol_calls=protocol_calls,source_hidden=True,descriptors=83,negative_cases=len(invalid)+1,post_error_recovery=True,second_worker_empty=True,reconnected_worker_empty=True)
             finally:
                 if second is not None:second.close()
                 if first is not None:first.close()
@@ -1025,7 +1025,7 @@ class OfflineTextTransportTests(unittest.TestCase):
                 client=clients.Client(release)
                 self.assertEqual(client.rpc("initialize",dict(protocolVersion="2025-06-18"))["result"]["protocolVersion"],"2025-06-18")
                 catalog=client.rpc("tools/list",{})["result"]["tools"]
-                self.assertEqual(len(catalog),82);self.assertEqual(len({d["name"] for d in catalog}),82)
+                self.assertEqual(len(catalog),83);self.assertEqual(len({d["name"] for d in catalog}),83)
                 def call(name,args):
                     nonlocal calls
                     calls+=1;return client.call(name,args)
@@ -1068,7 +1068,7 @@ class OfflineTextTransportTests(unittest.TestCase):
                 self.assertEqual(client.rpc("ping",{})["result"],{})
                 good("compress_dedent",dict(text="  final\n    pass"),dict(value="final\n  pass"))
                 legacy=call("ai_memory_status",dict(namespace="text_probe"));self.assertFalse(legacy["isError"]);self.assertEqual(legacy["structuredContent"]["record_count"],0)
-                type(self).verified=dict(package=package,tool_calls=calls,protocol_calls=3,new_tools=16,descriptors=82,positive_cases=positive,negative_cases=negative,source_hidden=True,host_security_module_absent=True,post_error_recovery=True,legacy_memory_positive=True)
+                type(self).verified=dict(package=package,tool_calls=calls,protocol_calls=3,new_tools=16,descriptors=83,positive_cases=positive,negative_cases=negative,source_hidden=True,host_security_module_absent=True,post_error_recovery=True,legacy_memory_positive=True)
             finally:
                 if client is not None:client.close()
                 hidden.rename(source)
@@ -1092,9 +1092,9 @@ class OfflineKeywordContextTests(unittest.TestCase):
                 self.assertFalse(source.exists());self.assertFalse((release/"src/security.sapp").exists())
                 client=clients.Client(release)
                 init=client.rpc("initialize",dict(protocolVersion="2025-06-18"))["result"]
-                self.assertEqual(init["serverInfo"]["version"],"0.24.0")
+                self.assertEqual(init["serverInfo"]["version"],"0.25.0")
                 catalog=client.rpc("tools/list",{})["result"]["tools"]
-                self.assertEqual(len(catalog),82);self.assertEqual(len({d["name"] for d in catalog}),82)
+                self.assertEqual(len(catalog),83);self.assertEqual(len({d["name"] for d in catalog}),83)
                 name="summarize_rank_lines_by_keywords"
                 descriptor=next(d for d in catalog if d["name"] not in {"data_compare_json","data_compare_numeric"} and d["name"]==name)
                 self.assertEqual(descriptor["inputSchema"]["required"],["text","keywords"])
@@ -1136,7 +1136,7 @@ class OfflineKeywordContextTests(unittest.TestCase):
                 for limit in [None,True,0,1.5,8193]:bad(dict(text="PRIVATE",keywords=["x"],max_chars=limit))
                 good(dict(text="parser failed\nparser parser",keywords=["parser"]))
                 self.assertEqual(client.rpc("ping",{})["result"],{})
-                type(self).verified=dict(tool_calls=calls,positive=positives,negative=negatives,source_hidden=True,installed_candidate=str(release),baseline_count=baseline_count,descriptors=82,old62_descriptors_equal=bool(baseline),oracle="independent Python ASCII token counts and stable sort",post_error_recovery=True)
+                type(self).verified=dict(tool_calls=calls,positive=positives,negative=negatives,source_hidden=True,installed_candidate=str(release),baseline_count=baseline_count,descriptors=83,old62_descriptors_equal=bool(baseline),oracle="independent Python ASCII token counts and stable sort",post_error_recovery=True)
             finally:
                 if client:client.close()
                 hidden.rename(source)
@@ -1158,8 +1158,8 @@ class OfflineSimilarityTests(unittest.TestCase):
             try:
                 self.assertFalse(source.exists());self.assertFalse((release/"src/security.sapp").exists())
                 client=clients.Client(release)
-                self.assertEqual(client.rpc("initialize",dict(protocolVersion="2025-06-18"))["result"]["serverInfo"]["version"],"0.24.0")
-                catalog=client.rpc("tools/list",{})["result"]["tools"];self.assertEqual(len(catalog),82)
+                self.assertEqual(client.rpc("initialize",dict(protocolVersion="2025-06-18"))["result"]["serverInfo"]["version"],"0.25.0")
+                catalog=client.rpc("tools/list",{})["result"]["tools"];self.assertEqual(len(catalog),83)
                 name="text_token_jaccard";entry=next(d for d in catalog if d["name"] not in {"data_compare_json","data_compare_numeric"} and d["name"]==name)
                 self.assertEqual(entry["inputSchema"]["required"],["text_a","text_b"])
                 self.assertFalse(entry["inputSchema"]["additionalProperties"])
@@ -1202,7 +1202,7 @@ class OfflineSimilarityTests(unittest.TestCase):
                     for value in values:bad(dict(text_a='PRIVATE',text_b='x',**{key:value}))
                 good(dict(text_a='parser cache',text_b='cache network'))
                 self.assertEqual(client.rpc('ping',{})['result'],{})
-                type(self).verified=dict(tool_calls=positive+negative,positive=positive,negative=negative,source_hidden=True,candidate=str(release),descriptors=82,old63_descriptors_equal=bool(baseline),machine_readable_coverage=True,greek_empty_mixed_cases=True,oracle='independent Python sets over ASCII tokens after prefix/token limits',post_error_recovery=True)
+                type(self).verified=dict(tool_calls=positive+negative,positive=positive,negative=negative,source_hidden=True,candidate=str(release),descriptors=83,old63_descriptors_equal=bool(baseline),machine_readable_coverage=True,greek_empty_mixed_cases=True,oracle='independent Python sets over ASCII tokens after prefix/token limits',post_error_recovery=True)
             finally:
                 if client:client.close()
                 hidden.rename(source)
@@ -1223,8 +1223,8 @@ class OfflineDistanceTests(unittest.TestCase):
             try:
                 self.assertFalse(source.exists());self.assertFalse((release/"src/security.sapp").exists())
                 client=clients.Client(release)
-                self.assertEqual(client.rpc("initialize",dict(protocolVersion="2025-06-18"))["result"]["serverInfo"]["version"],"0.24.0")
-                catalog=client.rpc("tools/list",{})["result"]["tools"];self.assertEqual(len(catalog),82)
+                self.assertEqual(client.rpc("initialize",dict(protocolVersion="2025-06-18"))["result"]["serverInfo"]["version"],"0.25.0")
+                catalog=client.rpc("tools/list",{})["result"]["tools"];self.assertEqual(len(catalog),83)
                 name="text_levenshtein_distance";entry=next(d for d in catalog if d["name"] not in {"data_compare_json","data_compare_numeric"} and d["name"]==name)
                 self.assertEqual(entry["inputSchema"]["required"],["a","b"])
                 self.assertFalse(entry["inputSchema"]["additionalProperties"])
@@ -1275,7 +1275,7 @@ class OfflineDistanceTests(unittest.TestCase):
                 self.assertEqual(malformed['error']['code'],-32602);self.assertNotIn('PRIVATE',json.dumps(malformed))
                 good(dict(a='recovery',b='recovery'))
                 self.assertEqual(client.rpc('ping',{})['result'],{})
-                type(self).verified=dict(tool_calls=positive+negative,positive=positive,negative=negative,source_hidden=True,candidate=str(release),descriptors=82,old64_descriptors_equal=bool(baseline),unicode_scalar_oracle=True,clipping_disclosed=True,oracle='independent Python full-matrix Unicode edit distance',post_error_recovery=True)
+                type(self).verified=dict(tool_calls=positive+negative,positive=positive,negative=negative,source_hidden=True,candidate=str(release),descriptors=83,old64_descriptors_equal=bool(baseline),unicode_scalar_oracle=True,clipping_disclosed=True,oracle='independent Python full-matrix Unicode edit distance',post_error_recovery=True)
             finally:
                 if client:client.close()
                 hidden.rename(source)
@@ -1295,8 +1295,8 @@ class OfflineLineAnalysisTests(unittest.TestCase):
             source.rename(hidden)
             try:
                 client=clients.Client(release)
-                self.assertEqual(client.rpc('initialize',dict(protocolVersion='2025-06-18'))['result']['serverInfo']['version'],'0.24.0')
-                catalog=client.rpc('tools/list',{})['result']['tools'];self.assertEqual(len(catalog),82)
+                self.assertEqual(client.rpc('initialize',dict(protocolVersion='2025-06-18'))['result']['serverInfo']['version'],'0.25.0')
+                catalog=client.rpc('tools/list',{})['result']['tools'];self.assertEqual(len(catalog),83)
                 for name in names:
                     schema=next(d['inputSchema'] for d in catalog if d['name'] not in {'data_compare_json','data_compare_numeric'} and d['name']==name);self.assertEqual(schema['required'],['text']);self.assertFalse(schema['additionalProperties'])
                 baseline=os.environ.get('PB_LINES_BASELINE','')
@@ -1345,7 +1345,7 @@ class OfflineLineAnalysisTests(unittest.TestCase):
                 bad(names[1],dict(text='PRIVATE',prefix_len=1));bad(names[2],dict(text='PRIVATE',min_occurrences=2));bad(names[0],dict(text='PRIVATE',max_groups=2))
                 for name in names:good(name,dict(text='recovery\nrecovery'))
                 self.assertEqual(client.rpc('ping',{})['result'],{})
-                type(self).verified=dict(tool_calls=sum(v['positive']+v['negative'] for v in counts.values()),counts=counts,candidate=str(release),source_hidden=True,old65_descriptors_equal=bool(baseline),descriptors=82,oracle='Independent Python Counter/ranking/Unicode scalar histogram with distinct output versus input budgets',privacy='Successful caller lines intentionally returned, safe_to_log:false; fixed errors never echo; no logging or mutation',post_error_recovery=True)
+                type(self).verified=dict(tool_calls=sum(v['positive']+v['negative'] for v in counts.values()),counts=counts,candidate=str(release),source_hidden=True,old65_descriptors_equal=bool(baseline),descriptors=83,oracle='Independent Python Counter/ranking/Unicode scalar histogram with distinct output versus input budgets',privacy='Successful caller lines intentionally returned, safe_to_log:false; fixed errors never echo; no logging or mutation',post_error_recovery=True)
             finally:
                 if client:client.close()
                 hidden.rename(source)
@@ -1362,8 +1362,8 @@ class OfflineFrequencyTests(unittest.TestCase):
             if not supplied:builder.build(release)
             source=ROOT/'src';hidden=ROOT/'frequency-test-source-hidden';self.assertFalse(hidden.exists());client=None;counts={n:dict(positive=0,negative=0) for n in names};source.rename(hidden)
             try:
-                client=clients.Client(release);self.assertEqual(client.rpc('initialize',dict(protocolVersion='2025-06-18'))['result']['serverInfo']['version'],'0.24.0')
-                catalog=client.rpc('tools/list',{})['result']['tools'];self.assertEqual(len(catalog),82)
+                client=clients.Client(release);self.assertEqual(client.rpc('initialize',dict(protocolVersion='2025-06-18'))['result']['serverInfo']['version'],'0.25.0')
+                catalog=client.rpc('tools/list',{})['result']['tools'];self.assertEqual(len(catalog),83)
                 for n in names:
                     schema=next(d['inputSchema'] for d in catalog if d['name'] not in {'data_compare_json','data_compare_numeric'} and d['name']==n);self.assertEqual(schema['required'],['text']);self.assertFalse(schema['additionalProperties'])
                 baseline=os.environ.get('PB_FREQUENCY_BASELINE','')
@@ -1401,7 +1401,7 @@ class OfflineFrequencyTests(unittest.TestCase):
                 bad(names[0],dict(text='PRIVATE',fold_case=True));bad(names[1],dict(text='PRIVATE',min_token_len=2))
                 for name in names:good(name,dict(text='recovery recovery'))
                 self.assertEqual(client.rpc('ping',{})['result'],{})
-                type(self).verified=dict(tool_calls=sum(v['positive']+v['negative'] for v in counts.values()),counts=counts,candidate=str(release),descriptors=82,old68_descriptors_equal=bool(baseline),source_hidden=True,oracle='Independent Python regex/Counter lexical frequencies with explicit shared stopword contract',max_distinct_tokens=800,privacy='Successful tokens caller-private; errors fixed; no logging or mutation',post_error_recovery=True)
+                type(self).verified=dict(tool_calls=sum(v['positive']+v['negative'] for v in counts.values()),counts=counts,candidate=str(release),descriptors=83,old68_descriptors_equal=bool(baseline),source_hidden=True,oracle='Independent Python regex/Counter lexical frequencies with explicit shared stopword contract',max_distinct_tokens=800,privacy='Successful tokens caller-private; errors fixed; no logging or mutation',post_error_recovery=True)
             finally:
                 if client:client.close()
                 hidden.rename(source)
@@ -1433,8 +1433,8 @@ class OfflineStructureTests(unittest.TestCase):
             if not supplied:builder.build(release)
             source=ROOT/'src';hidden=ROOT/'structure-test-source-hidden';self.assertFalse(hidden.exists());source.rename(hidden);client=None;baseline=os.environ.get('PB_STRUCTURE_BASELINE','')
             try:
-                client=clients.Client(release);self.assertEqual(client.rpc('initialize',dict(protocolVersion='2025-06-18'))['result']['serverInfo']['version'],'0.24.0')
-                catalog=client.rpc('tools/list',{})['result']['tools'];self.assertEqual(len(catalog),82)
+                client=clients.Client(release);self.assertEqual(client.rpc('initialize',dict(protocolVersion='2025-06-18'))['result']['serverInfo']['version'],'0.25.0')
+                catalog=client.rpc('tools/list',{})['result']['tools'];self.assertEqual(len(catalog),83)
                 for n in names:
                     schema=next(d['inputSchema'] for d in catalog if d['name'] not in {'data_compare_json','data_compare_numeric'} and d['name']==n);self.assertFalse(schema['additionalProperties']);self.assertEqual(schema['required'],['text'] if n==names[0] else ['text','delimiter'])
                 if baseline:
@@ -1488,7 +1488,7 @@ class OfflineStructureTests(unittest.TestCase):
                     counts[n]['negative']+=1;r=client.rpc('tools/call',dict(name=n,arguments='PRIVATE'));self.assertEqual(r['error']['code'],-32001);self.assertNotIn('PRIVATE',json.dumps(r))
                     counts[n]['negative']+=1;r=client.rpc('tools/call',dict(name=n,arguments=dict(text='PRIVATE',**base),PRIVATE_EXTRA=True));self.assertEqual(r['error']['code'],-32602);self.assertNotIn('PRIVATE',json.dumps(r))
                 good(j,dict(text='{"recovery":true}'));good(h,dict(text='recovery',delimiter='comma'));self.assertEqual(client.rpc('ping',{})['result'],{})
-                type(self).verified=dict(tool_calls=sum(v['positive']+v['negative'] for v in counts.values()),counts=counts,source_hidden=True,candidate=str(release),descriptors=82,old70_descriptors_equal=bool(baseline),oracle='Independent Python JSON type-tree and literal header split/budget oracles',collision_fixed=True,post_error_recovery=True,privacy='JSON keys/header labels private; JSON scalar values and later header lines excluded; fixed errors')
+                type(self).verified=dict(tool_calls=sum(v['positive']+v['negative'] for v in counts.values()),counts=counts,source_hidden=True,candidate=str(release),descriptors=83,old70_descriptors_equal=bool(baseline),oracle='Independent Python JSON type-tree and literal header split/budget oracles',collision_fixed=True,post_error_recovery=True,privacy='JSON keys/header labels private; JSON scalar values and later header lines excluded; fixed errors')
             finally:
                 if client:client.close()
                 hidden.rename(source)
@@ -1527,8 +1527,8 @@ class DataComparisonTests(unittest.TestCase):
             if not supplied:builder.build(release)
             source=ROOT/'src';hidden=ROOT/'comparison-test-source-hidden';self.assertFalse(hidden.exists());source.rename(hidden);client=None;baseline=os.environ.get('PB_COMPARISON_BASELINE','')
             try:
-                client=clients.Client(release);self.assertEqual(client.rpc('initialize',dict(protocolVersion='2025-06-18'))['result']['serverInfo']['version'],'0.24.0')
-                catalog=client.rpc('tools/list',{})['result']['tools'];self.assertEqual(len(catalog),82);self.assertEqual(len({x['name'] for x in catalog}),82)
+                client=clients.Client(release);self.assertEqual(client.rpc('initialize',dict(protocolVersion='2025-06-18'))['result']['serverInfo']['version'],'0.25.0')
+                catalog=client.rpc('tools/list',{})['result']['tools'];self.assertEqual(len(catalog),83);self.assertEqual(len({x['name'] for x in catalog}),83)
                 if baseline:
                     old=clients.Client(Path(baseline))
                     try:
@@ -1594,7 +1594,7 @@ class DataComparisonTests(unittest.TestCase):
                     counts[name]['negative']+=1;r=client.rpc('tools/call',dict(name=name,arguments=dict(baseline=[],current=[]),PRIVATE=True));self.assertEqual(r['error']['code'],-32602);self.assertNotIn('PRIVATE',json.dumps(r))
                 bad(j,dict(baseline=[],current=[],absolute_tolerance=0))
                 good(j,dict(baseline={'recovery':True},current={'recovery':True}));good(n,dict(baseline=[1],current=[1]));self.assertEqual(client.rpc('ping',{})['result'],{})
-                type(self).verified=dict(tool_calls=sum(v['positive']+v['negative'] for v in counts.values()),counts=counts,source_hidden=True,candidate=str(release),descriptors=82,old72_descriptors_equal=bool(baseline),oracle='Independent Python typed recursive diff and binary64 numeric tolerance oracles',post_error_recovery=True,privacy='No input scalar values; paths and derived errors private; fixed errors')
+                type(self).verified=dict(tool_calls=sum(v['positive']+v['negative'] for v in counts.values()),counts=counts,source_hidden=True,candidate=str(release),descriptors=83,old72_descriptors_equal=bool(baseline),oracle='Independent Python typed recursive diff and binary64 numeric tolerance oracles',post_error_recovery=True,privacy='No input scalar values; paths and derived errors private; fixed errors')
             finally:
                 if client:client.close()
                 hidden.rename(source)
