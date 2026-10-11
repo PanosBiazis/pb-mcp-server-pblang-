@@ -1,0 +1,65 @@
+let T=import("src/table_append.sapp");
+let O=import("src/offline_protocol.sapp");
+let F=import("src/mcp_protocol.sapp");
+let R=import("src/router.sapp");
+let REG=import("src/functional_registry.sapp");
+let NAME="data_table_append_rows";let positives=0;let negatives=0;
+fn doc(cells){return map{format:"pblang.sheet-document.v1",cells:cells};}
+fn good(left,right){
+    let args=map{left:doc(left),right:doc(right)};let before=json_stringify(args);
+    let direct=T.call_append(NAME,args);
+    let request=map{jsonrpc:"2.0",id:1,method:"tools/call",params:map{name:NAME,arguments:args}};
+    let offline=O.handle(request).result;let full=F.handle(request).value.result;
+    assert(not offline.isError and not full.isError,"accepted");
+    assert(direct==offline.structuredContent and direct==full.structuredContent,"route parity");
+    assert(before==json_stringify(args),"input unchanged");
+    assert(not direct.safe_to_log and not direct.effects_performed and not direct.formulas_evaluated,"private literal data");
+    positives=positives+1;return direct;
+}
+fn bad(args){
+    let direct=try map{value:T.call_append(NAME,args)} catch nil;assert(direct==nil,"direct refusal");
+    let request=map{jsonrpc:"2.0",id:1,method:"tools/call",params:map{name:NAME,arguments:args}};
+    let offline=O.handle(request);let full=F.handle(request).value;
+    assert(offline.result.isError,"offline refusal");
+    let refused=false;if map_has(full,"error"){refused=full.error.code== -32602;} else {refused=full.result.isError;}
+    assert(refused,"full refusal");
+    assert(not str_contains(json_stringify(offline),"PRIVATE") and not str_contains(json_stringify(full),"PRIVATE"),"fixed private errors");
+    negatives=negatives+1;
+}
+let merged=good([["A","B"],["=1","01"]],[["A","B"],["α",""]]);
+assert(merged.document.cells==[["A","B"],["=1","01"],["α",""]] and merged.data_rows==2,"literal append order");
+assert(merged.input_text_bytes==10 and merged.output_text_bytes==8,"both headers charged in UTF8bytes");
+for pair in [[["A"]],[["A"],["x"]]] {
+    assert(good(pair,[["A"]]).document.cells==pair,"right header-only identity");
+    assert(good([["A"]],pair).document.cells==pair,"left header-only identity");
+}
+assert(good([[" ","é","é"]],[[" ","é","é"],["=SUM(A1)","","é"]]).data_rows==1,"exact Unicode and whitespace");
+let shared=doc([["A"],["same"]]);let result=T.call_append(NAME,map{left:shared,right:shared});
+result.document.cells[0][0]="header changed";result.document.cells[1][0]="left changed";
+assert(shared.cells==[["A"],["same"]] and result.document.cells[2][0]=="same","all rows detached including repeated input");
+shared.cells[1][0]="input changed";assert(result.document.cells[2][0]=="same","input cannot mutate output");
+let left=[["A"]];for i in range(0,15){push(left,[str(i)]);}
+let right=[["A"]];for i in range(0,16){push(right,[str(i)]);}
+assert(good(left,right).data_rows==31,"32 output rows boundary");push(right,["over"]);bad(map{left:doc(left),right:doc(right)});
+let bytes_left=[["A","B"]];let bytes_right=[["A","B"]];
+while len(bytes_left)<9{push(bytes_left,[str_repeat("x",256),str_repeat("y",256)]);}
+while len(bytes_right)<8{push(bytes_right,[str_repeat("x",256),str_repeat("y",256)]);}
+push(bytes_right,[str_repeat("x",254),str_repeat("y",254)]);
+let boundary=good(bytes_left,bytes_right);assert(boundary.input_text_bytes==8192 and boundary.output_text_bytes==8190,"combined exact8192");
+bytes_right[len(bytes_right)-1][0]=str_repeat("x",255);bad(map{left:doc(bytes_left),right:doc(bytes_right)});
+good([["A"],[str_repeat("é",128)]],[["A"],[str_repeat("😀",64)]]);
+let base=doc([["A","B"],["1","2"]]);
+for cells in [[],[[]],[["A"]],[["B","A"]],[["A","B"],["jagged"]],[["A","B"],[nil,"x"]],[["A","B"],[true,"x"]],[["A","B"],[1,"x"]],[["A","B"],[map{},"x"]],[["A","B"],["PRIVATE\u0000","x"]],[["A","B"],[str_repeat("é",129),"x"]]]{
+    bad(map{left:base,right:doc(cells)});bad(map{left:doc(cells),right:base});
+}
+for header in [["","B"],["A","A"]]{bad(map{left:doc([header]),right:doc([header])});}
+for header in [["a","B"],[" A","B"],["A ","B"],["A","b"]]{bad(map{left:base,right:doc([header])});}
+bad(map{left:doc([["é"]]),right:doc([["é"]])});
+for args in [map{},map{left:base},map{right:base},map{left:base,right:base,PRIVATE_FIELD:"PRIVATE_VALUE"},map{left:nil,right:base},map{left:map{format:"PRIVATE_FORMAT",cells:[["A","B"]]},right:base},map{left:map{format:"pblang.sheet-document.v1",cells:[["A","B"]],PRIVATE_FIELD:true},right:base}]{bad(args);}
+let recovery=good([["A"],["=1"]],[["A"],["=1"]]);assert(recovery.document.cells==[["A"],["=1"],["=1"]],"duplicates retained and recovery");
+assert(R.multi_user_classification(NAME)=="stateless" and R.required_permission(NAME)=="tools.read","read policy");
+assert(REG.classify(NAME,true).status=="complete" and T.call_append("unknown",nil)==nil,"exact identity and record");
+let listed=O.handle(map{jsonrpc:"2.0",id:2,method:"tools/list",params:map{}}).result.tools;let count=0;
+for entry in listed{if entry.name==NAME{count=count+1;assert(not entry.inputSchema.additionalProperties,"closed schema");}}
+assert(count==1 and len(listed)==82,"one unique added offline descriptor");
+print json_stringify(map{test:"pb_mcp_table_append",positive:positives,negative:negatives,parity:true,detachment:true});
