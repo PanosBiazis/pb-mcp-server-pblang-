@@ -1,3 +1,11 @@
+<img src="assets/brand/icon.svg" width="80" height="80" alt="PB-MCP icon" />
+
+# pb-mcp-server for pblang
+
+<!-- repository-navigation:start -->
+[Documentation](docs) · [Examples](examples) · [Tests](tests) · [Release guide](RELEASES.md) · [Releases](https://github.com/PanosBiazis/pb-mcp-server-pblang-/releases)
+<!-- repository-navigation:end -->
+
 ## Named column projection and simultaneous rename
 
 Offline0.23.0 adds `data_table_project_columns`: exact header-name selection, caller-ordered columns and simultaneous renaming with ambiguity/collision rejection. The bounded profile now exposes81 tools; all80 previous descriptors remain unchanged. Output byte limits include renamed headers, and caller text remains private (`safe_to_log:false`). See [the contract](docs/TABLE_COLUMNS.md). Earlier versioned sections below retain historical evidence.
@@ -6,13 +14,9 @@ Offline0.23.0 adds `data_table_project_columns`: exact header-name selection, ca
 
 Offline0.22.0 adds `data_table_sort_rows` and `data_table_group_integer_stats`, bringing the bounded offline profile to80 tools. Existing78 descriptors are unchanged. Explicit multi-key stable sorting and composite-key integer count/sum/min/max preserve literal caller data; numeric cells use strict signed integers up to1e9. See [the full contract](docs/TABLE_ORDER.md) for limits, privacy, examples and verification boundaries.
 
-<img src="assets/brand/icon.svg" width="80" height="80" alt="PB-MCP icon" />
-
 
 The offline profile also includes [bounded GPS/board, touch/pen and NFC tools](docs/CONNECTIVITY_INPUT_ACCESS.md), with optional operator-owned per-client tool/target restrictions. Full-server tenant role-count metrics are separate; SSO and physical NFC/pen adapters are not claimed.
 The local offline profile now includes four [bounded native archive tools](docs/ARCHIVE_TOOLS.md): standard ZIP packing, full verification/listing, unpacking to named bytes and inert byte previews. No implicit filesystem effects.
-
-# pb-mcp-server for pblang
 
 The local offline package **0.23.0** exposes **81 tools**, including bounded helpers for people and language-model agents:
 
