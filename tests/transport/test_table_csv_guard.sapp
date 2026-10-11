@@ -1,0 +1,48 @@
+// Test-only instrumentation observes map_keys without changing production behavior.
+let boundary_language="python";export boundary_language;
+@python {
+import hashlib,json,subprocess,sys
+from pathlib import Path
+root=Path(sys.argv[1]).resolve();binary=Path(sys.argv[2]).resolve()
+source=(root/'src/table_csv.sapp').read_text()
+assert 'map_keys(args)' in source
+# Count every argument-key enumeration, including any future admission check.
+observer='let _key_enumerations=0;\nfn _observed_keys(value){_key_enumerations=_key_enumerations+1;return map_keys(value);}\nfn observed_enumerations(){return _key_enumerations;}\nexport observed_enumerations;\n'
+instrumented=observer+source.replace('map_keys(args)','_observed_keys(args)')
+module=root/'tools/csv_guard_module_tmp.sapp';probe=root/'tools/csv_guard_probe_tmp.sapp'
+assert not module.exists() and not probe.exists()
+test='''
+let T=import("tools/csv_guard_module_tmp.sapp");
+assert(len(map{})==0 and len(map{text:"a"})==1 and len(map{text:"a",delimiter:","})==2 and len(map{text:"a",delimiter:",",extra:1})==3,"actual map cardinality");
+for args in [nil,true,1,"PRIVATE",[],map{text:"a",delimiter:",",extra:"PRIVATE"}] {
+    assert((try T.call_csv("data_table_from_csv",args) catch nil)==nil,"invalid direct args refuse");
+    assert(T.observed_enumerations()==0,"refusal precedes map_keys");
+}
+let wide=map{text:"a",delimiter:","};for i in range(0,4096){wide["PRIVATE_"+str(i)]="PRIVATE_VALUE";}
+assert(len(wide)==4098,"wide map cardinality");
+assert((try T.call_csv("data_table_from_csv",wide) catch nil)==nil,"wide direct args refuse");
+assert(T.observed_enumerations()==0,"wide refusal precedes enumeration regardless of serialized size");
+assert(T.call_csv("data_table_from_csv",map{text:"a"}).document.cells==[["a"]],"one-key accepted");
+assert(T.observed_enumerations()==1,"instrumentation observes valid enumeration");
+assert(T.call_csv("data_table_from_csv",map{text:"a",delimiter:","}).document.cells==[["a"]],"two-key accepted");
+assert(T.observed_enumerations()==2,"two-key control observed");
+print "map_cardinality_before_enumeration_pass";
+'''
+try:
+ module.write_text(instrumented);probe.write_text(test)
+ flags=['--deny-'+x for x in ['exec','ffi','net','fs','http','sqlite','spawn','gfx','env']]+['--allow-import']
+ p=subprocess.run([str(binary),'run',str(probe),*flags],cwd=root,env={},capture_output=True,text=True,timeout=60)
+ assert p.returncode==0 and p.stdout.strip()=='map_cardinality_before_enumeration_pass',(p.returncode,p.stdout,p.stderr)
+ # A negative control restores the old admission expression in the temporary copy.
+ assert 'len(args)>2' in instrumented
+ module.write_text(instrumented.replace('len(args)>2','len(_observed_keys(args))>2',1))
+ old=subprocess.run([str(binary),'run',str(probe),*flags],cwd=root,env={},capture_output=True,text=True,timeout=60)
+ assert old.returncode!=0 and 'refusal precedes map_keys' in old.stderr,(old.returncode,old.stdout,old.stderr)
+ print(json.dumps(dict(passed=True,runtime_sha256=hashlib.sha256(binary.read_bytes()).hexdigest(),
+  production_module_sha256=hashlib.sha256(source.encode()).hexdigest(),wide_map_entries=4098,
+  rejected_enumerations=0,valid_controls_enumerations=2,non_map_short_circuit=True,old_admission_negative_control_rejected=True,
+  instrumentation='Only map_keys(args) calls routed through a counting pass-through function in temporary module copy')))
+finally:
+ for p in [module,probe]:
+  if p.exists():p.unlink()
+}

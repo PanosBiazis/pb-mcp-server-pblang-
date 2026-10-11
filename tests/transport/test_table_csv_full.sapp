@@ -1,0 +1,124 @@
+// Independent expected cells and Python CSV writer fixtures; actual full/offline wire.
+let boundary_language="python";export boundary_language;
+@python {
+import csv,io,json,os,random,signal,subprocess,sys,importlib.util
+from pathlib import Path
+root=Path(sys.argv[1]).resolve();binary=Path(sys.argv[2]).resolve();mode=sys.argv[3]
+name='data_table_from_csv';messages=[];expected={};invalid=[];labels={}
+def encoded(value):return json.dumps(value,ensure_ascii=False,sort_keys=True,separators=(',',':')).encode()
+def oracle(cells,delimiter):
+ return dict(format='pb_mcp.data_table_from_csv.v1',document=dict(format='pblang.sheet-document.v1',cells=cells),
+  row_count=len(cells),column_count=len(cells[0]),output_text_bytes=sum(len(x.encode()) for row in cells for x in row),
+  delimiter=delimiter,header_inferred=False,types_inferred=False,formulas_evaluated=False,normalization='none',
+  contains_cell_text=True,safe_to_log=False,native_pblang=True,data_source='caller_supplied',
+  effects_performed=False,network_used=False,model_loaded=False,automatic_deletion=False)
+def call(args,want=None,bad=False,label=''):
+ rid=len(messages)+1;messages.append(dict(jsonrpc='2.0',id=rid,method='tools/call',params=dict(name=name,arguments=args)));labels[rid]=label
+ if bad:invalid.append(rid)
+ else:expected[rid]=want
+def good(label,text,cells,delimiter=None):
+ args=dict(text=text)
+ if delimiter is not None:args['delimiter']=delimiter
+ call(args,oracle(cells,delimiter or ','),label=label)
+def written(cells,delimiter):
+ stream=io.StringIO(newline='');csv.writer(stream,delimiter=delimiter,lineterminator='\r\n',quoting=csv.QUOTE_ALL).writerows(cells)
+ return stream.getvalue()
+for label,text,cells in [
+ ('default','a,b\r\n001,=SUM(A1)\n',[['a','b'],['001','=SUM(A1)']]),
+ ('duplicate_empty_headers','a,a\n, ',[['a','a'],['',' ']]),
+ ('blank_records','\n\n',[[''],['']]),('quoted_empty','""',[['']]),
+ ('trailing_separator','a,\n,b',[['a',''],['','b']]),
+ ('blank_lines',' \n\nend\n',[[' '],[''],['end']]),
+ ('escaped_quotes','"say ""hi""","comma,here"',[['say "hi"','comma,here']]),
+ ('embedded_lines','"a\nb","c\r\nd\re"',[['a\nb','c\r\nd\re']]),
+ ('one_bom','\ufeffa,b',[['a','b']]),('second_bom','\ufeff\ufeffa',[['\ufeffa']]),
+ ('quoted_bom','"\ufeffa"',[['\ufeffa']]),('bom_record','\ufeff\n',[['']]),
+ ('literal','001,true,=cmd(),+1,-2,@x,Ελληνικά,😀',[['001','true','=cmd()','+1','-2','@x','Ελληνικά','😀']]),
+ ('unicode_forms','é,e\u0301,É',[['é','e\u0301','É']]),
+ ('256_utf8_bytes','é'*128,[['é'*128]]),('256_emoji_bytes','😀'*64,[['😀'*64]]),
+ ('256_decoded_quotes','"'+'""'*256+'"',[['"'*256]]),
+ ('32_by_8',('a,b,c,d,e,f,g,h\r\n')*32,[list('abcdefgh') for _ in range(32)]),
+ ('8192_bytes',('x'*256+'\n')*32,[['x'*256] for _ in range(32)]),
+ ('8192_control_bytes',('\x01'*256+'\n')*32,[['\x01'*256] for _ in range(32)])]:
+ good(label,text,cells)
+good('semicolon','a;"b;c"\r\n1;2',[['a','b;c'],['1','2']],';')
+good('tab','a\t"b\tc"\n1\t2',[['a','b\tc'],['1','2']],'\t')
+rng=random.Random(12025)
+for index in range(24):
+ width=rng.randrange(1,9);height=rng.randrange(1,20);delimiter=rng.choice([',',';','\t'])
+ cells=[[rng.choice(['',' ','01','é','e\u0301','😀','=A1','a,b','a;b','a\tb','a\nb','a\rb','say "hi"','\x1f']) for _ in range(width)] for _ in range(height)]
+ good('writer_seeded_'+str(index),written(cells,delimiter),cells,delimiter)
+for index,text in enumerate(['','\ufeff','"PRIVATE','PRIVATE"x','"PRIVATE"x','"PRIVATE" ','x\r','x\ry',
+ 'a,b\nx','a,b\n\n','PRIVATE\x00','"PRIVATE\x00"','a,b,c,d,e,f,g,h,i','x\n'*33,'x'*257,'é'*129,'😀'*65,
+ '"'+'""'*257+'"','x'*65537,'é'*32769,('x'*256+',\n')*31+'x'*256+',x','\x01'*12000]):
+ call(dict(text=text),bad=True,label='invalid_csv_'+str(index))
+for value in [None,False,True,1,[],{}]:call(dict(text=value),bad=True,label='invalid_text_type')
+for delimiter in ['', '||',' ','\r','\n',None,True,1,[],{},'PRIVATE']:
+ call(dict(text='a',delimiter=delimiter),bad=True,label='invalid_delimiter')
+for args in [None,[],True,1,{},dict(delimiter=','),dict(text='a',PRIVATE_KEY='PRIVATE_VALUE'),
+ dict(text='a',delimiter=',',extra=1),dict(text='a',PRIVATE_KEY='PRIVATE_'+'x'*65536)]:
+ call(args,bad=True,label='closed_args')
+# Independent reviewed fixtures supplied by the coordinating task; data only.
+reviewed=json.loads((root/'tests/fixtures/table_csv_reviewed.json').read_text())
+for fixture in reviewed:
+ call(fixture['arguments'],oracle(fixture['expected_cells'],fixture['arguments'].get('delimiter',',')) if fixture['expected_accept'] else None,
+      bad=not fixture['expected_accept'],label=fixture['id'])
+overflow=[['x'*32 for _ in range(8)] for _ in range(32)];overflow[-1][-1]+='x'
+assert sum(len(x) for row in overflow for x in row)==8193
+call(dict(text=written(overflow,',')),bad=True,label='8193_bytes_valid32by8_shape')
+good('post_error_recovery','PRIVATE_LITERAL',[['PRIVATE_LITERAL']])
+client=None;child=None;hidden=None;summary=None;worker_pids=[]
+try:
+ if mode=='offline':
+  helpers=Path(sys.argv[4]);release=Path(sys.argv[5]);baseline=json.loads(Path(sys.argv[6]).read_text())
+  sys.path.insert(0,str(helpers));spec=importlib.util.spec_from_file_location('client',helpers/'verify_source_graph.py');m=importlib.util.module_from_spec(spec);spec.loader.exec_module(m)
+  hidden=root/'table-csv-test-source-hidden';assert not hidden.exists();(root/'src').rename(hidden)
+  client=m.Client(release)
+  assert client.rpc('initialize',dict(protocolVersion='2025-06-18'))['result']['serverInfo']['version']=='0.25.0'
+  listed=client.rpc('tools/list',{})['result']['tools'];assert len(listed)==83 and len({t['name'] for t in listed})==83
+  prior=baseline['tools/list']['result']['tools'];assert len(prior)==82
+  assert encoded({t['name']:t for t in listed if t['name']!=name})==encoded({t['name']:t for t in prior})
+  replies={req['id']:client.rpc(req['method'],req['params']) for req in messages}
+  malformed=[('tools/call',dict(name=name)),('tools/call',dict(name=name,arguments={},PRIVATE_FIELD='PRIVATE_VALUE'))]
+  for method,params in malformed:
+   reply=client.rpc(method,params);assert 'error' in reply or reply['result'].get('isError')
+   assert 'PRIVATE' not in json.dumps(reply)
+  assert client.rpc('ping',{})['result']=={}
+  worker_pids=[int(x) for x in Path('/proc/'+str(client.process.pid)+'/task/'+str(client.process.pid)+'/children').read_text().split()]
+ else:
+  assert mode=='full'
+  flags=['--deny-'+x for x in ('exec','ffi','net','fs','http','sqlite','spawn','gfx','env')]+['--allow-import']
+  child=subprocess.Popen([str(binary),'run','tests/fixtures/runtime_policy_stdio.sapp',*flags],cwd=root,env={},stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True,start_new_session=True)
+  out,err=child.communicate(''.join(json.dumps(req)+'\n' for req in messages),timeout=90)
+  assert child.returncode==0 and not err,(child.returncode,err[:500])
+  rows=[json.loads(line) for line in out.splitlines()];assert len(rows)==len(messages);replies={row['id']:row for row in rows};assert len(replies)==len(messages)
+ for rid,want in expected.items():
+  result=replies[rid]['result'];assert result['isError'] is False,(labels[rid],result)
+  assert result['structuredContent']==want,(labels[rid],result['structuredContent'],want)
+  assert len(encoded(result['structuredContent']))<=65536
+ for rid in invalid:
+  reply=replies[rid]
+  if mode=='offline':
+   if type(messages[rid-1]['params']['arguments']) is not dict:
+    assert reply['error']==dict(code=-32001,message='Application access denied'),(labels[rid],reply)
+   else:assert reply['result']==dict(isError=True,content=[dict(type='text',text='Invalid or unsupported tool input')]),(labels[rid],reply)
+  elif 'error' in reply:
+   assert reply['error']['code']==-32602,(labels[rid],reply)
+   if type(messages[rid-1]['params']['arguments']) is dict:
+    assert reply['error']['message']=='tools/call refused: Invalid literal CSV import arguments',(labels[rid],reply)
+  else:assert reply['result']['isError'] is True,(labels[rid],reply)
+  assert 'PRIVATE' not in json.dumps(reply) and len(encoded(reply))<=65536,(labels[rid],reply)
+ summary=dict(passed=True,mode=mode,tool_calls=len(messages),positive=len(expected),negative=len(invalid),
+  malformed_envelopes=2 if mode=='offline' else 0,source_hidden=mode=='offline',old82_descriptors_equal=mode=='offline',
+  oracle='Explicit expected cells plus Python csv.writer on seeded literal tables; no parser reimplementation',post_error_recovery=True)
+finally:
+ try:
+  if client is not None:client.close()
+  if child is not None and child.poll() is None:os.killpg(child.pid,signal.SIGKILL);child.communicate(timeout=5)
+ finally:
+  if hidden is not None and hidden.exists():hidden.rename(root/'src')
+assert (root/'src').is_dir() and (hidden is None or not hidden.exists())
+for pid in worker_pids:assert not Path('/proc/'+str(pid)).exists(),'owned worker survived guard close'
+summary['source_restored']=True;summary['owned_workers_exited']=len(worker_pids);summary['process_exit']=0
+print(json.dumps(summary))
+}
