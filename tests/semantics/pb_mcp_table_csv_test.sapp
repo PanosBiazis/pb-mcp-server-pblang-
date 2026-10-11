@@ -1,0 +1,75 @@
+let T=import("src/table_csv.sapp");
+let O=import("src/offline_protocol.sapp");
+let F=import("src/mcp_protocol.sapp");
+let R=import("src/router.sapp");
+let REG=import("src/functional_registry.sapp");
+let NAME="data_table_from_csv";let positives=0;let negatives=0;
+assert(len(map{})==0 and len(map{text:"a"})==1 and len(map{text:"a",delimiter:",",extra:1})==3,"runtime map cardinality");
+fn good(text,cells,delimiter=","){
+    let args=map{text:text,delimiter:delimiter};let before=json_stringify(args);
+    let direct=T.call_csv(NAME,args);
+    let request=map{jsonrpc:"2.0",id:1,method:"tools/call",params:map{name:NAME,arguments:args}};
+    let offline=O.handle(request).result;let full=F.handle(request).value.result;
+    assert(not offline.isError and not full.isError,"accepted");
+    assert(direct==offline.structuredContent and direct==full.structuredContent,"route parity");
+    assert(before==json_stringify(args) and direct.document.cells==cells,"exact literal cells and unchanged args");
+    assert(direct.row_count==len(cells) and direct.column_count==len(cells[0]),"dimensions");
+    assert(not direct.header_inferred and not direct.types_inferred and not direct.formulas_evaluated,"no inference");
+    assert(not direct.safe_to_log and not direct.effects_performed and not direct.network_used and not direct.model_loaded,"caller data");
+    positives=positives+1;return direct;
+}
+fn bad(args){
+    let direct=try map{value:T.call_csv(NAME,args)} catch nil;assert(direct==nil,"direct refusal");
+    let request=map{jsonrpc:"2.0",id:1,method:"tools/call",params:map{name:NAME,arguments:args}};
+    let offline=O.handle(request);let full=F.handle(request).value;
+    if map_has(offline,"error"){assert(type(args)!="map" and offline.error.code== -32001,"existing app access refusal");}
+    else {assert(offline.result.isError,"offline refusal");}
+    let refused=false;if map_has(full,"error"){refused=full.error.code== -32602;} else {refused=full.result.isError;}
+    assert(refused,"full refusal");
+    assert(not str_contains(json_stringify(offline),"PRIVATE") and not str_contains(json_stringify(full),"PRIVATE"),"no echo");
+    negatives=negatives+1;
+}
+good("id,value\r\n001,=SUM(A1)\n",[["id","value"],["001","=SUM(A1)"]]);
+good("a,a\n, ",[["a","a"],[""," "]]);
+good("a,,c\n,b,",[["a","","c"],["","b",""]]);
+good("\n\n",[[""],[""]]);good("\"\"",[[""]]);good(",",[["",""]]);
+good(" \n\nend\n",[[" "],[""],["end"]]);
+good("\"say \"\"hi\"\"\",\"comma,here\"",[["say \"hi\"","comma,here"]]);
+good("\"line1\nline2\",\"a\r\nb\rc\"",[["line1\nline2","a\r\nb\rc"]]);
+good("001,true,=cmd(),+1,-2,@x,Ελληνικά,😀",[["001","true","=cmd()","+1","-2","@x","Ελληνικά","😀"]]);
+good("\ufeffa,b",[["a","b"]]);good("\ufeff\ufeffa",[["\ufeffa"]]);good("\"\ufeffa\"",[["\ufeffa"]]);good("\ufeff\n",[[""]]);
+good("é,é,É",[["é","é","É"]]);
+good("a;\"b;c\"\r\n1;2",[["a","b;c"],["1","2"]],";");
+good("a\t\"b\tc\"\n1\t2",[["a","b\tc"],["1","2"]],"\t");
+good(str_repeat("é",128),[[str_repeat("é",128)]]);
+good(str_repeat("😀",64),[[str_repeat("😀",64)]]);
+good("\""+str_repeat("\"\"",256)+"\"",[[str_repeat("\"",256)]]);
+let rows=[];while len(rows)<32{push(rows,[str_repeat("x",256)]);}
+assert(good(str_repeat(str_repeat("x",256)+"\n",32),rows).output_text_bytes==8192,"aggregate8192");
+let controls=[];while len(controls)<32{push(controls,[str_repeat("\u0001",256)]);}
+assert(good(str_repeat(str_repeat("\u0001",256)+"\n",32),controls).output_text_bytes==8192,"escaped result within cap");
+let full=[];while len(full)<32{push(full,["a","b","c","d","e","f","g","h"]);}
+good(str_repeat("a,b,c,d,e,f,g,h\r\n",32),full);
+for text in ["","\ufeff","\"PRIVATE","PRIVATE\"x","\"PRIVATE\"x","\"PRIVATE\" ","x\r","x\ry",
+    "a,b\nx","a,b\n\n","PRIVATE\u0000","\"PRIVATE\u0000\"","a,b,c,d,e,f,g,h,i",
+    str_repeat("x\n",33),str_repeat("x",257),str_repeat("é",129),str_repeat("😀",65),
+    "\""+str_repeat("\"\"",257)+"\"",str_repeat("x",65537),str_repeat("é",32769),
+    str_repeat(str_repeat("x",256)+",\n",31)+str_repeat("x",256)+",x",
+    str_repeat("\u0001",12000)] {bad(map{text:text});}
+for value in [nil,false,true,1,[],map{}]{bad(map{text:value});}
+for delimiter in ["","||"," ","\r","\n",nil,true,1,[],map{},"PRIVATE"]{bad(map{text:"a",delimiter:delimiter});}
+for args in [nil,[],true,1,map{},map{delimiter:","},map{text:"a",PRIVATE_KEY:"PRIVATE_VALUE"},map{text:"a",delimiter:",",extra:1}]{bad(args);}
+let wide=map{text:"a",delimiter:","};for i in range(0,4096){wide["PRIVATE_"+str(i)]="PRIVATE_VALUE";}
+assert(len(wide)==4098,"wide map counts entries without key enumeration");
+assert((try T.call_csv(NAME,wide) catch nil)==nil,"wide direct map refuses independently of wire caps");
+let args=map{text:"x\nx"};let first=T.call_csv(NAME,args);let second=T.call_csv(NAME,args);
+first.document.cells[0][0]="changed";
+assert(first.document.cells[1][0]=="x" and second.document.cells==[["x"],["x"]] and args.text=="x\nx","rows/results detached");
+assert(second.delimiter=="," and second.output_text_bytes==2,"default delimiter");
+good("PRIVATE_LITERAL",[["PRIVATE_LITERAL"]]);
+assert(T.call_csv("unknown",nil)==nil and REG.classify(NAME,true).status=="complete","exact identity");
+assert(R.multi_user_classification(NAME)=="stateless" and R.required_permission(NAME)=="tools.read","read policy");
+let listed=O.handle(map{jsonrpc:"2.0",id:2,method:"tools/list",params:map{}}).result.tools;let count=0;
+for entry in listed{if entry.name==NAME{count=count+1;assert(not entry.inputSchema.additionalProperties,"closed schema");}}
+assert(count==1 and len(listed)==83,"one unique CSV descriptor");
+print json_stringify(map{test:"pb_mcp_table_csv",positive:positives,negative:negatives,parity:true,detachment:true});

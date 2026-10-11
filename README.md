@@ -6,9 +6,13 @@
 [Documentation](docs) · [Examples](examples) · [Tests](tests) · [Release guide](RELEASES.md) · [Releases](https://github.com/PanosBiazis/pb-mcp-server-pblang-/releases)
 <!-- repository-navigation:end -->
 
+## Literal CSV import
+
+Offline source 0.25.0 adds `data_table_from_csv`: strict comma/semicolon/tab text to a detached literal Sheet, preserving empty cells, zeros, Unicode and formula-shaped strings. No header/type inference or formula evaluation. See [the contract](docs/TABLE_CSV.md) and [example](examples/table_csv.sapp). Candidate verification does not activate an installed client.
+
 ## Exact-header row append
 
-Offline 0.24.0 adds `data_table_append_rows`: concatenate two literal Sheets with identical ordered headers, retain one header, preserve row order and duplicates, and return detached rows. The bounded source profile exposes 82 tools. Both inputs together are limited to 8,192 UTF-8 cell bytes and the result to 32 rows including the header. Caller cells and headers remain private (`safe_to_log:false`). See [the contract](docs/TABLE_APPEND.md). Source delivery and candidate verification do not activate an installed client.
+Offline 0.24.0 adds `data_table_append_rows`: concatenate two literal Sheets with identical ordered headers, retain one header, preserve row order and duplicates, and return detached rows. That release exposed 82 tools. Both inputs together are limited to 8,192 UTF-8 cell bytes and the result to 32 rows including the header. Caller cells and headers remain private (`safe_to_log:false`). See [the contract](docs/TABLE_APPEND.md). Source delivery and candidate verification do not activate an installed client.
 
 ## Named column projection and simultaneous rename
 
@@ -22,9 +26,10 @@ Offline0.22.0 adds `data_table_sort_rows` and `data_table_group_integer_stats`, 
 The offline profile also includes [bounded GPS/board, touch/pen and NFC tools](docs/CONNECTIVITY_INPUT_ACCESS.md), with optional operator-owned per-client tool/target restrictions. Full-server tenant role-count metrics are separate; SSO and physical NFC/pen adapters are not claimed.
 The local offline profile now includes four [bounded native archive tools](docs/ARCHIVE_TOOLS.md): standard ZIP packing, full verification/listing, unpacking to named bytes and inert byte previews. No implicit filesystem effects.
 
-The offline source package **0.24.0** exposes **82 tools**, including bounded helpers for people and language-model agents:
+The offline source package **0.25.0** exposes **83 tools**, including bounded helpers for people and language-model agents:
 
 
+- [Literal CSV import](docs/TABLE_CSV.md)
 - [Exact-header row append](docs/TABLE_APPEND.md)
 - [Exact composite-key duplicate groups and counts](docs/TABLE_GROUPS.md)
 - [Literal table quality and explicit row previews](docs/TABLE_REVIEW.md)
