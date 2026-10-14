@@ -1,0 +1,189 @@
+let U = import("src/table_unpivot.sapp");
+let O = import("src/offline_protocol.sapp");
+let F = import("src/mcp_protocol.sapp");
+let R = import("src/router.sapp");
+let REG = import("src/functional_registry.sapp");
+let NAME = "data_table_unpivot";
+let positives = 0;
+let negatives = 0;
+
+fn doc(cells) { return map{ format: "pblang.sheet-document.v1", cells: cells }; }
+
+fn good(input_cells, columns, expected_cells, expected_ids) {
+    let args = map{ document: doc(input_cells), columns: columns };
+    let before = json_stringify(args);
+    let direct = U.call_unpivot(NAME, args);
+    let request = map{ jsonrpc: "2.0", id: 1, method: "tools/call", params: map{ name: NAME, arguments: args } };
+    let offline = O.handle(request).result;
+    let full = F.handle(request).value.result;
+    assert(not offline.isError and not full.isError, "accepted across offline and full routes");
+    assert(direct == offline.structuredContent and direct == full.structuredContent, "route parity");
+    assert(before == json_stringify(args), "caller arguments unchanged");
+    assert(direct.document.cells == expected_cells, "exact unpivoted cells");
+    assert(direct.identifier_column_indices == expected_ids and direct.measure_column_indices == columns, "exact column index metadata");
+    assert(direct.row_count == len(expected_cells) and direct.column_count == len(expected_cells[0]), "dimensions");
+    assert(direct.data_rows == len(expected_cells) - 1, "data_rows count");
+    assert(not direct.types_inferred and not direct.formulas_evaluated and direct.normalization == "none", "no inference or evaluation");
+    assert(not direct.safe_to_log and not direct.effects_performed and not direct.network_used and not direct.model_loaded, "caller privacy and effect flags");
+    positives = positives + 1;
+    return direct;
+}
+
+fn bad(args) {
+    let direct = try map{ value: U.call_unpivot(NAME, args) } catch nil;
+    assert(direct == nil, "direct refusal");
+    let request = map{ jsonrpc: "2.0", id: 1, method: "tools/call", params: map{ name: NAME, arguments: args } };
+    let offline = O.handle(request);
+    let full = F.handle(request).value;
+    if map_has(offline, "error") {
+        assert(type(args) != "map" and offline.error.code == -32001, "existing app access refusal");
+    } else {
+        assert(offline.result.isError, "offline refusal");
+    }
+    let refused = false;
+    if map_has(full, "error") {
+        refused = full.error.code == -32602;
+    } else {
+        refused = full.result.isError;
+    }
+    assert(refused, "full refusal");
+    assert(not str_contains(json_stringify(offline), "PRIVATE")
+        and not str_contains(json_stringify(full), "PRIVATE"), "no private sentinel echo");
+    negatives = negatives + 1;
+}
+
+// 1. Standard unpivot in caller-specified measure order, preserving literal zeros, formulas, Unicode
+good(
+    [["id", "Q1", "Q2"], ["001", "10", "=SUM(A1)"], ["002", " 20 ", "Ελλάδα"]],
+    [2, 1],
+    [
+        ["id", "Variable", "Value"],
+        ["001", "Q2", "=SUM(A1)"],
+        ["001", "Q1", "10"],
+        ["002", "Q2", "Ελλάδα"],
+        ["002", "Q1", " 20 "]
+    ],
+    [0]
+);
+
+// 2. Multiple identifier columns retained in source order + header-only table
+good(
+    [["region", "metric_a", "team", "metric_b"]],
+    [3, 1],
+    [["region", "team", "Variable", "Value"]],
+    [0, 2]
+);
+
+// 3. Variable and Value are valid when selected as measure columns (only unselected identifier headers cannot conflict)
+good(
+    [["id", "Variable", "Value"], ["r1", "v1", "v2"]],
+    [1, 2],
+    [["id", "Variable", "Value"], ["r1", "Variable", "v1"], ["r1", "Value", "v2"]],
+    [0]
+);
+
+// 4. Maximum output width (6 identifiers + Variable + Value = 8 columns) and 32 rows (1 header + 31 data rows)
+let rows32 = [["c0", "c1", "c2", "c3", "c4", "c5", "m0"]];
+let exp32 = [["c0", "c1", "c2", "c3", "c4", "c5", "Variable", "Value"]];
+let r_idx = 0;
+while r_idx < 31 {
+    let s = str(r_idx);
+    push(rows32, [s, "b", "c", "d", "e", "f", "val_" + s]);
+    push(exp32, [s, "b", "c", "d", "e", "f", "m0", "val_" + s]);
+    r_idx = r_idx + 1;
+}
+good(rows32, [6], exp32, [0, 1, 2, 3, 4, 5]);
+
+// 5. Exact 8192 UTF-8 output byte boundary:
+// Header: ["id", "Variable", "Value"] = 2 + 8 + 5 = 15 bytes.
+// Suppose 16 data rows with 2 measure columns ("M1", "M2") -> 32 expanded data rows.
+//Wait: let's use 15 data rows * 2 measures = 30 expanded data rows, or 31 data rows * 1 measure = 31 expanded rows.
+// Let's check exact byte math with 1 data row and 2 measures: or 16 data rows * 2 measures = 32 data rows + 1 header = 33 rows (too many!).
+// With 15 data rows * 2 measures ("M1", "M2") = 30 expanded data rows + 1 header = 31 rows.
+// Better yet: 16 source rows (1 header + 15 data rows) with 2 measures, or 17 source rows (1 header + 16 data rows) with 1 measure:
+// Let's test repeated identifier expansion exceeding 8192 bytes!
+// Source: 11 rows (1 header + 10 data rows), 4 columns: ["id", "A", "B", "C"], columns=[1, 2, 3] -> 1 + 10*3 = 31 output rows!
+// Each data row has id = 250 bytes, A = 10 bytes, B = 10 bytes, C = 10 bytes.
+// Input bytes = (2+1+1+1) + 10 * (250+10+10+10) = 2805 bytes (well within 8192 input limit!).
+// Output bytes = (2+8+5) + 10 * 3 * 250 + 10 * (1+10 + 1+10 + 1+10) = 15 + 7500 + 330 = 7845 bytes (accepted!).
+let rep_in = [["id", "A", "B", "C"]];
+let rep_exp = [["id", "Variable", "Value"]];
+let id250 = str_repeat("x", 250);
+let v10 = str_repeat("y", 10);
+let k = 0;
+while k < 10 {
+    push(rep_in, [id250, v10, v10, v10]);
+    push(rep_exp, [id250, "A", v10]);
+    push(rep_exp, [id250, "B", v10]);
+    push(rep_exp, [id250, "C", v10]);
+    k = k + 1;
+}
+assert(good(rep_in, [1, 2, 3], rep_exp, [0]).output_text_bytes == 7845, "repeated identifier expansion within 8192");
+
+// Now 1 more row (11 data rows * 3 = 33 > 32 rows) or longer values so 10 data rows * 3 exceed 8192 bytes:
+// If v = 25 bytes: 15 + 7500 + 10 * 3 * (1 + 25) = 7515 + 780 = 8295 > 8192 bytes!
+let rep_over = [["id", "A", "B", "C"]];
+let v25 = str_repeat("y", 25);
+let k2 = 0;
+while k2 < 10 {
+    push(rep_over, [id250, v25, v25, v25]);
+    k2 = k2 + 1;
+}
+bad(map{ document: doc(rep_over), columns: [1, 2, 3] });
+
+// 6. Invalid measure column selections, headers, reserved names, dimensions, and malformed arguments
+let base_doc = doc([["id", "Q1", "Q2"], ["001", "10", "20"]]);
+for invalid_cols in [[], [0, 1, 2], [-1], [3], [1.5], [1, 1], ["1"], [true], [nil], "PRIVATE", nil, map{}] {
+    bad(map{ document: base_doc, columns: invalid_cols });
+}
+bad(map{ document: doc([["", "Q1"], ["1", "2"]]), columns: [1] });
+bad(map{ document: doc([["   ", "Q1"], ["1", "2"]]), columns: [1] });
+bad(map{ document: doc([["Q1", "Q1", "Q2"], ["1", "2", "3"]]), columns: [2] });
+bad(map{ document: doc([["Variable", "Q1"], ["PRIVATE", "2"]]), columns: [1] });
+bad(map{ document: doc([["Value", "Q1"], ["PRIVATE", "2"]]), columns: [1] });
+// 7 identifiers + 1 measure -> 7 + 2 = 9 output columns (> 8)
+bad(map{ document: doc([["a", "b", "c", "d", "e", "f", "g", "h"]]), columns: [7] });
+// 17 source rows (16 data rows) * 2 measures -> 1 + 32 = 33 output rows (> 32)
+let rows17 = [["id", "Q1", "Q2"]];
+while len(rows17) < 17 { push(rows17, ["1", "2", "3"]); }
+bad(map{ document: doc(rows17), columns: [1, 2] });
+
+for bad_args in [
+    nil, [], true, 1, "PRIVATE", map{},
+    map{ document: base_doc },
+    map{ columns: [1] },
+    map{ document: base_doc, columns: [1], PRIVATE_KEY: "PRIVATE_VALUE" },
+    map{ document: map{ format: "pblang.sheet-document.v1", cells: [["a", "b"]], extra: "PRIVATE" }, columns: [1] }
+] {
+    bad(bad_args);
+}
+
+let wide = map{ document: base_doc, columns: [1] };
+for w_idx in range(0, 4096) { wide["PRIVATE_" + str(w_idx)] = "PRIVATE_VALUE"; }
+assert(len(wide) == 4098, "wide map cardinality");
+assert((try U.call_unpivot(NAME, wide) catch nil) == nil, "wide direct map refuses before key enumeration");
+
+// 7. Detachment check
+let d_args = map{ document: doc([["id", "Q1"], ["001", "10"]]), columns: [1] };
+let first = U.call_unpivot(NAME, d_args);
+let second = U.call_unpivot(NAME, d_args);
+first.document.cells[0][0] = "mutated";
+first.identifier_column_indices[0] = 99;
+first.measure_column_indices[0] = 99;
+assert(second.document.cells[0][0] == "id"
+    and second.identifier_column_indices == [0]
+    and second.measure_column_indices == [1]
+    and d_args.columns == [1], "results and metadata arrays are detached");
+
+assert(U.call_unpivot("unknown", nil) == nil and REG.classify(NAME, true).status == "complete", "exact identity");
+assert(R.multi_user_classification(NAME) == "stateless" and R.required_permission(NAME) == "tools.read", "read policy");
+let listed = O.handle(map{ jsonrpc: "2.0", id: 2, method: "tools/list", params: map{} }).result.tools;
+let count = 0;
+for entry in listed {
+    if entry.name == NAME {
+        count = count + 1;
+        assert(not entry.inputSchema.additionalProperties, "closed schema");
+    }
+}
+assert(count == 1 and len(listed) == 84, "one unique unpivot descriptor in 84 offline tools");
+print json_stringify(map{ test: "pb_mcp_table_unpivot", positive: positives, negative: negatives, parity: true, detachment: true });
