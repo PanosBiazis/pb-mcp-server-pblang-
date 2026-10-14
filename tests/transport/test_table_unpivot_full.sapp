@@ -1,0 +1,177 @@
+// Pure PBLang transport test for data_table_unpivot across full and offline protocol routes.
+let O = import("src/offline_protocol.sapp");
+let F = import("src/mcp_protocol.sapp");
+
+fn use_val(v) {
+    if v == nil { return false; }
+    return true;
+}
+
+fn oracle_unpivot(cells, columns) {
+    let width = len(cells[0]);
+    let selected = map{};
+    for c in columns { selected[str(c)] = true; }
+    let ids = [];
+    let header = [];
+    let col = 0;
+    while col < width {
+        if not map_has(selected, str(col)) {
+            push(ids, col);
+            push(header, cells[0][col]);
+        }
+        col = col + 1;
+    }
+    push(header, "Variable");
+    push(header, "Value");
+    let out_cells = [header];
+    let r = 1;
+    while r < len(cells) {
+        for m in columns {
+            let row = [];
+            for id_c in ids { push(row, cells[r][id_c]); }
+            push(row, cells[0][m]);
+            push(row, cells[r][m]);
+            push(out_cells, row);
+        }
+        r = r + 1;
+    }
+    let in_bytes = 0;
+    for s_row in cells {
+        for s_cell in s_row { in_bytes = in_bytes + len(str_to_bytes(s_cell)); }
+    }
+    let out_bytes = 0;
+    for o_row in out_cells {
+        for o_cell in o_row { out_bytes = out_bytes + len(str_to_bytes(o_cell)); }
+    }
+    return map{
+        format: "pb_mcp.data_table_unpivot.v1",
+        document: map{ format: "pblang.sheet-document.v1", cells: out_cells },
+        source_rows: len(cells),
+        source_column_count: width,
+        identifier_column_indices: ids,
+        measure_column_indices: columns,
+        row_count: len(out_cells),
+        column_count: len(out_cells[0]),
+        data_rows: len(out_cells) - 1,
+        input_text_bytes: in_bytes,
+        output_text_bytes: out_bytes,
+        variable_column: "Variable",
+        value_column: "Value",
+        header: true,
+        index_base: 0,
+        normalization: "none",
+        types_inferred: false,
+        formulas_evaluated: false,
+        contains_cell_text: true,
+        contains_headers: true,
+        safe_to_log: false,
+        native_pblang: true,
+        data_source: "caller_supplied",
+        effects_performed: false,
+        network_used: false,
+        model_loaded: false,
+        automatic_deletion: false
+    };
+}
+
+fn main() {
+    let name = "data_table_unpivot";
+    let messages = [];
+    let expected = map{};
+    let invalid = [];
+    let labels = map{};
+
+    let add_good = fn(label, cells, columns) {
+        let rid = len(messages) + 1;
+        let args = map{
+            document: map{ format: "pblang.sheet-document.v1", cells: cells },
+            columns: columns
+        };
+        push(messages, map{
+            jsonrpc: "2.0",
+            id: rid,
+            method: "tools/call",
+            params: map{ name: name, arguments: args }
+        });
+        labels[str(rid)] = label;
+        expected[str(rid)] = oracle_unpivot(cells, columns);
+    };
+
+    let add_bad = fn(label, args) {
+        let rid = len(messages) + 1;
+        push(messages, map{
+            jsonrpc: "2.0",
+            id: rid,
+            method: "tools/call",
+            params: map{ name: name, arguments: args }
+        });
+        labels[str(rid)] = label;
+        push(invalid, rid);
+    };
+
+    add_good("basic_reverse_measures", [["id", "Q1", "Q2"], ["001", "10", "=SUM(A1)"], ["002", " 20 ", "Ελλάδα"]], [2, 1]);
+    add_good("header_only", [["region", "m1", "team", "m2"]], [3, 1]);
+    add_good("variable_value_as_measures", [["id", "Variable", "Value"], ["r1", "v1", "v2"]], [1, 2]);
+    add_good("unicode_and_formulas", [["Κωδικός", "Μ1", "Μ2"], ["α1", "=cmd()", "😀"]], [1, 2]);
+
+    let base_doc = map{ format: "pblang.sheet-document.v1", cells: [["id", "Q1", "Q2"], ["1", "2", "3"]] };
+    add_bad("empty_columns", map{ document: base_doc, columns: [] });
+    add_bad("all_columns_selected", map{ document: base_doc, columns: [0, 1, 2] });
+    add_bad("duplicate_measure", map{ document: base_doc, columns: [1, 1] });
+    add_bad("out_of_range_measure", map{ document: base_doc, columns: [3] });
+    add_bad("negative_measure", map{ document: base_doc, columns: [-1] });
+    add_bad("blank_header", map{ document: map{ format: "pblang.sheet-document.v1", cells: [[" ", "Q1"], ["PRIVATE", "2"]] }, columns: [1] });
+    add_bad("duplicate_header", map{ document: map{ format: "pblang.sheet-document.v1", cells: [["Q1", "Q1", "Q2"], ["PRIVATE", "2", "3"]] }, columns: [2] });
+    add_bad("reserved_variable_id", map{ document: map{ format: "pblang.sheet-document.v1", cells: [["Variable", "Q1"], ["PRIVATE", "2"]] }, columns: [1] });
+    add_bad("reserved_value_id", map{ document: map{ format: "pblang.sheet-document.v1", cells: [["Value", "Q1"], ["PRIVATE", "2"]] }, columns: [1] });
+    add_bad("extra_property", map{ document: base_doc, columns: [1], PRIVATE_KEY: "PRIVATE_VALUE" });
+    add_bad("non_map_args", "PRIVATE_ARGS");
+
+    add_good("post_error_recovery", [["id", "Q1"], ["PRIVATE_LITERAL", "42"]], [1]);
+
+    // Verify both offline protocol and full MCP protocol routes in pure PBLang
+    let init_reply = O.handle(map{ jsonrpc: "2.0", id: 100, method: "initialize", params: map{ protocolVersion: "2025-06-18" } });
+    assert(init_reply.result.serverInfo.version == "0.26.0", "offline serverInfo version 0.26.0");
+    let listed = O.handle(map{ jsonrpc: "2.0", id: 101, method: "tools/list", params: map{} }).result.tools;
+    assert(len(listed) == 84, "84 offline tools listed");
+
+    for req in messages {
+        let rid_key = str(req.id);
+        let off_reply = O.handle(req);
+        let full_reply = F.handle(req).value;
+        if map_has(expected, rid_key) {
+            assert(not off_reply.result.isError, "offline positive accepted: " + labels[rid_key]);
+            assert(off_reply.result.structuredContent == expected[rid_key], "offline oracle match: " + labels[rid_key]);
+            assert(not full_reply.result.isError, "full positive accepted: " + labels[rid_key]);
+            assert(full_reply.result.structuredContent == expected[rid_key], "full oracle match: " + labels[rid_key]);
+        } else {
+            if type(req.params.arguments) != "map" {
+                assert(off_reply.error.code == -32001, "offline non-map denied");
+            } else {
+                assert(off_reply.result.isError, "offline negative refused: " + labels[rid_key]);
+            }
+            assert(not str_contains(json_stringify(off_reply), "PRIVATE"), "offline no PRIVATE leak: " + labels[rid_key]);
+            if map_has(full_reply, "error") {
+                assert(full_reply.error.code == -32602, "full error code -32602");
+            } else {
+                assert(full_reply.result.isError, "full negative isError");
+            }
+            assert(not str_contains(json_stringify(full_reply), "PRIVATE"), "full no PRIVATE leak: " + labels[rid_key]);
+        }
+    }
+
+    let summary = map{
+        passed: true,
+        tool_calls: len(messages),
+        positive: len(map_keys(expected)),
+        negative: len(invalid),
+        offline_tools: len(listed),
+        version: "0.26.0",
+        post_error_recovery: true,
+        native_pblang_test: true
+    };
+    use_val(summary);
+    print json_stringify(summary);
+}
+
+main();
