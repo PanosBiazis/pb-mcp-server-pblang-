@@ -1,0 +1,237 @@
+// Pure PBLang transport test for data_table_lookup across full and offline protocol routes.
+let O = import("src/offline_protocol.sapp");
+let F = import("src/mcp_protocol.sapp");
+
+fn use_val(v) {
+    if v == nil { return false; }
+    return true;
+}
+
+fn oracle_lookup(left_cells, right_cells, left_key, right_key, columns, mode) {
+    let index = map{};
+    let r = 1;
+    while r < len(right_cells) {
+        index[right_cells[r][right_key]] = r;
+        r = r + 1;
+    }
+    let header = [];
+    for lh in left_cells[0] { push(header, lh); }
+    for col in columns { push(header, right_cells[0][col]); }
+    let out_cells = [header];
+    let row_matches = [];
+    let source_rows = [];
+    let reference_rows = [];
+    let unmatched_source_rows = [];
+    let matched = 0;
+    let unmatched = 0;
+    let lr = 1;
+    while lr < len(left_cells) {
+        let lkey = left_cells[lr][left_key];
+        let found = map_has(index, lkey);
+        if found {
+            matched = matched + 1;
+        } else {
+            unmatched = unmatched + 1;
+            push(unmatched_source_rows, lr);
+        }
+        if found or mode == "left" {
+            let row = [];
+            for v in left_cells[lr] { push(row, v); }
+            for col2 in columns {
+                if found {
+                    push(row, right_cells[index[lkey]][col2]);
+                } else {
+                    push(row, "");
+                }
+            }
+            push(out_cells, row);
+            push(row_matches, found);
+            push(source_rows, lr);
+            if found {
+                push(reference_rows, index[lkey]);
+            } else {
+                push(reference_rows, nil);
+            }
+        }
+        lr = lr + 1;
+    }
+    let in_bytes = 0;
+    for l_row in left_cells {
+        for l_cell in l_row { in_bytes = in_bytes + len(str_to_bytes(l_cell)); }
+    }
+    for r_row in right_cells {
+        for r_cell in r_row { in_bytes = in_bytes + len(str_to_bytes(r_cell)); }
+    }
+    let out_bytes = 0;
+    for o_row in out_cells {
+        for o_cell in o_row { out_bytes = out_bytes + len(str_to_bytes(o_cell)); }
+    }
+    return map{
+        format: "pb_mcp.data_table_lookup.v1",
+        document: map{ format: "pblang.sheet-document.v1", cells: out_cells },
+        mode: mode,
+        left_key: left_key,
+        right_key: right_key,
+        lookup_column_indices: columns,
+        left_rows: len(left_cells),
+        left_data_rows: len(left_cells) - 1,
+        right_rows: len(right_cells),
+        right_data_rows: len(right_cells) - 1,
+        row_count: len(out_cells),
+        column_count: len(out_cells[0]),
+        data_rows: len(out_cells) - 1,
+        matched: matched,
+        unmatched: unmatched,
+        row_matches: row_matches,
+        source_rows: source_rows,
+        reference_rows: reference_rows,
+        unmatched_source_rows: unmatched_source_rows,
+        input_text_bytes: in_bytes,
+        output_text_bytes: out_bytes,
+        header: true,
+        index_base: 0,
+        row_index_base: 1,
+        matching: "exact_string_key",
+        normalization: "none",
+        types_inferred: false,
+        formulas_evaluated: false,
+        contains_cell_text: true,
+        contains_headers: true,
+        safe_to_log: false,
+        native_pblang: true,
+        data_source: "caller_supplied",
+        effects_performed: false,
+        network_used: false,
+        model_loaded: false,
+        automatic_deletion: false
+    };
+}
+
+fn main() {
+    let name = "data_table_lookup";
+    let messages = [];
+    let expected = map{};
+    let invalid = [];
+    let labels = map{};
+
+    let add_good = fn(label, left_cells, right_cells, lk, rk, columns, mode_opt) {
+        let rid = len(messages) + 1;
+        let args = map{
+            left: map{ format: "pblang.sheet-document.v1", cells: left_cells },
+            right: map{ format: "pblang.sheet-document.v1", cells: right_cells },
+            left_key: lk,
+            right_key: rk,
+            columns: columns
+        };
+        let eff_mode = "left";
+        if mode_opt != nil {
+            args["mode"] = mode_opt;
+            eff_mode = mode_opt;
+        }
+        push(messages, map{
+            jsonrpc: "2.0",
+            id: rid,
+            method: "tools/call",
+            params: map{ name: name, arguments: args }
+        });
+        labels[str(rid)] = label;
+        expected[str(rid)] = oracle_lookup(left_cells, right_cells, lk, rk, columns, eff_mode);
+    };
+
+    let add_bad = fn(label, args) {
+        let rid = len(messages) + 1;
+        push(messages, map{
+            jsonrpc: "2.0",
+            id: rid,
+            method: "tools/call",
+            params: map{ name: name, arguments: args }
+        });
+        labels[str(rid)] = label;
+        push(invalid, rid);
+    };
+
+    let l_base = [["id", "qty"], ["001", "2"], ["002", "4"], ["001", "1"], ["003", "5"]];
+    let r_base = [["id", "label", "note"], ["001", "α", "=SUM(A1)"], ["002", "", "blank_label"], ["1", "numeric-looking", "n"]];
+
+    add_good("left_default_mode", l_base, r_base, 0, 0, [2, 1], nil);
+    add_good("inner_mode", l_base, r_base, 0, 0, [1], "inner");
+    add_good("header_only_left", [["id", "qty"]], r_base, 0, 0, [1], "left");
+    add_good("unicode_exact_keys", [["Κωδικός"], ["α-1"]], [["Κωδικός", "Τιμή"], ["α-1", "=cmd()"]], 0, 0, [1], "left");
+
+    let left_doc = map{ format: "pblang.sheet-document.v1", cells: l_base };
+    let right_doc = map{ format: "pblang.sheet-document.v1", cells: r_base };
+    add_bad("empty_columns", map{ left: left_doc, right: right_doc, left_key: 0, right_key: 0, columns: [] });
+    add_bad("duplicate_lookup_column", map{ left: left_doc, right: right_doc, left_key: 0, right_key: 0, columns: [1, 1] });
+    add_bad("header_collision", map{ left: left_doc, right: right_doc, left_key: 0, right_key: 0, columns: [0] });
+    add_bad("duplicate_right_key", map{
+        left: left_doc,
+        right: map{ format: "pblang.sheet-document.v1", cells: [["id", "label"], ["001", "PRIVATE_A"], ["001", "PRIVATE_B"]] },
+        left_key: 0,
+        right_key: 0,
+        columns: [1]
+    });
+    add_bad("blank_right_key", map{
+        left: left_doc,
+        right: map{ format: "pblang.sheet-document.v1", cells: [["id", "label"], [" ", "PRIVATE"]] },
+        left_key: 0,
+        right_key: 0,
+        columns: [1]
+    });
+    add_bad("blank_left_key", map{
+        left: map{ format: "pblang.sheet-document.v1", cells: [["id", "qty"], [" ", "PRIVATE"]] },
+        right: right_doc,
+        left_key: 0,
+        right_key: 0,
+        columns: [1]
+    });
+    add_bad("invalid_mode", map{ left: left_doc, right: right_doc, left_key: 0, right_key: 0, columns: [1], mode: "PRIVATE_MODE" });
+    add_bad("extra_property", map{ left: left_doc, right: right_doc, left_key: 0, right_key: 0, columns: [1], PRIVATE_KEY: "PRIVATE_VALUE" });
+    add_bad("non_map_args", "PRIVATE_ARGS");
+
+    add_good("post_error_recovery", [["id"], ["001"]], [["id", "label"], ["001", "PRIVATE_LITERAL"]], 0, 0, [1], "left");
+
+    let init_reply = O.handle(map{ jsonrpc: "2.0", id: 100, method: "initialize", params: map{ protocolVersion: "2025-06-18" } });
+    assert(init_reply.result.serverInfo.version == "0.27.0", "offline serverInfo version 0.27.0");
+    let listed = O.handle(map{ jsonrpc: "2.0", id: 101, method: "tools/list", params: map{} }).result.tools;
+    assert(len(listed) == 85, "85 offline tools listed");
+
+    for req in messages {
+        let rid_key = str(req.id);
+        let off_reply = O.handle(req);
+        let full_reply = F.handle(req).value;
+        if map_has(expected, rid_key) {
+            assert(not off_reply.result.isError, "offline positive accepted: " + labels[rid_key]);
+            assert(off_reply.result.structuredContent == expected[rid_key], "offline oracle match: " + labels[rid_key]);
+            assert(not full_reply.result.isError, "full positive accepted: " + labels[rid_key]);
+            assert(full_reply.result.structuredContent == expected[rid_key], "full oracle match: " + labels[rid_key]);
+        } else {
+            if type(req.params.arguments) != "map" {
+                assert(off_reply.error.code == -32001, "offline non-map denied");
+            } else {
+                assert(off_reply.result.isError, "offline negative refused: " + labels[rid_key]);
+            }
+            assert(not str_contains(json_stringify(off_reply), "PRIVATE"), "offline no PRIVATE leak: " + labels[rid_key]);
+            if map_has(full_reply, "error") {
+                assert(full_reply.error.code == -32602, "full error code -32602");
+            } else {
+                assert(full_reply.result.isError, "full negative isError");
+            }
+            assert(not str_contains(json_stringify(full_reply), "PRIVATE"), "full no PRIVATE leak: " + labels[rid_key]);
+        }
+    }
+
+    let summary = map{
+        passed: true,
+        tool_calls: len(messages),
+        positive: len(map_keys(expected)),
+        negative: len(invalid),
+        offline_tools: len(listed),
+        version: "0.27.0",
+        post_error_recovery: true,
+        native_pblang_test: true
+    };
+    use_val(summary);
+    print json_stringify(summary);
+}
+
+main();
