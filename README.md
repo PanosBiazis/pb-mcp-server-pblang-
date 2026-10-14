@@ -6,9 +6,13 @@
 [Documentation](docs) · [Examples](examples) · [Tests](tests) · [Release guide](RELEASES.md) · [Releases](https://github.com/PanosBiazis/pb-mcp-server-pblang-/releases)
 <!-- repository-navigation:end -->
 
+## Literal table lookup
+
+Offline source 0.27.0 adds `data_table_lookup`: enrich a caller-supplied left Sheet with selected columns from a reference right Sheet by exact literal string key matching (`left` or `inner` mode), with explicit provenance (`row_matches`, `source_rows`, `reference_rows`, `unmatched_source_rows`). See [the contract](docs/TABLE_LOOKUP.md) and [example](examples/table_lookup.sapp).
+
 ## Literal table unpivot
 
-Offline source 0.26.0 adds `data_table_unpivot`: unpivot selected zero-based measure columns of a literal Sheet into `Variable`/`Value` rows while retaining unselected identifier columns in source order. See [the contract](docs/TABLE_UNPIVOT.md) and [example](examples/table_unpivot.sapp).
+Offline source 0.26.0 added `data_table_unpivot`: unpivot selected zero-based measure columns of a literal Sheet into `Variable`/`Value` rows while retaining unselected identifier columns in source order. See [the contract](docs/TABLE_UNPIVOT.md) and [example](examples/table_unpivot.sapp).
 
 ## Literal CSV import
 
@@ -30,9 +34,10 @@ Offline0.22.0 adds `data_table_sort_rows` and `data_table_group_integer_stats`, 
 The offline profile also includes [bounded GPS/board, touch/pen and NFC tools](docs/CONNECTIVITY_INPUT_ACCESS.md), with optional operator-owned per-client tool/target restrictions. Full-server tenant role-count metrics are separate; SSO and physical NFC/pen adapters are not claimed.
 The local offline profile now includes four [bounded native archive tools](docs/ARCHIVE_TOOLS.md): standard ZIP packing, full verification/listing, unpacking to named bytes and inert byte previews. No implicit filesystem effects.
 
-The offline source package **0.26.0** exposes **84 tools**, including bounded helpers for people and language-model agents:
+The offline source package **0.27.0** exposes **85 tools**, including bounded helpers for people and language-model agents:
 
 
+- [Literal table lookup](docs/TABLE_LOOKUP.md)
 - [Literal table unpivot](docs/TABLE_UNPIVOT.md)
 - [Literal CSV import](docs/TABLE_CSV.md)
 - [Exact-header row append](docs/TABLE_APPEND.md)
