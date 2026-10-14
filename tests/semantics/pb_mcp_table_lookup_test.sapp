@@ -1,0 +1,220 @@
+// Pure PBLang semantic & parity contract suite for data_table_lookup (0.27.0, 85 offline tools).
+let L = import("src/table_lookup.sapp");
+let O = import("src/offline_protocol.sapp");
+let F = import("src/mcp_protocol.sapp");
+let REG = import("src/functional_registry.sapp");
+let R = import("src/router.sapp");
+
+let NAME = "data_table_lookup";
+let positives = 0;
+let negatives = 0;
+
+fn doc(cells) {
+    return map{ format: "pblang.sheet-document.v1", cells: cells };
+}
+
+fn good(args, exp_cells, exp_matches, exp_src, exp_ref, exp_unmatched) {
+    positives = positives + 1;
+    let direct = L.call_lookup(NAME, args);
+    assert(direct.format == "pb_mcp.data_table_lookup.v1" and direct.document.cells == exp_cells, "direct cells");
+    assert(direct.row_matches == exp_matches and direct.source_rows == exp_src, "direct matches/source_rows");
+    assert(direct.reference_rows == exp_ref and direct.unmatched_source_rows == exp_unmatched, "direct reference/unmatched");
+    assert(direct.row_count == len(exp_cells) and direct.column_count == len(exp_cells[0]) and direct.data_rows == len(exp_cells) - 1, "direct dimensions");
+    assert(direct.header and direct.index_base == 0 and direct.row_index_base == 1 and direct.matching == "exact_string_key", "direct metadata");
+    assert(direct.normalization == "none" and not direct.types_inferred and not direct.formulas_evaluated, "no inference or evaluation");
+    assert(direct.contains_cell_text and direct.contains_headers and not direct.safe_to_log and direct.native_pblang, "privacy flags");
+    assert(direct.data_source == "caller_supplied" and not direct.effects_performed and not direct.network_used and not direct.model_loaded and not direct.automatic_deletion, "effect flags");
+    assert(REG.validate_arguments(NAME, args).ok, "registry accepts valid lookup args");
+
+    let req = map{ jsonrpc: "2.0", id: positives, method: "tools/call", params: map{ name: NAME, arguments: args } };
+    let off = O.handle(req);
+    let full = F.handle(req).value;
+    assert(not off.result.isError and off.result.structuredContent == direct, "offline parity");
+    assert(not full.result.isError and full.result.structuredContent == direct, "full parity");
+    return direct;
+}
+
+fn bad(args) {
+    negatives = negatives + 1;
+    let direct = try map{ value: L.call_lookup(NAME, args) } catch nil;
+    assert(direct == nil, "direct refusal");
+
+    let reg = REG.validate_arguments(NAME, args);
+    if not reg.ok {
+        assert(reg.error == "Invalid table lookup arguments" and not str_contains(reg.error, "PRIVATE"), "fixed registry error");
+    }
+
+    let req = map{ jsonrpc: "2.0", id: 1000 + negatives, method: "tools/call", params: map{ name: NAME, arguments: args } };
+    let off = O.handle(req);
+    let full = F.handle(req).value;
+    if type(args) != "map" {
+        assert(off.error.code == -32001, "offline non-map rejected");
+    } else {
+        assert(off.result.isError, "offline error envelope");
+    }
+    assert(not str_contains(json_stringify(off), "PRIVATE"), "offline no PRIVATE leak");
+    if map_has(full, "error") {
+        assert(full.error.code == -32602, "full invalid params code");
+    } else {
+        assert(full.result.isError, "full tool error");
+    }
+    assert(not str_contains(json_stringify(full), "PRIVATE"), "full no PRIVATE leak");
+}
+
+// 1. Default left join: repeated left keys, caller column order, literal formulas, leading zeros, missing vs matched blank
+let left1 = doc([["id", "qty"], ["001", "2"], ["002", "4"], ["001", "1"], ["003", "5"]]);
+let right1 = doc([["id", "label", "note"], ["001", "α", "=SUM(A1)"], ["002", "", "blank_label"], ["1", "numeric-looking", "n"]]);
+let r1 = good(
+    map{ left: left1, right: right1, left_key: 0, right_key: 0, columns: [2, 1] },
+    [["id", "qty", "note", "label"], ["001", "2", "=SUM(A1)", "α"], ["002", "4", "blank_label", ""], ["001", "1", "=SUM(A1)", "α"], ["003", "5", "", ""]],
+    [true, true, true, false],
+    [1, 2, 3, 4],
+    [1, 2, 1, nil],
+    [4]
+);
+assert(r1.mode == "left" and r1.matched == 3 and r1.unmatched == 1, "left mode counts");
+
+// 2. Inner join on the same tables: omits unmatched row 4, retains provenance
+let r2 = good(
+    map{ left: left1, right: right1, left_key: 0, right_key: 0, columns: [1], mode: "inner" },
+    [["id", "qty", "label"], ["001", "2", "α"], ["002", "4", ""], ["001", "1", "α"]],
+    [true, true, true],
+    [1, 2, 3],
+    [1, 2, 1],
+    [4]
+);
+assert(r2.mode == "inner" and r2.matched == 3 and r2.unmatched == 1, "inner mode counts");
+
+// 3. Header-only and empty inner match retain headers
+good(
+    map{ left: doc([["id", "qty"]]), right: right1, left_key: 0, right_key: 0, columns: [1], mode: "left" },
+    [["id", "qty", "label"]],
+    [],
+    [],
+    [],
+    []
+);
+good(
+    map{ left: doc([["id"], ["999"]]), right: doc([["id", "label"]]), left_key: 0, right_key: 0, columns: [1], mode: "inner" },
+    [["id", "label"]],
+    [],
+    [],
+    [],
+    [1]
+);
+
+// 4. Repeated-left-key output bytes within 8192 (accepted) vs > 8192 (rejected before materialization)
+// 30 data rows in left with 1-byte key "k", matching 1 right row with 250-byte value -> 6 + 30 * (1 + 250) = 7536 bytes (<= 8192)
+let rep_left = [["id"]];
+let rep_exp = [["id", "val"]];
+let rep_matches = [];
+let rep_src = [];
+let rep_ref = [];
+let v250 = str_repeat("y", 250);
+let i = 1;
+while i <= 30 {
+    push(rep_left, ["k"]);
+    push(rep_exp, ["k", v250]);
+    push(rep_matches, true);
+    push(rep_src, i);
+    push(rep_ref, 1);
+    i = i + 1;
+}
+let r_bound = good(
+    map{ left: doc(rep_left), right: doc([["id", "val"], ["k", v250]]), left_key: 0, right_key: 0, columns: [1], mode: "left" },
+    rep_exp,
+    rep_matches,
+    rep_src,
+    rep_ref,
+    []
+);
+assert(r_bound.output_text_bytes == 7535, "repeated left key within 8192 bytes");
+
+// Now 2 columns of 200 bytes in right -> 30 * (1 + 400) = 12030 > 8192 bytes (rejected!)
+let v200 = str_repeat("z", 200);
+bad(map{
+    left: doc(rep_left),
+    right: doc([["id", "v1", "v2"], ["k", v200, v200]]),
+    left_key: 0,
+    right_key: 0,
+    columns: [1, 2],
+    mode: "left"
+});
+
+// 5. Negative cases: keys, headers, modes, columns, dimensions, extra properties
+bad(map{ left: left1, right: doc([["id", "label"], ["001", "a"], ["001", "b"]]), left_key: 0, right_key: 0, columns: [1] });
+bad(map{ left: left1, right: doc([["id", "label"], [" ", "a"]]), left_key: 0, right_key: 0, columns: [1] });
+bad(map{ left: doc([["id"], [" "]]), right: right1, left_key: 0, right_key: 0, columns: [1] });
+bad(map{ left: doc([[" ", "qty"], ["001", "1"]]), right: right1, left_key: 0, right_key: 0, columns: [1] });
+bad(map{ left: doc([["id", "id"], ["001", "1"]]), right: right1, left_key: 0, right_key: 0, columns: [1] });
+bad(map{ left: left1, right: doc([["id", " "], ["001", "a"]]), left_key: 0, right_key: 0, columns: [1] });
+bad(map{ left: left1, right: doc([["id", "label", "label"], ["001", "a", "b"]]), left_key: 0, right_key: 0, columns: [1] });
+// Selected right header colliding with left header ("id" at col 0 of right)
+bad(map{ left: left1, right: right1, left_key: 0, right_key: 0, columns: [0] });
+// Invalid modes, keys, and columns
+for bad_mode in ["outer", "right", "LEFT", "", 1, true, nil, ["left"]] {
+    bad(map{ left: left1, right: right1, left_key: 0, right_key: 0, columns: [1], mode: bad_mode });
+}
+for bad_lk in [-1, 2, 0.5, "0", true, nil, []] {
+    bad(map{ left: left1, right: right1, left_key: bad_lk, right_key: 0, columns: [1] });
+}
+for bad_rk in [-1, 3, 0.5, "0", true, nil, []] {
+    bad(map{ left: left1, right: right1, left_key: 0, right_key: bad_rk, columns: [1] });
+}
+for bad_cols in [[], [1, 1], [-1], [3], [1.5], ["1"], [true], [nil], "PRIVATE", nil, map{}] {
+    bad(map{ left: left1, right: right1, left_key: 0, right_key: 0, columns: bad_cols });
+}
+// Combined columns > 8 (left has 7 cols + 2 lookup cols = 9)
+bad(map{
+    left: doc([["c1", "c2", "c3", "c4", "c5", "c6", "c7"], ["k", "1", "2", "3", "4", "5", "6"]]),
+    right: right1,
+    left_key: 0,
+    right_key: 0,
+    columns: [1, 2]
+});
+
+for bad_args in [
+    nil, [], true, 1, "PRIVATE", map{},
+    map{ left: left1, right: right1, left_key: 0, right_key: 0 },
+    map{ left: left1, right: right1, left_key: 0, right_key: 0, columns: [1], extra: "PRIVATE" },
+    map{ left: left1, right: right1, left_key: 0, right_key: 0, columns: [1], mode: "left", extra: "PRIVATE" },
+    map{ left: map{ format: "pblang.sheet-document.v1", cells: [["id"]], extra: "PRIVATE" }, right: right1, left_key: 0, right_key: 0, columns: [1] }
+] {
+    bad(bad_args);
+}
+
+let wide = map{ left: left1, right: right1, left_key: 0, right_key: 0, columns: [1] };
+for w_idx in range(0, 4096) { wide["PRIVATE_" + str(w_idx)] = "PRIVATE_VALUE"; }
+assert(len(wide) == 4101, "wide map cardinality");
+assert((try L.call_lookup(NAME, wide) catch nil) == nil, "wide direct map refuses before key enumeration");
+
+// 6. Detachment check
+let d_args = map{ left: left1, right: right1, left_key: 0, right_key: 0, columns: [1] };
+let first = L.call_lookup(NAME, d_args);
+let second = L.call_lookup(NAME, d_args);
+first.document.cells[0][0] = "mutated";
+first.lookup_column_indices[0] = 99;
+first.row_matches[0] = false;
+first.source_rows[0] = 99;
+first.reference_rows[0] = 99;
+first.unmatched_source_rows[0] = 99;
+assert(second.document.cells[0][0] == "id"
+    and second.lookup_column_indices == [1]
+    and second.row_matches[0]
+    and second.source_rows[0] == 1
+    and second.reference_rows[0] == 1
+    and second.unmatched_source_rows[0] == 4
+    and d_args.columns == [1], "results and provenance arrays are detached");
+
+assert(L.call_lookup("unknown", nil) == nil and REG.classify(NAME, true).status == "complete", "exact identity");
+assert(R.multi_user_classification(NAME) == "stateless" and R.required_permission(NAME) == "tools.read", "read policy");
+let listed = O.handle(map{ jsonrpc: "2.0", id: 2, method: "tools/list", params: map{} }).result.tools;
+let count = 0;
+for entry in listed {
+    if entry.name == NAME {
+        count = count + 1;
+        assert(not entry.inputSchema.additionalProperties, "closed schema");
+    }
+}
+assert(count == 1 and len(listed) == 85, "one unique lookup descriptor in 85 offline tools");
+print json_stringify(map{ test: "pb_mcp_table_lookup", positive: positives, negative: negatives, parity: true, detachment: true });
