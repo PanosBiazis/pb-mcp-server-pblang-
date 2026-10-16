@@ -23,14 +23,14 @@ assert(json_stringify(full.value.result.structuredContent)==expected and json_st
 for bad in [map{},map{series_json:nil},map{series_json:1},map{series_json:args.series_json,PRIVATE_SENSORY_CANARY:"PRIVATE_SENSORY_CANARY"},map{series_json:str_repeat(" ",65537)}] {
     let validation=F.validate_arguments(name,bad);
     assert(not validation.ok and validation.error=="Invalid sensory series arguments","fixed schema diagnostic");
-    let _response=P.handle(map{jsonrpc:"2.0",id:2,method:"tools/call",params:map{name:name,arguments:bad}});
-    assert(not str_contains(json_stringify(_response),"PRIVATE_SENSORY_CANARY"),"no unknown key echo");
+    let response=P.handle(map{jsonrpc:"2.0",id:2,method:"tools/call",params:map{name:name,arguments:bad}});
+    if str_contains(json_stringify(response),"PRIVATE_SENSORY_CANARY") {throw "no unknown key echo";}
 }
 assert(not R.call_as(name,args,nil,map{},nil).ok,"tenant dispatch requires server-owned identity");
 let invalid=map{series_json:"{PRIVATE_SENSORY_CANARY"};
-let _failed=R.call(name,invalid);assert(not _failed.ok and not str_contains(json_stringify(_failed),"PRIVATE_SENSORY_CANARY"),"no source echo");
-let _denied=Access.compile(map{enabled:true,app_id:"synthetic-app",allow_tools:[],target_rules:[]});
-assert(not Access.visible(_denied,name) and not Access.permits(_denied,name,args),"app allowlist default deny");
+let failed=R.call(name,invalid);if failed.ok or str_contains(json_stringify(failed),"PRIVATE_SENSORY_CANARY") {throw "no source echo";}
+let denied=Access.compile(map{enabled:true,app_id:"synthetic-app",allow_tools:[],target_rules:[]});
+if Access.visible(denied,name) or Access.permits(denied,name,args) {throw "app allowlist default deny";}
 let allowed=Access.compile(map{enabled:true,app_id:"synthetic-app",allow_tools:[name],target_rules:[]});
 assert(Access.visible(allowed,name) and Access.permits(allowed,name,args),"exact app tool grant");
 assert(not Access.permits(nil,name,args),"invalid app config fails closed");
