@@ -78,7 +78,65 @@ for rate in [1,10000] {
     for i 256 {push(d.samples,map{sequence:i,time_us:i*1000000/rate,value:0});}
     let r=call(args(d));assert(r.validated_samples==256 and r.relative_span_seconds==255/rate,"max series and cadence endpoints");
 }
-for _flag in ["safe_to_log","persisted","contains_raw_samples","contains_identifiers","acquisition_performed","effect_performed","network_used","model_loaded","permission_granted","clinical_interpretation","calibration_verified","physical_clock_verified"] {assert(not out[_flag],"honest boundary _flag");}
-for _field in ["\"samples\":","\"value\":","\"time_us\":","\"sequence\":","\"offset\":","\"scale\":"] {assert(not str_contains(json_stringify(out),_field),"minimized result");}
+let flags=["safe_to_log","persisted","contains_raw_samples","contains_identifiers","acquisition_performed","effect_performed","network_used","model_loaded","permission_granted","clinical_interpretation","calibration_verified","physical_clock_verified"];
+for i len(flags) {if out[flags[i]] {throw "honest boundary flag";}}
+let fields=["\"samples\":","\"value\":","\"time_us\":","\"sequence\":","\"offset\":","\"scale\":"];
+for i len(fields) {if str_contains(json_stringify(out),fields[i]) {throw "minimized result";}}
 assert(call(args(fixture())).metrics.mean==10,"recovery and no retained caller state");
+
+// pb_mcp_sensory:bme688-synthetic-export (SENSORY-NEXT-03)
+fn bme688_fixture() {
+    return map{
+        schema:"pb_mcp.bme688-synthetic-export.v1",
+        device_model:"BME688",
+        firmware_profile:"bme68x_parallel_forced_v1",
+        provenance:"synthetic",
+        heater_step:map{step_index:2,target_temp_degc:320,hold_duration_ms:140},
+        sample_rate_hz:4,
+        resistance_unit:"kohm",
+        summary_unit:"ohm",
+        calibration:map{scale:1,offset:0},
+        range:map{minimum:12000,maximum:22000},
+        replay_count:3,
+        rows:[
+            map{index:0,timestamp_us:0,heater_step_index:2,heater_stable:true,gas_valid:true,gas_resistance:10},
+            map{index:1,timestamp_us:250000,heater_step_index:2,heater_stable:true,gas_valid:true,gas_resistance:15},
+            map{index:2,timestamp_us:500000,heater_step_index:2,heater_stable:true,gas_valid:true,gas_resistance:20},
+            map{index:3,timestamp_us:750000,heater_step_index:2,heater_stable:true,gas_valid:true,gas_resistance:25}
+        ]
+    };
+}
+let FS = import("stdlib:fs.sapp");
+let disk_bme = try FS.read_text("tests/fixtures/sensory/bme688_synthetic.json") catch nil;
+if disk_bme != nil {
+    assert(json_stringify(json_parse(disk_bme)) == json_stringify(bme688_fixture()), "bme688 synthetic fixture file matches contract");
+}
+let bme_doc = bme688_fixture();
+let bme_before = json_stringify(bme_doc);
+let bme_env = S.bme688_export_to_envelope(bme_doc);
+let bme_rev = S.review_bme688_export(bme_doc);
+assert(json_stringify(bme_doc) == bme_before, "bme688 export input unchanged");
+assert(bme_env.modality == "gas_resistance" and bme_env.unit == "kohm" and bme_env.summary_unit == "ohm", "bme688 envelope units");
+assert(bme_rev.format == "pb_mcp.bme688-export-review.v1" and bme_rev.device_model == "BME688", "bme688 review format");
+assert(bme_rev.review.metrics == map{minimum:10000,maximum:20000,mean:15000}, "bme688 independent resistance oracle: 10,15,20 kohm -> 10000,15000,20000 ohm");
+assert(bme_rev.review.quality.outside_supplied_range == 1 and bme_rev.review.remaining_samples == 1 and bme_rev.review.validated_samples == 4, "bme688 prefix replay and range oracle");
+assert(json_stringify(call(args(bme_env))) == json_stringify(bme_rev.review), "bme688 envelope to MCP tool parity");
+let bflags = ["timestamps_rewritten","bsec_executed","odor_classified","hardware_connected","live_import_performed","safe_to_log","provenance_verified"];
+for i len(bflags) {
+    if bme_rev[bflags[i]] { throw "bme688 honest boundary flag"; }
+}
+fn reject_bme(doc) {
+    assert((try S.bme688_export_to_envelope(doc) catch nil) == nil, "bme688 invalid export rejected");
+    assert((try S.review_bme688_export(doc) catch nil) == nil, "bme688 invalid review rejected");
+}
+let bbad = bme688_fixture(); bbad.rows[3].timestamp_us = 750001; bbad.replay_count = 1; reject_bme(bbad);
+bbad = bme688_fixture(); bbad.rows[1].timestamp_us = 249999; reject_bme(bbad);
+bbad = bme688_fixture(); bbad.rows[2].heater_stable = false; reject_bme(bbad);
+bbad = bme688_fixture(); bbad.rows[2].gas_valid = false; reject_bme(bbad);
+bbad = bme688_fixture(); bbad.rows[2].heater_step_index = 3; reject_bme(bbad);
+bbad = bme688_fixture(); bbad.rows[2].gas_resistance = -1; reject_bme(bbad);
+bbad = bme688_fixture(); bbad.provenance = "measured"; reject_bme(bbad);
+bbad = bme688_fixture(); bbad.device_model = "BME680"; reject_bme(bbad);
+bbad = bme688_fixture(); bbad.schema = "unknown"; reject_bme(bbad);
+bbad = bme688_fixture(); bbad.heater_step.target_temp_degc = 450; reject_bme(bbad);
 print "pb_mcp_sensory_pass";
