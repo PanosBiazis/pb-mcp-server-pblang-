@@ -1,0 +1,154 @@
+let P = import("src/table_profile.sapp");
+let O = import("src/offline_protocol.sapp");
+let F = import("src/mcp_protocol.sapp");
+let R = import("src/router.sapp");
+let REG = import("src/functional_registry.sapp");
+let NAME = "data_table_profile";
+let positives = 0;
+let negatives = 0;
+
+fn doc(cells) { return map{ format: "pblang.sheet-document.v1", cells: cells }; }
+
+fn good(input_cells, has_header, include_header_arg, filter_col, filter_query, exp_data_rows, exp_dups, exp_cols, exp_indices) {
+    let args = map{ document: doc(input_cells) };
+    if include_header_arg {
+        args.header = has_header;
+    }
+    if filter_col != nil {
+        args.filter_column = filter_col;
+        args.filter_query = filter_query;
+    }
+    let before = json_stringify(args);
+    let direct = P.call_profile(NAME, args);
+    let request = map{ jsonrpc: "2.0", id: 1, method: "tools/call", params: map{ name: NAME, arguments: args } };
+    let offline = O.handle(request).result;
+    let full = F.handle(request).value.result;
+    assert(not offline.isError and not full.isError, "accepted across offline and full routes");
+    assert(direct == offline.structuredContent and direct == full.structuredContent, "route parity");
+    assert(before == json_stringify(args), "caller arguments unchanged");
+    assert(direct.source_rows == len(input_cells) and direct.column_count == len(input_cells[0]), "source dimensions");
+    assert(direct.header == has_header and direct.data_rows == exp_data_rows and direct.duplicate_rows == exp_dups, "row and duplicate counts");
+    assert(direct.columns == exp_cols, "column profiles match");
+    assert(direct.filtered == (filter_col != nil) and direct.filter_column == filter_col, "filter flags match");
+    assert(direct.matching_indices == exp_indices, "matching_indices match");
+    if filter_col != nil {
+        assert(direct.matching_rows == len(exp_indices), "matching_rows count matches");
+    } else {
+        assert(direct.matching_rows == nil, "matching_rows nil when unfiltered");
+    }
+    assert(not direct.formulas_evaluated and not direct.contains_cell_text and not direct.contains_headers and not direct.safe_to_log and not direct.effects_performed and not direct.network_used and not direct.model_loaded, "caller privacy and effect flags");
+    assert(not str_contains(json_stringify(direct), "PRIVATE"), "no cell text or headers in output");
+    positives = positives + 1;
+    return direct;
+}
+
+fn bad(args) {
+    let direct = try map{ value: P.call_profile(NAME, args) } catch nil;
+    assert(direct == nil, "direct refusal");
+    let request = map{ jsonrpc: "2.0", id: 1, method: "tools/call", params: map{ name: NAME, arguments: args } };
+    let offline = O.handle(request);
+    let full = F.handle(request).value;
+    if map_has(offline, "error") {
+        assert(type(args) != "map" and offline.error.code == -32001, "existing app access refusal");
+    } else {
+        assert(offline.result.isError, "offline refusal");
+    }
+    let refused = false;
+    if map_has(full, "error") {
+        refused = full.error.code == -32602;
+    } else {
+        refused = full.result.isError;
+    }
+    assert(refused, "full refusal");
+    assert(not str_contains(json_stringify(offline), "PRIVATE")
+        and not str_contains(json_stringify(full), "PRIVATE"), "no private sentinel echo");
+    negatives = negatives + 1;
+}
+
+// 1. Header=true with duplicate row, empty cell, numeric column, and substring filter
+let w_m1 = 10 / 1;
+let w_m2 = w_m1 + (20 - w_m1) / 2;
+let w_m3 = w_m2 + (10 - w_m2) / 3;
+let w_s2 = (10 - 0) * (10 - w_m1) + (20 - w_m1) * (20 - w_m2) + (10 - w_m2) * (10 - w_m3);
+good(
+    [["PRIVATE_HDR_0", "PRIVATE_HDR_1"], ["PRIVATE_A10", "10"], ["PRIVATE_B20", "20"], ["PRIVATE_A10", "10"], ["PRIVATE_A30", ""]],
+    true, true, 0, "_A",
+    4, 1,
+    [
+        map{ index: 0, empty: 0, numeric: 0, text: 4, distinct_nonempty: 3, sum: 0, mean: nil, min: nil, max: nil, population_variance: nil },
+        map{ index: 1, empty: 1, numeric: 3, text: 0, distinct_nonempty: 2, sum: 40, mean: w_m3, min: 10, max: 20, population_variance: w_s2 / 3 }
+    ],
+    [1, 3, 4]
+);
+
+// 2. Default header=false unfiltered profile with signed decimal numbers and formula-shaped text
+good(
+    [["-5.5", "=SUM(A1)"], ["5.5", "PRIVATE_TEXT"]],
+    false, false, nil, nil,
+    2, 0,
+    [
+        map{ index: 0, empty: 0, numeric: 2, text: 0, distinct_nonempty: 2, sum: 0, mean: 0, min: -5.5, max: 5.5, population_variance: 30.25 },
+        map{ index: 1, empty: 0, numeric: 0, text: 2, distinct_nonempty: 2, sum: 0, mean: nil, min: nil, max: nil, population_variance: nil }
+    ],
+    nil
+);
+
+// 3. Header-only 1-row sheet with header=true and filter
+good(
+    [["id", "qty"]],
+    true, true, 0, "id",
+    0, 0,
+    [
+        map{ index: 0, empty: 0, numeric: 0, text: 0, distinct_nonempty: 0, sum: 0, mean: nil, min: nil, max: nil, population_variance: nil },
+        map{ index: 1, empty: 0, numeric: 0, text: 0, distinct_nonempty: 0, sum: 0, mean: nil, min: nil, max: nil, population_variance: nil }
+    ],
+    []
+);
+
+// 4. Invalid arguments, unpaired filter_column/filter_query, out-of-range numeric cell
+bad(map{ document: doc([["a", "b"]]), filter_column: 0 });
+bad(map{ document: doc([["a", "b"]]), filter_query: "a" });
+bad(map{ document: doc([["a", "b"]]), filter_column: -1, filter_query: "a" });
+bad(map{ document: doc([["a", "b"]]), filter_column: 2, filter_query: "a" });
+bad(map{ document: doc([["a", "b"]]), filter_column: 0.5, filter_query: "a" });
+bad(map{ document: doc([["a", "b"]]), filter_column: 0, filter_query: 123 });
+bad(map{ document: doc([["a", "b"]]), filter_column: 0, filter_query: "a" + strfromcharcode(0) + "PRIVATE" });
+bad(map{ document: doc([["a", "b"]]), header: "true" });
+bad(map{ document: doc([["1000000000001"]]) });
+bad(map{ document: map{ format: "pblang.sheet-document.v1", cells: [] } });
+bad(map{ document: map{ format: "pblang.sheet-document.v1", cells: [["a", "b"], ["PRIVATE"]] } });
+for bad_args in [
+    nil, [], true, 1, "PRIVATE", map{},
+    map{ header: true },
+    map{ document: doc([["a", "b"]]), extra: "PRIVATE_VALUE" },
+    map{ document: doc([["a", "b"]]), header: false, extra: "PRIVATE_VALUE" },
+    map{ document: map{ format: "pblang.sheet-document.v1", cells: [["a", "b"]], extra: "PRIVATE" } }
+] {
+    bad(bad_args);
+}
+
+let wide = map{ document: doc([["a", "b"]]) };
+for w_idx in range(0, 4096) { wide["PRIVATE_" + str(w_idx)] = "PRIVATE_VALUE"; }
+assert(len(wide) == 4097, "wide map cardinality");
+assert((try P.call_profile(NAME, wide) catch nil) == nil, "wide direct map refuses before key enumeration");
+
+// 5. Detachment check
+let d_args = map{ document: doc([["id"], ["A1"], ["A2"]]), header: true, filter_column: 0, filter_query: "A" };
+let first = P.call_profile(NAME, d_args);
+let second = P.call_profile(NAME, d_args);
+first.columns[0].text = 99;
+first.matching_indices[0] = 99;
+assert(second.columns[0].text == 2 and second.matching_indices[0] == 1, "results are detached");
+
+assert(P.call_profile("unknown", nil) == nil and REG.classify(NAME, true).status == "complete", "exact identity");
+assert(R.multi_user_classification(NAME) == "stateless" and R.required_permission(NAME) == "tools.read", "read policy");
+let listed = O.handle(map{ jsonrpc: "2.0", id: 2, method: "tools/list", params: map{} }).result.tools;
+let count = 0;
+for entry in listed {
+    if entry.name == NAME {
+        count = count + 1;
+        assert(not entry.inputSchema.additionalProperties, "closed schema");
+    }
+}
+assert(count == 1 and len(listed) == 88, "one unique table_profile descriptor in 88 offline tools");
+print json_stringify(map{ test: "pb_mcp_table_profile", positive: positives, negative: negatives, parity: true, detachment: true });
