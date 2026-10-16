@@ -97,9 +97,17 @@ units/reference, sampling clock, calibration provenance and separately authorize
 device boundary. Imported irregular samples must not be made regular by silently
 rewriting timestamps.
 
-* **Bosch BME688:** obtain a documented synthetic/export fixture with gas resistance,
-  heater profile and timing status before designing an adapter. This tool summarizes
-  resistance; it does not execute BSEC or recognize arbitrary odors. The manufacturer
+* **Bosch BME688 (`pb_mcp.bme688-synthetic-export.v1`):** `src/sensory_series.sapp`
+  provides `bme688_export_to_envelope(export_doc)` and `review_bme688_export(export_doc)`
+  with the synthetic fixture `tests/fixtures/sensory/bme688_synthetic.json`. It requires
+  exact `device_model: "BME688"`, `firmware_profile: "bme68x_parallel_forced_v1"`,
+  `provenance: "synthetic"` or `"imported"` (rejecting `"measured"`), `heater_step:
+  {step_index: 0..9, target_temp_degc: 100..400, hold_duration_ms: 1..4032}`, and
+  `rows` (`2..256`) with exact `index == i`, `timestamp_us == i * (1e6 / sample_rate_hz)`,
+  matching `heater_step_index`, `heater_stable: true`, `gas_valid: true`, and
+  non-negative `gas_resistance`. Irregular timestamps are strictly rejected (`timestamps_rewritten: false`);
+  this contract summarizes resistance only and makes no BSEC, odor classification,
+  hardware ownership/connection or live import claim. The manufacturer
   describes gas sensing plus environmental sensing and application-specific AI
   development: [BME688](https://www.bosch-sensortec.com/en/products/environmental-sensors/gas-sensors/bme688),
   [AI Studio introduction](https://www.bosch-sensortec.com/software/bme/docs/overview/introduction.html).
