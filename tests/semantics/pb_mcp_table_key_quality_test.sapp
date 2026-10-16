@@ -1,0 +1,160 @@
+let K = import("src/table_key_quality.sapp");
+let O = import("src/offline_protocol.sapp");
+let F = import("src/mcp_protocol.sapp");
+let R = import("src/router.sapp");
+let REG = import("src/functional_registry.sapp");
+let NAME = "data_table_key_quality";
+let positives = 0;
+let negatives = 0;
+
+fn doc(cells) { return map{ format: "pblang.sheet-document.v1", cells: cells }; }
+
+fn good(input_cells, key_col, has_header, include_header_arg, exp_rows_checked, exp_missing, exp_duplicates, exp_rows, exp_review_indices) {
+    let args = map{ document: doc(input_cells), key_column: key_col };
+    if include_header_arg {
+        args.header = has_header;
+    }
+    let before = json_stringify(args);
+    let direct = K.call_key_quality(NAME, args);
+    let request = map{ jsonrpc: "2.0", id: 1, method: "tools/call", params: map{ name: NAME, arguments: args } };
+    let offline = O.handle(request).result;
+    let full = F.handle(request).value.result;
+    assert(not offline.isError and not full.isError, "accepted across offline and full routes");
+    assert(direct == offline.structuredContent and direct == full.structuredContent, "route parity");
+    assert(before == json_stringify(args), "caller arguments unchanged");
+    assert(direct.source_rows == len(input_cells) and direct.column_count == len(input_cells[0]), "source dimensions");
+    assert(direct.header == has_header and direct.key_column == key_col, "header and key_column preserved");
+    assert(direct.rows_checked == exp_rows_checked, "rows_checked match");
+    assert(direct.missing_keys == exp_missing and direct.duplicate_keys == exp_duplicates, "missing and duplicate counts match");
+    assert(direct.flagged_rows == len(exp_rows) and direct.rows == exp_rows, "flagged rows match");
+    assert(direct.review_rows == len(exp_review_indices) and direct.review_indices == exp_review_indices, "review_indices match");
+    assert(not direct.types_inferred and not direct.formulas_evaluated and direct.blank_rule == "str_trim_empty" and direct.comparison == "exact_utf8_codepoint", "literal comparison contract");
+    assert(not direct.contains_cell_text and not direct.contains_headers and not direct.safe_to_log and not direct.effects_performed and not direct.network_used and not direct.model_loaded, "caller privacy and effect flags");
+    assert(not str_contains(json_stringify(direct), "PRIVATE"), "no cell text or headers in output");
+    positives = positives + 1;
+    return direct;
+}
+
+fn bad(args) {
+    let direct = try map{ value: K.call_key_quality(NAME, args) } catch nil;
+    assert(direct == nil, "direct refusal");
+    let request = map{ jsonrpc: "2.0", id: 1, method: "tools/call", params: map{ name: NAME, arguments: args } };
+    let offline = O.handle(request);
+    let full = F.handle(request).value;
+    if map_has(offline, "error") {
+        assert(type(args) != "map" and offline.error.code == -32001, "existing app access refusal");
+    } else {
+        assert(offline.result.isError, "offline refusal");
+    }
+    let refused = false;
+    if map_has(full, "error") {
+        refused = full.error.code == -32602;
+    } else {
+        refused = full.result.isError;
+    }
+    assert(refused, "full refusal");
+    assert(not str_contains(json_stringify(offline), "PRIVATE")
+        and not str_contains(json_stringify(full), "PRIVATE"), "no private sentinel echo");
+    negatives = negatives + 1;
+}
+
+// 1. Header=true with blank (whitespace) key and duplicate key; no cell text leaked
+good(
+    [["id", "label"], ["PRIVATE_KEY_001", "Alpha"], ["   ", "PRIVATE_BLANK"], ["PRIVATE_KEY_001", "PRIVATE_DUP"], ["PRIVATE_KEY_002", "Beta"]],
+    0, true, true,
+    4, 1, 1,
+    [
+        map{ row: 2, missing_key: true, duplicate_of: nil },
+        map{ row: 3, missing_key: false, duplicate_of: 1 }
+    ],
+    [1, 2, 3]
+);
+
+// 2. Default header=false checks row 0 as data and distinguishes padded non-empty keys ("001" vs " 001 ")
+good(
+    [["001", "A"], [" 001 ", "B"], ["001", "C"], ["", "D"]],
+    0, false, false,
+    4, 1, 1,
+    [
+        map{ row: 2, missing_key: false, duplicate_of: 0 },
+        map{ row: 3, missing_key: true, duplicate_of: nil }
+    ],
+    [0, 2, 3]
+);
+
+// 3. Clean unique keys (0 flagged rows, empty review_indices) on non-zero key_column
+good(
+    [["name", "code"], ["Alpha", "=SUM(A1)"], ["Beta", "Ελλάδα"], ["Gamma", "007"]],
+    1, true, true,
+    3, 0, 0,
+    [],
+    []
+);
+
+// 4. Header-only 1-row sheet with header=true checks 0 data rows
+good(
+    [["id", "label"]],
+    0, true, true,
+    0, 0, 0,
+    [],
+    []
+);
+
+// 5. Multiple duplicates of the same first key reference the first matching row
+good(
+    [["K1"], ["K1"], ["K1"]],
+    0, false, true,
+    3, 0, 2,
+    [
+        map{ row: 1, missing_key: false, duplicate_of: 0 },
+        map{ row: 2, missing_key: false, duplicate_of: 0 }
+    ],
+    [0, 1, 2]
+);
+
+// 6. Invalid key_column, header, and malformed documents/arguments
+bad(map{ document: doc([["a", "b"]]), key_column: -1 });
+bad(map{ document: doc([["a", "b"]]), key_column: 2 });
+bad(map{ document: doc([["a", "b"]]), key_column: 0.5 });
+bad(map{ document: doc([["a", "b"]]), key_column: "0" });
+bad(map{ document: doc([["a", "b"]]), key_column: 0, header: "true" });
+bad(map{ document: doc([["a", "b"]]), key_column: 0, header: 1 });
+bad(map{ document: map{ format: "pblang.sheet-document.v1", cells: [] }, key_column: 0 });
+bad(map{ document: map{ format: "pblang.sheet-document.v1", cells: [["a", "b"], ["PRIVATE"]] }, key_column: 0 });
+bad(map{ document: map{ format: "pblang.sheet-document.v1", cells: [["a" + strfromcharcode(0) + "PRIVATE"]] }, key_column: 0 });
+for bad_args in [
+    nil, [], true, 1, "PRIVATE", map{},
+    map{ document: doc([["a", "b"]]) },
+    map{ key_column: 0 },
+    map{ document: doc([["a", "b"]]), key_column: 0, extra: "PRIVATE_VALUE" },
+    map{ document: doc([["a", "b"]]), key_column: 0, header: false, extra: "PRIVATE_VALUE" },
+    map{ document: map{ format: "pblang.sheet-document.v1", cells: [["a", "b"]], extra: "PRIVATE" }, key_column: 0 }
+] {
+    bad(bad_args);
+}
+
+let wide = map{ document: doc([["a", "b"]]), key_column: 0 };
+for w_idx in range(0, 4096) { wide["PRIVATE_" + str(w_idx)] = "PRIVATE_VALUE"; }
+assert(len(wide) == 4098, "wide map cardinality");
+assert((try K.call_key_quality(NAME, wide) catch nil) == nil, "wide direct map refuses before key enumeration");
+
+// 7. Detachment check
+let d_args = map{ document: doc([["id"], ["dup"], ["dup"]]), key_column: 0, header: true };
+let first = K.call_key_quality(NAME, d_args);
+let second = K.call_key_quality(NAME, d_args);
+first.rows[0].row = 99;
+first.review_indices[0] = 99;
+assert(second.rows[0].row == 2 and second.review_indices[0] == 1, "results are detached");
+
+assert(K.call_key_quality("unknown", nil) == nil and REG.classify(NAME, true).status == "complete", "exact identity");
+assert(R.multi_user_classification(NAME) == "stateless" and R.required_permission(NAME) == "tools.read", "read policy");
+let listed = O.handle(map{ jsonrpc: "2.0", id: 2, method: "tools/list", params: map{} }).result.tools;
+let count = 0;
+for entry in listed {
+    if entry.name == NAME {
+        count = count + 1;
+        assert(not entry.inputSchema.additionalProperties, "closed schema");
+    }
+}
+assert(count == 1 and len(listed) == 87, "one unique key_quality descriptor in 87 offline tools");
+print json_stringify(map{ test: "pb_mcp_table_key_quality", positive: positives, negative: negatives, parity: true, detachment: true });

@@ -3,7 +3,9 @@ let Units=import("stdlib:units.sapp");
 let Series=import("stdlib:sample_series.sapp");
 fn _shape(value,fields) {
     if type(value)!="map" or len(value)!=len(fields) {throw "sensory: invalid record";}
-    for _field in fields {if not map_has(value,_field) {throw "sensory: invalid record";}}
+    let matched=0;
+    for i len(fields) {if map_has(value,fields[i]) {matched=matched+1;}}
+    if matched!=len(fields) {throw "sensory: invalid record";}
 }
 fn _number(value,low,high,integer=false) {
     if type(value)!="number" or not (value>=low and value<=high) {throw "sensory: invalid number";}
@@ -71,4 +73,75 @@ fn review(document) {
         safe_to_log:false,persisted:false,acquisition_performed:false,effect_performed:false,
         network_used:false,model_loaded:false,permission_granted:false,clinical_interpretation:false};
 }
-export review;
+fn bme688_export_to_envelope(export_doc) {
+    _shape(export_doc,["schema","device_model","firmware_profile","provenance","heater_step","sample_rate_hz","resistance_unit","summary_unit","calibration","range","replay_count","rows"]);
+    if export_doc.schema!="pb_mcp.bme688-synthetic-export.v1" {throw "sensory: unsupported bme688 export schema";}
+    if export_doc.device_model!="BME688" {throw "sensory: unsupported device model";}
+    if export_doc.firmware_profile!="bme68x_parallel_forced_v1" {throw "sensory: unsupported bme688 firmware profile";}
+    if export_doc.provenance!="synthetic" and export_doc.provenance!="imported" {throw "sensory: bme688 export provenance must be synthetic or imported";}
+    _shape(export_doc.heater_step,["step_index","target_temp_degc","hold_duration_ms"]);
+    _number(export_doc.heater_step.step_index,0,9,true);
+    _number(export_doc.heater_step.target_temp_degc,100,400,true);
+    _number(export_doc.heater_step.hold_duration_ms,1,4032,true);
+    if not _unit("gas_resistance",export_doc.resistance_unit) or not _unit("gas_resistance",export_doc.summary_unit) {throw "sensory: unsupported bme688 resistance unit";}
+    _number(export_doc.sample_rate_hz,1,10000,true);
+    let period=1000000/export_doc.sample_rate_hz;
+    if period!=num_floor(period) {throw "sensory: cadence needs integral microseconds";}
+    _shape(export_doc.calibration,["scale","offset"]);
+    _shape(export_doc.range,["minimum","maximum"]);
+    if type(export_doc.rows)!="array" or len(export_doc.rows)<2 or len(export_doc.rows)>256 {throw "sensory: sample limit";}
+    let samples=[];
+    for i len(export_doc.rows) {
+        let row=export_doc.rows[i];
+        _shape(row,["index","timestamp_us","heater_step_index","heater_stable","gas_valid","gas_resistance"]);
+        _number(row.index,0,255,true);
+        _number(row.timestamp_us,0,255000000,true);
+        // Never silently rewrite timestamps or smooth jitter.
+        if row.index!=i or row.timestamp_us!=i*period {throw "sensory: irregular bme688 sequence or timing";}
+        _number(row.heater_step_index,0,9,true);
+        if row.heater_step_index!=export_doc.heater_step.step_index {throw "sensory: bme688 heater step mismatch";}
+        if type(row.heater_stable)!="bool" or not row.heater_stable {throw "sensory: bme688 heater not stable";}
+        if type(row.gas_valid)!="bool" or not row.gas_valid {throw "sensory: bme688 gas measurement invalid";}
+        _number(row.gas_resistance,0,1000000);
+        array_push(samples,map{sequence:row.index,time_us:row.timestamp_us,value:row.gas_resistance});
+    }
+    let envelope=map{
+        modality:"gas_resistance",
+        unit:export_doc.resistance_unit,
+        summary_unit:export_doc.summary_unit,
+        provenance:export_doc.provenance,
+        sample_rate_hz:export_doc.sample_rate_hz,
+        calibration:map{scale:export_doc.calibration.scale,offset:export_doc.calibration.offset},
+        range:map{minimum:export_doc.range.minimum,maximum:export_doc.range.maximum},
+        samples:samples,
+        replay_count:export_doc.replay_count
+    };
+    review(envelope);
+    return envelope;
+}
+fn review_bme688_export(export_doc) {
+    let envelope=bme688_export_to_envelope(export_doc);
+    let reviewed=review(envelope);
+    return map{
+        format:"pb_mcp.bme688-export-review.v1",
+        native_pblang:true,
+        source_schema:export_doc.schema,
+        device_model:export_doc.device_model,
+        firmware_profile:export_doc.firmware_profile,
+        source_provenance:export_doc.provenance,
+        provenance_verified:false,
+        heater_step:map{
+            step_index:export_doc.heater_step.step_index,
+            target_temp_degc:export_doc.heater_step.target_temp_degc,
+            hold_duration_ms:export_doc.heater_step.hold_duration_ms
+        },
+        review:reviewed,
+        timestamps_rewritten:false,
+        bsec_executed:false,
+        odor_classified:false,
+        hardware_connected:false,
+        live_import_performed:false,
+        safe_to_log:false
+    };
+}
+export review, bme688_export_to_envelope, review_bme688_export;

@@ -6,9 +6,13 @@
 [Documentation](docs) · [Examples](examples) · [Tests](tests) · [Release guide](RELEASES.md) · [Releases](https://github.com/PanosBiazis/pb-mcp-server-pblang-/releases)
 <!-- repository-navigation:end -->
 
+## Single-column table key quality
+
+Offline source 0.29.0 adds `data_table_key_quality`: inspect one zero-based key column of a caller-supplied literal Sheet (`1..32` rows by `1..8` columns) for blank (`str_trim_empty`) and exact literal duplicate keys without returning cell text or header strings. See [the contract](docs/TABLE_KEY_QUALITY.md) and [example](examples/table_key_quality.sapp).
+
 ## Literal table transpose
 
-Offline source 0.28.0 adds `data_table_transpose`: transpose a caller-supplied literal Sheet (`1..8` rows by `1..8` columns) while preserving exact UTF-8 cell strings, leading zeros, surrounding whitespace, and formula strings without evaluation. See [the contract](docs/TABLE_TRANSPOSE.md) and [example](examples/table_transpose.sapp).
+Offline source 0.28.0 added `data_table_transpose`: transpose a caller-supplied literal Sheet (`1..8` rows by `1..8` columns) while preserving exact UTF-8 cell strings, leading zeros, surrounding whitespace, and formula strings without evaluation. See [the contract](docs/TABLE_TRANSPOSE.md) and [example](examples/table_transpose.sapp).
 
 ## Literal table lookup
 
@@ -38,9 +42,10 @@ Offline0.22.0 adds `data_table_sort_rows` and `data_table_group_integer_stats`, 
 The offline profile also includes [bounded GPS/board, touch/pen and NFC tools](docs/CONNECTIVITY_INPUT_ACCESS.md), with optional operator-owned per-client tool/target restrictions. Full-server tenant role-count metrics are separate; SSO and physical NFC/pen adapters are not claimed.
 The local offline profile now includes four [bounded native archive tools](docs/ARCHIVE_TOOLS.md): standard ZIP packing, full verification/listing, unpacking to named bytes and inert byte previews. No implicit filesystem effects.
 
-The offline source package **0.28.0** exposes **86 tools**, including bounded helpers for people and language-model agents:
+The offline source package **0.29.0** exposes **87 tools**, including bounded helpers for people and language-model agents:
 
 
+- [Single-column table key quality](docs/TABLE_KEY_QUALITY.md)
 - [Literal table transpose](docs/TABLE_TRANSPOSE.md)
 - [Literal table lookup](docs/TABLE_LOOKUP.md)
 - [Literal table unpivot](docs/TABLE_UNPIVOT.md)
