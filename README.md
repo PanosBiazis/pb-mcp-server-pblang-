@@ -6,9 +6,13 @@
 [Documentation](docs) · [Examples](examples) · [Tests](tests) · [Release guide](RELEASES.md) · [Releases](https://github.com/PanosBiazis/pb-mcp-server-pblang-/releases)
 <!-- repository-navigation:end -->
 
+## Inert browser document review and multi-step literal table transform pipeline
+
+Offline source 0.32.0 adds `browser_document_review` (inert `<article>` HTML import/export, canonical `pblang-browser-document` validation, and CSP-locked standalone page rendering via `stdlib:browser_document.sapp`) and `data_table_transform` (`1..16` step atomic pipeline of `trim`, `deduplicate`, `filter`, `select`, and `sort` over a `1..32` by `1..8` literal Sheet via `stdlib:table_transform.sapp`). See [the browser document contract](docs/BROWSER_DOCUMENT_REVIEW.md), [the table transform contract](docs/TABLE_TRANSFORM.md), and examples ([browser_document_review.sapp](examples/browser_document_review.sapp), [table_transform.sapp](examples/table_transform.sapp)).
+
 ## Literal table category count totals and cross-tabulation margins
 
-Offline source 0.31.0 adds `data_table_group_totals`: build a 1D category count Sheet with a collision-free `Total` row (`<=30` categories) or a 2D cross-tabulation Sheet with collision-free row, column, and grand total margins (`<=30` row categories by `<=6` column categories) over a caller-supplied literal Sheet (`1..32` rows by `1..8` columns). See [the contract](docs/TABLE_GROUP_TOTALS.md) and [example](examples/table_group_totals.sapp).
+Offline source 0.31.0 added `data_table_group_totals`: build a 1D category count Sheet with a collision-free `Total` row (`<=30` categories) or a 2D cross-tabulation Sheet with collision-free row, column, and grand total margins (`<=30` row categories by `<=6` column categories) over a caller-supplied literal Sheet (`1..32` rows by `1..8` columns). See [the contract](docs/TABLE_GROUP_TOTALS.md) and [example](examples/table_group_totals.sapp).
 
 ## Literal table column profiling and filtering
 
@@ -50,9 +54,11 @@ Offline0.22.0 adds `data_table_sort_rows` and `data_table_group_integer_stats`, 
 The offline profile also includes [bounded GPS/board, touch/pen and NFC tools](docs/CONNECTIVITY_INPUT_ACCESS.md), with optional operator-owned per-client tool/target restrictions. Full-server tenant role-count metrics are separate; SSO and physical NFC/pen adapters are not claimed.
 The local offline profile now includes four [bounded native archive tools](docs/ARCHIVE_TOOLS.md): standard ZIP packing, full verification/listing, unpacking to named bytes and inert byte previews. No implicit filesystem effects.
 
-The offline source package **0.31.0** exposes **89 tools**, including bounded helpers for people and language-model agents:
+The offline source package **0.32.0** exposes **91 tools**, including bounded helpers for people and language-model agents:
 
 
+- [Inert browser document review & CSP-locked page rendering](docs/BROWSER_DOCUMENT_REVIEW.md)
+- [Multi-step literal table transform pipeline](docs/TABLE_TRANSFORM.md)
 - [Literal table category count totals and cross-tabulation margins](docs/TABLE_GROUP_TOTALS.md)
 - [Literal table column profiling and filtering](docs/TABLE_PROFILE.md)
 - [Single-column table key quality](docs/TABLE_KEY_QUALITY.md)

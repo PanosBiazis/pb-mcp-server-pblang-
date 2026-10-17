@@ -1,0 +1,210 @@
+// Pure PBLang transport test for browser_document_review across full and offline protocol routes.
+let O = import("src/offline_protocol.sapp");
+let F = import("src/mcp_protocol.sapp");
+let BrowserDoc = import("stdlib:browser_document.sapp");
+
+fn use_val(v) {
+    if v == nil { return false; }
+    return true;
+}
+
+fn oracle_browser_doc(mode, raw_doc, targets, include_page) {
+    let inspected = BrowserDoc.inspect(raw_doc);
+    let article_html = BrowserDoc.export_html(inspected.document);
+    let page_rendered = include_page or (targets != nil);
+    let page_html: any = nil;
+    let page_bytes: any = nil;
+    if page_rendered {
+        page_html = BrowserDoc.page(inspected.document, targets);
+        page_bytes = len(str_to_bytes(page_html));
+    }
+    let out_blocks = [];
+    let links = [];
+    let heading_count = 0;
+    let paragraph_count = 0;
+    let link_count = 0;
+    let exported_link_count = 0;
+    for b in inspected.blocks {
+        let b_copy = map{
+            tag: "" + b.tag,
+            text: "" + b.text
+        };
+        if b.tag == "h2" {
+            heading_count = heading_count + 1;
+        } elif b.tag == "p" {
+            paragraph_count = paragraph_count + 1;
+        } elif b.tag == "a" {
+            link_count = link_count + 1;
+            let href = "" + b.href;
+            b_copy.href = href;
+            push(links, href);
+            if targets != nil and map_has(targets, href) {
+                exported_link_count = exported_link_count + 1;
+            }
+        }
+        push(out_blocks, b_copy);
+    }
+    return map{
+        format: "pb_mcp.browser_document_review.v1",
+        mode: mode,
+        title: "" + inspected.title,
+        blocks: out_blocks,
+        block_count: len(out_blocks),
+        heading_count: heading_count,
+        paragraph_count: paragraph_count,
+        link_count: link_count,
+        exported_link_count: exported_link_count,
+        links: links,
+        document: inspected.document,
+        article_html: article_html,
+        article_bytes: len(str_to_bytes(article_html)),
+        page_rendered: page_rendered,
+        page_html: page_html,
+        page_bytes: page_bytes,
+        csp_locked: page_rendered,
+        scripts_executed: false,
+        contains_document_text: true,
+        safe_to_log: false,
+        native_pblang: true,
+        data_source: "caller_supplied",
+        effects_performed: false,
+        network_used: false,
+        model_loaded: false,
+        automatic_deletion: false
+    };
+}
+
+fn main() {
+    let name = "browser_document_review";
+    let messages = [];
+    let expected = map{};
+    let invalid = [];
+    let labels = map{};
+
+    let add_good = fn(label, args, mode, raw_doc, targets, include_page) {
+        let rid = len(messages) + 1;
+        push(messages, map{
+            jsonrpc: "2.0",
+            id: rid,
+            method: "tools/call",
+            params: map{ name: name, arguments: args }
+        });
+        labels[str(rid)] = label;
+        expected[str(rid)] = oracle_browser_doc(mode, raw_doc, targets, include_page);
+    };
+
+    let add_bad = fn(label, args) {
+        let rid = len(messages) + 1;
+        push(messages, map{
+            jsonrpc: "2.0",
+            id: rid,
+            method: "tools/call",
+            params: map{ name: name, arguments: args }
+        });
+        labels[str(rid)] = label;
+        push(invalid, rid);
+    };
+
+    let created = BrowserDoc.create("Brave Summary", [
+        map{ tag: "h2", text: "Overview" },
+        map{ tag: "p", text: "Inert browser document interchange." },
+        map{ tag: "a", text: "Open Reference", href: "pb://ref-doc" }
+    ]);
+    add_good(
+        "create_with_targets",
+        map{
+            title: "Brave Summary",
+            blocks: [
+                map{ tag: "h2", text: "Overview" },
+                map{ tag: "p", text: "Inert browser document interchange." },
+                map{ tag: "a", text: "Open Reference", href: "pb://ref-doc" }
+            ],
+            targets: map{ "pb://ref-doc": "ref-doc.html" },
+            include_page: true
+        },
+        "create",
+        created,
+        map{ "pb://ref-doc": "ref-doc.html" },
+        true
+    );
+
+    let html_src = "<article><h1>Imported Guide</h1><p>Paragraph text.</p><a href=\"pb://next-page\">Next</a></article>";
+    add_good(
+        "import_html_basic",
+        map{ source: html_src },
+        "import_html",
+        BrowserDoc.import_html(html_src),
+        nil,
+        false
+    );
+
+    add_good(
+        "inspect_with_page",
+        map{ document: created, include_page: true },
+        "inspect",
+        created,
+        nil,
+        true
+    );
+
+    add_bad("script_injection", map{ source: "<article><h1>PRIVATE</h1><script>alert(1)</script></article>" });
+    add_bad("external_href", map{ title: "PRIVATE", blocks: [map{ tag: "a", text: "Ext", href: "https://PRIVATE.example" }] });
+    add_bad("conflicting_modes", map{ source: html_src, title: "PRIVATE", blocks: [] });
+    add_bad("bad_target", map{ document: created, targets: map{ "pb://ref-doc": "../PRIVATE.html" } });
+    add_bad("extra_property", map{ source: html_src, PRIVATE_KEY: "PRIVATE_VALUE" });
+    add_bad("non_map_args", "PRIVATE_ARGS");
+
+    add_good(
+        "post_error_recovery",
+        map{ title: "Recovery Page", blocks: [map{ tag: "p", text: "Clean recovery." }] },
+        "create",
+        BrowserDoc.create("Recovery Page", [map{ tag: "p", text: "Clean recovery." }]),
+        nil,
+        false
+    );
+
+    let init_reply = O.handle(map{ jsonrpc: "2.0", id: 100, method: "initialize", params: map{ protocolVersion: "2025-06-18" } });
+    assert(init_reply.result.serverInfo.version == "0.32.0", "offline serverInfo version 0.32.0");
+    let listed = O.handle(map{ jsonrpc: "2.0", id: 101, method: "tools/list", params: map{} }).result.tools;
+    assert(len(listed) == 91, "91 offline tools listed");
+
+    for req in messages {
+        let rid_key = str(req.id);
+        let off_reply = O.handle(req);
+        let full_reply = F.handle(req).value;
+        if map_has(expected, rid_key) {
+            assert(not off_reply.result.isError, "offline positive accepted: " + labels[rid_key]);
+            assert(off_reply.result.structuredContent == expected[rid_key], "offline oracle match: " + labels[rid_key]);
+            assert(not full_reply.result.isError, "full positive accepted: " + labels[rid_key]);
+            assert(full_reply.result.structuredContent == expected[rid_key], "full oracle match: " + labels[rid_key]);
+        } else {
+            if type(req.params.arguments) != "map" {
+                assert(off_reply.error.code == -32001, "offline non-map denied");
+            } else {
+                assert(off_reply.result.isError, "offline negative refused: " + labels[rid_key]);
+            }
+            assert(not str_contains(json_stringify(off_reply), "PRIVATE"), "offline no PRIVATE leak: " + labels[rid_key]);
+            if map_has(full_reply, "error") {
+                assert(full_reply.error.code == -32602, "full error code -32602");
+            } else {
+                assert(full_reply.result.isError, "full negative isError");
+            }
+            assert(not str_contains(json_stringify(full_reply), "PRIVATE"), "full no PRIVATE leak: " + labels[rid_key]);
+        }
+    }
+
+    let summary = map{
+        passed: true,
+        tool_calls: len(messages),
+        positive: len(map_keys(expected)),
+        negative: len(invalid),
+        offline_tools: len(listed),
+        version: "0.32.0",
+        post_error_recovery: true,
+        native_pblang_test: true
+    };
+    use_val(summary);
+    print json_stringify(summary);
+}
+
+main();
