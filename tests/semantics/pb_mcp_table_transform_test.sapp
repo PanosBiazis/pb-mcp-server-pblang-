@@ -1,0 +1,151 @@
+let TT = import("src/table_transform.sapp");
+let O = import("src/offline_protocol.sapp");
+let F = import("src/mcp_protocol.sapp");
+let R = import("src/router.sapp");
+let REG = import("src/functional_registry.sapp");
+let NAME = "data_table_transform";
+let positives = 0;
+let negatives = 0;
+
+fn doc(cells) { return map{ format: "pblang.sheet-document.v1", cells: cells }; }
+
+fn good(input_cells, steps, has_header, include_header_arg, exp_cells, exp_ops) {
+    let args = map{ document: doc(input_cells), steps: steps };
+    if include_header_arg {
+        args.header = has_header;
+    }
+    let before = json_stringify(args);
+    let direct = TT.call_transform(NAME, args);
+    let request = map{ jsonrpc: "2.0", id: 1, method: "tools/call", params: map{ name: NAME, arguments: args } };
+    let offline = O.handle(request).result;
+    let full = F.handle(request).value.result;
+    assert(not offline.isError and not full.isError, "accepted across offline and full routes");
+    assert(direct == offline.structuredContent and direct == full.structuredContent, "route parity");
+    assert(before == json_stringify(args), "caller arguments unchanged");
+    assert(direct.document.cells == exp_cells, "transformed cells match");
+    assert(direct.source_rows == len(input_cells) and direct.source_columns == len(input_cells[0]), "source dimensions");
+    assert(direct.output_rows == len(exp_cells) and direct.output_columns == len(exp_cells[0]), "output dimensions");
+    assert(direct.header == has_header and direct.step_count == len(exp_ops) and direct.operations == exp_ops, "step metadata");
+    assert(not direct.formulas_evaluated and direct.contains_cell_text and direct.contains_headers == has_header and not direct.safe_to_log and not direct.effects_performed and not direct.network_used and not direct.model_loaded, "caller privacy and effect flags");
+    positives = positives + 1;
+    return direct;
+}
+
+fn bad(args) {
+    let direct = try map{ value: TT.call_transform(NAME, args) } catch nil;
+    assert(direct == nil, "direct refusal");
+    let request = map{ jsonrpc: "2.0", id: 1, method: "tools/call", params: map{ name: NAME, arguments: args } };
+    let offline = O.handle(request);
+    let full = F.handle(request).value;
+    if map_has(offline, "error") {
+        assert(type(args) != "map" and offline.error.code == -32001, "existing app access refusal");
+    } else {
+        assert(offline.result.isError, "offline refusal");
+    }
+    let refused = false;
+    if map_has(full, "error") {
+        refused = full.error.code == -32602;
+    } else {
+        refused = full.result.isError;
+    }
+    assert(refused, "full refusal");
+    assert(not str_contains(json_stringify(offline), "PRIVATE")
+        and not str_contains(json_stringify(full), "PRIVATE"), "no private sentinel echo");
+    negatives = negatives + 1;
+}
+
+// 1. Multi-step pipeline with header=true: trim -> deduplicate -> filter -> sort -> select
+good(
+    [
+        ["  Region  ", "Item", "Qty"],
+        [" North ", "Widget", "2"],
+        [" North ", "Widget", "2"],
+        ["South", "Gadget", "10"],
+        ["North", "Bolt", "10"]
+    ],
+    [
+        map{ op: "trim" },
+        map{ op: "deduplicate" },
+        map{ op: "filter", column: 0, query: "North" },
+        map{ op: "sort", column: 2, descending: false },
+        map{ op: "select", columns: [1, 2] }
+    ],
+    true, true,
+    [
+        ["Item", "Qty"],
+        ["Bolt", "10"],
+        ["Widget", "2"]
+    ],
+    ["trim", "deduplicate", "filter", "sort", "select"]
+);
+
+// 2. Headerless sort descending + select columns
+good(
+    [
+        ["alpha", "10"],
+        ["beta", "2"],
+        ["gamma", "10"]
+    ],
+    [
+        map{ op: "sort", column: 0, descending: true },
+        map{ op: "select", columns: [1, 0] }
+    ],
+    false, false,
+    [
+        ["10", "gamma"],
+        ["2", "beta"],
+        ["10", "alpha"]
+    ],
+    ["sort", "select"]
+);
+
+// 3. Negative cases: empty steps, >16 steps, invalid step op, duplicate select columns, empty filter result on headerless Sheet
+bad(map{ document: doc([["a", "b"]]), steps: [] });
+bad(map{ document: doc([["a", "b"]]), steps: [map{ op: "unknown" }] });
+bad(map{ document: doc([["a", "b"]]), steps: [map{ op: "trim", extra: "PRIVATE" }] });
+bad(map{ document: doc([["a", "b"]]), steps: [map{ op: "select", columns: [0, 0] }] });
+bad(map{ document: doc([["a", "b"]]), steps: [map{ op: "select", columns: [2] }] });
+bad(map{ document: doc([["a", "b"]]), steps: [map{ op: "filter", column: 0, query: "NOMATCH" }] });
+bad(map{ document: doc([["a", "b"]]), steps: [map{ op: "sort", column: 0, descending: "PRIVATE" }] });
+bad(map{ document: doc([["a", "b"]]), steps: [map{ op: "trim" }], header: "PRIVATE" });
+
+let seventeen_steps = [];
+while len(seventeen_steps) < 17 {
+    push(seventeen_steps, map{ op: "trim" });
+}
+bad(map{ document: doc([["a", "b"]]), steps: seventeen_steps });
+
+for bad_args in [
+    nil, [], true, 1, "PRIVATE", map{},
+    map{ document: doc([["a", "b"]]) },
+    map{ steps: [map{ op: "trim" }] },
+    map{ document: doc([["a", "b"]]), steps: [map{ op: "trim" }], extra: "PRIVATE_VALUE" },
+    map{ document: doc([["a", "b"]]), steps: [map{ op: "trim" }], header: false, extra: "PRIVATE_VALUE" }
+] {
+    bad(bad_args);
+}
+
+let wide = map{ document: doc([["a", "b"]]), steps: [map{ op: "trim" }] };
+for w_idx in range(0, 4096) { wide["PRIVATE_" + str(w_idx)] = "PRIVATE_VALUE"; }
+assert(len(wide) == 4098, "wide map cardinality");
+assert((try TT.call_transform(NAME, wide) catch nil) == nil, "wide direct map refuses before key enumeration");
+
+// 4. Detachment check
+let d_args = map{ document: doc([["id"], [" A1 "]]), steps: [map{ op: "trim" }], header: true };
+let first = TT.call_transform(NAME, d_args);
+let second = TT.call_transform(NAME, d_args);
+first.document.cells[1][0] = "MUTATED";
+assert(second.document.cells[1][0] == "A1", "results are detached");
+
+assert(TT.call_transform("unknown", nil) == nil and REG.classify(NAME, true).status == "complete", "exact identity");
+assert(R.multi_user_classification(NAME) == "stateless" and R.required_permission(NAME) == "tools.read", "read policy");
+let listed = O.handle(map{ jsonrpc: "2.0", id: 2, method: "tools/list", params: map{} }).result.tools;
+let count = 0;
+for entry in listed {
+    if entry.name == NAME {
+        count = count + 1;
+        assert(not entry.inputSchema.additionalProperties, "closed schema");
+    }
+}
+assert(count == 1 and len(listed) == 91, "one unique data_table_transform descriptor in 91 offline tools");
+print json_stringify(map{ test: "pb_mcp_table_transform", positive: positives, negative: negatives, parity: true, detachment: true });
