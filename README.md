@@ -6,9 +6,13 @@
 [Documentation](docs) · [Examples](examples) · [Tests](tests) · [Release guide](RELEASES.md) · [Releases](https://github.com/PanosBiazis/pb-mcp-server-pblang-/releases)
 <!-- repository-navigation:end -->
 
+## Literal table category count totals and cross-tabulation margins
+
+Offline source 0.31.0 adds `data_table_group_totals`: build a 1D category count Sheet with a collision-free `Total` row (`<=30` categories) or a 2D cross-tabulation Sheet with collision-free row, column, and grand total margins (`<=30` row categories by `<=6` column categories) over a caller-supplied literal Sheet (`1..32` rows by `1..8` columns). See [the contract](docs/TABLE_GROUP_TOTALS.md) and [example](examples/table_group_totals.sapp).
+
 ## Literal table column profiling and filtering
 
-Offline source 0.30.0 adds `data_table_profile`: profile every column of a caller-supplied literal Sheet (`1..32` rows by `1..8` columns) for empty, numeric, and text counts, distinct non-empty values, sum/mean/min/max/population variance, and exact duplicate data rows, with optional case-sensitive literal substring row-index selection (`filter_column` + `filter_query`). See [the contract](docs/TABLE_PROFILE.md) and [example](examples/table_profile.sapp).
+Offline source 0.30.0 added `data_table_profile`: profile every column of a caller-supplied literal Sheet (`1..32` rows by `1..8` columns) for empty, numeric, and text counts, distinct non-empty values, sum/mean/min/max/population variance, and exact duplicate data rows, with optional case-sensitive literal substring row-index selection (`filter_column` + `filter_query`). See [the contract](docs/TABLE_PROFILE.md) and [example](examples/table_profile.sapp).
 
 ## Single-column table key quality
 
@@ -46,9 +50,10 @@ Offline0.22.0 adds `data_table_sort_rows` and `data_table_group_integer_stats`, 
 The offline profile also includes [bounded GPS/board, touch/pen and NFC tools](docs/CONNECTIVITY_INPUT_ACCESS.md), with optional operator-owned per-client tool/target restrictions. Full-server tenant role-count metrics are separate; SSO and physical NFC/pen adapters are not claimed.
 The local offline profile now includes four [bounded native archive tools](docs/ARCHIVE_TOOLS.md): standard ZIP packing, full verification/listing, unpacking to named bytes and inert byte previews. No implicit filesystem effects.
 
-The offline source package **0.30.0** exposes **88 tools**, including bounded helpers for people and language-model agents:
+The offline source package **0.31.0** exposes **89 tools**, including bounded helpers for people and language-model agents:
 
 
+- [Literal table category count totals and cross-tabulation margins](docs/TABLE_GROUP_TOTALS.md)
 - [Literal table column profiling and filtering](docs/TABLE_PROFILE.md)
 - [Single-column table key quality](docs/TABLE_KEY_QUALITY.md)
 - [Literal table transpose](docs/TABLE_TRANSPOSE.md)

@@ -1,0 +1,76 @@
+// Pure PBLang transport guard test: verifies O(1) map cardinality check precedes map_keys(args) enumeration in src/table_group_totals.sapp.
+
+fn use_val(v) {
+    if v == nil { return false; }
+    return true;
+}
+
+fn replace_all(text, old, new) {
+    return str_join(str_split(text, old), new);
+}
+
+fn main() {
+    let binary = "/opt/app/.local/bin/pblang";
+    let source = fs_read("src/table_group_totals.sapp");
+    assert(str_contains(source, "map_keys(args)"), "source contains map_keys(args)");
+    assert(str_contains(source, "len(args) < 2 or len(args) > 4"), "source contains len(args) < 2 or len(args) > 4");
+
+    let observer = "let _key_enumerations = 0;\nfn _observed_keys(value) { _key_enumerations = _key_enumerations + 1; return map_keys(value); }\nfn observed_enumerations() { return _key_enumerations; }\nexport observed_enumerations;\n";
+    let instrumented = observer + replace_all(source, "map_keys(args)", "_observed_keys(args)");
+    let mod_path = "tools/group_totals_guard_module_tmp.sapp";
+    let probe_path = "tools/group_totals_guard_probe_tmp.sapp";
+    assert(not fs_exists(mod_path) and not fs_exists(probe_path), "temp files absent before test");
+
+    let probe_src = "let GT = import(\"tools/group_totals_guard_module_tmp.sapp\");\n" +
+        "let doc = map{ format: \"pblang.sheet-document.v1\", cells: [[\"id\", \"Q1\"], [\"1\", \"10\"], [\"1\", \"10\"]] };\n" +
+        "for args in [nil, true, 1, \"PRIVATE\", [], map{}, map{ document: doc }, map{ column: 0 }, map{ document: doc, column: 0, column_column: 1, header: true, extra: \"PRIVATE\" }] {\n" +
+        "    assert((try GT.call_group_totals(\"data_table_group_totals\", args) catch nil) == nil, \"invalid direct args refuse\");\n" +
+        "    assert(GT.observed_enumerations() == 0, \"refusal precedes map_keys\");\n" +
+        "}\n" +
+        "let wide = map{ document: doc, column: 0 };\n" +
+        "let i = 0;\n" +
+        "while i < 4096 { wide[\"PRIVATE_\" + str(i)] = \"PRIVATE_VALUE\"; i = i + 1; }\n" +
+        "assert(len(wide) == 4098, \"wide map cardinality\");\n" +
+        "assert((try GT.call_group_totals(\"data_table_group_totals\", wide) catch nil) == nil, \"wide direct args refuse\");\n" +
+        "assert(GT.observed_enumerations() == 0, \"wide refusal precedes enumeration regardless of serialized size\");\n" +
+        "assert(GT.call_group_totals(\"data_table_group_totals\", map{ document: doc, column: 0, header: true }).grand_total == 2, \"valid call accepted\");\n" +
+        "assert(GT.observed_enumerations() == 1, \"instrumentation observes valid enumeration\");\n" +
+        "print \"map_cardinality_before_enumeration_pass\";\n";
+
+    fs_write(mod_path, instrumented);
+    fs_write(probe_path, probe_src);
+
+    let flags = [
+        "run", probe_path,
+        "--deny-exec", "--deny-ffi", "--deny-net", "--deny-fs",
+        "--deny-http", "--deny-sqlite", "--deny-spawn", "--deny-gfx",
+        "--deny-env", "--allow-import"
+    ];
+    let p = proc_spawn_wait(binary, flags);
+    let broken = replace_all(instrumented, "len(args) < 2 or len(args) > 4", "len(_observed_keys(args)) < 2 or len(args) > 4");
+    fs_write(mod_path, broken);
+    let old = proc_spawn_wait(binary, flags);
+
+    if fs_exists(mod_path) { fs_remove(mod_path); }
+    if fs_exists(probe_path) { fs_remove(probe_path); }
+
+    assert(p.exit_code == 0 and str_trim(p.stdout) == "map_cardinality_before_enumeration_pass", "instrumented guard probe passed");
+    assert(old.exit_code != 0 and str_contains(old.stderr, "refusal precedes map_keys"), "negative control rejected");
+
+    let bin_hash = str_split(str_trim(proc_spawn_wait("/usr/bin/sha256sum", [binary]).stdout), " ")[0];
+    let summary = map{
+        passed: true,
+        runtime_sha256: bin_hash,
+        production_module_sha256: sha256(source),
+        wide_map_entries: 4098,
+        rejected_enumerations: 0,
+        valid_controls_enumerations: 1,
+        non_map_short_circuit: true,
+        old_admission_negative_control_rejected: true,
+        native_pblang_test: true
+    };
+    use_val(summary);
+    print json_stringify(summary);
+}
+
+main();
