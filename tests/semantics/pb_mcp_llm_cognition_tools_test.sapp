@@ -1,0 +1,142 @@
+// tests/semantics/pb_mcp_llm_cognition_tools_test.sapp -- Semantic, parity, privacy & negative verification for LLM Cognition tools.
+let LLM_TOOLS = import("src/llm_cognition_tools.sapp");
+let O = import("src/offline_protocol.sapp");
+let F = import("src/mcp_protocol.sapp");
+let R = import("src/router.sapp");
+let REG = import("src/functional_registry.sapp");
+
+let positives = 0;
+let negatives = 0;
+
+fn check_parity(tool_name, args) {
+    let before = json_stringify(args);
+    let direct = LLM_TOOLS.call_llm_cognition(tool_name, args);
+    let request = map{ jsonrpc: "2.0", id: 1, method: "tools/call", params: map{ name: tool_name, arguments: args } };
+    let offline = O.handle(request).result;
+    let full = F.handle(request).value.result;
+    assert(not offline.isError and not full.isError, "accepted across offline and full routes for " + tool_name);
+    assert(direct == offline.structuredContent and direct == full.structuredContent, "route parity for " + tool_name);
+    assert(before == json_stringify(args), "caller arguments unchanged");
+    positives = positives + 1;
+    return direct;
+}
+
+fn check_bad(tool_name, args) {
+    let direct = try map{ value: LLM_TOOLS.call_llm_cognition(tool_name, args) } catch nil;
+    assert(direct == nil, "direct refusal for " + tool_name);
+    let request = map{ jsonrpc: "2.0", id: 1, method: "tools/call", params: map{ name: tool_name, arguments: args } };
+    let offline = O.handle(request);
+    let full = F.handle(request).value;
+    if map_has(offline, "error") {
+        assert(type(args) != "map" and offline.error.code == -32001, "existing app access refusal");
+    } else {
+        assert(offline.result.isError, "offline refusal for " + tool_name);
+    }
+    let refused = false;
+    if map_has(full, "error") {
+        refused = full.error.code == -32602;
+    } else {
+        refused = full.result.isError;
+    }
+    assert(refused, "full refusal for " + tool_name);
+    assert(not str_contains(json_stringify(offline), "PRIVATE")
+        and not str_contains(json_stringify(full), "PRIVATE"), "no private sentinel echo");
+    negatives = negatives + 1;
+}
+
+// 1. llm_idiom_mentor
+let idiom_res = check_parity("llm_idiom_mentor", map{
+    spec_json: json_stringify(map{
+        source: "fn run(args) {\n    println(num_round(1.5));\n}",
+        role: "mcp_tool",
+        require_ordered_input: true,
+        require_o1_arg_guard: true
+    })
+});
+assert(idiom_res.format == "pblang.llm.idiom-mentor.v1", "idiom mentor format");
+assert(idiom_res.status == "REQUIRES_IDIOM_REWRITE" and idiom_res.violation_count >= 3, "idiom violations detected");
+assert(str_contains(idiom_res.rewritten_source, "print "), "rewritten print statement");
+
+// 2. llm_orientation_brief
+let orient_res = check_parity("llm_orientation_brief", map{
+    spec_json: json_stringify(map{
+        active_task: "Verify LLM Cognition Suite v0.34.0",
+        scope_mode: "authorized_delivery",
+        environment_target: "home_linux",
+        shorthands: ["L1", "L2", "R8-LOCAL-02", "OWN3-J02"],
+        referenced_projects: ["pblang", "pb-mcp-server"],
+        l2_version: "0.34.0",
+        l2_tool_count: 103
+    })
+});
+assert(orient_res.format == "pblang.llm.orientation-brief.v1", "orientation format");
+assert(orient_res.under_30_lines and orient_res.home_corporate_isolated, "NOW.md < 30 lines and home isolated");
+assert(len(orient_res.decoded_shorthands) == 4, "decoded 4 shorthands");
+
+// 3. llm_topology_truth_gate
+let topo_res = check_parity("llm_topology_truth_gate", map{
+    spec_json: json_stringify(map{
+        l1_stdlib_sha256: "a5e4a1d16588fb37f6378b0faa0418e05ec9f18f069a387700923983518cb278",
+        l2_lock_stdlib_sha256: "a5e4a1d16588fb37f6378b0faa0418e05ec9f18f069a387700923983518cb278",
+        l3_lock_stdlib_sha256: "a5e4a1d16588fb37f6378b0faa0418e05ec9f18f069a387700923983518cb278",
+        dirty_worktrees_untouched: true,
+        tmpfs_source_hidden_verified: true
+    })
+});
+assert(topo_res.format == "pblang.llm.topology-truth.v1", "topology format");
+assert(topo_res.synchronized and topo_res.drift_count == 0, "topology synchronized");
+
+// 4. llm_epistemic_claim_gate
+let ep_res = check_parity("llm_epistemic_claim_gate", map{
+    spec_json: json_stringify(map{
+        claims: ["Local Linux tests passed with 0 lint warnings", "GitHub Actions pass"],
+        local_linux_tests_passed: true,
+        zero_lint_warnings: true,
+        hosted_ci_billing_blocked: true
+    })
+});
+assert(ep_res.format == "pblang.llm.epistemic-gate.v1", "epistemic format");
+assert(ep_res.gate_status == "EPISTEMIC_OVERCLAIM_BLOCKED" and ep_res.blocked_claim_count == 1, "blocked CI overclaim");
+
+// 5. llm_dualstack_contract_check
+let ds_res = check_parity("llm_dualstack_contract_check", map{
+    spec_json: json_stringify(map{
+        afm: "094014201",
+        is_retail_receipt: false,
+        emails_processed: 5400,
+        monthly_email_limit: 6000,
+        second_lock_armed_by_default: false,
+        white_label_text: "InvoiceLink Customer Portal",
+        pblang_fields: ["afm", "quota_state"],
+        csharp_fields: ["afm", "quota_state"]
+    })
+});
+assert(ds_res.format == "pblang.llm.dualstack-commercial.v1", "dualstack format");
+assert(ds_res.all_contracts_satisfied and ds_res.quota_state == "QUOTA_WARNING_90_PCT", "dualstack and 90% warning verified");
+
+// 6. llm_gui_viewport_and_dag
+let vp_res = check_parity("llm_gui_viewport_and_dag", map{
+    spec_json: json_stringify(map{
+        window_width: 1200,
+        window_height: 920,
+        screen_width: 1366,
+        screen_height: 768,
+        planned_steps: ["L1_AST_COMPILER", "L1_STDLIB", "L2_MCP_SCHEMA", "L3_SHARED_SERVICE", "L4_GUI_PRODUCT"]
+    })
+});
+assert(vp_res.format == "pblang.llm.viewport-and-dag.v1", "viewport format");
+assert(not vp_res.fits_screen and vp_res.overflow_height_px == 152 and vp_res.dag_order_valid, "detected 152px overflow and valid DAG");
+
+// 7. Negative Checks
+for tname in LLM_TOOLS.implemented_tools() {
+    check_bad(tname, map{});
+    check_bad(tname, map{ spec_json: "not json PRIVATE" });
+    check_bad(tname, map{ spec_json: "{\"extra\":\"PRIVATE\"}" });
+    check_bad(tname, map{ spec_json: "{}", extra: "PRIVATE" });
+    assert(REG.classify(tname, true).status == "complete", "complete functional status for " + tname);
+    assert(R.multi_user_classification(tname) == "stateless" and R.required_permission(tname) == "tools.read", "read policy for " + tname);
+}
+
+let listed = O.handle(map{ jsonrpc: "2.0", id: 2, method: "tools/list", params: map{} }).result.tools;
+assert(len(listed) == 103, "103 offline tools in v0.34.0");
+print json_stringify(map{ test: "pb_mcp_llm_cognition_tools", positive: positives, negative: negatives, parity: true });
