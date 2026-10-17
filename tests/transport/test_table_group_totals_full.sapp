@@ -1,0 +1,173 @@
+// Pure PBLang transport test for data_table_group_totals across full and offline protocol routes.
+let O = import("src/offline_protocol.sapp");
+let F = import("src/mcp_protocol.sapp");
+let Totals = import("stdlib:table_group_totals.sapp");
+
+fn use_val(v) {
+    if v == nil { return false; }
+    return true;
+}
+
+fn oracle_group_totals(cells, col, col_col, header) {
+    let doc = map{ format: "pblang.sheet-document.v1", cells: cells };
+    let has_cross = col_col != nil;
+    let out_doc: any = nil;
+    let mode = "counts";
+    if has_cross {
+        mode = "cross";
+        out_doc = Totals.cross(doc, col, col_col, header);
+    } else {
+        out_doc = Totals.counts(doc, col, header);
+    }
+    let in_bytes = 0;
+    for s_row in cells {
+        for s_cell in s_row { in_bytes = in_bytes + len(str_to_bytes(s_cell)); }
+    }
+    let out_bytes = 0;
+    for o_row in out_doc.cells {
+        for o_cell in o_row { out_bytes = out_bytes + len(str_to_bytes(o_cell)); }
+    }
+    let last_r = len(out_doc.cells) - 1;
+    let last_c = len(out_doc.cells[0]) - 1;
+    let row_categories = len(out_doc.cells) - 2;
+    let column_categories: any = nil;
+    let total_label_row = out_doc.cells[last_r][0];
+    let total_label_column: any = nil;
+    let grand_total = parse_number(out_doc.cells[last_r][last_c]);
+    if has_cross {
+        column_categories = len(out_doc.cells[0]) - 2;
+        total_label_column = out_doc.cells[0][last_c];
+    }
+    return map{
+        format: "pb_mcp.data_table_group_totals.v1",
+        mode: mode,
+        document: out_doc,
+        source_rows: len(cells),
+        source_columns: len(cells[0]),
+        input_text_bytes: in_bytes,
+        output_rows: len(out_doc.cells),
+        output_columns: len(out_doc.cells[0]),
+        output_text_bytes: out_bytes,
+        column: col,
+        column_column: col_col,
+        header: header,
+        data_rows: grand_total,
+        row_categories: row_categories,
+        column_categories: column_categories,
+        total_label_row: total_label_row,
+        total_label_column: total_label_column,
+        grand_total: grand_total,
+        index_base: 0,
+        formulas_evaluated: false,
+        contains_cell_text: true,
+        contains_headers: false,
+        safe_to_log: false,
+        native_pblang: true,
+        data_source: "caller_supplied",
+        effects_performed: false,
+        network_used: false,
+        model_loaded: false,
+        automatic_deletion: false
+    };
+}
+
+fn main() {
+    let name = "data_table_group_totals";
+    let messages = [];
+    let expected = map{};
+    let invalid = [];
+    let labels = map{};
+
+    let add_good = fn(label, cells, col, col_col, header, include_header) {
+        let rid = len(messages) + 1;
+        let args = map{
+            document: map{ format: "pblang.sheet-document.v1", cells: cells },
+            column: col
+        };
+        if col_col != nil {
+            args.column_column = col_col;
+        }
+        if include_header {
+            args.header = header;
+        }
+        push(messages, map{
+            jsonrpc: "2.0",
+            id: rid,
+            method: "tools/call",
+            params: map{ name: name, arguments: args }
+        });
+        labels[str(rid)] = label;
+        expected[str(rid)] = oracle_group_totals(cells, col, col_col, header);
+    };
+
+    let add_bad = fn(label, args) {
+        let rid = len(messages) + 1;
+        push(messages, map{
+            jsonrpc: "2.0",
+            id: rid,
+            method: "tools/call",
+            params: map{ name: name, arguments: args }
+        });
+        labels[str(rid)] = label;
+        push(invalid, rid);
+    };
+
+    add_good("counts_with_total_collision", [["PRIVATE_HDR", "v"], ["Total", "1"], ["Alpha", "2"], ["Total", "3"]], 0, nil, true, true);
+    add_good("cross_with_total_collision", [["Total", "Total"], ["Total", "Open"], ["Beta", "Total"]], 0, 1, false, false);
+    add_good("header_only_one_row_cross", [["PRIVATE_ID", "PRIVATE_VAL"]], 0, 1, true, true);
+
+    add_bad("missing_column", map{ document: map{ format: "pblang.sheet-document.v1", cells: [["PRIVATE_CELL", "b"]] } });
+    add_bad("out_of_range_column", map{ document: map{ format: "pblang.sheet-document.v1", cells: [["PRIVATE_CELL", "b"]] }, column: 2 });
+    add_bad("out_of_range_column_column", map{ document: map{ format: "pblang.sheet-document.v1", cells: [["PRIVATE_CELL", "b"]] }, column: 0, column_column: 2 });
+    add_bad("non_bool_header", map{ document: map{ format: "pblang.sheet-document.v1", cells: [["PRIVATE_CELL", "b"]] }, column: 0, header: "PRIVATE" });
+    add_bad("extra_property", map{ document: map{ format: "pblang.sheet-document.v1", cells: [["a", "b"]] }, column: 0, PRIVATE_KEY: "PRIVATE_VALUE" });
+    add_bad("non_map_args", "PRIVATE_ARGS");
+
+    add_good("post_error_recovery", [["PRIVATE_ID", "Q1"], ["ROW1", "42"], ["ROW1", "99"]], 0, nil, true, true);
+
+    let init_reply = O.handle(map{ jsonrpc: "2.0", id: 100, method: "initialize", params: map{ protocolVersion: "2025-06-18" } });
+    assert(init_reply.result.serverInfo.version == "0.31.0", "offline serverInfo version 0.31.0");
+    let listed = O.handle(map{ jsonrpc: "2.0", id: 101, method: "tools/list", params: map{} }).result.tools;
+    assert(len(listed) == 89, "89 offline tools listed");
+
+    for req in messages {
+        let rid_key = str(req.id);
+        let off_reply = O.handle(req);
+        let full_reply = F.handle(req).value;
+        if map_has(expected, rid_key) {
+            assert(not off_reply.result.isError, "offline positive accepted: " + labels[rid_key]);
+            assert(off_reply.result.structuredContent == expected[rid_key], "offline oracle match: " + labels[rid_key]);
+            assert(not full_reply.result.isError, "full positive accepted: " + labels[rid_key]);
+            assert(full_reply.result.structuredContent == expected[rid_key], "full oracle match: " + labels[rid_key]);
+            assert(not str_contains(json_stringify(off_reply), "PRIVATE"), "positive response excludes header row");
+        } else {
+            if type(req.params.arguments) != "map" {
+                assert(off_reply.error.code == -32001, "offline non-map denied");
+            } else {
+                assert(off_reply.result.isError, "offline negative refused: " + labels[rid_key]);
+            }
+            assert(not str_contains(json_stringify(off_reply), "PRIVATE"), "offline no PRIVATE leak: " + labels[rid_key]);
+            if map_has(full_reply, "error") {
+                assert(full_reply.error.code == -32602, "full error code -32602");
+            } else {
+                assert(full_reply.result.isError, "full negative isError");
+            }
+            assert(not str_contains(json_stringify(full_reply), "PRIVATE"), "full no PRIVATE leak: " + labels[rid_key]);
+        }
+    }
+
+    let summary = map{
+        passed: true,
+        tool_calls: len(messages),
+        positive: len(map_keys(expected)),
+        negative: len(invalid),
+        offline_tools: len(listed),
+        version: "0.31.0",
+        post_error_recovery: true,
+        native_pblang_test: true
+    };
+    use_val(summary);
+    print json_stringify(summary);
+}
+
+main();
