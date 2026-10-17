@@ -1,6 +1,6 @@
-# Sovereign LLM Cognition, Idiom Mentor, Orientation & Epistemic Suite (`v0.34.0`)
+# Sovereign LLM Cognition, Idiom Mentor, Orientation, Epistemic & Cyber/PQC Suite (`v0.35.0`)
 
-`pb-mcp-server` `v0.34.0` adds **6 pure offline PBLang tools** backed by `stdlib:llm_cognition_suite.sapp` (`103` total offline tools) that solve Large Language Model (ΜΜΤΝ) limitations across the PBLang ecosystem:
+`pb-mcp-server` `v0.35.0` provides **12 pure offline PBLang tools** backed by `stdlib:llm_cognition_suite.sapp` (`109` total offline tools) that solve Large Language Model (ΜΜΤΝ), Legacy Migration, Cyber-Defense, and Post-Quantum Cryptography challenges across the PBLang ecosystem:
 
 1. **`llm_idiom_mentor`** (`pblang.llm.idiom-mentor.v1`):
    - Eliminates Python/Rust/C#/JS syntax hallucinations in `.sapp` (`println(...)` $\rightarrow$ `print expr;`, `num_round(x)` $\rightarrow$ `num_floor(x + 0.5)`, braced `try/catch` $\rightarrow$ expression `try expr catch fallback`, `} else if ` $\rightarrow$ `} elif `, `map_keys` enumeration $\rightarrow$ bounded `allowed` key counter).
@@ -15,3 +15,15 @@
    - Validates Greek 9-digit AFM Modulo-11 & wholesale/retail myDATA/ELP rules, SoftOne 11-column ledger & brought-forward math, `pbduallock` single-lock default & email quota thresholds (`90%` warning at `5,400/6,000`, `100%` hard-stop at `6,000/6,000`), White-Label brand sanitization, and `.sapp` $\leftrightarrow$ C#/.NET 10 field parity.
 6. **`llm_gui_viewport_and_dag`** (`pblang.llm.viewport-and-dag.v1`):
    - Detects GUI window overflow on target screens (e.g. `1200x920` on `1366x768` $\rightarrow$ `152px` vertical overflow) and clipped widgets, and validates serial multi-layer contract DAG order (`L1_AST_COMPILER -> L1_STDLIB -> L2_MCP_SCHEMA -> L3_SHARED_SERVICE -> L4_GUI_PRODUCT`).
+7. **`llm_delphi_blazor_migrator`** (`pblang.llm.delphi-blazor-migrator.v1`):
+   - Extracts hidden business rules from Delphi VCL event handlers (`OnChange`, `OnClick`, `OnCalcFields`, `BeforePost`) and unit globals, flags synchronous `FieldByName` / `Application.ProcessMessages` hazards, verifies penny-exact 2-decimal EUR VAT (`24%`, `13%`, `6%`) & 12-digit GEMI equivalence, and emits a stateless async .NET 10 / Blazor DI blueprint.
+8. **`llm_von_neumann_bpe_shield`** (`pblang.llm.von-neumann-bpe-shield.v1`):
+   - Enforces hardware-like NX/DEP separation between `SYSTEM_INSTRUCTION_PLANE` and `UNTRUSTED_DATA_PLANE` (blocking Prompt Injection), bypasses BPE tokenization blind spots with deterministic character counting, string reversal, and arbitrary-precision string BigInt arithmetic, and refutes false user premises (Anti-Sycophancy Gate).
+9. **`llm_attention_continual_guard`** (`pblang.llm.attention-continual-guard.v1`):
+   - Mitigates Transformer $O(N^2)$ middle-context decay ("Lost in the Middle") by hoisting critical invariants from the `25%..75%` zone, prevents Catastrophic Forgetting of `prior_invariants` across updates, and detects synthetic AI-slop / Model Collapse.
+10. **`llm_causal_world_alignment_gate`** (`pblang.llm.causal-world-alignment.v1`):
+    - Distinguishes spurious correlation from `do(X)` causal intervention, detects Out-of-Distribution (OOD) Z-score anomalies, validates physical hardware tolerances (`thermal_drift_celsius`, `contact_resistance_ohm`, `rf_snr_db`), emits a 4-step white-box proof trace, and blocks Goodhart's Law reward hacking.
+11. **`llm_cyber_pqc_user_shield`** (`pblang.llm.cyber-pqc-user-shield.v1`):
+    - Protects internet users against lookalike phishing domains, unwatermarked voice-clone deepfakes, session cookie hijacking, and UI dark patterns while auditing SHA-256 dependency pinning, C/C++ memory hazards (`strcpy`/`sprintf`/`free` without `NULL`), and Post-Quantum Cryptography (`Harvest Now, Decrypt Later` `RSA`/`ECDSA` vs NIST FIPS 203/204 `ML-KEM-768` & `ML-DSA-65`).
+12. **`llm_historical_cycle_resolver`** (`pblang.llm.historical-cycle-resolver.v1`):
+    - Resolves historical cycle claims (`Cycles 1..27`, `113` historical requirements) against live `Cycle 28` runtime truth and quarantines dated handoff statements when mistakenly treated as live execution authority.
