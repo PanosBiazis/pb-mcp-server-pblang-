@@ -1,6 +1,6 @@
-# Sovereign LLM Cognition, Compiler/Runtime, Math, Clean-Room, Wave 3 & Wave 4 Stage-2/HIL Suite (`v0.38.0`)
+# Sovereign LLM Cognition, Compiler/Runtime, Math, Clean-Room, Wave 3, Wave 4 & Wave 5 Closure Suite (`v0.39.0`)
 
-`pb-mcp-server` `v0.38.0` provides **36 pure offline PBLang tools** backed by `stdlib:llm_cognition_suite.sapp`, `stdlib:compiler_and_ecosystem_wave2.sapp`, `stdlib:handoff_and_historical_jobs_wave3.sapp`, and `stdlib:stage2_bootstrap_and_hil_wave4.sapp` (`133` total offline tools) that solve Large Language Model (ΜΜΤΝ), Compiler/FFI/GC/LSP/Math, Legacy Migration, Cyber-Defense, Post-Quantum Cryptography, Clean-Room Enterprise, Wave 3 Handoff, and Wave 4 Self-Hosted Stage-2 Native Bootstrap + Hardware-in-the-Loop (HIL) challenges across the PBLang ecosystem:
+`pb-mcp-server` `v0.39.0` provides **44 pure offline PBLang tools** backed by `stdlib:llm_cognition_suite.sapp`, `stdlib:compiler_and_ecosystem_wave2.sapp`, `stdlib:handoff_and_historical_jobs_wave3.sapp`, `stdlib:stage2_bootstrap_and_hil_wave4.sapp`, and `stdlib:remaining_partial_closure_wave5.sapp` (`141` total offline tools) that solve Large Language Model (ΜΜΤΝ), Compiler/FFI/GC/LSP/Math, Legacy Migration, Cyber-Defense, Post-Quantum Cryptography, Clean-Room Enterprise, Wave 3 Handoff, Wave 4 Self-Hosted Stage-2 Native Bootstrap + Hardware-in-the-Loop (HIL), and Wave 5 Remaining Partial/Blocked Closure challenges across the PBLang ecosystem:
 
 1. **`llm_idiom_mentor`** (`pblang.llm.idiom-mentor.v1`):
    - Eliminates Python/Rust/C#/JS syntax hallucinations in `.sapp` (`println(...)` $\rightarrow$ `print expr;`, `num_round(x)` $\rightarrow$ `num_floor(x + 0.5)`, braced `try/catch` $\rightarrow$ expression `try expr catch fallback`, `} else if ` $\rightarrow$ `} elif `, `map_keys` enumeration $\rightarrow$ bounded `allowed` key counter).
@@ -75,5 +75,21 @@
     - Executes `pbReconcile` double-entry ledger matching, `pbLoadLab` p50/p95/p99 latency SLO checks, and SemVer lockfile packaging (`PBR-JOB-02`, `PBLOAD-J01`..`03`).
 36. **`pblang_hosted_ci_and_mcp1024_router`** (`pblang.stage2-bootstrap-and-hil-wave4.v1`):
     - Reconciles local vs hosted CI matrices and dispatches the 1,024-capability parameterized MCP functional catalog (`16 domains x 64 operations`) (`WD-NEXT-01-CI`, `QZ-NEXT-02`, `PBP-NEXT-03`, `PBR-JOB-03`, `MCP-J01`/`03`, `ROOT-COVERAGE-01`, `PB-03-020`).
+37. **`pblang_nested_prun_and_selfhost_check_gate`** (`pblang.remaining-partial-closure-wave5.v1`):
+    - Verifies nested `p:run()` colon-method calls inside loop+try via the self-hosted compiler (`capture_cells.sapp` $\rightarrow$ `"7"`), Native PBCK upvalue/lifecycle integrity, `retained_source_check.sapp` preflight, `--check --via-pblang` contract, and exact 53-bit JSON number roundtrip (`PB-02-001`..`003`, `PB-02-020`, `ROOT-CORE-01`).
+38. **`pblang_vm_arena_gc_ffi_async_closure`** (`pblang.remaining-partial-closure-wave5.v1`):
+    - Verifies integrated VM Arena lifecycle (`vm.sapp` + `vm_memory.sapp`), deterministic cycle-collecting GC with SMP safepoint epochs, Guarded FFI & Public Process Backend gate, TOCTOU/Reentrancy/Double-Free shields, and Bounded Async Coordinator (`PB-02-004`..`009`, `PB-02-014`).
+39. **`pblang_tls13_x509_bcrypt_bundle_gate`** (`pblang.remaining-partial-closure-wave5.v1`):
+    - Verifies pure-PBLang TLS 1.3 HKDF/Transcript & X.509 ASN.1 DER certificate chain validator (`rustls` `CryptoProvider` independent), OpenBSD `$2b$` Bcrypt verification, and relative-root bundle source-integrity guard (`PB-02-019`, `PB-02-022`, `PB-04-013`).
+40. **`pblang_oidc_sso_mfa_crud_closure`** (`pblang.remaining-partial-closure-wave5.v1`):
+    - Verifies end-to-end OIDC/SSO PKCE `S256` handshake (`Google`, `Microsoft Entra`, `Keycloak`), JWT claims verification, persistent CRUD accounts, RFC 6238 TOTP MFA, single-use recovery codes, instant session revocation, `SO_REUSEADDR` fast port rebind, and transactional lockfile publication (`PB-02-013`, `PB-03-010`, `PB-04-012`, `PB-04-014`).
+41. **`pblang_sw_cleanroom_rag_browser_gate`** (`pblang.remaining-partial-closure-wave5.v1`):
+    - Verifies read-only `projects/sw` Cleanroom synthesis into AAP (`0` SW edits), Hybrid BM25 + Compensated Cosine + MMR RAG with token/response caps and dual authorization gates, and Isolated Browser Session Controller (`PB-01-020`, `PB-03-013`, `PB-03-014`, `PB-03-018`).
+42. **`pblang_uno_r4_esp32_office_app_compiler`** (`pblang.remaining-partial-closure-wave5.v1`):
+    - Compiles `Arduino Uno R4 WiFi` `12x8` LED matrix (`3 x 32-bit` hardware frame words + `.pbck` + C99) and `ESP32-D` profiles, plus Office Templates (`DOCX`/`XLSX`/`PPTX`/`PDF`) into Linux/Windows/Android/iOS/Web native applications (`PB-04-005`, `PB-04-018`, `PB-05-016`, `PB-05-023`).
+43. **`pblang_sensory_telecom_ble_nfc_ultrasound_gate`** (`pblang.remaining-partial-closure-wave5.v1`):
+    - Verifies Electronic Olfaction/Gustation/Tactile/EEG sensory pipeline, Ultrasound/Spectrum Nyquist-Shannon analyzer, Baseus `BS-PS011` stylus, Xiaomi `M2543T1` CR2032 BLE tag, NFC NDEF binary codec, IPP/SANE print/scan guard, single-use telecom approval tokens, and HMAC-pseudonymized research datasets (`PB-03-002`, `PB-03-019`, `PB-05-007`..`021`).
+44. **`pblang_registry_memory_and_update_guard`** (`pblang.remaining-partial-closure-wave5.v1`):
+    - Verifies permanent 120-Requirement + 17-Handoff + 50-Job Registry, Shared-Memory provenance gate, Linux Update/Session preservation guard (`RustDesk`, `AnyDesk`, `Flatpak`, `Cinnamon`), and 1,280-Capability (`20x64`) MCP Functional Router (`PB-01-004`, `PB-01-007`, `PB-01-015`, `PB-01-019`, `PB-01-021`, `PB-03-020`).
 
 
