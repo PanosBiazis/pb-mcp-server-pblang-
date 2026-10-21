@@ -219,7 +219,67 @@ let hist_res = check_parity("llm_historical_cycle_resolver", map{
 assert(hist_res.format == "pblang.llm.historical-cycle-resolver.v1", "historical cycle format");
 assert(hist_res.stale_authority_violation_count == 1 and len(hist_res.admitted_current_claims) == 1, "quarantined stale cycle authority");
 
-// 13. Negative Checks across all 12 tools
+// 13. Wave 2: pblang_backend_semantics_audit..pblang_contract_and_datasheet_guard
+let sem_w2 = check_parity("pblang_backend_semantics_audit", map{
+    spec_json: json_stringify(map{ target_backend: "pblang_bytecode_vm", numbers: [0, -42, 9007199254740991] })
+});
+assert(sem_w2.ok and sem_w2.json_number_roundtrip_verified, "backend semantics and 16-digit JSON roundtrip");
+
+let ffi_w2 = check_parity("pblang_ffi_guarded_scope_check", map{
+    spec_json: json_stringify(map{ signature_contract_verified: true, handles: ["h_sock"], primary_error: "", cleanup_error: "" })
+});
+assert(ffi_w2.ok and ffi_w2.leaked_handles_count == 0, "FFI guarded scope check");
+
+let poly_w2 = check_parity("pblang_polyglot_replacement_gate", map{
+    spec_json: json_stringify(map{ module_name: "legacy_grid", functional_parity_ratio: 1.1, visual_quality_ratio: 1.2 })
+});
+assert(poly_w2.ok and not poly_w2.legacy_block_enabled and not poly_w2.legacy_block_deleted, "polyglot replacement gate");
+
+let gc_w2 = check_parity("pblang_cycle_gc_audit", map{
+    spec_json: json_stringify(map{
+        roots: ["r0"],
+        edges: map{ r0: [], c1: ["c2"], c2: ["c1"] },
+        measured_pause_ms: 0.5,
+        max_pause_budget_ms: 2.0
+    })
+});
+assert(gc_w2.ok and gc_w2.reclaimed_cycle_nodes_count == 2, "cycle GC audit");
+
+let lsp_w2 = check_parity("pblang_lsp_debug_step", map{
+    spec_json: json_stringify(map{
+        defined_symbols: ["calc_vat"],
+        referenced_symbols: ["calc_vat"],
+        step_command: "step_over",
+        breakpoint_line: 30
+    })
+});
+assert(lsp_w2.ok and lsp_w2.refactoring_safe, "LSP & debugger step");
+
+let math_w2 = check_parity("pblang_math_analytic_solver", map{
+    spec_json: json_stringify(map{ branch: "quadratic_equation", a: 1.0, b: -5.0, c: 6.0 })
+});
+assert(math_w2.ok and math_w2.solution.x1 == 2.0 and math_w2.solution.x2 == 3.0, "math analytic solver");
+
+let loc_w2 = check_parity("pblang_locale_matrix_sync", map{
+    spec_json: json_stringify(map{
+        canonical_keys: ["app.title"],
+        locales: map{ el: map{ "app.title": "ΚοσμοΔεδομένα" }, en: map{ "app.title": "CosmoData" } }
+    })
+});
+assert(loc_w2.ok and loc_w2.missing_entries_count == 0, "locale matrix sync");
+
+let cd_w2 = check_parity("pblang_contract_and_datasheet_guard", map{
+    spec_json: json_stringify(map{
+        provider_name: "EnterpriseOrg S.A.",
+        client_name: "Enterprise Corp",
+        product_name: "CosmoPulse",
+        uptime_sla_percent: 99.95,
+        product_title: "CosmoPulse Executive Suite"
+    })
+});
+assert(cd_w2.ok and cd_w2.contract_guard.bilingual_el_en and cd_w2.datasheet_onepager.page_count == 2, "contract and datasheet guard");
+
+// 14. Negative Checks across all 20 tools
 for tname in LLM_TOOLS.implemented_tools() {
     check_bad(tname, map{});
     check_bad(tname, map{ spec_json: "not json PRIVATE" });
@@ -230,5 +290,6 @@ for tname in LLM_TOOLS.implemented_tools() {
 }
 
 let listed = O.handle(map{ jsonrpc: "2.0", id: 2, method: "tools/list", params: map{} }).result.tools;
-assert(len(listed) == 109, "109 offline tools in v0.35.0");
+assert(len(listed) == 117, "117 offline tools in v0.36.0");
 print json_stringify(map{ test: "pb_mcp_llm_cognition_tools", positive: positives, negative: negatives, parity: true });
+
