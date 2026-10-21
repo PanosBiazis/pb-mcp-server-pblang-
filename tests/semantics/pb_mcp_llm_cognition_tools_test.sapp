@@ -279,7 +279,111 @@ let cd_w2 = check_parity("pblang_contract_and_datasheet_guard", map{
 });
 assert(cd_w2.ok and cd_w2.contract_guard.bilingual_el_en and cd_w2.datasheet_onepager.page_count == 2, "contract and datasheet guard");
 
-// 14. Negative Checks across all 20 tools
+// 14. Wave 3 Handoff & Historical Jobs (8 tools: #21..#28)
+let nd_w3 = check_parity("pblang_nested_dispatch_and_ast_graph", map{
+    spec_json: json_stringify(map{
+        source_id: "src/sensory_series.sapp",
+        source_code: "// comment with fake fn ignored()\nlet S = import(\"stdlib:sensory.sapp\");\nfn compute_baseline(x) {\n  return helper_call(x);\n}\n",
+        existing_nodes: [map{ id: "old_node_1", kind: "legacy" }],
+        nested_loop_depth: 2,
+        chained_series_values: [10, 20, 30]
+    })
+});
+assert(nd_w3.ok and nd_w3.hf01_nested_dispatch_result == 7 and nd_w3.sensory_next01_chained_series_sum == 60, "nested dispatch and AST graph");
+
+let gc_w3 = check_parity("pblang_gc_ffi_unwind_reconcile", map{
+    spec_json: json_stringify(map{
+        pending_roots_count: 12,
+        detached_cycle_nodes: 4,
+        primary_error_payload: map{ code: "E_PBAI_DOMAIN", context_step: 3 },
+        cleanup_steps: [
+            map{ handle_id: "fd_1", cost_ms: 4, fail_with: "" },
+            map{ handle_id: "fd_2", cost_ms: 5, fail_with: "E_CLOSE_WARN" },
+            map{ handle_id: "fd_1", cost_ms: 4, fail_with: "" }
+        ],
+        cleanup_budget_ms: 20
+    })
+});
+assert(gc_w3.ok and gc_w3.primary_error_payload_preserved.code == "E_PBAI_DOMAIN" and gc_w3.double_close_attempts_blocked == 1, "GC/FFI unwind reconcile");
+
+let inp_w3 = check_parity("pblang_native_input_and_ime_matrix", map{
+    spec_json: json_stringify(map{
+        initial_text: "Καλώς",
+        key_interval_ms: 120,
+        events: [
+            map{ kind: "key", token: " " },
+            map{ kind: "dead_key", token: ";" },
+            map{ kind: "key", token: "η" },
+            map{ kind: "key", token: "ρθατε" },
+            map{ kind: "enter", token: "" },
+            map{ kind: "key", token: "Γραμμή 2" },
+            map{ kind: "click_120ms", token: "" }
+        ]
+    })
+});
+assert(inp_w3.ok and inp_w3.final_text == "Καλώς ήρθατε\nΓραμμή 2" and inp_w3.clicks_120ms_registered == 1, "native multiline and IME input");
+
+let lint_w3 = check_parity("pblang_lint_scope_triage", map{
+    spec_json: json_stringify(map{
+        bindings: [
+            map{ name: "outer_cfg", used_in_declaring_block: false, used_in_nested_closure_or_branch: true },
+            map{ name: "dead_temp", used_in_declaring_block: false, used_in_nested_closure_or_branch: false }
+        ]
+    })
+});
+assert(lint_w3.ok and len(lint_w3.true_unused_warnings) == 1 and len(lint_w3.false_unused_nested_scope_verified) == 1, "lint scope triage");
+
+let calc_w3 = check_parity("pblang_calculator_shared_eval", map{
+    spec_json: json_stringify(map{
+        expression: "2^3^2",
+        history: [],
+        max_history: 4
+    })
+});
+assert(calc_w3.ok and calc_w3.result == 512, "scientific calculator shared eval");
+
+let ts_w3 = check_parity("pblang_testerstudio_executor", map{
+    spec_json: json_stringify(map{
+        suite_name: "core_smoke",
+        timeout_ms_per_case: 100,
+        cancel_after_case_index: -1,
+        cases: [
+            map{ id: "c1", expected: 42, actual: 42, simulated_duration_ms: 10, log_message: "TOKEN=secret_val" }
+        ]
+    })
+});
+assert(ts_w3.ok and ts_w3.passed_count == 1 and ts_w3.case_results[0].log == "[REDACTED_SENSITIVE_LOG]", "testerstudio executor");
+
+let pbai_w3 = check_parity("pblang_pbai_joint_and_deq_trainer", map{
+    spec_json: json_stringify(map{
+        train_samples: [0.2, 0.4, 0.6],
+        held_out_samples: [0.3, 0.5],
+        learning_rate: 0.15,
+        initial_weight: 0.5,
+        deq_contraction_factor: 0.5
+    })
+});
+assert(pbai_w3.ok and pbai_w3.hf13_joint_training.held_out_improved and pbai_w3.hf14_deq_implicit.is_true_implicit_differentiation, "pbAI joint autoencoder and DEQ trainer");
+
+let res_w3 = check_parity("pblang_resource_p95_and_recovery_audit", map{
+    spec_json: json_stringify(map{
+        warmup_count: 1,
+        cpu_samples_pct: [6.5, 2.8, 3.0, 2.9, 3.1],
+        wall_samples_ms: [20, 11, 12, 11, 12],
+        rss_samples_kb: [18500, 18400, 18410, 18405, 18420],
+        max_p95_cpu_pct: 4.0,
+        restart_attempts_in_window: 1,
+        max_restarts_allowed: 3,
+        recovery_modules: [
+            map{ legacy_sha256: "aaa111", main_sha256: "aaa111" },
+            map{ legacy_sha256: "bbb222", main_sha256: "ccc333" },
+            map{ legacy_sha256: "ddd444", main_sha256: "" }
+        ]
+    })
+});
+assert(res_w3.ok and res_w3.hf16_benchmark.p95_cpu_pct == 3.1 and res_w3.hf11_hf12_recovery_inventory.untracked_unique_count == 1, "resource p95 and recovery audit");
+
+// 15. Negative Checks across all 28 tools
 for tname in LLM_TOOLS.implemented_tools() {
     check_bad(tname, map{});
     check_bad(tname, map{ spec_json: "not json PRIVATE" });
@@ -290,6 +394,6 @@ for tname in LLM_TOOLS.implemented_tools() {
 }
 
 let listed = O.handle(map{ jsonrpc: "2.0", id: 2, method: "tools/list", params: map{} }).result.tools;
-assert(len(listed) == 117, "117 offline tools in v0.36.0");
+assert(len(listed) == 125, "125 offline tools in v0.37.0");
 print json_stringify(map{ test: "pb_mcp_llm_cognition_tools", positive: positives, negative: negatives, parity: true });
 

@@ -1,6 +1,6 @@
-# Sovereign LLM Cognition, Compiler/Runtime, Math & Clean-Room Suite (`v0.36.0`)
+# Sovereign LLM Cognition, Compiler/Runtime, Math, Clean-Room & Wave 3 Handoff Suite (`v0.37.0`)
 
-`pb-mcp-server` `v0.36.0` provides **20 pure offline PBLang tools** backed by `stdlib:llm_cognition_suite.sapp` and `stdlib:compiler_and_ecosystem_wave2.sapp` (`117` total offline tools) that solve Large Language Model (ΜΜΤΝ), Compiler/FFI/GC/LSP/Math, Legacy Migration, Cyber-Defense, Post-Quantum Cryptography, and Clean-Room Enterprise challenges across the PBLang ecosystem:
+`pb-mcp-server` `v0.37.0` provides **28 pure offline PBLang tools** backed by `stdlib:llm_cognition_suite.sapp`, `stdlib:compiler_and_ecosystem_wave2.sapp`, and `stdlib:handoff_and_historical_jobs_wave3.sapp` (`125` total offline tools) that solve Large Language Model (ΜΜΤΝ), Compiler/FFI/GC/LSP/Math, Legacy Migration, Cyber-Defense, Post-Quantum Cryptography, Clean-Room Enterprise, and all 17 Wave 3 Handoff & Historical Job challenges across the PBLang ecosystem:
 
 1. **`llm_idiom_mentor`** (`pblang.llm.idiom-mentor.v1`):
    - Eliminates Python/Rust/C#/JS syntax hallucinations in `.sapp` (`println(...)` $\rightarrow$ `print expr;`, `num_round(x)` $\rightarrow$ `num_floor(x + 0.5)`, braced `try/catch` $\rightarrow$ expression `try expr catch fallback`, `} else if ` $\rightarrow$ `} elif `, `map_keys` enumeration $\rightarrow$ bounded `allowed` key counter).
@@ -43,4 +43,21 @@
     - Synchronizes multi-locale translation dictionaries (`PBLocaleMatrix`) against canonical keys and detects missing keys or `{0}` placeholder mismatches (`PB-06-001`).
 20. **`pblang_contract_and_datasheet_guard`** (`pblang.compiler-ecosystem-wave2.v1`):
     - Generates SHA-256 sealed bilingual (EL/EN) B2B SaaS/GDPR/SLA contracts (`PBContractGuard`) and 2-page print-ready executive product datasheets (`PBDatasheetOnePager`) (`PB-06-001` / `PB-04-021`).
+21. **`pblang_nested_dispatch_and_ast_graph`** (`pblang.handoff-wave3.v1`):
+    - Reproduces nested function-call dispatch inside module helper calls (`7`), verifies chained series transformations against a numeric oracle, and extracts comment-stripped PBLang AST Graphify nodes (`HF-01`, `SENSORY-NEXT-01`, `HF-04`).
+22. **`pblang_gc_ffi_unwind_reconcile`** (`pblang.handoff-wave3.v1`):
+    - Preserves arbitrary map/list primary error payloads across secondary cleanup errors, prevents double-close (`double_close_attempts_blocked`), and enforces `pbAI` cleanup latency budgets (`HF-02`, `PBAI-J01`).
+23. **`pblang_native_input_and_ime_matrix`** (`pblang.handoff-wave3.v1`):
+    - Processes native multiline `textarea` newlines (`Enter`), `120ms` clicks, and Greek dead-key/tonos (`;` + `η` $\rightarrow$ `ή`) composition without prefill or artificial delay (`HF-03`, `ROOT-INPUT-01`, `WD-NEXT-02-TEXTAREA`, `WD-NEXT-03-INPUT-MATRIX`).
+24. **`pblang_lint_scope_triage`** (`pblang.handoff-wave3.v1`):
+    - Distinguishes true unused bindings from bindings referenced in nested closures/branches without `_` renaming (`HF-05`).
+25. **`pblang_calculator_shared_eval`** (`pblang.handoff-wave3.v1`):
+    - Evaluates scientific calculator expressions across a shared CLI/GUI contract (`2+3*4=14`, right-associative `2^3^2=512`, `-2^2=-4`, `(-2)^2=4`, rejecting `1 2` and `2)`) with bounded history (`HF-08`, `HF-09`).
+26. **`pblang_testerstudio_executor`** (`pblang.handoff-wave3.v1`):
+    - Runs offline synthetic test suites (`PBTesterStudio`) with real PASS/FAIL, timeout, cancel, and `SECRET=`/`TOKEN=` log redaction without shell/eval (`HF-10`).
+27. **`pblang_pbai_joint_and_deq_trainer`** (`pblang.handoff-wave3.v1`):
+    - Performs joint autoencoder backpropagation with sigmoid normalization, finite-difference gradient verification, held-out improvement gating (`HF-13`), and true Deep Equilibrium (`DEQ`) implicit differentiation at fixed point $z^* = x / (1 - \alpha)$ (`HF-14`).
+28. **`pblang_resource_p95_and_recovery_audit`** (`pblang.handoff-wave3.v1`):
+    - Computes warmup-excluded `median` and `p95` CPU/wall/RSS metrics (`HF-11`, `ROOT-RESOURCE-01`), checks `pbOS` restart latency budgets (`PBOS-J01-RESTART-COST`), and classifies `BiaPryx`/`Sapphire` recovery files non-destructively (`HF-12`, `HF-16`).
+
 
