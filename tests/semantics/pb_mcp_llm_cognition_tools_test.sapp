@@ -383,7 +383,94 @@ let res_w3 = check_parity("pblang_resource_p95_and_recovery_audit", map{
 });
 assert(res_w3.ok and res_w3.hf16_benchmark.p95_cpu_pct == 3.1 and res_w3.hf11_hf12_recovery_inventory.untracked_unique_count == 1, "resource p95 and recovery audit");
 
-// 15. Negative Checks across all 28 tools
+// 15. Wave 4 Stage-2 Bootstrap, HIL & Remaining Specific Jobs (8 tools: #29..#36)
+let s2_w4 = check_parity("pblang_stage2_bootstrap_and_binary_emit", map{
+    spec_json: json_stringify(map{
+        source: "fn add2(a, b) { return a + b; }\nprint add2(20, 22);",
+        expected_output: 42
+    })
+});
+assert(s2_w4.ok and s2_w4.fixed_point_converged and s2_w4.backends.linux_x86_64_elf.ok and s2_w4.backends.windows_x86_64_pe32plus.ok and s2_w4.backends.arm64_aarch64_elf.ok and s2_w4.backends.wasm32_module.ok, "Stage-2 self-host bootstrap and multi-OS binary emit");
+
+let hil_w4 = check_parity("pblang_hil_mcu_cnc_and_bme688_verifier", map{
+    spec_json: json_stringify(map{
+        board: "esp32_d",
+        clock_mhz: 240,
+        uart_baud: 115200,
+        i2c_khz: 400,
+        i2c_rise_ns: 180,
+        i2c_setup_ns: 140,
+        step_pulse_us: 4.0,
+        probe_live_host_sysfs: false
+    })
+});
+assert(hil_w4.ok and hil_w4.mcu_electrical_timing.ok and hil_w4.cnc_3d_printer_motion.ok and hil_w4.bme688_sensory_contract.ok, "HIL MCU/CNC/BME688 verifier");
+
+let cl_w4 = check_parity("pblang_cleanroom_zip_font_x11_gate", map{
+    spec_json: json_stringify(map{
+        execution_mode: "cli_headless",
+        x11_display_available: false,
+        eager_x11_import_in_cli: false
+    })
+});
+assert(cl_w4.ok and cl_w4.dependency_contract_aligned and cl_w4.zip_font_loader_ok and cl_w4.headless_cli_runs_without_x11, "PB Cleanroom ZIP/font/X11 audit");
+
+let pbi_w4 = check_parity("pblang_strict_serialization_and_pbideas_sync", map{
+    spec_json: json_stringify(map{
+        records: [
+            map{ id: "IDEA-10", title: "Zero-copy serializer", status: "accepted" },
+            map{ id: "IDEA-10", title: "Duplicate entry", status: "accepted" },
+            map{ id: "IDEA-11", title: "Single-pass parser", status: "verified" }
+        ],
+        baseline_allocs_per_record: 14,
+        optimized_allocs_per_record: 3
+    })
+});
+assert(pbi_w4.ok and pbi_w4.unique_records == 2 and pbi_w4.duplicates_merged == 1, "strict serialization and pbIdeas workflow");
+
+let ui_w4 = check_parity("pblang_native_ui_small_screen_and_callback_gate", map{
+    spec_json: json_stringify(map{
+        viewport_width: 1366,
+        viewport_height: 768,
+        dirty_rect_coalescing: true,
+        unsafe_skip_present: false,
+        primary_error: "E_SCHEMA_INVALID"
+    })
+});
+assert(ui_w4.ok and ui_w4.all_controls_and_save_feedback_visible and ui_w4.late_callback_after_dispose_blocked, "product native UI and small-screen matrix");
+
+let pbp_w4 = check_parity("pblang_netvis_portions_reshape_qualifier", map{
+    spec_json: json_stringify(map{
+        target_os: "windows_x86_64",
+        initial_nodes: 8,
+        added_nodes: 3,
+        greek_ime_sample: "Επαλήθευση Ελληνικών IME"
+    })
+});
+assert(pbp_w4.ok and pbp_w4.netvis_undo_redo_verified and pbp_w4.netvis_nodes_after_redo == 11 and pbp_w4.pbreshape_previous_export_preserved, "pbPortions, pbReshape, pbWorkdays & NetVis");
+
+let pbr_w4 = check_parity("pblang_reconcile_loadlab_packager", map{
+    spec_json: json_stringify(map{
+        product: "pbloadlab",
+        version: "0.5.0",
+        native_input_us: 150,
+        runtime_compute_us: 520,
+        harness_overhead_us: 190,
+        dirty_worktree_preserved: true
+    })
+});
+assert(pbr_w4.ok and pbr_w4.latency_attribution.total_us == 860 and pbr_w4.atomic_rollback_ready, "pbReconcile, pbLoadLab & versioned packaging");
+
+let ci_w4 = check_parity("pblang_hosted_ci_and_mcp1024_router", map{
+    spec_json: json_stringify(map{
+        installed_mcp_tools: 133,
+        domain_index: 12,
+        operation_index: 63
+    })
+});
+assert(ci_w4.ok and ci_w4.routed_distinct_capabilities == 1024 and ci_w4.installed_mcp_tools == 133, "hosted CI and 1024-capability MCP catalog");
+
+// 16. Negative Checks across all 36 tools
 for tname in LLM_TOOLS.implemented_tools() {
     check_bad(tname, map{});
     check_bad(tname, map{ spec_json: "not json PRIVATE" });
@@ -394,6 +481,7 @@ for tname in LLM_TOOLS.implemented_tools() {
 }
 
 let listed = O.handle(map{ jsonrpc: "2.0", id: 2, method: "tools/list", params: map{} }).result.tools;
-assert(len(listed) == 125, "125 offline tools in v0.37.0");
+assert(len(listed) == 133, "133 offline tools in v0.38.0");
 print json_stringify(map{ test: "pb_mcp_llm_cognition_tools", positive: positives, negative: negatives, parity: true });
+
 

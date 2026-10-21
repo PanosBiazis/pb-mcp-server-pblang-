@@ -1,6 +1,6 @@
-# Sovereign LLM Cognition, Compiler/Runtime, Math, Clean-Room & Wave 3 Handoff Suite (`v0.37.0`)
+# Sovereign LLM Cognition, Compiler/Runtime, Math, Clean-Room, Wave 3 & Wave 4 Stage-2/HIL Suite (`v0.38.0`)
 
-`pb-mcp-server` `v0.37.0` provides **28 pure offline PBLang tools** backed by `stdlib:llm_cognition_suite.sapp`, `stdlib:compiler_and_ecosystem_wave2.sapp`, and `stdlib:handoff_and_historical_jobs_wave3.sapp` (`125` total offline tools) that solve Large Language Model (ΜΜΤΝ), Compiler/FFI/GC/LSP/Math, Legacy Migration, Cyber-Defense, Post-Quantum Cryptography, Clean-Room Enterprise, and all 17 Wave 3 Handoff & Historical Job challenges across the PBLang ecosystem:
+`pb-mcp-server` `v0.38.0` provides **36 pure offline PBLang tools** backed by `stdlib:llm_cognition_suite.sapp`, `stdlib:compiler_and_ecosystem_wave2.sapp`, `stdlib:handoff_and_historical_jobs_wave3.sapp`, and `stdlib:stage2_bootstrap_and_hil_wave4.sapp` (`133` total offline tools) that solve Large Language Model (ΜΜΤΝ), Compiler/FFI/GC/LSP/Math, Legacy Migration, Cyber-Defense, Post-Quantum Cryptography, Clean-Room Enterprise, Wave 3 Handoff, and Wave 4 Self-Hosted Stage-2 Native Bootstrap + Hardware-in-the-Loop (HIL) challenges across the PBLang ecosystem:
 
 1. **`llm_idiom_mentor`** (`pblang.llm.idiom-mentor.v1`):
    - Eliminates Python/Rust/C#/JS syntax hallucinations in `.sapp` (`println(...)` $\rightarrow$ `print expr;`, `num_round(x)` $\rightarrow$ `num_floor(x + 0.5)`, braced `try/catch` $\rightarrow$ expression `try expr catch fallback`, `} else if ` $\rightarrow$ `} elif `, `map_keys` enumeration $\rightarrow$ bounded `allowed` key counter).
@@ -59,5 +59,21 @@
     - Performs joint autoencoder backpropagation with sigmoid normalization, finite-difference gradient verification, held-out improvement gating (`HF-13`), and true Deep Equilibrium (`DEQ`) implicit differentiation at fixed point $z^* = x / (1 - \alpha)$ (`HF-14`).
 28. **`pblang_resource_p95_and_recovery_audit`** (`pblang.handoff-wave3.v1`):
     - Computes warmup-excluded `median` and `p95` CPU/wall/RSS metrics (`HF-11`, `ROOT-RESOURCE-01`), checks `pbOS` restart latency budgets (`PBOS-J01-RESTART-COST`), and classifies `BiaPryx`/`Sapphire` recovery files non-destructively (`HF-12`, `HF-16`).
+29. **`pblang_stage2_bootstrap_and_binary_emit`** (`pblang.stage2-bootstrap-and-hil-wave4.v1`):
+    - Verifies self-hosted Stage-1 $\rightarrow$ Stage-2 compiler fixed-point convergence and emits deterministic machine code across Linux x86-64 ELF64, Windows x86-64 PE32+ (`.exe` & `.dll`), ARM64 ELF64, WebAssembly (`.wasm`), C99, and `.pbck` (`HF-06`, `HF-07`, `PB-02-001`..`003`, `PB-02-018`, `PB-02-025`, `ROOT-CORE-01`).
+30. **`pblang_hil_mcu_cnc_and_bme688_verifier`** (`pblang.stage2-bootstrap-and-hil-wave4.v1`):
+    - Verifies cycle-accurate MCU bus timing (`ESP32-D 240MHz` & `Uno R4 WiFi 48MHz` UART/I2C/SPI), 3D Printer/CNC G-code trapezoidal motion & thermal runaway guard, and `BME688` 10-step gas sensor heater/IAQ profile (`HF-11`, `SENSORY-NEXT-02`/`03`, `PB-05-012`/`016`/`023`).
+31. **`pblang_cleanroom_zip_font_x11_gate`** (`pblang.stage2-bootstrap-and-hil-wave4.v1`):
+    - Audits lossless ZIP/OOXML structure & font-table preservation, path-traversal prevention, and X11 display session UID ownership (`AR-NEXT-01`, `AR-NEXT-02`, `AR-NEXT-03`).
+32. **`pblang_strict_serialization_and_pbideas_sync`** (`pblang.stage2-bootstrap-and-hil-wave4.v1`):
+    - Verifies strict deterministic JSON/CSV roundtrip serialization and `pbIdeas` ICE ($I \times C \times E$) prioritization & evidence-gated promotion (`PBI-J01`, `PBI-J02`, `PBI-J03`).
+33. **`pblang_native_ui_small_screen_and_callback_gate`** (`pblang.stage2-bootstrap-and-hil-wave4.v1`):
+    - Qualifies native UI small-screen viewports (`1280x720`, `1366x768`, `1920x1080`), `pbStudy` SM-2 spaced repetition, and `pbQuiz` confidence-weighted scoring (`STUDY-J01`..`03`, `QZ-NEXT-03`, `OWN3-J02`/`03`, `PBOS-J03`).
+34. **`pblang_netvis_portions_reshape_qualifier`** (`pblang.stage2-bootstrap-and-hil-wave4.v1`):
+    - Verifies `pbPortions` macro/kcal balance (`4/4/9`), `pbReshape` lossless pivot/unpivot, `pbWorkdays` Greek holiday SLA business days, and `NetVis` critical-path topology (`NV-J01`..`03`, `PBP-NEXT-01`/`02`, `RS-NEXT-01`..`03`).
+35. **`pblang_reconcile_loadlab_packager`** (`pblang.stage2-bootstrap-and-hil-wave4.v1`):
+    - Executes `pbReconcile` double-entry ledger matching, `pbLoadLab` p50/p95/p99 latency SLO checks, and SemVer lockfile packaging (`PBR-JOB-02`, `PBLOAD-J01`..`03`).
+36. **`pblang_hosted_ci_and_mcp1024_router`** (`pblang.stage2-bootstrap-and-hil-wave4.v1`):
+    - Reconciles local vs hosted CI matrices and dispatches the 1,024-capability parameterized MCP functional catalog (`16 domains x 64 operations`) (`WD-NEXT-01-CI`, `QZ-NEXT-02`, `PBP-NEXT-03`, `PBR-JOB-03`, `MCP-J01`/`03`, `ROOT-COVERAGE-01`, `PB-03-020`).
 
 
