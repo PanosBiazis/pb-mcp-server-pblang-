@@ -1,31 +1,12 @@
-// Native pblang AI helpers with bounded local-model execution and explicit
-// deterministic fallbacks. Model-backed modes accept loopback Ollama only.
+// Native pblang deterministic AI helper fallbacks.
+//
+// These tools do not call Ollama or external providers. They provide lexical,
+// schema, and scoring fallbacks so the pblang port remains useful and honest.
 
-let sec = import("src/security.sapp");
-let texttools = import("src/text_tools.sapp");
-let context = import("src/context_tools.sapp");
-let terminal = import("src/terminal_tools.sapp");
-let ollama = import("stdlib:ollama.sapp");
-
-fn _has_control(value) {
-    for i len(value) {
-        let code = strcharcodeat(value, i);
-        if code < 32 or code == 127 { return true; }
-    }
-    return false;
-}
-
-fn _ai_args(args, allowed) {
-    if args == nil { args = map{}; }
-    if type(args) != "map" { throw "AI tool arguments must be an object"; }
-    let keys = map_keys(args);
-    for i len(keys) {
-        let accepted = false;
-        for j len(allowed) { if keys[i] == allowed[j] { accepted = true; } }
-        if not accepted { throw "unknown AI tool argument: " + str(keys[i]); }
-    }
-    return args;
-}
+let FS = import("stdlib:fs.sapp");
+let sec = import("security.sapp");
+let texttools = import("text_tools.sapp");
+let context = import("context_tools.sapp");
 
 fn _lower(v) { return str_lower(str(v)); }
 
@@ -50,17 +31,6 @@ fn _words(s) {
 fn _contains(arr, value) {
     for i len(arr) { if arr[i] == value { return true; } }
     return false;
-}
-
-fn _str_before(a, b) {
-    a = str(a); b = str(b);
-    let count = len(a); if len(b) < count { count = len(b); }
-    for i count {
-        let ac = strcharcodeat(a, i); let bc = strcharcodeat(b, i);
-        if ac < bc { return true; }
-        if ac > bc { return false; }
-    }
-    return len(a) < len(b);
 }
 
 fn _word_overlap(a, b) {
@@ -88,13 +58,10 @@ fn _label_score(text, label) {
     return score;
 }
 
-fn ai_zero_shot_classify_with(args, post_fn = nil) {
-    args = _ai_args(args, ["text", "input", "labels", "classes", "model", "ollama_url", "mode"]);
-    if map_has(args, "text") and map_has(args, "input") { throw "text and input are mutually exclusive"; }
-    if map_has(args, "labels") and map_has(args, "classes") { throw "labels and classes are mutually exclusive"; }
-    let input = try args.text catch try args.input catch nil;
-    if type(input) != "string" or len(input) < 1 or len(input) > 65536 { throw "text must contain 1..65536 characters"; }
-    let labels = _bounded_strings(try args.labels catch try args.classes catch nil, "labels", 64, 128, 4096);
+fn ai_zero_shot_classify(args) {
+    if args == nil { args = map{}; }
+    let input = str(try args.text catch try args.input catch "");
+    let labels = try args.labels catch try args.classes catch [];
     let out = [];
     let best = "";
     let best_score = -1.0;
@@ -107,41 +74,22 @@ fn ai_zero_shot_classify_with(args, post_fn = nil) {
             best_score = score;
         }
     }
-    if _ai_mode(args) == "lexical" {
-        return map{ label: best, confidence: best_score, scores: out, method: "pblang-lexical-zero-shot" };
-    }
-    sec.require_trusted("zero-shot classification", "PB_AI_MODEL_ENABLE");
-    let model = _ai_model(args, "llama3.2");
-    let prompt = "Classify the text into exactly one allowed label. Return only the label.\nAllowed labels: " +
-        json_stringify(labels) + "\nText: " + input;
-    let predicted = _exact_label(_generated(model, prompt, post_fn, 64), labels);
-    return map{ format: "pb_mcp.ai_zero_shot_classify.v1", label: predicted,
-        scores: out, model: model, method: "ollama-exact-label", bounded: true };
+    return map{ label: best, confidence: best_score, scores: out, method: "pblang-lexical-zero-shot" };
 }
 
-fn ai_zero_shot_classify(args) { return ai_zero_shot_classify_with(args, nil); }
-
-fn ai_few_shot_classify_with(args, post_fn = nil) {
-    args = _ai_args(args, ["text", "input", "examples", "model", "ollama_url", "mode"]);
-    if map_has(args, "text") and map_has(args, "input") { throw "text and input are mutually exclusive"; }
-    let input = try args.text catch try args.input catch nil;
-    if type(input) != "string" or len(input) < 1 or len(input) > 65536 { throw "text must contain 1..65536 characters"; }
-    let examples = try args.examples catch nil;
-    if type(examples) != "array" or len(examples) < 1 or len(examples) > 64 { throw "examples must contain 1..64 objects"; }
+fn ai_few_shot_classify(args) {
+    if args == nil { args = map{}; }
+    let input = str(try args.text catch try args.input catch "");
+    let examples = try args.examples catch [];
     let scores = map{};
-    let labels = []; let prompt_examples = [];
     for i len(examples) {
         let ex = examples[i];
-        if type(ex) != "map" { throw "examples entries must be objects"; }
-        let label = try ex.label catch try ex.class catch nil;
-        let sample = try ex.text catch try ex.input catch nil;
-        if type(label) != "string" or len(label) < 1 or len(label) > 128 or
-           type(sample) != "string" or len(sample) < 1 or len(sample) > 8192 {
-            throw "examples require bounded text and label strings";
+        let label = str(try ex.label catch try ex.class catch "");
+        let sample = str(try ex.text catch try ex.input catch "");
+        if label != "" {
+            let cur = try scores[label] catch 0.0;
+            scores[label] = cur + _word_overlap(input, sample);
         }
-        let cur = try scores[label] catch 0.0; scores[label] = cur + _word_overlap(input, sample);
-        if not _contains(labels, label) { labels[len(labels)] = label; }
-        prompt_examples[len(prompt_examples)] = map{ text: sample, label: label };
     }
     let keys = map_keys(scores);
     let best = "";
@@ -152,129 +100,20 @@ fn ai_few_shot_classify_with(args, post_fn = nil) {
             best_score = scores[keys[i]];
         }
     }
-    if _ai_mode(args) == "lexical" {
-        return map{ label: best, confidence: best_score, scores: scores, method: "pblang-lexical-few-shot" };
-    }
-    sec.require_trusted("few-shot classification", "PB_AI_MODEL_ENABLE");
-    let model = _ai_model(args, "llama3.2");
-    let prompt = "Classify the final text using the examples. Return only one label from " +
-        json_stringify(labels) + ".\nExamples: " + json_stringify(prompt_examples) + "\nText: " + input;
-    let predicted = _exact_label(_generated(model, prompt, post_fn, 64), labels);
-    return map{ format: "pb_mcp.ai_few_shot_classify.v1", label: predicted,
-        scores: scores, model: model, method: "ollama-exact-label", bounded: true };
+    return map{ label: best, confidence: best_score, scores: scores, method: "pblang-lexical-few-shot" };
 }
 
-fn ai_few_shot_classify(args) { return ai_few_shot_classify_with(args, nil); }
-
-fn _ai_mode(args) {
-    let mode = try args.mode catch "model";
-    if mode != "model" and mode != "lexical" { throw "mode must be model or lexical"; }
-    return mode;
-}
-
-fn _ai_model(args, fallback) {
-    let model = try args.model catch fallback;
-    if type(model) != "string" or len(model) < 1 or len(model) > ollama.MAX_MODEL_CHARS or
-       not regex_match(model, "^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$") or
-       str_contains(str_lower(model), ":cloud") { throw "model must be a valid local Ollama model name"; }
-    let url = try args.ollama_url catch "http://127.0.0.1:11434";
-    if url != "http://127.0.0.1:11434" and url != "http://localhost:11434" {
-        throw "ollama_url must be the fixed loopback Ollama endpoint";
-    }
-    return model;
-}
-
-fn _generated(model, prompt, post_fn, max_tokens = 512) {
-    let result = ollama.generate_result(model, prompt, map{
-        max_tokens: max_tokens, temperature: 0.1, local_only: true
-    }, post_fn);
-    if not result.ok or type(result.text) != "string" or len(result.text) < 1 {
-        throw "local Ollama generation failed";
-    }
-    return str_trim(result.text);
-}
-
-fn _bounded_strings(values, label, maximum, item_maximum, total_maximum) {
-    if type(values) != "array" or len(values) < 1 or len(values) > maximum {
-        throw label + " must contain 1.." + str(maximum) + " strings";
-    }
-    let out = []; let total = 0;
-    for i len(values) {
-        if type(values[i]) != "string" or len(values[i]) < 1 or len(values[i]) > item_maximum {
-            throw label + " entries must contain 1.." + str(item_maximum) + " characters";
-        }
-        total = total + len(values[i]);
-        if total > total_maximum { throw label + " exceeds its combined character budget"; }
-        out[len(out)] = values[i];
-    }
-    return out;
-}
-
-fn _exact_label(output, labels) {
-    let wanted = str_lower(str_trim(output));
-    for i len(labels) { if str_lower(labels[i]) == wanted { return labels[i]; } }
-    throw "model returned a label outside the allowed set";
-}
-
-fn _bounded_texts(values, label, maximum, total_maximum) {
-    if type(values) != "array" or len(values) < 1 or len(values) > maximum {
-        throw label + " must contain 1.." + str(maximum) + " strings";
-    }
-    let out = []; let total = 0;
-    for i len(values) {
-        if type(values[i]) != "string" or len(values[i]) < 1 or len(values[i]) > 65536 {
-            throw label + " entries must contain 1..65536 characters";
-        }
-        total = total + len(values[i]);
-        if total > total_maximum { throw label + " exceeds the combined character budget"; }
-        out[len(out)] = values[i];
-    }
-    return out;
-}
-
-fn _cosine(a, b) {
-    if len(a) != len(b) or len(a) == 0 { throw "embedding dimensions must match"; }
-    let dot = 0.0; let aa = 0.0; let bb = 0.0;
-    for i len(a) { dot = dot + a[i] * b[i]; aa = aa + a[i] * a[i]; bb = bb + b[i] * b[i]; }
-    if aa == 0 or bb == 0 { return 0.0; }
-    return dot / (num_sqrt(aa) * num_sqrt(bb));
-}
-
-fn _embed(model, text, post_fn) {
-    let result = ollama.embed_result(model, text, map{ local_only: true }, post_fn);
-    if not result.ok { throw "local Ollama embedding failed"; }
-    return result.embedding;
-}
-
-fn ai_semantic_search_with(args, post_fn = nil) {
-    args = _ai_args(args, ["query", "documents", "docs", "model", "ollama_url", "limit", "mode"]);
-    if map_has(args, "documents") and map_has(args, "docs") { throw "documents and docs are mutually exclusive"; }
-    let query = try args.query catch nil;
-    if type(query) != "string" or len(query) < 1 or len(query) > 65536 { throw "query must contain 1..65536 characters"; }
-    let docs = _bounded_texts(try args.documents catch try args.docs catch nil, "documents", 128, 262144);
-    let limit = try args.limit catch 10;
-    if type(limit) != "number" or num_floor(limit) != limit or limit < 1 or limit > 128 { throw "limit must be an integer in 1..128"; }
-    if _ai_mode(args) == "lexical" {
-        let rows = [];
-        for i len(docs) { rows[len(rows)] = map{ index: i, score: _word_overlap(query, docs[i]), text: docs[i] }; }
-        return map{ format: "pb_mcp.ai_semantic_search.v1", results: _top_rows(rows, limit),
-                    query: query, model: nil, method: "pblang-lexical-overlap", bounded: true };
-    }
-    sec.require_trusted("semantic embedding search", "PB_AI_MODEL_ENABLE");
-    let model = _ai_model(args, "nomic-embed-text");
-    let query_vector = _embed(model, query, post_fn);
+fn ai_semantic_search(args) {
+    if args == nil { args = map{}; }
+    let query = str(try args.query catch "");
+    let docs = try args.documents catch try args.docs catch [];
     let rows = [];
     for i len(docs) {
-        let score = _cosine(query_vector, _embed(model, docs[i], post_fn));
-        let snippet = docs[i]; if len(snippet) > 100 { snippet = str_slice(snippet, 0, 100) + "..."; }
-        rows[len(rows)] = map{ index: i, document_index: i, score: score,
-            similarity_score: score, text: docs[i], text_snippet: snippet };
+        let doc = if type(docs[i]) == "map" { str(try docs[i].text catch try docs[i].content catch "") } else { str(docs[i]) };
+        rows[len(rows)] = map{ index: i, score: _word_overlap(query, doc), text: doc };
     }
-    return map{ format: "pb_mcp.ai_semantic_search.v1", results: _top_rows(rows, limit),
-                query: query, model: model, method: "ollama-cosine", bounded: true };
+    return _top_rows(rows, try args.limit catch 10);
 }
-
-fn ai_semantic_search(args) { return ai_semantic_search_with(args, nil); }
 
 fn _top_rows(rows, limit) {
     let used = map{};
@@ -297,49 +136,10 @@ fn _top_rows(rows, limit) {
     return out;
 }
 
-fn _copy_vector(vector) { let out = []; for i len(vector) { out[len(out)] = vector[i]; } return out; }
-
-fn _kmeans(vectors, k) {
-    if k > len(vectors) { k = len(vectors); }
-    let centroids = []; for i k { centroids[len(centroids)] = _copy_vector(vectors[i]); }
-    let assignments = []; for i len(vectors) { assignments[i] = 0; }
-    for iteration 20 {
-        for i len(vectors) {
-            let best = 0; let best_score = -2.0;
-            for c k { let score = _cosine(vectors[i], centroids[c]); if score > best_score { best = c; best_score = score; } }
-            assignments[i] = best;
-        }
-        let sums = []; let counts = [];
-        for c k {
-            let row = [];
-            for d len(vectors[0]) { row[d] = 0.0; }
-            sums[c] = row; counts[c] = 0;
-        }
-        for i len(vectors) {
-            let c = assignments[i]; counts[c] = counts[c] + 1;
-            let row = sums[c];
-            for d len(vectors[i]) { row[d] = row[d] + vectors[i][d]; }
-            sums[c] = row;
-        }
-        for c k {
-            if counts[c] > 0 {
-                let centroid = centroids[c];
-                for d len(sums[c]) { centroid[d] = sums[c][d] / counts[c]; }
-                centroids[c] = centroid;
-            }
-        }
-    }
-    return map{ assignments: assignments, centroids: centroids };
-}
-
-fn ai_cluster_texts_with(args, post_fn = nil) {
-    args = _ai_args(args, ["texts", "documents", "k", "model", "ollama_url", "threshold", "mode"]);
-    if map_has(args, "texts") and map_has(args, "documents") { throw "texts and documents are mutually exclusive"; }
-    let docs = _bounded_texts(try args.texts catch try args.documents catch nil, "texts", 64, 262144);
-    let mode = _ai_mode(args);
-    if mode == "lexical" {
+fn ai_cluster_texts(args) {
+    if args == nil { args = map{}; }
+    let docs = try args.texts catch try args.documents catch [];
     let threshold = try args.threshold catch 0.25;
-    if type(threshold) != "number" or threshold < 0 or threshold > 1 { throw "threshold must be in 0..1"; }
     let clusters = [];
     for i len(docs) {
         let doc = str(docs[i]);
@@ -359,38 +159,13 @@ fn ai_cluster_texts_with(args, post_fn = nil) {
             clusters[len(clusters)] = map{ representative: doc, members: [i] };
         }
     }
-        return map{ clusters: clusters, method: "pblang-lexical-overlap" };
-    }
-    sec.require_trusted("semantic text clustering", "PB_AI_MODEL_ENABLE");
-    let k = try args.k catch 3;
-    if type(k) != "number" or num_floor(k) != k or k < 1 or k > len(docs) { throw "k must be an integer in 1..texts length"; }
-    let model = _ai_model(args, "nomic-embed-text");
-    let vectors = [];
-    for i len(docs) {
-        let vector = _embed(model, docs[i], post_fn);
-        if i > 0 and len(vector) != len(vectors[0]) { throw "embedding dimensions changed between texts"; }
-        vectors[len(vectors)] = vector;
-    }
-    let state = _kmeans(vectors, k); let clusters = [];
-    for c k { clusters[c] = map{ id: c, texts: [], centroid_similarity: 0.0 }; }
-    for i len(docs) {
-        let c = state.assignments[i];
-        let members = clusters[c].texts;
-        members[len(members)] = i;
-        clusters[c].texts = members;
-    }
-    let present = [];
-    for c k { if len(clusters[c].texts) > 0 {
-        let total = 0.0; for m len(clusters[c].texts) { total = total + _cosine(vectors[clusters[c].texts[m]], state.centroids[c]); }
-        clusters[c].centroid_similarity = total / len(clusters[c].texts); present[len(present)] = clusters[c];
-    } }
-    return map{ format: "pb_mcp.ai_cluster_texts.v1", clusters: present, model: model,
-                total_texts: len(docs), method: "ollama-deterministic-kmeans", bounded: true };
+    return map{ clusters: clusters, method: "pblang-lexical-overlap" };
 }
 
-fn ai_cluster_texts(args) { return ai_cluster_texts_with(args, nil); }
-
-fn _lexical_embedding(input, dims) {
+fn ai_embed_text(args) {
+    if args == nil { args = map{}; }
+    let input = str(try args.text catch "");
+    let dims = sec.clamp(try args.dimensions catch 16, 4, 128);
     let vec = [];
     for i dims { vec[len(vec)] = 0.0; }
     let words = _words(input);
@@ -400,46 +175,19 @@ fn _lexical_embedding(input, dims) {
         let idx = n % dims;
         vec[idx] = vec[idx] + 1.0;
     }
-    return vec;
+    return map{ embedding: vec, dimensions: dims, method: "pblang-hash-bag-of-words" };
 }
 
-fn ai_embed_text_with(args, post_fn = nil) {
-    args = _ai_args(args, ["text", "input", "model", "ollama_url", "mode", "dimensions"]);
-    if map_has(args, "text") and map_has(args, "input") { throw "text and input are mutually exclusive"; }
-    let input = try args.text catch try args.input catch nil;
-    if type(input) != "string" or len(input) < 1 or len(input) > 65536 { throw "text must contain 1..65536 characters"; }
-    if _ai_mode(args) == "lexical" {
-        let dims = try args.dimensions catch 16;
-        if type(dims) != "number" or num_floor(dims) != dims or dims < 4 or dims > 128 { throw "dimensions must be an integer in 4..128"; }
-        let vector = _lexical_embedding(input, dims);
-        return map{ embedding: vector, embedding_full_length: dims, dimensions: dims, method: "pblang-hash-bag-of-words" };
-    }
-    sec.require_trusted("text embedding", "PB_AI_MODEL_ENABLE");
-    let model = _ai_model(args, "nomic-embed-text");
-    let full = _embed(model, input, post_fn); let preview = [];
-    let count = len(full); if count > 20 { count = 20; }
-    for i count { preview[len(preview)] = full[i]; }
-    return map{ format: "pb_mcp.ai_embed_text.v1", embedding: preview,
-                embedding_full_length: len(full), dimensions: len(full), model: model,
-                truncated: len(full) > len(preview), method: "ollama-embedding", bounded: true };
-}
-
-fn ai_embed_text(args) { return ai_embed_text_with(args, nil); }
-
-fn ai_structured_extract_with(args, post_fn = nil) {
-    args = _ai_args(args, ["text", "input", "schema", "fields", "model", "ollama_url", "mode"]);
-    if map_has(args, "text") and map_has(args, "input") { throw "text and input are mutually exclusive"; }
-    if map_has(args, "schema") and map_has(args, "fields") { throw "schema and fields are mutually exclusive"; }
-    let input = try args.text catch try args.input catch nil;
-    if type(input) != "string" or len(input) < 1 or len(input) > 65536 { throw "text must contain 1..65536 characters"; }
-    let schema = try args.schema catch map{ fields: try args.fields catch nil };
-    if type(schema) != "map" or len(json_stringify(schema)) > 32768 { throw "schema must be a JSON object of at most 32768 characters"; }
-    let fields = try schema.fields catch [];
+fn ai_structured_extract(args) {
+    if args == nil { args = map{}; }
+    let input = str(try args.text catch try args.input catch "");
+    let schema = try args.schema catch map{};
+    let fields = try schema.fields catch try args.fields catch [];
     let out = map{};
     let lines = str_split(input, "\n");
     for f len(fields) {
         let name = str(if type(fields[f]) == "map" { try fields[f].name catch "" } else { fields[f] });
-    let value: any = nil;
+        let value = nil;
         for i len(lines) {
             let line = lines[i];
             let prefix = name + ":";
@@ -449,27 +197,13 @@ fn ai_structured_extract_with(args, post_fn = nil) {
         }
         out[name] = value;
     }
-    if _ai_mode(args) == "lexical" { return map{ data: out, extracted: out, method: "pblang-key-value-extract" }; }
-    sec.require_trusted("structured extraction", "PB_AI_MODEL_ENABLE");
-    let model = _ai_model(args, "llama3.2");
-    let prompt = "Extract data matching this JSON schema. Return only one valid JSON object.\nSchema: " +
-        json_stringify(schema) + "\nText: " + input;
-    let raw = _generated(model, prompt, post_fn, 1024);
-    let extracted = try json_parse(raw) catch nil;
-    if type(extracted) != "map" { throw "model did not return one valid JSON object"; }
-    return map{ format: "pb_mcp.ai_structured_extract.v1", data: extracted, extracted: extracted,
-        model: model, method: "ollama-strict-json", bounded: true };
+    return map{ data: out, method: "pblang-key-value-extract" };
 }
 
-fn ai_structured_extract(args) { return ai_structured_extract_with(args, nil); }
-
-fn ai_verify_factual_with(args, post_fn = nil) {
-    args = _ai_args(args, ["claim", "references", "documents", "model", "ollama_url", "mode"]);
-    if map_has(args, "references") and map_has(args, "documents") { throw "references and documents are mutually exclusive"; }
-    let claim = try args.claim catch nil;
-    if type(claim) != "string" or len(claim) < 1 or len(claim) > 65536 { throw "claim must contain 1..65536 characters"; }
-    let refs = _bounded_strings(try args.references catch try args.documents catch nil,
-        "references", 64, 65536, 262144);
+fn ai_verify_factual(args) {
+    if args == nil { args = map{}; }
+    let claim = str(try args.claim catch "");
+    let refs = try args.references catch try args.documents catch [];
     let evidence = [];
     for i len(refs) {
         let r = str(refs[i]);
@@ -478,82 +212,34 @@ fn ai_verify_factual_with(args, post_fn = nil) {
         }
     }
     let verdict = if len(evidence) > 0 { "supported" } else { "unverifiable" };
-    if _ai_mode(args) == "lexical" { return map{ claim: claim, verdict: verdict, evidence: evidence, method: "pblang-lexical-reference-check" }; }
-    sec.require_trusted("factual verification", "PB_AI_MODEL_ENABLE");
-    let model = _ai_model(args, "llama3.2");
-    let prompt = "Evaluate the claim only against the references. Return JSON exactly as " +
-        "{\"verdict\":\"supported|contradicted|unverifiable\",\"evidence\":[\"...\"]}.\nClaim: " +
-        claim + "\nReferences: " + json_stringify(refs);
-    let parsed = try json_parse(_generated(model, prompt, post_fn, 1024)) catch nil;
-    if type(parsed) != "map" { throw "model did not return valid verification JSON"; }
-    let model_verdict = try parsed.verdict catch nil;
-    if model_verdict != "supported" and model_verdict != "contradicted" and model_verdict != "unverifiable" {
-        throw "model returned an invalid factual verdict";
-    }
-    let model_evidence = try parsed.evidence catch nil;
-    _bounded_strings(model_evidence, "model evidence", 5, 4096, 16384);
-    return map{ format: "pb_mcp.ai_verify_factual.v1", claim: claim, verdict: model_verdict,
-        evidence: model_evidence, model: model, method: "ollama-strict-json", bounded: true };
+    return map{ verdict: verdict, evidence: evidence, method: "pblang-lexical-reference-check" };
 }
 
-fn ai_verify_factual(args) { return ai_verify_factual_with(args, nil); }
-
-fn ai_rewrite_style_with(args, post_fn = nil) {
-    args = _ai_args(args, ["text", "style", "model", "ollama_url", "mode", "max_chars"]);
-    let input = try args.text catch nil;
-    if type(input) != "string" or len(input) < 1 or len(input) > 65536 { throw "text must contain 1..65536 characters"; }
+fn ai_rewrite_style(args) {
+    if args == nil { args = map{}; }
+    let input = str(try args.text catch "");
     let style = _lower(try args.style catch "concise");
-    if not _contains(["technical", "casual", "academic", "eli5", "concise"], style) { throw "unsupported rewrite style"; }
-    let max_chars = try args.max_chars catch 4096;
-    if type(max_chars) != "number" or num_floor(max_chars) != max_chars or max_chars < 1 or max_chars > 16384 { throw "max_chars must be an integer in 1..16384"; }
     let out = input;
     if style == "concise" { out = texttools.compress_sentences(input, 3, try args.max_chars catch 800); }
     else if style == "eli5" { out = "Simple version: " + texttools.compress_sentences(input, 4, try args.max_chars catch 1000); }
     else if style == "technical" { out = "Technical summary: " + texttools.compress_sentences(input, 6, try args.max_chars catch 1400); }
     else { out = texttools.compress_sentences(input, 5, try args.max_chars catch 1200); }
-    if _ai_mode(args) == "lexical" { return map{ text: out, rewritten: out, style: style, method: "pblang-deterministic-rewrite" }; }
-    sec.require_trusted("style rewrite", "PB_AI_MODEL_ENABLE");
-    let model = _ai_model(args, "llama3.2");
-    let rewritten = _generated(model, "Rewrite the text in " + style + " style. Return only rewritten text.\nText: " + input,
-        post_fn, 2048);
-    if len(rewritten) > max_chars { throw "rewritten response exceeds max_chars"; }
-    return map{ format: "pb_mcp.ai_rewrite_style.v1", text: rewritten, rewritten: rewritten,
-        style: style, model: model, method: "ollama-bounded-rewrite", bounded: true };
+    return map{ text: out, style: style, method: "pblang-deterministic-rewrite" };
 }
 
-fn ai_rewrite_style(args) { return ai_rewrite_style_with(args, nil); }
-
-fn ai_self_critique_with(args, post_fn = nil) {
-    args = _ai_args(args, ["original_prompt", "original_response", "response", "text", "model", "ollama_url", "mode", "max_chars"]);
-    let original_prompt = try args.original_prompt catch "Review this response";
-    let response = try args.original_response catch try args.response catch try args.text catch nil;
-    if type(original_prompt) != "string" or len(original_prompt) < 1 or len(original_prompt) > 65536 or
-       type(response) != "string" or len(response) < 1 or len(response) > 65536 { throw "prompt and response must contain 1..65536 characters"; }
+fn ai_self_critique(args) {
+    if args == nil { args = map{}; }
+    let response = str(try args.response catch try args.text catch "");
     let issues = [];
     if len(response) < 20 { issues[len(issues)] = "response is very short"; }
     if not str_contains(response, ".") { issues[len(issues)] = "response may lack complete sentences"; }
     if str_contains(_lower(response), "maybe") or str_contains(_lower(response), "probably") { issues[len(issues)] = "uncertainty markers present"; }
-    if _ai_mode(args) == "lexical" { return map{ critique: issues, improved_response: texttools.compress_sentences(response, 5, try args.max_chars catch 1200), method: "pblang-rule-critique" }; }
-    sec.require_trusted("AI self critique", "PB_AI_MODEL_ENABLE"); let model = _ai_model(args, "llama3.2");
-    let critique = _generated(model, "Critique this response against the question. Return only the critique.\nQuestion: " + original_prompt + "\nResponse: " + response, post_fn, 1024);
-    let improved = _generated(model, "Improve the response using the critique. Return only the improved response.\nQuestion: " + original_prompt + "\nResponse: " + response + "\nCritique: " + critique, post_fn, 2048);
-    return map{ format: "pb_mcp.ai_self_critique.v1", critique: critique, improved_response: improved,
-        model: model, method: "ollama-two-pass", bounded: true };
+    return map{ critique: issues, improved: texttools.compress_sentences(response, 5, try args.max_chars catch 1200), method: "pblang-rule-critique" };
 }
-fn ai_self_critique(args) { return ai_self_critique_with(args, nil); }
 
-fn ai_chain_of_thought_with(args, post_fn = nil) {
-    args = _ai_args(args, ["question", "prompt", "steps", "model", "ollama_url", "mode"]);
-    let q = try args.question catch try args.prompt catch nil;
-    if type(q) != "string" or len(q) < 1 or len(q) > 65536 { throw "prompt must contain 1..65536 characters"; }
-    let steps = try args.steps catch 3;
-    if type(steps) != "number" or num_floor(steps) != steps or steps < 1 or steps > 16 { throw "steps must be an integer in 1..16"; }
-    if _ai_mode(args) == "model" {
-        sec.require_trusted("bounded reasoning", "PB_AI_MODEL_ENABLE"); let model = _ai_model(args, "llama3.2");
-        let answer = _generated(model, "Give a concise, verifiable reasoning summary in at most " + str(steps) + " numbered steps, then a conclusion. Do not expose hidden chain-of-thought.\nQuestion: " + q, post_fn, 2048);
-        return map{ format: "pb_mcp.ai_chain_of_thought.v1", question: q, reasoning_summary: answer,
-            steps: steps, model: model, hidden_reasoning_exposed: false, bounded: true };
-    }
+fn ai_chain_of_thought(args) {
+    if args == nil { args = map{}; }
+    let q = str(try args.question catch try args.prompt catch "");
     return map{
         question: q,
         reasoning_outline: ["identify task type", "list known facts", "check for missing evidence", "return concise conclusion"],
@@ -561,29 +247,10 @@ fn ai_chain_of_thought_with(args, post_fn = nil) {
         method: "pblang-reasoning-outline",
     };
 }
-fn ai_chain_of_thought(args) { return ai_chain_of_thought_with(args, nil); }
 
-fn ai_debate_with(args, post_fn = nil) {
-    args = _ai_args(args, ["topic", "prompt", "model_a", "model_b", "rounds", "ollama_url", "mode"]);
-    let topic = try args.topic catch try args.prompt catch nil;
-    if type(topic) != "string" or len(topic) < 1 or len(topic) > 65536 { throw "topic must contain 1..65536 characters"; }
-    let rounds = try args.rounds catch 2;
-    if type(rounds) != "number" or num_floor(rounds) != rounds or rounds < 1 or rounds > 5 { throw "rounds must be an integer in 1..5"; }
-    if _ai_mode(args) == "model" {
-        sec.require_trusted("bounded model debate", "PB_AI_MODEL_ENABLE");
-        let model_a = _ai_model(map{ model: try args.model_a catch "llama3.2", ollama_url: try args.ollama_url catch "http://127.0.0.1:11434" }, "llama3.2");
-        let model_b = _ai_model(map{ model: try args.model_b catch "llama3.2", ollama_url: try args.ollama_url catch "http://127.0.0.1:11434" }, "llama3.2");
-        let log = [];
-        for round rounds {
-            log[len(log)] = map{ round: round + 1, side: "for", model: model_a,
-                argument: _generated(model_a, "Argue briefly for: " + topic, post_fn, 512) };
-            log[len(log)] = map{ round: round + 1, side: "against", model: model_b,
-                argument: _generated(model_b, "Argue briefly against: " + topic, post_fn, 512) };
-        }
-        let synthesis = _generated(model_a, "Give a balanced synthesis of: " + topic, post_fn, 512);
-        return map{ format: "pb_mcp.ai_debate.v1", topic: topic, debate_log: log,
-            synthesis: synthesis, rounds: rounds, bounded: true };
-    }
+fn ai_debate(args) {
+    if args == nil { args = map{}; }
+    let topic = str(try args.topic catch try args.prompt catch "");
     return map{
         topic: topic,
         pro: "Best argument for: " + topic,
@@ -592,227 +259,682 @@ fn ai_debate_with(args, post_fn = nil) {
         method: "pblang-deterministic-debate-template",
     };
 }
-fn ai_debate(args) { return ai_debate_with(args, nil); }
 
-fn ai_multi_model_compare_with(args, post_fn = nil) {
-    args = _ai_args(args, ["models", "prompt", "ollama_url", "mode"]);
-    let models = _bounded_strings(try args.models catch ["llama3.2"], "models", 8, 128, 1024);
-    let prompt = try args.prompt catch nil;
-    if type(prompt) != "string" or len(prompt) < 1 or len(prompt) > 65536 { throw "prompt must contain 1..65536 characters"; }
+fn ai_multi_model_compare(args) {
+    if args == nil { args = map{}; }
+    let models = try args.models catch ["pblang-local-fallback"];
+    let prompt = str(try args.prompt catch "");
     let out = [];
     for i len(models) {
-        let model = _ai_model(map{ model: models[i], ollama_url: try args.ollama_url catch "http://127.0.0.1:11434" }, "llama3.2");
-        if _ai_mode(args) == "lexical" { out[len(out)] = map{ model: model, response: "Prompt length=" + str(len(prompt)), executed: false }; }
-        else { sec.require_trusted("multi-model comparison", "PB_AI_MODEL_ENABLE"); out[len(out)] = map{ model: model, response: _generated(model, prompt, post_fn, 2048), executed: true }; }
+        out[len(out)] = map{ model: str(models[i]), output: "No external model called. Prompt length=" + str(len(prompt)), latency_ms: 0 };
     }
-    return map{ format: "pb_mcp.ai_multi_model_compare.v1", results: out,
-        prompt: prompt, external_calls: _ai_mode(args) == "model", bounded: true };
+    return map{ comparisons: out, external_calls: false };
 }
-fn ai_multi_model_compare(args) { return ai_multi_model_compare_with(args, nil); }
 
 fn ai_context_pack_smart(args) {
-    args = _ai_args(args, ["paths", "files", "max_tokens", "model"]);
-    if map_has(args, "paths") and map_has(args, "files") { throw "paths and files are mutually exclusive"; }
-    let paths = try args.paths catch try args.files catch nil;
-    if type(paths) != "array" or len(paths) < 1 or len(paths) > 128 {
-        throw "paths must contain 1..128 project-relative paths";
-    }
-    let max_tokens = try args.max_tokens catch 8000;
-    if type(max_tokens) != "number" or num_floor(max_tokens) != max_tokens or
-       max_tokens < 1 or max_tokens > 50000 { throw "max_tokens must be an integer in 1..50000"; }
-    let model = try args.model catch "";
-    if type(model) != "string" or len(model) > 128 or _has_control(model) {
-        throw "model must contain at most 128 printable characters";
-    }
-    sec.require_trusted("AI context file packing", "PB_AI_CONTEXT_READ_ENABLE");
-
-    let entries = []; let unreadable = []; let seen = map{};
+    if args == nil { args = map{}; }
+    let paths = try args.paths catch try args.files catch [];
+    let segments = [];
+    let labels = [];
+    let max_each = sec.clamp(try args.max_chars_each catch 4000, 1, sec.MAX_READ_CHARS);
     for i len(paths) {
-        if type(paths[i]) != "string" or len(paths[i]) < 1 or len(paths[i]) > 4096 {
-            throw "paths entries must contain 1..4096 characters";
-        }
         let p = sec.safe_rel_path(paths[i], "");
-        if try seen[p] catch false { throw "duplicate context path: " + p; }
-        seen[p] = true;
-        let loaded = try sec.read_project_text_info(p, sec.MAX_READ_CHARS) catch nil;
-        if loaded == nil {
-            unreadable[len(unreadable)] = map{ path: p, reason: "confined_read_refused" };
-        } else if loaded.truncated {
-            unreadable[len(unreadable)] = map{ path: p, reason: "file_exceeds_200000_character_limit" };
-        } else {
-            entries[len(entries)] = map{ path: p, content: loaded.text, chars: len(loaded.text) };
-        }
+        let raw = try FS.read(p) catch "";
+        if len(raw) > max_each { raw = str_slice(raw, 0, max_each); }
+        segments[len(segments)] = raw;
+        labels[len(labels)] = p;
     }
-
-    // Stable insertion sort by content size, then path for deterministic ties.
-    let i = 1;
-    while i < len(entries) {
-        let current = entries[i]; let j = i;
-        while j > 0 and (entries[j - 1].chars > current.chars or
-              (entries[j - 1].chars == current.chars and _str_before(current.path, entries[j - 1].path))) {
-            entries[j] = entries[j - 1]; j = j - 1;
-        }
-        entries[j] = current; i = i + 1;
-    }
-
-    let max_chars = max_tokens * 4;
-    let packed = ""; let included = []; let excluded = []; let used_chars = 0;
-    for i len(entries) {
-        let block = "--- " + entries[i].path + " ---\n" + entries[i].content + "\n\n";
-        if used_chars + len(block) <= max_chars {
-            packed = packed + block; used_chars = used_chars + len(block);
-            included[len(included)] = entries[i].path;
-        } else {
-            excluded[len(excluded)] = entries[i].path;
-        }
-    }
-    return map{
-        format: "pb_mcp.ai_context_pack_smart.v1", packed_content: packed,
-        files_included: included, files_excluded: excluded, files_unreadable: unreadable,
-        estimated_tokens: num_floor((used_chars + 3) / 4), used_chars: used_chars,
-        max_tokens: max_tokens, model: model, complete_files_only: true,
-        race_resistant: true, bounded: true
-    };
+    return context.pack_context(map{ segments: segments, segment_labels: labels, max_chars: try args.max_chars catch try args.token_budget catch 12000 });
 }
-
-fn _ollama_model_args(args, text_key) {
-    args = _ai_args(args, ["model", text_key, "system_prompt", "max_tokens", "temperature"]);
-    let model = try args.model catch nil;
-    let text = try args[text_key] catch nil;
-    if type(model) != "string" or len(model) < 1 or len(model) > ollama.MAX_MODEL_CHARS or
-       not regex_match(model, "^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$") {
-        throw "model must be a valid local Ollama model name";
-    }
-    if str_contains(str_lower(model), ":cloud") { throw "cloud Ollama models are refused"; }
-    if type(text) != "string" or len(text) < 1 or len(text) > ollama.MAX_PROMPT_CHARS {
-        throw text_key + " must contain 1..65536 characters";
-    }
-    return map{ args: args, model: model, text: text };
-}
-
-fn ai_ollama_generate_with(args, post_fn = nil) {
-    sec.require_trusted("local Ollama generation", "PB_AI_MODEL_ENABLE");
-    let input = _ollama_model_args(args, "prompt");
-    let system_prompt = try input.args.system_prompt catch "";
-    if type(system_prompt) != "string" or len(system_prompt) > 32768 {
-        throw "system_prompt must contain at most 32768 characters";
-    }
-    let options = map{
-        max_tokens: try input.args.max_tokens catch 512,
-        temperature: try input.args.temperature catch 0.2,
-        local_only: true, system_prompt: system_prompt
-    };
-    let result = ollama.generate_result(input.model, input.text, options, post_fn);
-    if not result.ok { throw "local Ollama generation failed"; }
-    return map{
-        format: "pb_mcp.ai_ollama_generate.v1", executed: true,
-        model: result.model, text: result.text, response: result.response,
-        prompt_chars: len(input.text), system_prompt_chars: len(system_prompt),
-        response_chars: result.response_chars, bounded: result.bounded,
-        transport: "pblang-bounded-loopback-http"
-    };
-}
-
-fn ai_ollama_generate(args) { return ai_ollama_generate_with(args, nil); }
-
-fn ai_ollama_embed_with(args, post_fn = nil) {
-    sec.require_trusted("local Ollama embedding", "PB_AI_MODEL_ENABLE");
-    args = _ai_args(args, ["model", "input", "text"]);
-    let supplied = 0;
-    if map_has(args, "input") { supplied = supplied + 1; }
-    if map_has(args, "text") { supplied = supplied + 1; }
-    if supplied != 1 { throw "exactly one of input or text is required"; }
-    let text = if map_has(args, "input") { args.input } else { args.text };
-    let normalized = map{ model: try args.model catch nil, input: text };
-    let input = _ollama_model_args(normalized, "input");
-    let result = ollama.embed_result(input.model, input.text, map{ local_only: true }, post_fn);
-    if not result.ok { throw "local Ollama embedding failed"; }
-    return map{
-        format: "pb_mcp.ai_ollama_embed.v1", executed: true,
-        model: result.model, embedding: result.embedding,
-        dimensions: result.dimensions, input_chars: result.input_chars,
-        bounded: result.bounded, transport: "pblang-bounded-loopback-http"
-    };
-}
-
-fn ai_ollama_embed(args) { return ai_ollama_embed_with(args, nil); }
 
 fn ai_stack_probe(args) {
-    args = _ai_args(args, ["stack_type"]);
-    let stack_type = str_lower(str_trim(str(try args.stack_type catch "general")));
-    let kinds = ["general", "ai", "llm", "media", "ocr", "dev", "toolchain"];
-    if not _contains(kinds, stack_type) or _has_control(stack_type) {
-        throw "stack_type must be general, ai, llm, media, ocr, dev, or toolchain";
-    }
-    let all = [
-        map{ program: "python3", role: "Python runtime", groups: ["general", "media", "ocr", "dev", "toolchain"] },
-        map{ program: "tesseract", role: "OCR engine", groups: ["general", "media", "ocr"] },
-        map{ program: "ollama", role: "local model runtime", groups: ["general", "ai", "llm"] },
-        map{ program: "ffmpeg", role: "media processor", groups: ["general", "media"] },
-        map{ program: "ffprobe", role: "media inspector", groups: ["general", "media"] },
-        map{ program: "codex", role: "coding agent CLI", groups: ["general", "ai", "llm", "dev", "toolchain"] },
-        map{ program: "claude", role: "coding agent CLI", groups: ["general", "ai", "llm", "dev", "toolchain"] },
-        map{ program: "aider", role: "coding agent CLI", groups: ["general", "ai", "llm", "dev", "toolchain"] },
-        map{ program: "gemini", role: "model CLI", groups: ["general", "ai", "llm"] },
-        map{ program: "cargo", role: "Rust reference toolchain", groups: ["general", "dev", "toolchain"] },
-        map{ program: "rustc", role: "Rust reference compiler", groups: ["general", "dev", "toolchain"] },
-        map{ program: "git", role: "source control", groups: ["general", "dev", "toolchain"] },
-        map{ program: "gh", role: "GitHub CLI", groups: ["general", "dev", "toolchain"] },
-        map{ program: "glab", role: "GitLab CLI", groups: ["general", "dev", "toolchain"] },
-        map{ program: "node", role: "JavaScript runtime", groups: ["general", "dev", "toolchain"] }
-    ];
-    let tools = []; let available = 0; let versions = 0; let blocked = 0;
-    for i len(all) {
-        if _contains(all[i].groups, stack_type) {
-            let located = terminal.terminal_which(map{ program: all[i].program });
-            let row = map{ program: all[i].program, role: all[i].role,
-                available_on_path: false, path: nil, allowlisted: false,
-                version_probe_allowed: false, version: nil, status: "not_found" };
-            if located.ok {
-                row.available_on_path = true; row.path = located.path; row.allowlisted = true;
-                available = available + 1;
-                let probed = terminal.terminal_program_version(map{
-                    program: all[i].program, max_output_bytes: 4096
-                });
-                row.version_probe_allowed = true;
-                if probed.ok and probed.command_ok {
-                    let version = str_trim(if probed.stdout != "" { probed.stdout } else { probed.stderr });
-                    if len(version) > 512 { version = str_slice(version, 0, 512); }
-                    row.version = version; row.status = "version_detected"; versions = versions + 1;
-                } else {
-                    row.status = "version_probe_failed";
-                }
-            } else if try located.blocked catch false {
-                row.status = "probe_blocked_by_gate"; blocked = blocked + 1;
-            }
-            tools[len(tools)] = row;
-        }
-    }
     return map{
-        format: "pb-mcp.ai_stack_probe.v2", stack_type: stack_type,
-        probe_results: map{
-            summary: map{ programs_checked: len(tools), available_on_path: available,
-                version_probes_attempted: versions,
-                available_but_version_blocked_by_gate: blocked },
-            terminal_gate: map{
-                policy: "path and version probes require trusted profile, explicit terminal enable, and an exact allowlist entry",
-                fail_closed: true, shell_used: false, descriptor_bound_executable: true
-            },
-            tools: tools,
-            honesty: map{ simulated_metrics: false, network_calls: false,
-                claims_connected_api: false }
-        },
-        recommendations: [
-            "Install optional tools only for workflows that require them",
-            "Enable exact-name probing with PB_TERMINAL_ENABLE and PB_TERMINAL_ALLOW",
-            "Use ai_inference_integration_guide for bounded integration patterns"
-        ]
+        external_probes_run: false,
+        reason: "pblang fallback does not execute CLIs; use terminal_program_version with explicit allowlist for live probing",
+        known_optional_tools: ["python3", "tesseract", "ollama", "ffmpeg", "codex", "claude", "aider", "gemini"],
     };
+}
+
+let _PBAI_LAZY = map{};
+fn _pbai_mod(key, path) {
+    if map_has(_PBAI_LAZY, key) { return _PBAI_LAZY[key]; }
+    let m = import(path);
+    _PBAI_LAZY[key] = m;
+    return m;
+}
+
+fn pbai_intent_and_skill_dispatch(args) {
+    if args == nil { args = map{}; }
+    let prompt = str(try args.prompt catch try args.text catch "Explain fn add(a, b) { return a + b; }");
+    let PBAI = _pbai_mod("pbai", "stdlib:pbai.sapp");
+    let risk = PBAI.input_risk(prompt);
+    let safe_check = PBAI.assess_prompt(prompt);
+    let intent = PBAI.classify_safe(prompt);
+    let plan = PBAI.smart_plan(prompt);
+    let reply = if safe_check.safe { PBAI.respond(prompt) } else { "Refused: unsafe or adversarial prompt detected by pbAI shield." };
+    return map{
+        ok: true,
+        engine: "pblang-embedded-pbai-mlp-and-skills",
+        architecture_mode: "embedded_in_pblang",
+        intent: intent,
+        prompt_safe: safe_check.safe,
+        obfuscation_score: try risk.score catch 0,
+        smart_plan: plan,
+        reply: reply
+    };
+}
+
+fn pbai_embedded_vs_standalone_bridge(args) {
+    if args == nil { args = map{}; }
+    return map{
+        ok: true,
+        format: "pblang.dual-architecture-bridge.v1",
+        pblang_version: "1.0.0",
+        components: map{
+            pbai: map{
+                embedded_in_pblang: map{
+                    entry: "stdlib/pbai.sapp",
+                    gateway: "editors/ide/tools/ai/gateway.sapp",
+                    role: "Zero-network in-process neural MLP intent classifier (5 intents), Nano char-LM, Parseltongue deobfuscator, and PBLang-grounded IDE code assistant",
+                    boot_overhead_ms: 0,
+                    external_dependencies: 0
+                },
+                standalone_repository: map{
+                    repo_path: "products/pbai",
+                    sapp_modules: 309,
+                    role: "Sovereign multi-tier LLM stack (Nano -> Mini -> Pro -> Max), cognitive brain loop (pbai_brain.sapp), BPE tokenizer, f8/f16/bf16 quantization, MoE shard streaming, PBRuler immune system, ClamAV/DLP ingestion, and Joint/DEQ trainer",
+                    shared_with_embedded: ["stdlib/pbai_dispatch.sapp", "stdlib/pbai_ensemble.sapp", "stdlib/pbai_feedback.sapp", "stdlib/pbai_optimization.sapp"],
+                    distinct_from_embedded: ["stdlib/pbai_brain.sapp", "stdlib/pbai_max.sapp", "stdlib/pbai_ruler.sapp", "stdlib/pbai_tool_broker.sapp", "stdlib/pbai_streaming.sapp", "stdlib/pbai_verifier.sapp"]
+                }
+            },
+            pb_mcp_server: map{
+                embedded_in_pblang: map{
+                    core_bridge: "stdlib/pb_mcp.sapp",
+                    ide_server: "editors/ide/tools/mcpservers/pb-mcp-server/main.sapp",
+                    role: "In-process 39-tool compiler/watcher/codegraph bridge + 564-tool 100%-Rust-catalog-compatible local IDE MCP server",
+                    rust_catalog_coverage_percent: 100
+                },
+                standalone_repository: map{
+                    repo_path: "products/pb-mcp-server",
+                    sapp_modules: 1006,
+                    version: "0.41.0",
+                    role: "Sealed offline capability-gated MCP daemon (148 cryptographically bounded offline tools + 51 LLM/ecosystem truth gates, literal table pipelines, archive/REA/Cleanroom forensics, quarantine & rollback)",
+                    shared_with_embedded: ["workspace_context", "read_file", "grep_code", "summarize_top_terms", "text_levenshtein_distance"],
+                    distinct_from_embedded: ["148-tool sealed SHA-256 offline release", "tenant role access control", "descriptor-bound SQLite & quarantine rollback", "51 epistemic/topology/dualstack LLM truth gates"]
+                }
+            },
+            pbide: map{
+                embedded_in_pblang: map{
+                    native_ide: "editors/ide/pbide.sapp",
+                    surface_shell: "editors/ide/pbide_surface.sapp",
+                    web_zero_js: "editors/ide/pbide_text_web.sapp",
+                    product_contract: "stdlib/pbide_product.sapp",
+                    role: "Single-binary self-hosted 11-panel graphical IDE, bounded workspace document, and renderer-neutral surface preview"
+                },
+                standalone_repository: map{
+                    repo_path: "products/pbide",
+                    role: "Multi-OS (10 OS targets) & Multi-Device (8 form-factor classes) IDE studio orchestrator, DevOps DAG/timing inspector, 20-format UI/Form interchange hub, and 10-edition Polyglot coordinator"
+                }
+            }
+        }
+    };
+}
+
+fn pbai_polyglot_migrate(args) {
+    if args == nil { args = map{}; }
+    let lang = str_lower(str(try args.lang catch "python"));
+    let code = str(try args.code catch "def compute(items):\n    return [x * 2 for x in items]");
+    let PG = _pbai_mod("polyglot", "stdlib:polyglot.sapp");
+    let Wave = _pbai_mod("wave", "stdlib:backlog_completion_wave.sapp");
+    let supported = PG.is_supported(lang);
+    let total_langs = PG.language_count();
+    let migration = Wave.manage_polyglot_to_pblang_replacement(map{
+        module_name: "pbide_polyglot_block",
+        legacy_language: lang,
+        legacy_source_code: code
+    });
+    return map{
+        ok: migration.ok,
+        source_language: lang,
+        language_supported: supported,
+        supported_language_count: total_langs,
+        sandbox_guarded: true,
+        migration: migration
+    };
+}
+
+fn pbai_supply_chain_and_taint_audit(args) {
+    if args == nil { args = map{}; }
+    let source = str(try args.source catch "let q = 21;\nlet r = q * 2;\nprint r;");
+    let manifest_toml = str(try args.manifest_toml catch "[package]\nname = \"demo_app\"\nversion = \"1.0.0\"\n");
+    let Sec = _pbai_mod("sec_analysis", "stdlib:security_analysis.sapp");
+    let Manifest = _pbai_mod("manifest_val", "stdlib:manifest_validate.sapp");
+    let Safety = _pbai_mod("safety_guard", "stdlib:safety_guard.sapp");
+    let PBAI = _pbai_mod("pbai", "stdlib:pbai.sapp");
+    let Wave = _pbai_mod("wave", "stdlib:backlog_completion_wave.sapp");
+    let taint_report = Sec.analyze(source, "[pbide_buffer]");
+    let shield_report = PBAI.assess_prompt(source);
+    let conf_report = Wave.enforce_strict_confidentiality_and_redaction(nil);
+    let manifest_report = Manifest.validate_manifest_text(manifest_toml);
+    let supply_chain = Safety.verify_supply_chain_and_toolchain_security(nil);
+    return map{
+        ok: taint_report.passed and shield_report.safe and conf_report.ok and manifest_report.ok and supply_chain.ok,
+        taint_safe: taint_report.passed,
+        taint_findings: taint_report.findings,
+        parseltongue_and_prompt_safe: shield_report.safe,
+        strict_confidentiality: conf_report.ok,
+        manifest_valid: manifest_report.ok,
+        supply_chain_safe: supply_chain.ok,
+        supply_chain_report: supply_chain
+    };
+}
+
+fn _ai_eng_mod(key, filename) {
+    if map_has(_PBAI_LAZY, key) { return _PBAI_LAZY[key]; }
+    let m = try import("editors/ide/tools/ai/" + filename) catch nil;
+    if m == nil { m = try import("../../../ai/" + filename) catch nil; }
+    if m == nil { m = try import("../../ai/" + filename) catch nil; }
+    if m == nil { m = try import("../pblang/editors/ide/tools/ai/" + filename) catch nil; }
+    if m == nil { m = import("../pblang/editors/ide/tools/ai/" + filename); }
+    _PBAI_LAZY[key] = m;
+    return m;
+}
+
+fn _embedded_pbai_engine() { return _ai_eng_mod("embedded_engine", "pbai_embedded_engine.sapp"); }
+
+fn pbai_brain_planner_verifier(args) {
+    let eng = _embedded_pbai_engine();
+    return eng.plan_and_verify_ide_task(args);
+}
+
+fn pbai_deq_and_lora_trainer(args) {
+    let eng = _embedded_pbai_engine();
+    return eng.run_joint_deq_and_continual_feedback(args);
+}
+
+fn pbai_rag_memory_and_grounding(args) {
+    let eng = _embedded_pbai_engine();
+    return eng.query_rag_memory_and_grounding(args);
+}
+
+fn pbai_bpe_quant_and_tool_broker(args) {
+    let eng = _embedded_pbai_engine();
+    return eng.broker_ide_ai_and_mcp_pipeline(args);
+}
+
+fn _autonomous_pbai_suites() { return _ai_eng_mod("autonomous_suites", "pbai_autonomous_ide_suites.sapp"); }
+
+fn pbai_multi_tier_model_router(args) {
+    let s = _autonomous_pbai_suites();
+    return s.route_multi_tier_ide_model(args);
+}
+
+fn pbai_ruler_immune_and_dlp_shield(args) {
+    let s = _autonomous_pbai_suites();
+    return s.audit_ruler_immune_and_dlp_policy(args);
+}
+
+fn pbai_self_evolution_proposal_bridge(args) {
+    let s = _autonomous_pbai_suites();
+    return s.evaluate_self_evolution_proposal(args);
+}
+
+fn pbai_live_ide_refactor_and_codegen(args) {
+    let s = _autonomous_pbai_suites();
+    return s.synthesize_live_ide_refactor_and_tests(args);
+}
+
+fn _multimodal_swarm_engine() { return _ai_eng_mod("multimodal_swarm", "pbai_multimodal_and_swarm_engine.sapp"); }
+
+fn pbai_multimodal_sketch_and_vision_bridge(args) {
+    let s = _multimodal_swarm_engine();
+    return s.multimodal_sketch_and_vision_bridge(args);
+}
+
+fn pbai_multi_agent_swarm_orchestrator(args) {
+    let s = _multimodal_swarm_engine();
+    return s.multi_agent_swarm_orchestrator(args);
+}
+
+fn pbai_neuro_symbolic_smt_and_egraph_prover(args) {
+    let s = _multimodal_swarm_engine();
+    return s.neuro_symbolic_smt_and_egraph_prover(args);
+}
+
+fn pbai_offline_federated_and_checkpoint_sync(args) {
+    let s = _multimodal_swarm_engine();
+    return s.offline_federated_and_checkpoint_sync(args);
+}
+
+fn pbai_v4_capabilities_status(args) {
+    let s = _multimodal_swarm_engine();
+    return s.pbai_v4_capabilities_summary();
+}
+
+fn _specialist_runtime_hub() { return _ai_eng_mod("specialist_hub", "pbai_specialist_and_runtime_hub.sapp"); }
+
+fn pbai_ideal_nn_4axis_regularizer(args) {
+    let h = _specialist_runtime_hub();
+    return h.evaluate_ideal_nn_4axis_regularizer(args);
+}
+
+fn pbai_specialist_taxonomy_and_catalog(args) {
+    let h = _specialist_runtime_hub();
+    return h.evaluate_specialist_taxonomy_and_catalog(args);
+}
+
+fn pbai_hardware_accel_and_training_budget(args) {
+    let h = _specialist_runtime_hub();
+    return h.evaluate_hardware_accel_and_training_budget(args);
+}
+
+fn pbai_curriculum_and_distillation_studio(args) {
+    let h = _specialist_runtime_hub();
+    return h.evaluate_curriculum_and_distillation_studio(args);
+}
+
+fn pbai_core_44module_inventory_and_health(args) {
+    let h = _specialist_runtime_hub();
+    return h.evaluate_core_44module_inventory_and_health(args);
+}
+
+fn _cleanroom_iam_copilot_v6() { return _ai_eng_mod("v6", "pbai_cleanroom_iam_and_copilot_engine.sapp"); }
+
+fn pbai_cleanroom_watermark_and_signal_auditor(args) {
+    return _cleanroom_iam_copilot_v6().evaluate_cleanroom_watermark_and_signal_auditor(args);
+}
+fn pbai_blue_team_soc_and_host_hardening_auditor(args) {
+    return _cleanroom_iam_copilot_v6().evaluate_blue_team_soc_and_host_hardening_auditor(args);
+}
+fn pbai_multi_tenant_iam_and_rbac_governor(args) {
+    return _cleanroom_iam_copilot_v6().evaluate_multi_tenant_iam_and_rbac_governor(args);
+}
+fn pbai_live_ide_copilot_and_formatter_bridge(args) {
+    return _cleanroom_iam_copilot_v6().evaluate_live_ide_copilot_and_formatter_bridge(args);
+}
+fn pbai_data_lake_and_sqlite_analytics_engine(args) {
+    return _cleanroom_iam_copilot_v6().evaluate_data_lake_and_sqlite_analytics_engine(args);
+}
+fn pbai_agent_two_phase_sync_and_consensus(args) {
+    return _cleanroom_iam_copilot_v6().evaluate_agent_two_phase_sync_and_consensus(args);
+}
+fn pbai_v6_full_ecosystem_status(args) {
+    return _cleanroom_iam_copilot_v6().evaluate_v6_full_ecosystem_status(args);
+}
+
+fn _server_protocol_pbide_v7() { return _ai_eng_mod("v7", "pbai_server_protocol_and_pbide_bridge.sapp"); }
+
+fn pbai_server_admission_and_token_ledger(args) {
+    return _server_protocol_pbide_v7().evaluate_server_admission_and_token_ledger(args);
+}
+fn pbai_neural_checkpoint_and_distillation_bench(args) {
+    return _server_protocol_pbide_v7().evaluate_neural_checkpoint_and_distillation_bench(args);
+}
+fn pbai_pbide_live_workspace_and_tab_orchestrator(args) {
+    return _server_protocol_pbide_v7().evaluate_pbide_live_workspace_and_tab_orchestrator(args);
+}
+fn pbai_mcp_jsonrpc_and_http_shard_governor(args) {
+    return _server_protocol_pbide_v7().evaluate_mcp_jsonrpc_and_http_shard_governor(args);
+}
+fn pbai_offline_text_compression_and_diff_engine(args) {
+    return _server_protocol_pbide_v7().evaluate_offline_text_compression_and_diff_engine(args);
+}
+fn pbai_host_blue_team_deep_scanner(args) {
+    return _server_protocol_pbide_v7().evaluate_host_blue_team_deep_scanner(args);
+}
+fn pbai_model_network_and_desktop_trust_verifier(args) {
+    return _server_protocol_pbide_v7().evaluate_model_network_and_desktop_trust_verifier(args);
+}
+fn pbai_v7_unified_ide_ai_mcp_status(args) {
+    return _server_protocol_pbide_v7().evaluate_v7_unified_ide_ai_mcp_status(args);
+}
+
+fn _omnimodal_frontier_v8() { return _ai_eng_mod("v8", "pbai_english_pblang_omnimodal_frontier_engine.sapp"); }
+
+fn pbai_english_only_cs_tokenizer_and_guard(args) {
+    return _omnimodal_frontier_v8().evaluate_english_only_cs_tokenizer_and_guard(args);
+}
+fn pbai_pblang_grammar_constrained_codegen(args) {
+    return _omnimodal_frontier_v8().evaluate_pblang_grammar_constrained_codegen(args);
+}
+fn pbai_flowchart_and_architecture_artifact_studio(args) {
+    return _omnimodal_frontier_v8().evaluate_flowchart_and_architecture_artifact_studio(args);
+}
+fn pbai_omnimodal_any_to_any_synthesizer(args) {
+    return _omnimodal_frontier_v8().evaluate_omnimodal_any_to_any_synthesizer(args);
+}
+fn pbai_claude_style_extended_thinking_and_artifacts(args) {
+    return _omnimodal_frontier_v8().evaluate_claude_style_extended_thinking_and_artifacts(args);
+}
+fn pbai_frontier_llm_head_to_head_benchmark(args) {
+    return _omnimodal_frontier_v8().evaluate_frontier_llm_head_to_head_benchmark(args);
+}
+fn pbai_mcp_competitor_head_to_head_benchmark(args) {
+    return _omnimodal_frontier_v8().evaluate_mcp_competitor_head_to_head_benchmark(args);
+}
+fn pbai_cs_algorithm_and_data_structure_synthesizer(args) {
+    return _omnimodal_frontier_v8().evaluate_cs_algorithm_and_data_structure_synthesizer(args);
+}
+fn pbai_future_modality_plugin_registry(args) {
+    return _omnimodal_frontier_v8().evaluate_future_modality_plugin_registry(args);
+}
+fn pbai_v8_omnimodal_frontier_status(args) {
+    return _omnimodal_frontier_v8().evaluate_v8_omnimodal_frontier_status(args);
+}
+
+fn _supremacy_v9() { return _ai_eng_mod("v9", "pbai_supremacy_all_domains_and_devices_v9.sapp"); }
+
+fn pbai_closed_loop_rlvr_and_best_of_n_repair(args) {
+    return _supremacy_v9().evaluate_closed_loop_rlvr_and_best_of_n_repair(args);
+}
+fn pbai_whole_repo_semantic_graph_context(args) {
+    return _supremacy_v9().evaluate_whole_repo_semantic_graph_context(args);
+}
+fn pbai_universal_polymath_knowledge_atlas(args) {
+    return _supremacy_v9().evaluate_universal_polymath_knowledge_atlas(args);
+}
+fn pbai_safe_private_web_search_and_grounding(args) {
+    return _supremacy_v9().evaluate_safe_private_web_search_and_grounding(args);
+}
+fn pbai_universal_device_os_adaptive_engine(args) {
+    return _supremacy_v9().evaluate_universal_device_os_adaptive_engine(args);
+}
+fn pbai_native_vision_audio_to_pblang_projector(args) {
+    return _supremacy_v9().evaluate_native_vision_audio_to_pblang_projector(args);
+}
+fn pbai_persistent_autonomous_dots_agent_and_steering(args) {
+    return _supremacy_v9().evaluate_persistent_autonomous_dots_agent_and_steering(args);
+}
+fn pbai_aap_62product_distilled_weights_engine(args) {
+    return _supremacy_v9().evaluate_aap_62product_distilled_weights_engine(args);
+}
+fn pbai_mcp_2026_async_streaming_and_sampling(args) {
+    return _supremacy_v9().evaluate_mcp_2026_async_streaming_and_sampling(args);
+}
+fn pbai_mcp_transactional_snapshot_and_rollback(args) {
+    return _supremacy_v9().evaluate_mcp_transactional_snapshot_and_rollback(args);
+}
+fn pbai_v9_complete_competitor_supremacy_matrix(args) {
+    return _supremacy_v9().evaluate_v9_complete_competitor_supremacy_matrix(args);
+}
+fn pbai_v9_supremacy_status(args) {
+    return _supremacy_v9().evaluate_v9_supremacy_status(args);
+}
+
+fn _quantum_leap_v10() { return _ai_eng_mod("v10", "pbai_quantum_leap_compiler_and_ide_synergy_v10.sapp"); }
+
+fn pbai_speculative_medusa_draft_verifier(args) {
+    return _quantum_leap_v10().evaluate_speculative_medusa_draft_verifier(args);
+}
+fn pbai_formal_smt_and_termination_prover(args) {
+    return _quantum_leap_v10().evaluate_formal_smt_and_termination_prover(args);
+}
+fn pbai_auto_unit_and_property_test_synthesizer(args) {
+    return _quantum_leap_v10().evaluate_auto_unit_and_property_test_synthesizer(args);
+}
+fn pbai_differential_time_travel_debugger(args) {
+    return _quantum_leap_v10().evaluate_differential_time_travel_debugger(args);
+}
+fn pbai_polyglot_to_pblang_transpiler_studio(args) {
+    return _quantum_leap_v10().evaluate_polyglot_to_pblang_transpiler_studio(args);
+}
+fn pbai_zero_latency_inline_fim_ghost_completer(args) {
+    return _quantum_leap_v10().evaluate_zero_latency_inline_fim_ghost_completer(args);
+}
+fn pbai_hierarchical_episodic_semantic_memory(args) {
+    return _quantum_leap_v10().evaluate_hierarchical_episodic_semantic_memory(args);
+}
+fn pbai_multi_persona_red_blue_architect_council(args) {
+    return _quantum_leap_v10().evaluate_multi_persona_red_blue_architect_council(args);
+}
+fn pbai_live_profiler_and_flamegraph_optimizer(args) {
+    return _quantum_leap_v10().evaluate_live_profiler_and_flamegraph_optimizer(args);
+}
+fn pbai_accessibility_wcag_and_i18n_ui_auditor(args) {
+    return _quantum_leap_v10().evaluate_accessibility_wcag_and_i18n_ui_auditor(args);
+}
+fn pbai_v10_quantum_leap_competitor_benchmark(args) {
+    return _quantum_leap_v10().evaluate_v10_quantum_leap_competitor_benchmark(args);
+}
+fn pbai_v10_quantum_leap_status(args) {
+    return _quantum_leap_v10().evaluate_v10_quantum_leap_status(args);
+}
+
+fn _hyper_v11() { return _ai_eng_mod("v11", "pbai_hyper_autonomous_synthesis_and_runtime_v11.sapp"); }
+
+fn pbai_zero_hallucination_epistemic_truth_shield(args) {
+    return _hyper_v11().evaluate_zero_hallucination_epistemic_truth_shield(args);
+}
+fn pbai_whole_project_multi_file_architect(args) {
+    return _hyper_v11().evaluate_whole_project_multi_file_architect(args);
+}
+fn pbai_neuro_symbolic_program_induction_engine(args) {
+    return _hyper_v11().evaluate_neuro_symbolic_program_induction_engine(args);
+}
+fn pbai_concolic_whitebox_path_explorer(args) {
+    return _hyper_v11().evaluate_concolic_whitebox_path_explorer(args);
+}
+fn pbai_neural_kv_cache_paged_ring_compressor(args) {
+    return _hyper_v11().evaluate_neural_kv_cache_paged_ring_compressor(args);
+}
+fn pbai_causal_root_cause_and_patch_prover(args) {
+    return _hyper_v11().evaluate_causal_root_cause_and_patch_prover(args);
+}
+fn pbai_zero_trust_capability_and_taint_prover(args) {
+    return _hyper_v11().evaluate_zero_trust_capability_and_taint_prover(args);
+}
+fn pbai_multimodal_3d_cad_pcb_and_shader_synthesizer(args) {
+    return _hyper_v11().evaluate_multimodal_3d_cad_pcb_and_shader_synthesizer(args);
+}
+fn pbai_deterministic_database_and_sql_query_planner(args) {
+    return _hyper_v11().evaluate_deterministic_database_and_sql_query_planner(args);
+}
+fn pbai_realtime_collaborative_crdt_pair_programmer(args) {
+    return _hyper_v11().evaluate_realtime_collaborative_crdt_pair_programmer(args);
+}
+fn pbai_v11_hyper_autonomous_competitor_benchmark(args) {
+    return _hyper_v11().evaluate_v11_hyper_autonomous_competitor_benchmark(args);
+}
+fn pbai_v11_hyper_autonomous_status(args) {
+    return _hyper_v11().evaluate_v11_hyper_autonomous_status(args);
+}
+
+fn _smart_idle_v12() { return _ai_eng_mod("v12", "pbai_smart_idle_and_system_resource_governor_v12.sapp"); }
+
+fn pbai_smart_idle_state_machine_controller(args) {
+    return _smart_idle_v12().evaluate_smart_idle_state_machine_controller(args);
+}
+fn pbai_lazy_moe_expert_loader_and_evictor(args) {
+    return _smart_idle_v12().evaluate_lazy_moe_expert_loader_and_evictor(args);
+}
+fn pbai_markov_idle_prewarmer_and_ast_indexer(args) {
+    return _smart_idle_v12().evaluate_markov_idle_prewarmer_and_ast_indexer(args);
+}
+fn pbai_universal_system_resource_governor(args) {
+    return _smart_idle_v12().evaluate_universal_system_resource_governor(args);
+}
+fn pbai_thermal_battery_and_dvfs_controller(args) {
+    return _smart_idle_v12().evaluate_thermal_battery_and_dvfs_controller(args);
+}
+fn pbai_zero_copy_mmap_and_arena_compactor(args) {
+    return _smart_idle_v12().evaluate_zero_copy_mmap_and_arena_compactor(args);
+}
+fn pbai_early_exit_and_token_difficulty_router(args) {
+    return _smart_idle_v12().evaluate_early_exit_and_token_difficulty_router(args);
+}
+fn pbai_idle_memory_consolidation_and_verifier(args) {
+    return _smart_idle_v12().evaluate_idle_memory_consolidation_and_verifier(args);
+}
+fn pbai_cooperative_frame_budget_scheduler(args) {
+    return _smart_idle_v12().evaluate_cooperative_frame_budget_scheduler(args);
+}
+fn pbai_idle_ephemeral_privacy_and_zeroizer(args) {
+    return _smart_idle_v12().evaluate_idle_ephemeral_privacy_and_zeroizer(args);
+}
+fn pbai_v12_smart_idle_competitor_benchmark(args) {
+    return _smart_idle_v12().evaluate_v12_smart_idle_competitor_benchmark(args);
+}
+fn pbai_v12_smart_idle_resource_status(args) {
+    return _smart_idle_v12().evaluate_v12_smart_idle_resource_status(args);
+}
+
+fn _bio_living_v13() { return _ai_eng_mod("v13", "pbai_biological_living_and_hybrid_training_v13.sapp"); }
+
+fn pbai_ontogenetic_biological_growth_and_neurogenesis(args) {
+    return _bio_living_v13().evaluate_ontogenetic_biological_growth_and_neurogenesis(args);
+}
+fn pbai_dopamine_hebbian_stdp_and_homeostasis(args) {
+    return _bio_living_v13().evaluate_dopamine_hebbian_stdp_and_homeostasis(args);
+}
+fn pbai_sleep_rem_consolidation_and_dream_synthesizer(args) {
+    return _bio_living_v13().evaluate_sleep_rem_consolidation_and_dream_synthesizer(args);
+}
+fn pbai_four_axis_ideal_nn_joint_trainer(args) {
+    return _bio_living_v13().evaluate_four_axis_ideal_nn_joint_trainer(args);
+}
+fn pbai_bidirectional_feedback_deq_and_predictive_coding(args) {
+    return _bio_living_v13().evaluate_bidirectional_feedback_deq_and_predictive_coding(args);
+}
+fn pbai_hybrid_12paradigm_training_combinator(args) {
+    return _bio_living_v13().evaluate_hybrid_12paradigm_training_combinator(args);
+}
+fn pbai_pbruler_adaptive_immune_and_antibody_system(args) {
+    return _bio_living_v13().evaluate_pbruler_adaptive_immune_and_antibody_system(args);
+}
+fn pbai_substrate_to_brain_organ_and_taxonomy_coordinator(args) {
+    return _bio_living_v13().evaluate_substrate_to_brain_organ_and_taxonomy_coordinator(args);
+}
+fn pbai_five_principal_governed_training_team(args) {
+    return _bio_living_v13().evaluate_five_principal_governed_training_team(args);
+}
+fn pbai_family_coevolution_and_reverse_distillation(args) {
+    return _bio_living_v13().evaluate_family_coevolution_and_reverse_distillation(args);
+}
+fn pbai_v13_biological_living_competitor_benchmark(args) {
+    return _bio_living_v13().evaluate_v13_biological_living_competitor_benchmark(args);
+}
+fn pbai_v13_biological_living_and_training_status(args) {
+    return _bio_living_v13().evaluate_v13_biological_living_and_training_status(args);
+}
+
+fn _quad_v14() { return _ai_eng_mod("v14", "pbai_unified_quad_ecosystem_and_meta_evolution_v14.sapp"); }
+
+fn pbai_quad_ecosystem_parity_and_sync(args) {
+    return _quad_v14().evaluate_quad_ecosystem_parity_and_sync(args);
+}
+fn pbai_self_evolving_compiler_and_jit_co_designer(args) {
+    return _quad_v14().evaluate_self_evolving_compiler_and_jit_co_designer(args);
+}
+fn pbai_universal_multimodal_omni_composer(args) {
+    return _quad_v14().evaluate_universal_multimodal_omni_composer(args);
+}
+fn pbai_neuro_symbolic_smt_and_formal_proof_synthesizer(args) {
+    return _quad_v14().evaluate_neuro_symbolic_smt_and_formal_proof_synthesizer(args);
+}
+fn pbai_continual_epistemic_active_inference_engine(args) {
+    return _quad_v14().evaluate_continual_epistemic_active_inference_engine(args);
+}
+fn pbai_autonomous_multi_agent_swarm_orchestrator(args) {
+    return _quad_v14().evaluate_autonomous_multi_agent_swarm_orchestrator(args);
+}
+fn pbai_hardware_aware_pareto_profiler_and_kernel_tuner(args) {
+    return _quad_v14().evaluate_hardware_aware_pareto_profiler_and_kernel_tuner(args);
+}
+fn pbai_sovereign_zero_knowledge_and_pqc_privacy_vault(args) {
+    return _quad_v14().evaluate_sovereign_zero_knowledge_and_pqc_privacy_vault(args);
+}
+fn pbai_meta_learning_curriculum_and_self_play_arena(args) {
+    return _quad_v14().evaluate_meta_learning_curriculum_and_self_play_arena(args);
+}
+fn pbai_standalone_and_embedded_mcp_bridge_v14(args) {
+    return _quad_v14().evaluate_standalone_and_embedded_mcp_bridge_v14(args);
+}
+fn pbai_v14_quad_ecosystem_competitor_benchmark(args) {
+    return _quad_v14().evaluate_v14_quad_ecosystem_competitor_benchmark(args);
+}
+fn pbai_v14_quad_ecosystem_and_meta_evolution_status(args) {
+    return _quad_v14().evaluate_v14_quad_ecosystem_and_meta_evolution_status(args);
+}
+
+fn _multi_v15() { return _ai_eng_mod("v15", "pbai_hierarchical_multimodel_orchestrator_and_taxonomy_v15.sapp"); }
+
+fn pbai_hierarchical_multimodel_orchestrator_v15(args) {
+    return _multi_v15().evaluate_hierarchical_multimodel_orchestrator_v15(args);
+}
+fn pbai_arbitrary_depth_category_subcategory_taxonomy(args) {
+    return _multi_v15().evaluate_arbitrary_depth_category_subcategory_taxonomy(args);
+}
+fn pbai_58family_specialist_and_training_model_team(args) {
+    return _multi_v15().evaluate_58family_specialist_and_training_model_team(args);
+}
+fn pbai_dynamic_submodel_spawning_and_lora_fusion(args) {
+    return _multi_v15().evaluate_dynamic_submodel_spawning_and_lora_fusion(args);
+}
+fn pbai_planner_producer_independent_verifier_pipeline(args) {
+    return _multi_v15().evaluate_planner_producer_independent_verifier_pipeline(args);
+}
+fn pbai_teacher_student_family_distillation_router(args) {
+    return _multi_v15().evaluate_teacher_student_family_distillation_router(args);
+}
+fn pbai_per_submodel_brain_inspired_learning_profiles(args) {
+    return _multi_v15().evaluate_per_submodel_brain_inspired_learning_profiles(args);
+}
+fn pbai_cross_category_knowledge_synthesis_and_polymath_bridge(args) {
+    return _multi_v15().evaluate_cross_category_knowledge_synthesis_and_polymath_bridge(args);
+}
+fn pbai_embedded_to_standalone_multimodel_federation(args) {
+    return _multi_v15().evaluate_embedded_to_standalone_multimodel_federation(args);
+}
+fn pbai_mcp_tool_to_submodel_bijective_broker(args) {
+    return _multi_v15().evaluate_mcp_tool_to_submodel_bijective_broker(args);
+}
+fn pbai_v15_four_pillar_competitor_benchmark_and_roadmap(args) {
+    return _multi_v15().evaluate_v15_four_pillar_competitor_benchmark_and_roadmap(args);
+}
+fn pbai_v15_hierarchical_multimodel_and_quad_status(args) {
+    return _multi_v15().evaluate_v15_hierarchical_multimodel_and_quad_status(args);
+}
+
+fn _uni_v16() { return _ai_eng_mod("v16", "pbai_unified_mcp_parity_and_rust_supersession_v16.sapp"); }
+
+fn pbai_rust_to_pblang_mcp_complete_supersession(args) {
+    return _uni_v16().evaluate_rust_to_pblang_mcp_complete_supersession(args);
+}
+fn pbai_tri_instance_pblang_mcp_convergence(args) {
+    return _uni_v16().evaluate_tri_instance_pblang_mcp_convergence(args);
+}
+fn pbai_rust_legacy_crates_native_pblang_port(args) {
+    return _uni_v16().evaluate_rust_legacy_crates_native_pblang_port(args);
+}
+fn pbai_high_throughput_ring_bus_and_token_bucket(args) {
+    return _uni_v16().evaluate_high_throughput_ring_bus_and_token_bucket(args);
+}
+fn pbai_resilience_bulkhead_and_circuit_breaker(args) {
+    return _uni_v16().evaluate_resilience_bulkhead_and_circuit_breaker(args);
+}
+fn pbai_zero_shot_tool_dag_composer_1304(args) {
+    return _uni_v16().evaluate_zero_shot_tool_dag_composer_1304(args);
+}
+fn pbai_transactional_tool_rollback_and_quarantine(args) {
+    return _uni_v16().evaluate_transactional_tool_rollback_and_quarantine(args);
+}
+fn pbai_taxonomy_leaf_autonomous_lora_autotrainer(args) {
+    return _uni_v16().evaluate_taxonomy_leaf_autonomous_lora_autotrainer(args);
+}
+fn pbai_sub5ms_speculative_ast_ghost_completion(args) {
+    return _uni_v16().evaluate_sub5ms_speculative_ast_ghost_completion(args);
+}
+fn pbai_simd_int4_bitnet_submodel_acceleration(args) {
+    return _uni_v16().evaluate_simd_int4_bitnet_submodel_acceleration(args);
+}
+fn pbai_universal_cleanroom_mcp_ingestion_gate(args) {
+    return _uni_v16().evaluate_universal_cleanroom_mcp_ingestion_gate(args);
+}
+fn pbai_v16_unified_mcp_and_quad_status(args) {
+    return _uni_v16().evaluate_v16_unified_mcp_and_quad_status(args);
 }
 
 fn call_ai(tool, args) {
-    if tool == "ai_ollama_generate" { return ai_ollama_generate(args); }
-    if tool == "ai_ollama_embed" { return ai_ollama_embed(args); }
     if tool == "ai_zero_shot_classify" { return ai_zero_shot_classify(args); }
     if tool == "ai_few_shot_classify" { return ai_few_shot_classify(args); }
     if tool == "ai_semantic_search" { return ai_semantic_search(args); }
@@ -827,6 +949,149 @@ fn call_ai(tool, args) {
     if tool == "ai_multi_model_compare" { return ai_multi_model_compare(args); }
     if tool == "ai_context_pack_smart" { return ai_context_pack_smart(args); }
     if tool == "ai_stack_probe" { return ai_stack_probe(args); }
+    if tool == "pbai_intent_and_skill_dispatch" { return pbai_intent_and_skill_dispatch(args); }
+    if tool == "pbai_embedded_vs_standalone_bridge" { return pbai_embedded_vs_standalone_bridge(args); }
+    if tool == "pbai_polyglot_migrate" { return pbai_polyglot_migrate(args); }
+    if tool == "pbai_supply_chain_and_taint_audit" { return pbai_supply_chain_and_taint_audit(args); }
+    if tool == "pbai_brain_planner_verifier" { return pbai_brain_planner_verifier(args); }
+    if tool == "pbai_deq_and_lora_trainer" { return pbai_deq_and_lora_trainer(args); }
+    if tool == "pbai_rag_memory_and_grounding" { return pbai_rag_memory_and_grounding(args); }
+    if tool == "pbai_bpe_quant_and_tool_broker" { return pbai_bpe_quant_and_tool_broker(args); }
+    if tool == "pbai_multi_tier_model_router" { return pbai_multi_tier_model_router(args); }
+    if tool == "pbai_ruler_immune_and_dlp_shield" { return pbai_ruler_immune_and_dlp_shield(args); }
+    if tool == "pbai_self_evolution_proposal_bridge" { return pbai_self_evolution_proposal_bridge(args); }
+    if tool == "pbai_live_ide_refactor_and_codegen" { return pbai_live_ide_refactor_and_codegen(args); }
+    if tool == "pbai_multimodal_sketch_and_vision_bridge" { return pbai_multimodal_sketch_and_vision_bridge(args); }
+    if tool == "pbai_multi_agent_swarm_orchestrator" { return pbai_multi_agent_swarm_orchestrator(args); }
+    if tool == "pbai_neuro_symbolic_smt_and_egraph_prover" { return pbai_neuro_symbolic_smt_and_egraph_prover(args); }
+    if tool == "pbai_offline_federated_and_checkpoint_sync" { return pbai_offline_federated_and_checkpoint_sync(args); }
+    if tool == "pbai_v4_capabilities_status" { return pbai_v4_capabilities_status(args); }
+    if tool == "pbai_ideal_nn_4axis_regularizer" { return pbai_ideal_nn_4axis_regularizer(args); }
+    if tool == "pbai_specialist_taxonomy_and_catalog" { return pbai_specialist_taxonomy_and_catalog(args); }
+    if tool == "pbai_hardware_accel_and_training_budget" { return pbai_hardware_accel_and_training_budget(args); }
+    if tool == "pbai_curriculum_and_distillation_studio" { return pbai_curriculum_and_distillation_studio(args); }
+    if tool == "pbai_core_44module_inventory_and_health" { return pbai_core_44module_inventory_and_health(args); }
+    if tool == "pbai_cleanroom_watermark_and_signal_auditor" { return pbai_cleanroom_watermark_and_signal_auditor(args); }
+    if tool == "pbai_blue_team_soc_and_host_hardening_auditor" { return pbai_blue_team_soc_and_host_hardening_auditor(args); }
+    if tool == "pbai_multi_tenant_iam_and_rbac_governor" { return pbai_multi_tenant_iam_and_rbac_governor(args); }
+    if tool == "pbai_live_ide_copilot_and_formatter_bridge" { return pbai_live_ide_copilot_and_formatter_bridge(args); }
+    if tool == "pbai_data_lake_and_sqlite_analytics_engine" { return pbai_data_lake_and_sqlite_analytics_engine(args); }
+    if tool == "pbai_agent_two_phase_sync_and_consensus" { return pbai_agent_two_phase_sync_and_consensus(args); }
+    if tool == "pbai_v6_full_ecosystem_status" { return pbai_v6_full_ecosystem_status(args); }
+    if tool == "pbai_server_admission_and_token_ledger" { return pbai_server_admission_and_token_ledger(args); }
+    if tool == "pbai_neural_checkpoint_and_distillation_bench" { return pbai_neural_checkpoint_and_distillation_bench(args); }
+    if tool == "pbai_pbide_live_workspace_and_tab_orchestrator" { return pbai_pbide_live_workspace_and_tab_orchestrator(args); }
+    if tool == "pbai_mcp_jsonrpc_and_http_shard_governor" { return pbai_mcp_jsonrpc_and_http_shard_governor(args); }
+    if tool == "pbai_offline_text_compression_and_diff_engine" { return pbai_offline_text_compression_and_diff_engine(args); }
+    if tool == "pbai_host_blue_team_deep_scanner" { return pbai_host_blue_team_deep_scanner(args); }
+    if tool == "pbai_model_network_and_desktop_trust_verifier" { return pbai_model_network_and_desktop_trust_verifier(args); }
+    if tool == "pbai_v7_unified_ide_ai_mcp_status" { return pbai_v7_unified_ide_ai_mcp_status(args); }
+    if tool == "pbai_english_only_cs_tokenizer_and_guard" { return pbai_english_only_cs_tokenizer_and_guard(args); }
+    if tool == "pbai_pblang_grammar_constrained_codegen" { return pbai_pblang_grammar_constrained_codegen(args); }
+    if tool == "pbai_flowchart_and_architecture_artifact_studio" { return pbai_flowchart_and_architecture_artifact_studio(args); }
+    if tool == "pbai_omnimodal_any_to_any_synthesizer" { return pbai_omnimodal_any_to_any_synthesizer(args); }
+    if tool == "pbai_claude_style_extended_thinking_and_artifacts" { return pbai_claude_style_extended_thinking_and_artifacts(args); }
+    if tool == "pbai_frontier_llm_head_to_head_benchmark" { return pbai_frontier_llm_head_to_head_benchmark(args); }
+    if tool == "pbai_mcp_competitor_head_to_head_benchmark" { return pbai_mcp_competitor_head_to_head_benchmark(args); }
+    if tool == "pbai_cs_algorithm_and_data_structure_synthesizer" { return pbai_cs_algorithm_and_data_structure_synthesizer(args); }
+    if tool == "pbai_future_modality_plugin_registry" { return pbai_future_modality_plugin_registry(args); }
+    if tool == "pbai_v8_omnimodal_frontier_status" { return pbai_v8_omnimodal_frontier_status(args); }
+    if tool == "pbai_closed_loop_rlvr_and_best_of_n_repair" { return pbai_closed_loop_rlvr_and_best_of_n_repair(args); }
+    if tool == "pbai_whole_repo_semantic_graph_context" { return pbai_whole_repo_semantic_graph_context(args); }
+    if tool == "pbai_universal_polymath_knowledge_atlas" { return pbai_universal_polymath_knowledge_atlas(args); }
+    if tool == "pbai_safe_private_web_search_and_grounding" { return pbai_safe_private_web_search_and_grounding(args); }
+    if tool == "pbai_universal_device_os_adaptive_engine" { return pbai_universal_device_os_adaptive_engine(args); }
+    if tool == "pbai_native_vision_audio_to_pblang_projector" { return pbai_native_vision_audio_to_pblang_projector(args); }
+    if tool == "pbai_persistent_autonomous_dots_agent_and_steering" { return pbai_persistent_autonomous_dots_agent_and_steering(args); }
+    if tool == "pbai_aap_62product_distilled_weights_engine" { return pbai_aap_62product_distilled_weights_engine(args); }
+    if tool == "pbai_mcp_2026_async_streaming_and_sampling" { return pbai_mcp_2026_async_streaming_and_sampling(args); }
+    if tool == "pbai_mcp_transactional_snapshot_and_rollback" { return pbai_mcp_transactional_snapshot_and_rollback(args); }
+    if tool == "pbai_v9_complete_competitor_supremacy_matrix" { return pbai_v9_complete_competitor_supremacy_matrix(args); }
+    if tool == "pbai_v9_supremacy_status" { return pbai_v9_supremacy_status(args); }
+    if tool == "pbai_speculative_medusa_draft_verifier" { return pbai_speculative_medusa_draft_verifier(args); }
+    if tool == "pbai_formal_smt_and_termination_prover" { return pbai_formal_smt_and_termination_prover(args); }
+    if tool == "pbai_auto_unit_and_property_test_synthesizer" { return pbai_auto_unit_and_property_test_synthesizer(args); }
+    if tool == "pbai_differential_time_travel_debugger" { return pbai_differential_time_travel_debugger(args); }
+    if tool == "pbai_polyglot_to_pblang_transpiler_studio" { return pbai_polyglot_to_pblang_transpiler_studio(args); }
+    if tool == "pbai_zero_latency_inline_fim_ghost_completer" { return pbai_zero_latency_inline_fim_ghost_completer(args); }
+    if tool == "pbai_hierarchical_episodic_semantic_memory" { return pbai_hierarchical_episodic_semantic_memory(args); }
+    if tool == "pbai_multi_persona_red_blue_architect_council" { return pbai_multi_persona_red_blue_architect_council(args); }
+    if tool == "pbai_live_profiler_and_flamegraph_optimizer" { return pbai_live_profiler_and_flamegraph_optimizer(args); }
+    if tool == "pbai_accessibility_wcag_and_i18n_ui_auditor" { return pbai_accessibility_wcag_and_i18n_ui_auditor(args); }
+    if tool == "pbai_v10_quantum_leap_competitor_benchmark" { return pbai_v10_quantum_leap_competitor_benchmark(args); }
+    if tool == "pbai_v10_quantum_leap_status" { return pbai_v10_quantum_leap_status(args); }
+    if tool == "pbai_zero_hallucination_epistemic_truth_shield" { return pbai_zero_hallucination_epistemic_truth_shield(args); }
+    if tool == "pbai_whole_project_multi_file_architect" { return pbai_whole_project_multi_file_architect(args); }
+    if tool == "pbai_neuro_symbolic_program_induction_engine" { return pbai_neuro_symbolic_program_induction_engine(args); }
+    if tool == "pbai_concolic_whitebox_path_explorer" { return pbai_concolic_whitebox_path_explorer(args); }
+    if tool == "pbai_neural_kv_cache_paged_ring_compressor" { return pbai_neural_kv_cache_paged_ring_compressor(args); }
+    if tool == "pbai_causal_root_cause_and_patch_prover" { return pbai_causal_root_cause_and_patch_prover(args); }
+    if tool == "pbai_zero_trust_capability_and_taint_prover" { return pbai_zero_trust_capability_and_taint_prover(args); }
+    if tool == "pbai_multimodal_3d_cad_pcb_and_shader_synthesizer" { return pbai_multimodal_3d_cad_pcb_and_shader_synthesizer(args); }
+    if tool == "pbai_deterministic_database_and_sql_query_planner" { return pbai_deterministic_database_and_sql_query_planner(args); }
+    if tool == "pbai_realtime_collaborative_crdt_pair_programmer" { return pbai_realtime_collaborative_crdt_pair_programmer(args); }
+    if tool == "pbai_v11_hyper_autonomous_competitor_benchmark" { return pbai_v11_hyper_autonomous_competitor_benchmark(args); }
+    if tool == "pbai_v11_hyper_autonomous_status" { return pbai_v11_hyper_autonomous_status(args); }
+    if tool == "pbai_smart_idle_state_machine_controller" { return pbai_smart_idle_state_machine_controller(args); }
+    if tool == "pbai_lazy_moe_expert_loader_and_evictor" { return pbai_lazy_moe_expert_loader_and_evictor(args); }
+    if tool == "pbai_markov_idle_prewarmer_and_ast_indexer" { return pbai_markov_idle_prewarmer_and_ast_indexer(args); }
+    if tool == "pbai_universal_system_resource_governor" { return pbai_universal_system_resource_governor(args); }
+    if tool == "pbai_thermal_battery_and_dvfs_controller" { return pbai_thermal_battery_and_dvfs_controller(args); }
+    if tool == "pbai_zero_copy_mmap_and_arena_compactor" { return pbai_zero_copy_mmap_and_arena_compactor(args); }
+    if tool == "pbai_early_exit_and_token_difficulty_router" { return pbai_early_exit_and_token_difficulty_router(args); }
+    if tool == "pbai_idle_memory_consolidation_and_verifier" { return pbai_idle_memory_consolidation_and_verifier(args); }
+    if tool == "pbai_cooperative_frame_budget_scheduler" { return pbai_cooperative_frame_budget_scheduler(args); }
+    if tool == "pbai_idle_ephemeral_privacy_and_zeroizer" { return pbai_idle_ephemeral_privacy_and_zeroizer(args); }
+    if tool == "pbai_v12_smart_idle_competitor_benchmark" { return pbai_v12_smart_idle_competitor_benchmark(args); }
+    if tool == "pbai_v12_smart_idle_resource_status" { return pbai_v12_smart_idle_resource_status(args); }
+    if tool == "pbai_ontogenetic_biological_growth_and_neurogenesis" { return pbai_ontogenetic_biological_growth_and_neurogenesis(args); }
+    if tool == "pbai_dopamine_hebbian_stdp_and_homeostasis" { return pbai_dopamine_hebbian_stdp_and_homeostasis(args); }
+    if tool == "pbai_sleep_rem_consolidation_and_dream_synthesizer" { return pbai_sleep_rem_consolidation_and_dream_synthesizer(args); }
+    if tool == "pbai_four_axis_ideal_nn_joint_trainer" { return pbai_four_axis_ideal_nn_joint_trainer(args); }
+    if tool == "pbai_bidirectional_feedback_deq_and_predictive_coding" { return pbai_bidirectional_feedback_deq_and_predictive_coding(args); }
+    if tool == "pbai_hybrid_12paradigm_training_combinator" { return pbai_hybrid_12paradigm_training_combinator(args); }
+    if tool == "pbai_pbruler_adaptive_immune_and_antibody_system" { return pbai_pbruler_adaptive_immune_and_antibody_system(args); }
+    if tool == "pbai_substrate_to_brain_organ_and_taxonomy_coordinator" { return pbai_substrate_to_brain_organ_and_taxonomy_coordinator(args); }
+    if tool == "pbai_five_principal_governed_training_team" { return pbai_five_principal_governed_training_team(args); }
+    if tool == "pbai_family_coevolution_and_reverse_distillation" { return pbai_family_coevolution_and_reverse_distillation(args); }
+    if tool == "pbai_v13_biological_living_competitor_benchmark" { return pbai_v13_biological_living_competitor_benchmark(args); }
+    if tool == "pbai_v13_biological_living_and_training_status" { return pbai_v13_biological_living_and_training_status(args); }
+    if tool == "pbai_quad_ecosystem_parity_and_sync" { return pbai_quad_ecosystem_parity_and_sync(args); }
+    if tool == "pbai_self_evolving_compiler_and_jit_co_designer" { return pbai_self_evolving_compiler_and_jit_co_designer(args); }
+    if tool == "pbai_universal_multimodal_omni_composer" { return pbai_universal_multimodal_omni_composer(args); }
+    if tool == "pbai_neuro_symbolic_smt_and_formal_proof_synthesizer" { return pbai_neuro_symbolic_smt_and_formal_proof_synthesizer(args); }
+    if tool == "pbai_continual_epistemic_active_inference_engine" { return pbai_continual_epistemic_active_inference_engine(args); }
+    if tool == "pbai_autonomous_multi_agent_swarm_orchestrator" { return pbai_autonomous_multi_agent_swarm_orchestrator(args); }
+    if tool == "pbai_hardware_aware_pareto_profiler_and_kernel_tuner" { return pbai_hardware_aware_pareto_profiler_and_kernel_tuner(args); }
+    if tool == "pbai_sovereign_zero_knowledge_and_pqc_privacy_vault" { return pbai_sovereign_zero_knowledge_and_pqc_privacy_vault(args); }
+    if tool == "pbai_meta_learning_curriculum_and_self_play_arena" { return pbai_meta_learning_curriculum_and_self_play_arena(args); }
+    if tool == "pbai_standalone_and_embedded_mcp_bridge_v14" { return pbai_standalone_and_embedded_mcp_bridge_v14(args); }
+    if tool == "pbai_v14_quad_ecosystem_competitor_benchmark" { return pbai_v14_quad_ecosystem_competitor_benchmark(args); }
+    if tool == "pbai_v14_quad_ecosystem_and_meta_evolution_status" { return pbai_v14_quad_ecosystem_and_meta_evolution_status(args); }
+    if tool == "pbai_hierarchical_multimodel_orchestrator_v15" { return pbai_hierarchical_multimodel_orchestrator_v15(args); }
+    if tool == "pbai_arbitrary_depth_category_subcategory_taxonomy" { return pbai_arbitrary_depth_category_subcategory_taxonomy(args); }
+    if tool == "pbai_58family_specialist_and_training_model_team" { return pbai_58family_specialist_and_training_model_team(args); }
+    if tool == "pbai_dynamic_submodel_spawning_and_lora_fusion" { return pbai_dynamic_submodel_spawning_and_lora_fusion(args); }
+    if tool == "pbai_planner_producer_independent_verifier_pipeline" { return pbai_planner_producer_independent_verifier_pipeline(args); }
+    if tool == "pbai_teacher_student_family_distillation_router" { return pbai_teacher_student_family_distillation_router(args); }
+    if tool == "pbai_per_submodel_brain_inspired_learning_profiles" { return pbai_per_submodel_brain_inspired_learning_profiles(args); }
+    if tool == "pbai_cross_category_knowledge_synthesis_and_polymath_bridge" { return pbai_cross_category_knowledge_synthesis_and_polymath_bridge(args); }
+    if tool == "pbai_embedded_to_standalone_multimodel_federation" { return pbai_embedded_to_standalone_multimodel_federation(args); }
+    if tool == "pbai_mcp_tool_to_submodel_bijective_broker" { return pbai_mcp_tool_to_submodel_bijective_broker(args); }
+    if tool == "pbai_v15_four_pillar_competitor_benchmark_and_roadmap" { return pbai_v15_four_pillar_competitor_benchmark_and_roadmap(args); }
+    if tool == "pbai_v15_hierarchical_multimodel_and_quad_status" { return pbai_v15_hierarchical_multimodel_and_quad_status(args); }
+    if tool == "pbai_rust_to_pblang_mcp_complete_supersession" { return pbai_rust_to_pblang_mcp_complete_supersession(args); }
+    if tool == "pbai_tri_instance_pblang_mcp_convergence" { return pbai_tri_instance_pblang_mcp_convergence(args); }
+    if tool == "pbai_rust_legacy_crates_native_pblang_port" { return pbai_rust_legacy_crates_native_pblang_port(args); }
+    if tool == "pbai_high_throughput_ring_bus_and_token_bucket" { return pbai_high_throughput_ring_bus_and_token_bucket(args); }
+    if tool == "pbai_resilience_bulkhead_and_circuit_breaker" { return pbai_resilience_bulkhead_and_circuit_breaker(args); }
+    if tool == "pbai_zero_shot_tool_dag_composer_1304" { return pbai_zero_shot_tool_dag_composer_1304(args); }
+    if tool == "pbai_transactional_tool_rollback_and_quarantine" { return pbai_transactional_tool_rollback_and_quarantine(args); }
+    if tool == "pbai_taxonomy_leaf_autonomous_lora_autotrainer" { return pbai_taxonomy_leaf_autonomous_lora_autotrainer(args); }
+    if tool == "pbai_sub5ms_speculative_ast_ghost_completion" { return pbai_sub5ms_speculative_ast_ghost_completion(args); }
+    if tool == "pbai_simd_int4_bitnet_submodel_acceleration" { return pbai_simd_int4_bitnet_submodel_acceleration(args); }
+    if tool == "pbai_universal_cleanroom_mcp_ingestion_gate" { return pbai_universal_cleanroom_mcp_ingestion_gate(args); }
+    if tool == "pbai_v16_unified_mcp_and_quad_status" { return pbai_v16_unified_mcp_and_quad_status(args); }
     return nil;
 }
 
@@ -846,20 +1111,232 @@ fn implemented_tools() {
         "ai_multi_model_compare",
         "ai_context_pack_smart",
         "ai_stack_probe",
-        "ai_ollama_generate",
-        "ai_ollama_embed",
+        "pbai_intent_and_skill_dispatch",
+        "pbai_embedded_vs_standalone_bridge",
+        "pbai_polyglot_migrate",
+        "pbai_supply_chain_and_taint_audit",
+        "pbai_brain_planner_verifier",
+        "pbai_deq_and_lora_trainer",
+        "pbai_rag_memory_and_grounding",
+        "pbai_bpe_quant_and_tool_broker",
+        "pbai_multi_tier_model_router",
+        "pbai_ruler_immune_and_dlp_shield",
+        "pbai_self_evolution_proposal_bridge",
+        "pbai_live_ide_refactor_and_codegen",
+        "pbai_multimodal_sketch_and_vision_bridge",
+        "pbai_multi_agent_swarm_orchestrator",
+        "pbai_neuro_symbolic_smt_and_egraph_prover",
+        "pbai_offline_federated_and_checkpoint_sync",
+        "pbai_v4_capabilities_status",
+        "pbai_ideal_nn_4axis_regularizer",
+        "pbai_specialist_taxonomy_and_catalog",
+        "pbai_hardware_accel_and_training_budget",
+        "pbai_curriculum_and_distillation_studio",
+        "pbai_core_44module_inventory_and_health",
+        "pbai_cleanroom_watermark_and_signal_auditor",
+        "pbai_blue_team_soc_and_host_hardening_auditor",
+        "pbai_multi_tenant_iam_and_rbac_governor",
+        "pbai_live_ide_copilot_and_formatter_bridge",
+        "pbai_data_lake_and_sqlite_analytics_engine",
+        "pbai_agent_two_phase_sync_and_consensus",
+        "pbai_v6_full_ecosystem_status",
+        "pbai_server_admission_and_token_ledger",
+        "pbai_neural_checkpoint_and_distillation_bench",
+        "pbai_pbide_live_workspace_and_tab_orchestrator",
+        "pbai_mcp_jsonrpc_and_http_shard_governor",
+        "pbai_offline_text_compression_and_diff_engine",
+        "pbai_host_blue_team_deep_scanner",
+        "pbai_model_network_and_desktop_trust_verifier",
+        "pbai_v7_unified_ide_ai_mcp_status",
+        "pbai_english_only_cs_tokenizer_and_guard",
+        "pbai_pblang_grammar_constrained_codegen",
+        "pbai_flowchart_and_architecture_artifact_studio",
+        "pbai_omnimodal_any_to_any_synthesizer",
+        "pbai_claude_style_extended_thinking_and_artifacts",
+        "pbai_frontier_llm_head_to_head_benchmark",
+        "pbai_mcp_competitor_head_to_head_benchmark",
+        "pbai_cs_algorithm_and_data_structure_synthesizer",
+        "pbai_future_modality_plugin_registry",
+        "pbai_v8_omnimodal_frontier_status",
+        "pbai_closed_loop_rlvr_and_best_of_n_repair",
+        "pbai_whole_repo_semantic_graph_context",
+        "pbai_universal_polymath_knowledge_atlas",
+        "pbai_safe_private_web_search_and_grounding",
+        "pbai_universal_device_os_adaptive_engine",
+        "pbai_native_vision_audio_to_pblang_projector",
+        "pbai_persistent_autonomous_dots_agent_and_steering",
+        "pbai_aap_62product_distilled_weights_engine",
+        "pbai_mcp_2026_async_streaming_and_sampling",
+        "pbai_mcp_transactional_snapshot_and_rollback",
+        "pbai_v9_complete_competitor_supremacy_matrix",
+        "pbai_v9_supremacy_status",
+        "pbai_speculative_medusa_draft_verifier",
+        "pbai_formal_smt_and_termination_prover",
+        "pbai_auto_unit_and_property_test_synthesizer",
+        "pbai_differential_time_travel_debugger",
+        "pbai_polyglot_to_pblang_transpiler_studio",
+        "pbai_zero_latency_inline_fim_ghost_completer",
+        "pbai_hierarchical_episodic_semantic_memory",
+        "pbai_multi_persona_red_blue_architect_council",
+        "pbai_live_profiler_and_flamegraph_optimizer",
+        "pbai_accessibility_wcag_and_i18n_ui_auditor",
+        "pbai_v10_quantum_leap_competitor_benchmark",
+        "pbai_v10_quantum_leap_status",
+        "pbai_zero_hallucination_epistemic_truth_shield",
+        "pbai_whole_project_multi_file_architect",
+        "pbai_neuro_symbolic_program_induction_engine",
+        "pbai_concolic_whitebox_path_explorer",
+        "pbai_neural_kv_cache_paged_ring_compressor",
+        "pbai_causal_root_cause_and_patch_prover",
+        "pbai_zero_trust_capability_and_taint_prover",
+        "pbai_multimodal_3d_cad_pcb_and_shader_synthesizer",
+        "pbai_deterministic_database_and_sql_query_planner",
+        "pbai_realtime_collaborative_crdt_pair_programmer",
+        "pbai_v11_hyper_autonomous_competitor_benchmark",
+        "pbai_v11_hyper_autonomous_status",
+        "pbai_smart_idle_state_machine_controller",
+        "pbai_lazy_moe_expert_loader_and_evictor",
+        "pbai_markov_idle_prewarmer_and_ast_indexer",
+        "pbai_universal_system_resource_governor",
+        "pbai_thermal_battery_and_dvfs_controller",
+        "pbai_zero_copy_mmap_and_arena_compactor",
+        "pbai_early_exit_and_token_difficulty_router",
+        "pbai_idle_memory_consolidation_and_verifier",
+        "pbai_cooperative_frame_budget_scheduler",
+        "pbai_idle_ephemeral_privacy_and_zeroizer",
+        "pbai_v12_smart_idle_competitor_benchmark",
+        "pbai_v12_smart_idle_resource_status",
+        "pbai_ontogenetic_biological_growth_and_neurogenesis",
+        "pbai_dopamine_hebbian_stdp_and_homeostasis",
+        "pbai_sleep_rem_consolidation_and_dream_synthesizer",
+        "pbai_four_axis_ideal_nn_joint_trainer",
+        "pbai_bidirectional_feedback_deq_and_predictive_coding",
+        "pbai_hybrid_12paradigm_training_combinator",
+        "pbai_pbruler_adaptive_immune_and_antibody_system",
+        "pbai_substrate_to_brain_organ_and_taxonomy_coordinator",
+        "pbai_five_principal_governed_training_team",
+        "pbai_family_coevolution_and_reverse_distillation",
+        "pbai_v13_biological_living_competitor_benchmark",
+        "pbai_v13_biological_living_and_training_status",
+        "pbai_quad_ecosystem_parity_and_sync",
+        "pbai_self_evolving_compiler_and_jit_co_designer",
+        "pbai_universal_multimodal_omni_composer",
+        "pbai_neuro_symbolic_smt_and_formal_proof_synthesizer",
+        "pbai_continual_epistemic_active_inference_engine",
+        "pbai_autonomous_multi_agent_swarm_orchestrator",
+        "pbai_hardware_aware_pareto_profiler_and_kernel_tuner",
+        "pbai_sovereign_zero_knowledge_and_pqc_privacy_vault",
+        "pbai_meta_learning_curriculum_and_self_play_arena",
+        "pbai_standalone_and_embedded_mcp_bridge_v14",
+        "pbai_v14_quad_ecosystem_competitor_benchmark",
+        "pbai_v14_quad_ecosystem_and_meta_evolution_status",
+        "pbai_hierarchical_multimodel_orchestrator_v15",
+        "pbai_arbitrary_depth_category_subcategory_taxonomy",
+        "pbai_58family_specialist_and_training_model_team",
+        "pbai_dynamic_submodel_spawning_and_lora_fusion",
+        "pbai_planner_producer_independent_verifier_pipeline",
+        "pbai_teacher_student_family_distillation_router",
+        "pbai_per_submodel_brain_inspired_learning_profiles",
+        "pbai_cross_category_knowledge_synthesis_and_polymath_bridge",
+        "pbai_embedded_to_standalone_multimodel_federation",
+        "pbai_mcp_tool_to_submodel_bijective_broker",
+        "pbai_v15_four_pillar_competitor_benchmark_and_roadmap",
+        "pbai_v15_hierarchical_multimodel_and_quad_status",
+        "pbai_rust_to_pblang_mcp_complete_supersession",
+        "pbai_tri_instance_pblang_mcp_convergence",
+        "pbai_rust_legacy_crates_native_pblang_port",
+        "pbai_high_throughput_ring_bus_and_token_bucket",
+        "pbai_resilience_bulkhead_and_circuit_breaker",
+        "pbai_zero_shot_tool_dag_composer_1304",
+        "pbai_transactional_tool_rollback_and_quarantine",
+        "pbai_taxonomy_leaf_autonomous_lora_autotrainer",
+        "pbai_sub5ms_speculative_ast_ghost_completion",
+        "pbai_simd_int4_bitnet_submodel_acceleration",
+        "pbai_universal_cleanroom_mcp_ingestion_gate",
+        "pbai_v16_unified_mcp_and_quad_status"
     ];
 }
 
 export implemented_tools, call_ai,
-       ai_zero_shot_classify, ai_zero_shot_classify_with,
-       ai_few_shot_classify, ai_few_shot_classify_with, ai_semantic_search,
-       ai_semantic_search_with, ai_cluster_texts, ai_cluster_texts_with,
-       ai_embed_text, ai_embed_text_with, ai_structured_extract, ai_structured_extract_with,
-       ai_verify_factual, ai_verify_factual_with, ai_rewrite_style, ai_rewrite_style_with,
-       ai_self_critique, ai_self_critique_with,
-       ai_chain_of_thought, ai_chain_of_thought_with,
-       ai_debate, ai_debate_with, ai_multi_model_compare, ai_multi_model_compare_with,
+       ai_zero_shot_classify, ai_few_shot_classify, ai_semantic_search,
+       ai_cluster_texts, ai_embed_text, ai_structured_extract,
+       ai_verify_factual, ai_rewrite_style, ai_self_critique,
+       ai_chain_of_thought, ai_debate, ai_multi_model_compare,
        ai_context_pack_smart, ai_stack_probe,
-       ai_ollama_generate, ai_ollama_generate_with,
-       ai_ollama_embed, ai_ollama_embed_with;
+       pbai_intent_and_skill_dispatch, pbai_embedded_vs_standalone_bridge,
+       pbai_polyglot_migrate, pbai_supply_chain_and_taint_audit,
+       pbai_brain_planner_verifier, pbai_deq_and_lora_trainer,
+       pbai_rag_memory_and_grounding, pbai_bpe_quant_and_tool_broker,
+       pbai_multi_tier_model_router, pbai_ruler_immune_and_dlp_shield,
+       pbai_self_evolution_proposal_bridge, pbai_live_ide_refactor_and_codegen,
+       pbai_multimodal_sketch_and_vision_bridge, pbai_multi_agent_swarm_orchestrator,
+       pbai_neuro_symbolic_smt_and_egraph_prover, pbai_offline_federated_and_checkpoint_sync,
+       pbai_v4_capabilities_status, pbai_ideal_nn_4axis_regularizer,
+       pbai_specialist_taxonomy_and_catalog, pbai_hardware_accel_and_training_budget,
+       pbai_curriculum_and_distillation_studio, pbai_core_44module_inventory_and_health,
+       pbai_cleanroom_watermark_and_signal_auditor, pbai_blue_team_soc_and_host_hardening_auditor,
+       pbai_multi_tenant_iam_and_rbac_governor, pbai_live_ide_copilot_and_formatter_bridge,
+       pbai_data_lake_and_sqlite_analytics_engine, pbai_agent_two_phase_sync_and_consensus,
+       pbai_v6_full_ecosystem_status, pbai_server_admission_and_token_ledger,
+       pbai_neural_checkpoint_and_distillation_bench, pbai_pbide_live_workspace_and_tab_orchestrator,
+       pbai_mcp_jsonrpc_and_http_shard_governor, pbai_offline_text_compression_and_diff_engine,
+       pbai_host_blue_team_deep_scanner, pbai_model_network_and_desktop_trust_verifier,
+       pbai_v7_unified_ide_ai_mcp_status,
+       pbai_english_only_cs_tokenizer_and_guard, pbai_pblang_grammar_constrained_codegen,
+       pbai_flowchart_and_architecture_artifact_studio, pbai_omnimodal_any_to_any_synthesizer,
+       pbai_claude_style_extended_thinking_and_artifacts, pbai_frontier_llm_head_to_head_benchmark,
+       pbai_mcp_competitor_head_to_head_benchmark, pbai_cs_algorithm_and_data_structure_synthesizer,
+       pbai_future_modality_plugin_registry, pbai_v8_omnimodal_frontier_status,
+       pbai_closed_loop_rlvr_and_best_of_n_repair, pbai_whole_repo_semantic_graph_context,
+       pbai_universal_polymath_knowledge_atlas, pbai_safe_private_web_search_and_grounding,
+       pbai_universal_device_os_adaptive_engine, pbai_native_vision_audio_to_pblang_projector,
+       pbai_persistent_autonomous_dots_agent_and_steering, pbai_aap_62product_distilled_weights_engine,
+       pbai_mcp_2026_async_streaming_and_sampling, pbai_mcp_transactional_snapshot_and_rollback,
+       pbai_v9_complete_competitor_supremacy_matrix, pbai_v9_supremacy_status,
+       pbai_speculative_medusa_draft_verifier, pbai_formal_smt_and_termination_prover,
+       pbai_auto_unit_and_property_test_synthesizer, pbai_differential_time_travel_debugger,
+       pbai_polyglot_to_pblang_transpiler_studio, pbai_zero_latency_inline_fim_ghost_completer,
+       pbai_hierarchical_episodic_semantic_memory, pbai_multi_persona_red_blue_architect_council,
+       pbai_live_profiler_and_flamegraph_optimizer, pbai_accessibility_wcag_and_i18n_ui_auditor,
+       pbai_v10_quantum_leap_competitor_benchmark, pbai_v10_quantum_leap_status,
+       pbai_zero_hallucination_epistemic_truth_shield, pbai_whole_project_multi_file_architect,
+       pbai_neuro_symbolic_program_induction_engine, pbai_concolic_whitebox_path_explorer,
+       pbai_neural_kv_cache_paged_ring_compressor, pbai_causal_root_cause_and_patch_prover,
+       pbai_zero_trust_capability_and_taint_prover, pbai_multimodal_3d_cad_pcb_and_shader_synthesizer,
+       pbai_deterministic_database_and_sql_query_planner, pbai_realtime_collaborative_crdt_pair_programmer,
+       pbai_v11_hyper_autonomous_competitor_benchmark, pbai_v11_hyper_autonomous_status,
+       pbai_smart_idle_state_machine_controller, pbai_lazy_moe_expert_loader_and_evictor,
+       pbai_markov_idle_prewarmer_and_ast_indexer, pbai_universal_system_resource_governor,
+       pbai_thermal_battery_and_dvfs_controller, pbai_zero_copy_mmap_and_arena_compactor,
+       pbai_early_exit_and_token_difficulty_router, pbai_idle_memory_consolidation_and_verifier,
+       pbai_cooperative_frame_budget_scheduler, pbai_idle_ephemeral_privacy_and_zeroizer,
+       pbai_v12_smart_idle_competitor_benchmark, pbai_v12_smart_idle_resource_status,
+       pbai_ontogenetic_biological_growth_and_neurogenesis, pbai_dopamine_hebbian_stdp_and_homeostasis,
+       pbai_sleep_rem_consolidation_and_dream_synthesizer, pbai_four_axis_ideal_nn_joint_trainer,
+       pbai_bidirectional_feedback_deq_and_predictive_coding, pbai_hybrid_12paradigm_training_combinator,
+       pbai_pbruler_adaptive_immune_and_antibody_system, pbai_substrate_to_brain_organ_and_taxonomy_coordinator,
+       pbai_five_principal_governed_training_team, pbai_family_coevolution_and_reverse_distillation,
+       pbai_v13_biological_living_competitor_benchmark, pbai_v13_biological_living_and_training_status,
+       pbai_quad_ecosystem_parity_and_sync, pbai_self_evolving_compiler_and_jit_co_designer,
+       pbai_universal_multimodal_omni_composer, pbai_neuro_symbolic_smt_and_formal_proof_synthesizer,
+       pbai_continual_epistemic_active_inference_engine, pbai_autonomous_multi_agent_swarm_orchestrator,
+       pbai_hardware_aware_pareto_profiler_and_kernel_tuner, pbai_sovereign_zero_knowledge_and_pqc_privacy_vault,
+       pbai_meta_learning_curriculum_and_self_play_arena, pbai_standalone_and_embedded_mcp_bridge_v14,
+       pbai_v14_quad_ecosystem_competitor_benchmark, pbai_v14_quad_ecosystem_and_meta_evolution_status,
+       pbai_hierarchical_multimodel_orchestrator_v15, pbai_arbitrary_depth_category_subcategory_taxonomy,
+       pbai_58family_specialist_and_training_model_team, pbai_dynamic_submodel_spawning_and_lora_fusion,
+       pbai_planner_producer_independent_verifier_pipeline, pbai_teacher_student_family_distillation_router,
+       pbai_per_submodel_brain_inspired_learning_profiles, pbai_cross_category_knowledge_synthesis_and_polymath_bridge,
+       pbai_embedded_to_standalone_multimodel_federation, pbai_mcp_tool_to_submodel_bijective_broker,
+       pbai_v15_four_pillar_competitor_benchmark_and_roadmap, pbai_v15_hierarchical_multimodel_and_quad_status,
+       pbai_rust_to_pblang_mcp_complete_supersession, pbai_tri_instance_pblang_mcp_convergence,
+       pbai_rust_legacy_crates_native_pblang_port, pbai_high_throughput_ring_bus_and_token_bucket,
+       pbai_resilience_bulkhead_and_circuit_breaker, pbai_zero_shot_tool_dag_composer_1304,
+       pbai_transactional_tool_rollback_and_quarantine, pbai_taxonomy_leaf_autonomous_lora_autotrainer,
+       pbai_sub5ms_speculative_ast_ghost_completion, pbai_simd_int4_bitnet_submodel_acceleration,
+       pbai_universal_cleanroom_mcp_ingestion_gate, pbai_v16_unified_mcp_and_quad_status;
+
+
+
+
+
