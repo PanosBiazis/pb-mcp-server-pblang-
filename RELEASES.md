@@ -2,6 +2,12 @@
 
 This project uses named source snapshots so a checkout can be reproduced and compared without replacing a working installation.
 
+## `v0.2.0` · 2026-11-06 (Full de-embedding from `pblang` `v1.3.0` & reconciliation)
+
+- **Consolidated standalone repository:** Reconciled all `src/*.sapp` handlers and migrated the remaining `pb_mcp_*` semantics tests (`pb_mcp_http_admission_test.sapp`, `pb_mcp_selftest_test.sapp`, `pb_mcp_server_cors_test.sapp`, `pb_mcp_web_ssrf_test.sapp`) and documentation out of `pblang` (`v1.3.0`).
+- **SSRF & manifest fixes:** Ported `_last_at`, WHATWG backslash/userinfo authority stripping, and `parse_number` SSRF private-host guard fixes into `src/web_tools.sapp`, and added the explicit `pbremote = { path = "../pbremote" }` dependency to `pblang.toml`.
+- **Reconciliation audit:** Documented in [`docs/RECONCILIATION_2026-11-06.md`](docs/RECONCILIATION_2026-11-06.md).
+
 ## Source snapshot · 2026-10-11
 
 - **Application source base:** [`5fb70bffba2233bf2c9470b7038e97555062520f`](https://github.com/PanosBiazis/pb-mcp-server-pblang-/commit/5fb70bffba2233bf2c9470b7038e97555062520f). The snapshot adds repository navigation and this guide; it does not change application behavior.

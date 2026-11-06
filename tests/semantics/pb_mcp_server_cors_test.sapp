@@ -1,0 +1,46 @@
+// Test: pblang pb-mcp-server HTTP API uses scoped CORS, not wildcard CORS.
+
+let srv = import("src/server.sapp");
+
+fn fail(m) { throw "FAIL " + m; }
+
+let src = try fs_read("src/server.sapp") catch "";
+if str_contains(src, "\"Access-Control-Allow-Origin\": \"*\"") {
+    fail("pb-mcp pblang server must not use wildcard CORS");
+}
+if not str_contains(src, "PB_MCP_ALLOWED_ORIGIN") or not str_contains(src, "\"Vary\": \"Origin\"") {
+    fail("pb-mcp pblang server exposes explicit CORS policy");
+}
+
+let loopback = srv.handler(map{
+    method: "OPTIONS",
+    path: "/tools",
+    headers: map{ "Origin": "http://127.0.0.1" },
+    body: ""
+});
+if loopback.status != 200 or loopback.headers["Access-Control-Allow-Origin"] != "http://127.0.0.1" {
+    fail("loopback browser origin is allowed");
+}
+if loopback.headers["Vary"] != "Origin" {
+    fail("Vary: Origin header is set");
+}
+
+let health = srv.handler(map{
+    method: "GET",
+    path: "/health",
+    headers: map{ "Origin": "https://evil.example" },
+    body: ""
+});
+if health.status != 403 or health.headers["Access-Control-Allow-Origin"] == "*" or health.headers["Access-Control-Allow-Origin"] == "https://evil.example" {
+    fail("non-allowlisted browser origin must be rejected (403) and not reflected or wildcarded in Access-Control-Allow-Origin");
+}
+
+let non_loopback_disabled = try {
+    srv.serve("0.0.0.0:0");
+    false;
+} catch true;
+if not non_loopback_disabled {
+    fail("standalone server must refuse non-loopback HTTP binds");
+}
+
+print "pb_mcp_server_cors_pass";
