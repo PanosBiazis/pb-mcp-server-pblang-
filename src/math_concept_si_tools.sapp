@@ -1,0 +1,548 @@
+// src/math_concept_si_tools.sapp
+// Deterministic, 100% offline MCP tool `pblang_universal_math_concept_and_si_card`
+// powered by PBLang v2.6.0 `stdlib:mathematics.sapp`:
+//   - Universal 10-Domain Interactive Math Concept Cards (compact JSON + optional `<svg>`)
+//   - Symbolic 9D SI + Currency (EUR/USD/GBP) + Information (bit/B/KiB/MiB/GiB/TiB/bps/Mbps/Gbps) Dimensional Analysis
+//   - Exact Rational Buckingham Pi Dimensional Theorem Solver
+//   - Coherent & Affine (degC/degF/K) SI + Currency + Information Unit Converter
+
+let JSON = import("stdlib:json.sapp");
+let _math_cache = map{};
+
+fn _math() {
+    if not map_has(_math_cache, "mod") {
+        _math_cache["mod"] = import("stdlib:mathematics.sapp");
+    }
+    return _math_cache["mod"];
+}
+
+let TOOL_NAME = "pblang_universal_math_concept_and_si_card";
+let MAX_TEXT_CHARS = 65536;
+
+fn _normalize_unit_alias(unit_str) {
+    let u = str_trim(str(unit_str));
+    if u == "Gbps" { return map{ unit: "Gbit/s", pre_scale: 1.0 }; }
+    if u == "Mbps" { return map{ unit: "Mbit/s", pre_scale: 1.0 }; }
+    if u == "kbps" or u == "Kbps" { return map{ unit: "kbit/s", pre_scale: 1.0 }; }
+    if u == "Tbps" { return map{ unit: "Tbit/s", pre_scale: 1.0 }; }
+    if u == "MBps" { return map{ unit: "MB/s", pre_scale: 1.0 }; }
+    if u == "GBps" { return map{ unit: "GB/s", pre_scale: 1.0 }; }
+    if u == "KiBps" { return map{ unit: "KiB/s", pre_scale: 1.0 }; }
+    if u == "MiBps" { return map{ unit: "MiB/s", pre_scale: 1.0 }; }
+    if u == "GiBps" { return map{ unit: "GiB/s", pre_scale: 1.0 }; }
+    if u == "TiB" { return map{ unit: "GiB", pre_scale: 1024.0 }; }
+    if u == "TiB/s" or u == "TiBps" { return map{ unit: "GiB/s", pre_scale: 1024.0 }; }
+    if u == "d" or u == "days" { return map{ unit: "day", pre_scale: 1.0 }; }
+    if u == "hours" { return map{ unit: "h", pre_scale: 1.0 }; }
+    if u == "seconds" { return map{ unit: "s", pre_scale: 1.0 }; }
+    return map{ unit: u, pre_scale: 1.0 };
+}
+
+fn _normalize_units_and_values(units_in, values_in) {
+    let norm_units = map{};
+    let pre_scales = map{};
+    if units_in != nil and type(units_in) == "map" {
+        let uks = map_keys(units_in);
+        for i len(uks) {
+            let k = uks[i];
+            if type(units_in[k]) != "string" {
+                throw TOOL_NAME + ": units." + str(k) + " must be a string";
+            }
+            let nu = _normalize_unit_alias(units_in[k]);
+            norm_units[k] = nu.unit;
+            pre_scales[k] = nu.pre_scale;
+        }
+    }
+    let scaled_values = nil;
+    if values_in != nil and type(values_in) == "map" {
+        scaled_values = map{};
+        let vks = map_keys(values_in);
+        for j len(vks) {
+            let vk = vks[j];
+            if type(values_in[vk]) != "number" {
+                throw TOOL_NAME + ": values." + str(vk) + " must be a finite number";
+            }
+            let ps = if map_has(pre_scales, vk) { pre_scales[vk] } else { 1.0 };
+            scaled_values[vk] = values_in[vk] * ps;
+        }
+    }
+    return map{
+        norm_units: norm_units,
+        pre_scales: pre_scales,
+        scaled_values: scaled_values
+    };
+}
+
+fn _allowed_keys(args) {
+    if type(args) != "map" {
+        throw TOOL_NAME + ": arguments must be an object";
+    }
+    let allowed = [
+        "mode", "expr", "spec", "units", "values",
+        "buckingham_vars", "from_unit", "to_unit", "value", "include_svg"
+    ];
+    let ks = map_keys(args);
+    for i len(ks) {
+        let k = ks[i];
+        let ok = false;
+        for j len(allowed) {
+            if k == allowed[j] { ok = true; }
+        }
+        if not ok {
+            throw TOOL_NAME + ": unknown argument '" + str(k) + "'";
+        }
+    }
+}
+
+fn _maybe_parse_json_spec(raw) {
+    if type(raw) != "string" {
+        return raw;
+    }
+    let trimmed = str_trim(raw);
+    if (str_starts_with(trimmed, "[") and str_ends_with(trimmed, "]")) or
+       (str_starts_with(trimmed, "{") and str_ends_with(trimmed, "}")) {
+        let parsed = try JSON.parse(trimmed) catch nil;
+        if parsed != nil {
+            return parsed;
+        }
+    }
+    return raw;
+}
+
+fn _extract_rhs_ast(expr_str) {
+    let ast = try _math().cas().parse_math(str(expr_str)) catch nil;
+    if ast == nil { return nil; }
+    if ast["kind"] == "rel" and ast["op"] == "=" {
+        return ast["rhs"];
+    }
+    return ast;
+}
+
+fn _handle_concept_card(args, want_svg) {
+    let has_spec = map_has(args, "spec") and args["spec"] != nil;
+    let has_expr = map_has(args, "expr") and args["expr"] != nil and str_trim(str(args["expr"])) != "";
+    let has_bpi = map_has(args, "buckingham_vars") and type(args["buckingham_vars"]) == "array" and len(args["buckingham_vars"]) > 0;
+
+    if not has_spec and not has_expr and not has_bpi {
+        throw TOOL_NAME + ": mode 'concept_card' requires 'expr' or 'spec'";
+    }
+
+    let units_in = if map_has(args, "units") { args["units"] } else { nil };
+    let values_in = if map_has(args, "values") { args["values"] } else { nil };
+    let norm = _normalize_units_and_values(units_in, values_in);
+
+    let concept_input = nil;
+    if has_spec {
+        let parsed_spec = _maybe_parse_json_spec(args["spec"]);
+        if type(parsed_spec) == "map" {
+            let merged = map{};
+            let sks = map_keys(parsed_spec);
+            for i len(sks) { merged[sks[i]] = parsed_spec[sks[i]]; }
+            if map_has(merged, "units") and type(merged["units"]) == "map" {
+                let sub_norm = _normalize_units_and_values(
+                    merged["units"],
+                    if map_has(merged, "values") and type(merged["values"]) == "map" { merged["values"] } else { nil }
+                );
+                merged["units"] = sub_norm.norm_units;
+                if sub_norm.scaled_values != nil { merged["values"] = sub_norm.scaled_values; }
+            } elif len(map_keys(norm.norm_units)) > 0 {
+                merged["units"] = norm.norm_units;
+                if norm.scaled_values != nil { merged["values"] = norm.scaled_values; }
+            }
+            concept_input = merged;
+        } elif type(parsed_spec) == "string" and (len(map_keys(norm.norm_units)) > 0 or norm.scaled_values != nil) {
+            concept_input = map{ expr: parsed_spec };
+            if len(map_keys(norm.norm_units)) > 0 { concept_input["units"] = norm.norm_units; }
+            if norm.scaled_values != nil { concept_input["values"] = norm.scaled_values; }
+        } else {
+            concept_input = parsed_spec;
+        }
+    } elif has_expr {
+        let parsed_expr = _maybe_parse_json_spec(str(args["expr"]));
+        if type(parsed_expr) == "string" and (len(map_keys(norm.norm_units)) > 0 or norm.scaled_values != nil) {
+            concept_input = map{ expr: parsed_expr };
+            if len(map_keys(norm.norm_units)) > 0 { concept_input["units"] = norm.norm_units; }
+            if norm.scaled_values != nil { concept_input["values"] = norm.scaled_values; }
+        } else {
+            concept_input = parsed_expr;
+        }
+    } else {
+        let bvars = [];
+        for i len(args["buckingham_vars"]) {
+            let item = args["buckingham_vars"][i];
+            let nu = _normalize_unit_alias(item["unit"]);
+            bvars[len(bvars)] = map{ name: str(item["name"]), unit: nu.unit };
+        }
+        concept_input = map{ buckingham_vars: bvars };
+    }
+
+    let opts = if norm.scaled_values != nil and type(concept_input) == "string" { map{ values: norm.scaled_values } } else { nil };
+    let card = _math().analyze_universal_concept(concept_input, opts);
+    let out = map{
+        ok: card["ok"],
+        mode: "concept_card",
+        domain: card["domain"],
+        title_el: card["title_el"],
+        title_en: card["title_en"],
+        subtitle_el: card["subtitle_el"],
+        badge_el: card["badge_el"],
+        badge_en: card["badge_en"],
+        badge_tier: card["badge_tier"],
+        kpis: card["kpis"],
+        steps: card["steps"],
+        details: card["details"],
+        invariance: card["invariance"],
+        include_svg: want_svg,
+        pblang_math_version: _math().VERSION
+    };
+    if want_svg {
+        let svg_str = _math().render_universal_concept_card_svg(card, opts);
+        out["svg"] = svg_str;
+        out["svg_bytes"] = len(svg_str);
+    }
+    return out;
+}
+
+fn _handle_si_dimensions(args, want_svg) {
+    let expr_str = "";
+    if map_has(args, "expr") and type(args["expr"]) == "string" {
+        expr_str = str_trim(args["expr"]);
+    } elif map_has(args, "spec") and type(args["spec"]) == "string" {
+        expr_str = str_trim(args["spec"]);
+    } elif map_has(args, "spec") and type(args["spec"]) == "map" and map_has(args["spec"], "expr") {
+        expr_str = str_trim(str(args["spec"]["expr"]));
+    }
+    if expr_str == "" {
+        throw TOOL_NAME + ": mode 'si_dimensions' requires a non-empty 'expr' (or string 'spec')";
+    }
+
+    let units_in = if map_has(args, "units") { args["units"] } else { map{} };
+    let values_in = if map_has(args, "values") { args["values"] } else { nil };
+    let norm = _normalize_units_and_values(units_in, values_in);
+
+    let analysis = _math().analyze_dimensions(expr_str, norm.norm_units, nil);
+    let consistent = if map_has(analysis, "consistent") { analysis["consistent"] == true } else { false };
+
+    let evaluated_raw = nil;
+    let evaluated_si = nil;
+    if consistent and values_in != nil and type(values_in) == "map" {
+        let rhs_node = _extract_rhs_ast(expr_str);
+        if rhs_node != nil {
+            let raw_env = map{};
+            let si_env = map{};
+            let vks = map_keys(values_in);
+            for i len(vks) {
+                let vn = vks[i];
+                raw_env[vn] = values_in[vn];
+                let scaled_v = norm.scaled_values[vn];
+                if map_has(norm.norm_units, vn) {
+                    let pu = _math().cards().parse_unit(norm.norm_units[vn]);
+                    si_env[vn] = if pu["ok"] { scaled_v * pu["scale_to_si"] } else { scaled_v };
+                } else {
+                    si_env[vn] = scaled_v;
+                }
+            }
+            evaluated_raw = try _math().cas().eval_ast(rhs_node, raw_env) catch nil;
+            evaluated_si = try _math().cas().eval_ast(rhs_node, si_env) catch nil;
+        }
+    }
+
+    let out = map{
+        ok: analysis["ok"],
+        mode: "si_dimensions",
+        expr: expr_str,
+        normalized_units: norm.norm_units,
+        consistent: consistent,
+        is_dimensionless: if map_has(analysis, "is_dimensionless") { analysis["is_dimensionless"] } else { false },
+        is_numerically_unit_invariant: if map_has(analysis, "is_numerically_unit_invariant") { analysis["is_numerically_unit_invariant"] } else { false },
+        dim: if map_has(analysis, "dim") { analysis["dim"] } else { nil },
+        dim_ascii: if map_has(analysis, "dim_ascii") { analysis["dim_ascii"] } else { nil },
+        dim_unicode: if map_has(analysis, "dim_unicode") { analysis["dim_unicode"] } else { nil },
+        dim_latex: if map_has(analysis, "dim_latex") { analysis["dim_latex"] } else { nil },
+        si_unit: if map_has(analysis, "si_unit") { analysis["si_unit"] } else { nil },
+        named_quantity: if map_has(analysis, "named_quantity") { analysis["named_quantity"] } else { nil },
+        badge_el: if map_has(analysis, "badge_el") { analysis["badge_el"] } else { nil },
+        badge_en: if map_has(analysis, "badge_en") { analysis["badge_en"] } else { nil },
+        before_val: if map_has(analysis, "before_val") { analysis["before_val"] } else { nil },
+        after_val: if map_has(analysis, "after_val") { analysis["after_val"] } else { nil },
+        evaluated_raw: evaluated_raw,
+        evaluated_si: evaluated_si,
+        violations: if map_has(analysis, "violations") { analysis["violations"] } else { [] },
+        include_svg: want_svg,
+        pblang_math_version: _math().VERSION
+    };
+    if want_svg {
+        let svg_spec = map{ expr: expr_str, units: norm.norm_units };
+        if norm.scaled_values != nil { svg_spec["values"] = norm.scaled_values; }
+        let svg_str = _math().render_universal_concept_card_svg(svg_spec, nil);
+        out["svg"] = svg_str;
+        out["svg_bytes"] = len(svg_str);
+    }
+    return out;
+}
+
+fn _handle_buckingham_pi(args, want_svg) {
+    let raw_vars = [];
+    if map_has(args, "buckingham_vars") and type(args["buckingham_vars"]) == "array" {
+        raw_vars = args["buckingham_vars"];
+    } elif map_has(args, "spec") and type(args["spec"]) == "array" {
+        raw_vars = args["spec"];
+    } elif map_has(args, "units") and type(args["units"]) == "map" {
+        let uks = array_sort(map_keys(args["units"]));
+        for i len(uks) {
+            let k = uks[i];
+            raw_vars[len(raw_vars)] = map{ name: k, unit: args["units"][k] };
+        }
+    }
+    if len(raw_vars) == 0 {
+        throw TOOL_NAME + ": mode 'buckingham_pi' requires non-empty 'buckingham_vars' array of {name, unit}";
+    }
+
+    let norm_vars = [];
+    for i len(raw_vars) {
+        let v = raw_vars[i];
+        if type(v) != "map" or not map_has(v, "name") or not map_has(v, "unit") {
+            throw TOOL_NAME + ": each buckingham_vars entry must be an object with 'name' and 'unit'";
+        }
+        let nu = _normalize_unit_alias(v["unit"]);
+        norm_vars[len(norm_vars)] = map{ name: str(v["name"]), unit: nu.unit };
+    }
+
+    let bpi = _math().buckingham_pi(norm_vars);
+    let out = map{
+        ok: bpi["ok"],
+        mode: "buckingham_pi",
+        num_variables: if map_has(bpi, "num_variables") { bpi["num_variables"] } else { len(norm_vars) },
+        dimensional_rank: if map_has(bpi, "dimensional_rank") { bpi["dimensional_rank"] } else { 0 },
+        num_pi_groups: if map_has(bpi, "num_pi_groups") { bpi["num_pi_groups"] } else { 0 },
+        variables: if map_has(bpi, "variables") { bpi["variables"] } else { [] },
+        units: if map_has(bpi, "units") { bpi["units"] } else { [] },
+        pivot_variables: if map_has(bpi, "pivot_variables") { bpi["pivot_variables"] } else { [] },
+        repeating_variables: if map_has(bpi, "repeating_variables") { bpi["repeating_variables"] } else { [] },
+        pi_groups: if map_has(bpi, "pi_groups") { bpi["pi_groups"] } else { [] },
+        matrix_rows: if map_has(bpi, "matrix_rows") { bpi["matrix_rows"] } else { [] },
+        explanation_el: if map_has(bpi, "explanation_el") { bpi["explanation_el"] } else { "" },
+        explanation_en: if map_has(bpi, "explanation_en") { bpi["explanation_en"] } else { "" },
+        error: if map_has(bpi, "error") { bpi["error"] } else { nil },
+        include_svg: want_svg,
+        pblang_math_version: _math().VERSION
+    };
+    if want_svg and bpi["ok"] {
+        let svg_str = _math().render_universal_concept_card_svg(map{ buckingham_vars: norm_vars }, nil);
+        out["svg"] = svg_str;
+        out["svg_bytes"] = len(svg_str);
+    }
+    return out;
+}
+
+fn _handle_convert_unit(args, want_svg) {
+    if not map_has(args, "from_unit") or type(args["from_unit"]) != "string" or str_trim(args["from_unit"]) == "" {
+        throw TOOL_NAME + ": mode 'convert_unit' requires non-empty 'from_unit'";
+    }
+    if not map_has(args, "to_unit") or type(args["to_unit"]) != "string" or str_trim(args["to_unit"]) == "" {
+        throw TOOL_NAME + ": mode 'convert_unit' requires non-empty 'to_unit'";
+    }
+    if not map_has(args, "value") or type(args["value"]) != "number" {
+        throw TOOL_NAME + ": mode 'convert_unit' requires numeric 'value'";
+    }
+
+    let raw_from = str_trim(args["from_unit"]);
+    let raw_to = str_trim(args["to_unit"]);
+    let in_val = args["value"];
+    let nf = _normalize_unit_alias(raw_from);
+    let nt = _normalize_unit_alias(raw_to);
+
+    let rep = _math().convert_si_report(in_val * nf.pre_scale, nf.unit, nt.unit);
+    let conv_val = if rep["ok"] and rep["value"] != nil { rep["value"] / nt.pre_scale } else { nil };
+    let sf = if rep["ok"] and map_has(rep, "scale_factor") and rep["scale_factor"] != nil {
+        (rep["scale_factor"] * nf.pre_scale) / nt.pre_scale
+    } else {
+        nil
+    };
+
+    let out = map{
+        ok: rep["ok"],
+        mode: "convert_unit",
+        input_value: in_val,
+        from_unit: raw_from,
+        to_unit: raw_to,
+        value: conv_val,
+        converted_value: conv_val,
+        is_affine: if map_has(rep, "is_affine") { rep["is_affine"] } else { false },
+        scale_factor: sf,
+        dim: if map_has(rep, "dim") { rep["dim"] } else { nil },
+        dim_unicode: if map_has(rep, "dim_unicode") { rep["dim_unicode"] } else { nil },
+        error: if map_has(rep, "error") { rep["error"] } else { nil },
+        include_svg: want_svg,
+        pblang_math_version: _math().VERSION
+    };
+    if want_svg and rep["ok"] {
+        let svg_str = _math().render_universal_concept_card_svg(map{
+            expr: "q",
+            units: map{ q: nf.unit },
+            values: map{ q: in_val * nf.pre_scale }
+        }, nil);
+        out["svg"] = svg_str;
+        out["svg_bytes"] = len(svg_str);
+    }
+    return out;
+}
+
+fn call_math_concept_si(tool, args = nil) {
+    if tool != TOOL_NAME {
+        return nil;
+    }
+    if args == nil { args = map{}; }
+    _allowed_keys(args);
+
+    let mode = "concept_card";
+    if map_has(args, "mode") and args["mode"] != nil {
+        if type(args["mode"]) != "string" {
+            throw TOOL_NAME + ": 'mode' must be a string";
+        }
+        let m = str_trim(args["mode"]);
+        if m != "" { mode = m; }
+    }
+
+    let want_svg = false;
+    if map_has(args, "include_svg") and args["include_svg"] != nil {
+        if type(args["include_svg"]) != "bool" {
+            throw TOOL_NAME + ": 'include_svg' must be a boolean";
+        }
+        want_svg = args["include_svg"];
+    }
+
+    if mode == "concept_card" {
+        return _handle_concept_card(args, want_svg);
+    }
+    if mode == "si_dimensions" {
+        return _handle_si_dimensions(args, want_svg);
+    }
+    if mode == "buckingham_pi" {
+        return _handle_buckingham_pi(args, want_svg);
+    }
+    if mode == "convert_unit" {
+        return _handle_convert_unit(args, want_svg);
+    }
+    throw TOOL_NAME + ": unsupported mode '" + mode + "' (expected concept_card, si_dimensions, buckingham_pi, or convert_unit)";
+}
+
+fn _input_schema() {
+    return map{
+        type: "object",
+        properties: map{
+            mode: map{
+                type: "string",
+                enum: ["concept_card", "si_dimensions", "buckingham_pi", "convert_unit"],
+                description: "Operation mode: 'concept_card' (default), 'si_dimensions', 'buckingham_pi', or 'convert_unit'."
+            },
+            expr: map{
+                type: "string",
+                minLength: 1,
+                maxLength: MAX_TEXT_CHARS,
+                description: "Mathematical expression, equation, inequality, ODE, JSON matrix, or dataset expression."
+            },
+            spec: map{
+                oneOf: [
+                    map{ type: "string", minLength: 1, maxLength: MAX_TEXT_CHARS },
+                    map{ type: "object", properties: map{}, required: [], additionalProperties: true },
+                    map{ type: "array", items: map{}, minItems: 1, maxItems: 4096 }
+                ],
+                description: "Structured concept specification, mathematical expression string, JSON matrix, or dataset array."
+            },
+            units: map{
+                type: "object",
+                properties: map{},
+                required: [],
+                maxProperties: 128,
+                additionalProperties: map{ type: "string", minLength: 1, maxLength: 64 },
+                description: "Optional map of { var_name: unit_str } across 130+ SI, currency (EUR/USD/GBP), information (bit/B/KiB/MiB/GiB/TiB/bps/Mbps/Gbps), and affine temperature units."
+            },
+            values: map{
+                type: "object",
+                properties: map{},
+                required: [],
+                maxProperties: 128,
+                additionalProperties: map{ type: "number" },
+                description: "Optional map of { var_name: numeric_value } for coherent SI evaluation and Concept Card rendering."
+            },
+            buckingham_vars: map{
+                type: "array",
+                minItems: 1,
+                maxItems: 64,
+                items: map{
+                    type: "object",
+                    properties: map{
+                        name: map{ type: "string", minLength: 1, maxLength: 64 },
+                        unit: map{ type: "string", minLength: 1, maxLength: 64 }
+                    },
+                    required: ["name", "unit"],
+                    additionalProperties: false
+                },
+                description: "Variables [{ name, unit }] for exact rational Buckingham Pi dimensional theorem analysis."
+            },
+            from_unit: map{
+                type: "string",
+                minLength: 1,
+                maxLength: 64,
+                description: "Source unit symbol or compound expression for 'convert_unit' (e.g. 'degC', 'GiB', 'EUR')."
+            },
+            to_unit: map{
+                type: "string",
+                minLength: 1,
+                maxLength: 64,
+                description: "Target unit symbol or compound expression for 'convert_unit' (e.g. 'degF', 'MiB', 'USD')."
+            },
+            value: map{
+                type: "number",
+                description: "Numeric quantity to convert in 'convert_unit' mode."
+            },
+            include_svg: map{
+                type: "boolean",
+                description: "When true, renders and returns the full Universal 10-Domain Interactive Concept Card <svg> (default false for compact JSON)."
+            }
+        },
+        required: [],
+        additionalProperties: false
+    };
+}
+
+fn implemented_tools() {
+    return [TOOL_NAME];
+}
+
+fn catalog_entries() {
+    return [
+        map{
+            name: TOOL_NAME,
+            category: "math-si-cards",
+            profile: "core-code",
+            read_only: true,
+            destructive: false,
+            open_world: false,
+            source: "src/math_concept_si_tools.sapp",
+            description: "Deterministic 100% offline Universal 10-Domain Math Concept Card analyzer/SVG renderer, Symbolic 9D SI + Currency (EUR/USD/GBP) + Information (bit/B/KiB/MiB/GiB/TiB/Gbps) Dimensional Analyzer, Exact Rational Buckingham Pi Theorem Solver, and Affine/Coherent Unit Converter powered by PBLang v2.6.0.",
+            input_schema: _input_schema()
+        }
+    ];
+}
+
+fn functional_records() {
+    return [
+        map{
+            name: TOOL_NAME,
+            status: "complete",
+            public_mcp: true,
+            input_schema: _input_schema(),
+            reason: "deterministic offline PBLang v2.6.0 Universal Math Concept Cards, 9D SI/Currency/Bit Dimensional Analysis, Buckingham Pi, and Unit Conversion; zero network or filesystem effects",
+            evidence_ids: [
+                "pb_mcp_universal_math_concept_si_card_test:concept_card_svg",
+                "pb_mcp_universal_math_concept_si_card_test:si_dimensions",
+                "pb_mcp_universal_math_concept_si_card_test:buckingham_pi",
+                "pb_mcp_universal_math_concept_si_card_test:convert_unit"
+            ]
+        }
+    ];
+}
+
+export call_math_concept_si, implemented_tools, catalog_entries, functional_records;

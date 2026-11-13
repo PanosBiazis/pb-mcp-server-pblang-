@@ -1,0 +1,288 @@
+// Comprehensive unit & MCP JSON-RPC protocol verification for
+// `pblang_universal_math_concept_and_si_card` (PBLang v2.6.0 integration, pb-mcp-server v0.3.0).
+
+let ROUTER = import("src/router.sapp");
+let MCP = import("src/mcp_protocol.sapp");
+let CATALOG = import("src/catalog.sapp");
+let FUNCTIONAL = import("src/functional_registry.sapp");
+
+let TOOL = "pblang_universal_math_concept_and_si_card";
+let checks = 0;
+
+fn expect(cond, msg) {
+    if not cond {
+        throw "FAIL [pb_mcp_universal_math_concept_si_card_test]: " + msg;
+    }
+    checks = checks + 1;
+}
+
+fn approx(a, b, tol = 1e-9) {
+    return type(a) == "number" and type(b) == "number" and num_abs(a - b) <= tol;
+}
+
+// 1. Server version, catalog, router multi-user safety, and MCP discovery
+let init = MCP.handle(map{
+    jsonrpc: "2.0",
+    id: 1,
+    method: "initialize",
+    params: map{ protocolVersion: "2025-06-18", capabilities: map{}, clientInfo: map{ name: "test", version: "1.0" } }
+});
+expect(init.kind == "response" and init.value.result.serverInfo.version == "0.3.0",
+    "MCP initialize reports serverInfo.version == 0.3.0");
+
+let fclass = FUNCTIONAL.classify(TOOL, true);
+expect(fclass.status == "complete" and fclass.public_mcp == true,
+    "functional registry classifies tool as complete and public_mcp");
+expect(ROUTER.multi_user_available(TOOL) == true,
+    "router marks deterministic pure tool as stateless multi-user safe");
+
+let found_tool = nil;
+let cursor = "0";
+let done = false;
+let pages = 0;
+while not done and pages < 12 {
+    let page = MCP.handle(map{ jsonrpc: "2.0", id: 10 + pages, method: "tools/list", params: map{ cursor: cursor } });
+    let tools = page.value.result.tools;
+    for i len(tools) {
+        if tools[i].name == TOOL {
+            found_tool = tools[i];
+        }
+    }
+    let nxt = try page.value.result.nextCursor catch nil;
+    if nxt == nil { done = true; } else { cursor = nxt; }
+    pages = pages + 1;
+}
+expect(found_tool != nil, "tools/list publishes pblang_universal_math_concept_and_si_card");
+expect(found_tool.annotations.readOnlyHint == true and found_tool.annotations.destructiveHint == false and found_tool.annotations.openWorldHint == false,
+    "MCP tool annotations advertise pure offline read-only behavior");
+expect(found_tool._meta["pblang/functionalStatus"] == "complete",
+    "MCP _meta reports complete functionalStatus");
+
+// 2. Mode 1: concept_card — default compact JSON (include_svg=false) vs SVG rendering (include_svg=true)
+let card_compact = ROUTER.call(TOOL, map{
+    expr: "sin(x) / x"
+});
+expect(card_compact.ok and card_compact.value.ok, "concept_card default compact call succeeds");
+expect(card_compact.value.mode == "concept_card" and card_compact.value.include_svg == false,
+    "concept_card defaults to include_svg=false");
+expect(not map_has(card_compact.value, "svg"),
+    "compact concept_card omits <svg> payload to prevent context bloat");
+expect(card_compact.value.domain == "function_1d" and len(card_compact.value.kpis) >= 1,
+    "concept_card classifies sin(x)/x as function_1d with KPIs");
+
+let card_svg_mcp = MCP.handle(map{
+    jsonrpc: "2.0",
+    id: 20,
+    method: "tools/call",
+    params: map{
+        name: TOOL,
+        arguments: map{
+            mode: "concept_card",
+            spec: "[[2, 1], [1, 2]]",
+            include_svg: true
+        }
+    }
+});
+expect(card_svg_mcp.kind == "response" and card_svg_mcp.value.result.isError == false,
+    "MCP tools/call succeeds for matrix concept_card with include_svg=true");
+let matrix_res = card_svg_mcp.value.result.structuredContent;
+expect(matrix_res.ok and matrix_res.domain == "linear_algebra",
+    "JSON matrix string is parsed and classified as linear_algebra");
+expect(matrix_res.include_svg == true and map_has(matrix_res, "svg") and matrix_res.svg_bytes > 500,
+    "include_svg=true returns non-empty SVG card");
+expect(str_starts_with(str_trim(matrix_res.svg), "<svg") and str_ends_with(str_trim(matrix_res.svg), "</svg>"),
+    "rendered Concept Card is a valid self-contained <svg>...</svg> document");
+
+let stats_card = MCP.handle(map{
+    jsonrpc: "2.0",
+    id: 21,
+    method: "tools/call",
+    params: map{
+        name: TOOL,
+        arguments: map{
+            mode: "concept_card",
+            spec: [10, 12, 15, 18, 25],
+            include_svg: false
+        }
+    }
+});
+expect(stats_card.value.result.isError == false and stats_card.value.result.structuredContent.domain == "statistics",
+    "array dataset spec via MCP tools/call classifies as statistics");
+
+// 3. Mode 2: si_dimensions — 9D SI + Currency + Information consistency & mismatch detection
+let ke = ROUTER.call(TOOL, map{
+    mode: "si_dimensions",
+    expr: "0.5 * m * v^2",
+    units: map{ m: "kg", v: "m/s" },
+    values: map{ m: 4, v: 3 }
+});
+expect(ke.ok and ke.value.ok and ke.value.consistent,
+    "kinetic energy 0.5*m*v^2 is dimensionally consistent");
+expect(ke.value.si_unit == "J" and approx(ke.value.evaluated_si, 18.0),
+    "kinetic energy resolves to Joule (J) and evaluates to 18 J");
+
+let roi = ROUTER.call(TOOL, map{
+    mode: "si_dimensions",
+    expr: "(rev - cost) / cost",
+    units: map{ rev: "EUR", cost: "EUR" },
+    values: map{ rev: 150, cost: 100 }
+});
+expect(roi.ok and roi.value.consistent and roi.value.is_dimensionless and roi.value.is_numerically_unit_invariant,
+    "currency ROI (rev - cost)/cost is dimensionless and currency-invariant");
+expect(approx(roi.value.evaluated_si, 0.5), "ROI evaluates to 0.5");
+
+let net_rate = ROUTER.call(TOOL, map{
+    mode: "si_dimensions",
+    expr: "payload / elapsed",
+    units: map{ payload: "GiB", elapsed: "s" },
+    values: map{ payload: 1, elapsed: 2 },
+    include_svg: true
+});
+expect(net_rate.ok and net_rate.value.consistent and net_rate.value.si_unit == "bit/s",
+    "GiB / s resolves to coherent 9D information rate bit/s");
+expect(approx(net_rate.value.evaluated_si, 4294967296.0) and str_starts_with(str_trim(net_rate.value.svg), "<svg"),
+    "1 GiB / 2 s evaluates to 4294967296 bit/s and renders SVG");
+
+let bad_phys = ROUTER.call(TOOL, map{
+    mode: "si_dimensions",
+    expr: "dist + dur",
+    units: map{ dist: "m", dur: "s" }
+});
+expect(bad_phys.ok and bad_phys.value.consistent == false and len(bad_phys.value.violations) >= 1,
+    "si_dimensions catches invalid m + s addition with explicit violation");
+
+let bad_kpi = ROUTER.call(TOOL, map{
+    mode: "si_dimensions",
+    expr: "revenue + traffic",
+    units: map{ revenue: "EUR", traffic: "Gbps" }
+});
+expect(bad_kpi.ok and bad_kpi.value.consistent == false and len(bad_kpi.value.violations) >= 1,
+    "si_dimensions catches invalid EUR + Gbps cross-domain addition");
+
+// 4. Mode 3: buckingham_pi — Reynolds number (Re) and aerodynamic drag (C_D, Re)
+let reynolds = ROUTER.call(TOOL, map{
+    mode: "buckingham_pi",
+    buckingham_vars: [
+        map{ name: "rho", unit: "kg/m^3" },
+        map{ name: "v", unit: "m/s" },
+        map{ name: "L", unit: "m" },
+        map{ name: "mu", unit: "Pa*s" }
+    ],
+    include_svg: true
+});
+expect(reynolds.ok and reynolds.value.ok, "buckingham_pi succeeds on Reynolds number system");
+expect(reynolds.value.num_variables == 4 and reynolds.value.dimensional_rank == 3 and reynolds.value.num_pi_groups == 1,
+    "Reynolds system yields rank 3 and exactly 1 dimensionless Pi group");
+expect(len(reynolds.value.pi_groups) == 1 and str_starts_with(str_trim(reynolds.value.svg), "<svg"),
+    "Reynolds Pi group and SVG card returned");
+
+let drag = MCP.handle(map{
+    jsonrpc: "2.0",
+    id: 30,
+    method: "tools/call",
+    params: map{
+        name: TOOL,
+        arguments: map{
+            mode: "buckingham_pi",
+            buckingham_vars: [
+                map{ name: "F_D", unit: "N" },
+                map{ name: "rho", unit: "kg/m^3" },
+                map{ name: "v", unit: "m/s" },
+                map{ name: "L", unit: "m" },
+                map{ name: "mu", unit: "Pa*s" }
+            ]
+        }
+    }
+});
+expect(drag.value.result.isError == false and drag.value.result.structuredContent.num_pi_groups == 2,
+    "5-variable viscous drag system yields exactly 2 dimensionless Pi groups (Re and C_D)");
+
+// 5. Mode 4: convert_unit — affine temperature (100 degC -> 212 degF) + information + currency + mismatch
+let c_to_f = MCP.handle(map{
+    jsonrpc: "2.0",
+    id: 40,
+    method: "tools/call",
+    params: map{
+        name: TOOL,
+        arguments: map{
+            mode: "convert_unit",
+            value: 100,
+            from_unit: "degC",
+            to_unit: "degF"
+        }
+    }
+});
+expect(c_to_f.value.result.isError == false, "MCP tools/call convert_unit 100 degC -> degF succeeds");
+let cf_res = c_to_f.value.result.structuredContent;
+expect(cf_res.ok and cf_res.is_affine == true and approx(cf_res.value, 212.0),
+    "100 degC converts affinely to 212 degF");
+
+let c_to_k = ROUTER.call(TOOL, map{
+    mode: "convert_unit",
+    value: 0,
+    from_unit: "degC",
+    to_unit: "K"
+});
+expect(c_to_k.ok and c_to_k.value.ok and c_to_k.value.is_affine == true and approx(c_to_k.value.value, 273.15),
+    "0 degC converts affinely to 273.15 K");
+
+let gbps_to_mbps = ROUTER.call(TOOL, map{
+    mode: "convert_unit",
+    value: 2.5,
+    from_unit: "Gbps",
+    to_unit: "Mbps"
+});
+expect(gbps_to_mbps.ok and gbps_to_mbps.value.ok and approx(gbps_to_mbps.value.value, 2500.0),
+    "2.5 Gbps converts to 2500 Mbps");
+
+let tib_to_gib = ROUTER.call(TOOL, map{
+    mode: "convert_unit",
+    value: 2,
+    from_unit: "TiB",
+    to_unit: "GiB"
+});
+expect(tib_to_gib.ok and tib_to_gib.value.ok and approx(tib_to_gib.value.value, 2048.0),
+    "2 TiB converts to 2048 GiB");
+
+let keur_to_eur = ROUTER.call(TOOL, map{
+    mode: "convert_unit",
+    value: 2.5,
+    from_unit: "kEUR",
+    to_unit: "EUR"
+});
+expect(keur_to_eur.ok and keur_to_eur.value.ok and approx(keur_to_eur.value.value, 2500.0) and keur_to_eur.value.dim_unicode == "[EUR]",
+    "2.5 kEUR converts coherently to 2500 EUR in [EUR] dimension");
+
+let bad_conv = ROUTER.call(TOOL, map{
+    mode: "convert_unit",
+    value: 10,
+    from_unit: "m",
+    to_unit: "s"
+});
+expect(bad_conv.ok and bad_conv.value.ok == false,
+    "incompatible unit conversion m -> s returns ok == false without crashing");
+
+// 6. Negative MCP schema & router validation
+let unknown_prop = MCP.handle(map{
+    jsonrpc: "2.0",
+    id: 50,
+    method: "tools/call",
+    params: map{
+        name: TOOL,
+        arguments: map{ expr: "x^2", bogus_field: 1 }
+    }
+});
+expect(unknown_prop.value.error.code == -32602, "MCP schema rejects unknown property bogus_field");
+
+let bad_mode = MCP.handle(map{
+    jsonrpc: "2.0",
+    id: 51,
+    method: "tools/call",
+    params: map{
+        name: TOOL,
+        arguments: map{ mode: "not_a_mode", expr: "x^2" }
+    }
+});
+expect(bad_mode.value.error.code == -32602, "MCP schema rejects invalid mode enum");
+
+print "pb_mcp_universal_math_concept_si_card_test_pass checks=" + str(checks);

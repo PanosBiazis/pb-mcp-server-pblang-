@@ -2,6 +2,11 @@
 
 This project uses named source snapshots so a checkout can be reproduced and compared without replacing a working installation.
 
+## `v0.3.0` · 2026-11-13 (`PBLang v2.6.0` Universal Math Concept Cards, 9D SI/Currency/Bit Dimensional Analysis & Buckingham Pi)
+
+- **New deterministic offline MCP tool (`pblang_universal_math_concept_and_si_card`):** Added `src/math_concept_si_tools.sapp` wired into `src/catalog.sapp`, `src/router.sapp`, `src/functional_registry.sapp`, and `main.sapp` `selftest`, exposing `concept_card` (compact JSON default + optional `<svg>`), `si_dimensions` (9D SI + `EUR`/`USD`/`GBP` + `bit`/`B`/`KiB`/`MiB`/`GiB`/`TiB`/`Gbps`), `buckingham_pi` (exact rational dimensionless $\Pi$ groups), and `convert_unit` (including affine `degC`/`degF`/`K`).
+- **Sovereign runtime & lockfile upgrade:** Upgraded `stdlib` lock digest to `PBLang v2.6.0`, added sovereign runtime relative package fallback in `src/content_signal_tools.sapp` and `src/desktop_stream.sapp`, and bumped package/MCP `serverInfo` version to `0.3.0`.
+
 ## `v0.2.0` · 2026-11-06 (Full de-embedding from `pblang` `v1.3.0` & reconciliation)
 
 - **Consolidated standalone repository:** Reconciled all `src/*.sapp` handlers and migrated the remaining `pb_mcp_*` semantics tests (`pb_mcp_http_admission_test.sapp`, `pb_mcp_selftest_test.sapp`, `pb_mcp_server_cors_test.sapp`, `pb_mcp_web_ssrf_test.sapp`) and documentation out of `pblang` (`v1.3.0`).

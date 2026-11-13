@@ -6,6 +6,15 @@
 [Documentation](docs) · [Examples](examples) · [Tests](tests) · [Release guide](RELEASES.md) · [Releases](https://github.com/PanosBiazis/pb-mcp-server-pblang-/releases)
 <!-- repository-navigation:end -->
 
+## `v0.3.0` — Universal 10-Domain Math Concept Cards, Symbolic 9D SI + Currency + Information Dimensional Analysis & Exact Buckingham Pi (`PBLang v2.6.0`)
+
+`pb-mcp-server` **`v0.3.0`** integrates **`PBLang v2.6.0`** (`stdlib:mathematics.sapp`) and exposes the deterministic, 100% offline MCP tool **`pblang_universal_math_concept_and_si_card`** (`src/math_concept_si_tools.sapp`):
+
+- **`mode: "concept_card"`** *(default)* — Universal 10-Domain Interactive Math Concept Card analyzer (`function_1d`, `equation_inequality`, `linear_algebra`, `statistics`, `calculus_ode`, `probability`, `complex_analysis`, `discrete_number_theory`, `geometry_vectors`, `dimensional_si`). Returns compact structured JSON by default (`include_svg: false`) to prevent context bloat, and renders a self-contained publication-grade `<svg>` when `include_svg: true`.
+- **`mode: "si_dimensions"`** — Symbolic 9D SI (`kg`, `m`, `s`, `A`, `K`, `mol`, `cd`) + Currency (`EUR`/`USD`/`GBP`) + Information (`bit`/`B`/`KiB`/`MiB`/`GiB`/`TiB`/`bps`/`Mbps`/`Gbps`) dimensional consistency checker, coherent SI evaluator, and unit-invariance auditor.
+- **`mode: "buckingham_pi"`** — Exact rational Gaussian-elimination Buckingham $\Pi$ dimensionless group solver (e.g. Reynolds number $\mathrm{Re}$, aerodynamic drag coefficient $C_D$) from `buckingham_vars: [{ name, unit }]`.
+- **`mode: "convert_unit"`** — Coherent and affine (`degC` $\leftrightarrow$ `degF` $\leftrightarrow$ `K`, `EUR` $\leftrightarrow$ `USD`, `GiB` $\leftrightarrow$ `MiB`, `Gbps` $\leftrightarrow$ `B/s`) unit converter with exact dimensional verification.
+
 ## Inert browser document review and multi-step literal table transform pipeline
 
 Offline source 0.32.0 adds `browser_document_review` (inert `<article>` HTML import/export, canonical `pblang-browser-document` validation, and CSP-locked standalone page rendering via `stdlib:browser_document.sapp`) and `data_table_transform` (`1..16` step atomic pipeline of `trim`, `deduplicate`, `filter`, `select`, and `sort` over a `1..32` by `1..8` literal Sheet via `stdlib:table_transform.sapp`). See [the browser document contract](docs/BROWSER_DOCUMENT_REVIEW.md), [the table transform contract](docs/TABLE_TRANSFORM.md), and examples ([browser_document_review.sapp](examples/browser_document_review.sapp), [table_transform.sapp](examples/table_transform.sapp)).
