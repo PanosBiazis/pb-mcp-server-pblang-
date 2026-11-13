@@ -1,0 +1,376 @@
+// Comprehensive unit & MCP JSON-RPC protocol verification for
+// `pblang_formal_prover_cad_and_hpc` (PBLang v2.7.0 integration, pb-mcp-server v0.4.0).
+// Runs 100% locally offline (zero servers, zero SSH).
+
+let ROUTER = import("src/router.sapp");
+let MCP = import("src/mcp_protocol.sapp");
+let FUNCTIONAL = import("src/functional_registry.sapp");
+let JSON = import("stdlib:json.sapp");
+let MATH = import("stdlib:mathematics.sapp");
+
+let TOOL = "pblang_formal_prover_cad_and_hpc";
+let checks = 0;
+
+fn expect(cond, msg) {
+    if not cond {
+        throw "FAIL [pb_mcp_formal_prover_cad_hpc_test]: " + msg;
+    }
+    checks = checks + 1;
+}
+
+fn approx(a, b, tol = 1e-8) {
+    return type(a) == "number" and type(b) == "number" and num_abs(a - b) <= tol;
+}
+
+fn main() {
+    // 1. Server version, functional classification, multi-user safety & MCP tools/list discovery
+    let init = MCP.handle(map{
+        jsonrpc: "2.0",
+        id: 1,
+        method: "initialize",
+        params: map{
+            protocolVersion: "2025-06-18",
+            capabilities: map{},
+            clientInfo: map{ name: "formal-hpc-test", version: "1.0" }
+        }
+    });
+    expect(init.kind == "response" and init.value.result.serverInfo.version == "0.4.0",
+        "MCP initialize reports serverInfo.version == 0.4.0");
+
+    let fclass = FUNCTIONAL.classify(TOOL, true);
+    expect(fclass.status == "complete" and fclass.public_mcp == true,
+        "functional registry classifies pblang_formal_prover_cad_and_hpc as complete and public_mcp");
+    expect(ROUTER.multi_user_available(TOOL) == true,
+        "router marks deterministic pure formal/HPC tool as stateless multi-user safe");
+
+    let found_tool = nil;
+    let cursor = "0";
+    let done = false;
+    let pages = 0;
+    while not done and pages < 12 {
+        let page = MCP.handle(map{
+            jsonrpc: "2.0",
+            id: 10 + pages,
+            method: "tools/list",
+            params: map{ cursor: cursor }
+        });
+        let tools = page.value.result.tools;
+        for i len(tools) {
+            if tools[i].name == TOOL {
+                found_tool = tools[i];
+            }
+        }
+        let nxt = try page.value.result.nextCursor catch nil;
+        if nxt == nil { done = true; } else { cursor = nxt; }
+        pages = pages + 1;
+    }
+    expect(found_tool != nil, "tools/list publishes pblang_formal_prover_cad_and_hpc");
+    expect(found_tool.annotations.readOnlyHint == true and
+           found_tool.annotations.destructiveHint == false and
+           found_tool.annotations.openWorldHint == false,
+        "MCP tool annotations advertise pure offline read-only behavior");
+    expect(found_tool._meta["pblang/functionalStatus"] == "complete",
+        "MCP _meta reports complete functionalStatus");
+
+    // 2. Mode 1: `cad` — Tarski-Collins-Hong RCF decision & open quantifier elimination
+    let cad_amgm = MCP.handle(map{
+        jsonrpc: "2.0",
+        id: 20,
+        method: "tools/call",
+        params: map{
+            name: TOOL,
+            arguments: map{
+                mode: "cad",
+                formula: "forall a, forall b, a^2 + b^2 >= 2*a*b"
+            }
+        }
+    });
+    expect(cad_amgm.kind == "response" and cad_amgm.value.result.isError == false,
+        "MCP tools/call succeeds for closed CAD AM-GM decision");
+    let amgm_res = cad_amgm.value.result.structuredContent;
+    expect(amgm_res.ok and amgm_res.decidable and amgm_res.truth == true and amgm_res.proved == true,
+        "CAD proves forall a, b: a^2 + b^2 >= 2*a*b over R");
+
+    let cad_false = ROUTER.call(TOOL, map{
+        mode: "cad",
+        formula: "forall x: x^2 + 1 == 0"
+    });
+    expect(cad_false.ok and cad_false.value.ok and cad_false.value.truth == false and cad_false.value.proved == false,
+        "CAD refutes false universal real polynomial sentence");
+
+    let cad_qe = MCP.handle(map{
+        jsonrpc: "2.0",
+        id: 21,
+        method: "tools/call",
+        params: map{
+            name: TOOL,
+            arguments: map{
+                mode: "cad",
+                formula: "exists x, x^2 + b*x + c == 0",
+                vars: ["b", "c"]
+            }
+        }
+    });
+    expect(cad_qe.value.result.isError == false, "MCP tools/call succeeds for open quadratic CAD QE");
+    let qe_res = cad_qe.value.result.structuredContent;
+    expect(qe_res.ok and type(qe_res.eliminated_formula) == "string" and len(qe_res.eliminated_formula) > 0,
+        "CAD quantifier elimination returns non-empty quantifier-free discriminant formula");
+    expect(str_contains(qe_res.eliminated_formula, "b") and str_contains(qe_res.eliminated_formula, "c"),
+        "eliminated quadratic formula references parameters b and c");
+
+    // 3. Mode 2: `presburger` — Cooper exact quantifier elimination & decision over Z
+    let frob_true = MCP.handle(map{
+        jsonrpc: "2.0",
+        id: 30,
+        method: "tools/call",
+        params: map{
+            name: TOOL,
+            arguments: map{
+                mode: "presburger",
+                formula: "forall n >= 8: exists a >= 0: exists b >= 0: 3*a + 5*b == n"
+            }
+        }
+    });
+    expect(frob_true.value.result.isError == false and frob_true.value.result.structuredContent.truth == true,
+        "Cooper Presburger proves Frobenius coin bound n >= 8 for (3, 5)");
+
+    let frob_false = ROUTER.call(TOOL, map{
+        mode: "presburger",
+        formula: "exists a >= 0: exists b >= 0: 3*a + 5*b == 7"
+    });
+    expect(frob_false.ok and frob_false.value.ok and frob_false.value.truth == false,
+        "Cooper Presburger refutes 3*a + 5*b == 7 over Z_{>=0}");
+
+    let pres_even = ROUTER.call(TOOL, map{
+        mode: "presburger",
+        formula: "exists k: x == 2*k"
+    });
+    expect(pres_even.ok and pres_even.value.ok and str_contains(str(pres_even.value.eliminated_formula), "divides"),
+        "Cooper Presburger eliminates exists k: x == 2*k into exact divisibility predicate");
+
+    // 4. Mode 3: `cic_prove` — Lean-4-class De Bruijn CIC proof kernel & 37-theorem PBLib
+    let cic_lib = MCP.handle(map{
+        jsonrpc: "2.0",
+        id: 40,
+        method: "tools/call",
+        params: map{
+            name: TOOL,
+            arguments: map{
+                mode: "cic_prove",
+                goal: "--library"
+            }
+        }
+    });
+    expect(cic_lib.value.result.isError == false, "MCP tools/call succeeds for cic_prove --library");
+    let lib_res = cic_lib.value.result.structuredContent;
+    expect(lib_res.ok and lib_res.theorem_count == 37 and lib_res.sorry_count == 0 and lib_res.all_kernel_verified == true,
+        "PBLib verifies all 37 standard theorems in the De Bruijn CIC kernel with 0 sorry axioms");
+    expect(lib_res.constructive_count == 36 and lib_res.classical_count == 1,
+        "PBLib constructive/classical split is 36 constructive + 1 classical");
+
+    let cic_lookup = ROUTER.call(TOOL, map{
+        mode: "cic_prove",
+        goal: "Nat.mul_comm"
+    });
+    expect(cic_lookup.ok and cic_lookup.value.ok and cic_lookup.value.kernel_verified == true and
+           cic_lookup.value.constructive == true and len(cic_lookup.value.axioms_used) == 0,
+        "Nat.mul_comm resolves in PBLib as constructive and axiom-free");
+
+    let cic_and_comm = MCP.handle(map{
+        jsonrpc: "2.0",
+        id: 41,
+        method: "tools/call",
+        params: map{
+            name: TOOL,
+            arguments: map{
+                mode: "cic_prove",
+                goal: "forall (P Q : Prop), And P Q -> And Q P",
+                tactics: ["intros P Q h", "cases h with hp hq", "split", "exact hq", "exact hp"]
+            }
+        }
+    });
+    expect(cic_and_comm.value.result.isError == false, "MCP tools/call succeeds for CIC And-commutativity tactic proof");
+    let and_res = cic_and_comm.value.result.structuredContent;
+    expect(and_res.ok and and_res.verified == true and and_res.kernel_verified == true and and_res.sorry_count == 0,
+        "De Bruijn CIC kernel verifies interactive tactic proof of And P Q -> And Q P");
+
+    let cic_semi = ROUTER.call(TOOL, map{
+        mode: "cic_prove",
+        goal: "forall (P Q : Prop), P -> Q -> P",
+        tactics: "intros P Q hp hq; exact hp"
+    });
+    expect(cic_semi.ok and cic_semi.value.ok and cic_semi.value.kernel_verified == true,
+        "CIC prover accepts semicolon-separated tactic string script");
+
+    let cic_soundness = ROUTER.call(TOOL, map{
+        mode: "cic_prove",
+        goal: "forall (P Q : Prop), P -> Q",
+        tactics: ["intros P Q hp", "exact hp"]
+    });
+    expect(cic_soundness.ok and cic_soundness.value.ok == false and cic_soundness.value.verified == false,
+        "CIC kernel rejects unsound proof of P -> Q without crashing");
+
+    // 5. Mode 4: `diophantine_lll` — Local obstruction over Z/mZ, LLL reduction & exact Q-bar minpoly
+    let dioph_obs = MCP.handle(map{
+        jsonrpc: "2.0",
+        id: 50,
+        method: "tools/call",
+        params: map{
+            name: TOOL,
+            arguments: map{
+                mode: "diophantine_lll",
+                equation: "x^2 + y^2 - 3 == 0"
+            }
+        }
+    });
+    expect(dioph_obs.value.result.isError == false, "MCP tools/call succeeds for Diophantine obstruction audit");
+    let obs_res = dioph_obs.value.result.structuredContent;
+    expect(obs_res.ok and obs_res.has_local_obstruction == true and obs_res.status == "proved_no_integer_solution",
+        "Hasse-Minkowski / Hensel local audit proves x^2 + y^2 - 3 == 0 has no integer solution");
+
+    let dioph_wit = ROUTER.call(TOOL, map{
+        mode: "diophantine_lll",
+        equation: "x^2 + y^2 - 5 == 0"
+    });
+    expect(dioph_wit.ok and dioph_wit.value.ok and dioph_wit.value.has_local_obstruction == false and dioph_wit.value.witness != nil,
+        "Diophantine audit finds integer witness for x^2 + y^2 - 5 == 0");
+
+    let lll_rel = ROUTER.call(TOOL, map{
+        mode: "diophantine_lll",
+        values: [1.0, 1.4142135623730951, 2.0]
+    });
+    expect(lll_rel.ok and lll_rel.value.ok and lll_rel.value.found == true and lll_rel.value.residual < 1e-9,
+        "LLL recovers exact integer relation for [1, sqrt(2), 2]");
+
+    let lll_basis = ROUTER.call(TOOL, map{
+        mode: "diophantine_lll",
+        values: [[1, 1], [1, 0]]
+    });
+    expect(lll_basis.ok and lll_basis.value.ok and lll_basis.value.lovasz_verified == true and lll_basis.value.is_lll_reduced == true,
+        "LLL 2D lattice basis reduction satisfies Lovasz condition");
+
+    let minpoly_qbar = MCP.handle(map{
+        jsonrpc: "2.0",
+        id: 51,
+        method: "tools/call",
+        params: map{
+            name: TOOL,
+            arguments: map{
+                mode: "diophantine_lll",
+                expr: "sqrt(2) + sqrt(3)"
+            }
+        }
+    });
+    expect(minpoly_qbar.value.result.isError == false, "MCP tools/call succeeds for algebraic minimal polynomial");
+    let mp_res = minpoly_qbar.value.result.structuredContent;
+    expect(mp_res.ok and mp_res.degree == 4 and mp_res.exact_algebraic_verified == true,
+        "exact Q-bar resultant recovers degree-4 minimal polynomial for sqrt(2) + sqrt(3)");
+    expect(mp_res.coeffs_asc[0] == 1 and mp_res.coeffs_asc[1] == 0 and mp_res.coeffs_asc[2] == -10 and
+           mp_res.coeffs_asc[3] == 0 and mp_res.coeffs_asc[4] == 1,
+        "minimal polynomial of sqrt(2) + sqrt(3) is x^4 - 10x^2 + 1");
+
+    // 6. Mode 5: `handwriting_ocr` — Offline 154D MLP Neural Handwritten 2D Math OCR + CAS
+    let ocr_synth = MCP.handle(map{
+        jsonrpc: "2.0",
+        id: 60,
+        method: "tools/call",
+        params: map{
+            name: TOOL,
+            arguments: map{
+                mode: "handwriting_ocr",
+                synthesize_expr: "2x + 3 = 11",
+                seed: 42
+            }
+        }
+    });
+    expect(ocr_synth.value.result.isError == false, "MCP tools/call succeeds for handwriting_ocr synthesize_expr");
+    let ocr_res = ocr_synth.value.result.structuredContent;
+    expect(ocr_res.ok and ocr_res.feature_dim == 154 and ocr_res.num_classes == 26,
+        "154D MLP 26-class neural OCR engine executes offline");
+    expect(ocr_res.exact_roundtrip_match == true and ocr_res.mean_confidence > 0.85,
+        "handwritten '2x + 3 = 11' roundtrips cleanly with high symbol confidence");
+    expect(str_contains(str(ocr_res.cas_solution), "4"),
+        "symbolic CAS solves recognized handwritten equation 2x + 3 = 11 -> x = 4");
+
+    let sample_hw = MATH.handwriting().render_handwritten_expression_bitmap("x + 5 = 9", 7, nil);
+    let ocr_strokes = ROUTER.call(TOOL, map{
+        mode: "handwriting_ocr",
+        strokes: sample_hw.strokes,
+        width: sample_hw.width,
+        height: sample_hw.height
+    });
+    expect(ocr_strokes.ok and ocr_strokes.value.ok and str_contains(str(ocr_strokes.value.cas_solution), "4"),
+        "handwriting_ocr recognizes polyline strokes for x + 5 = 9 and solves x = 4");
+
+    let ocr_bmp_json = ROUTER.call(TOOL, map{
+        mode: "handwriting_ocr",
+        bitmap: JSON.stringify(sample_hw.bitmap)
+    });
+    expect(ocr_bmp_json.ok and ocr_bmp_json.value.ok and str_contains(str(ocr_bmp_json.value.cas_solution), "4"),
+        "handwriting_ocr accepts JSON-serialized 2D bitmap and solves x = 4");
+
+    // 7. Mode 6: `hpc_pde` — Local C99 SIMD + Multi-Core + OpenCL device probe & 2D/3D Poisson solver
+    let hpc_2d = MCP.handle(map{
+        jsonrpc: "2.0",
+        id: 70,
+        method: "tools/call",
+        params: map{
+            name: TOOL,
+            arguments: map{
+                mode: "hpc_pde",
+                nx: 64,
+                ny: 64,
+                nz: 1,
+                tol: 1e-8
+            }
+        }
+    });
+    expect(hpc_2d.value.result.isError == false, "MCP tools/call succeeds for 2D Poisson MG-PCG solver");
+    let pde2_res = hpc_2d.value.result.structuredContent;
+    expect(pde2_res.ok and pde2_res.execution_policy == "local_workstation_only_zero_servers",
+        "hpc_pde enforces local_workstation_only_zero_servers policy");
+    expect(pde2_res.dimension == 2 and pde2_res.dof == 4096 and pde2_res.relative_residual <= 1e-8,
+        "2D 64x64 Poisson converges below 1e-8 relative residual");
+    expect(pde2_res.threads_used >= 1 and pde2_res.device_probe != nil,
+        "hpc_pde returns native CPU/OpenCL hardware probe and thread count");
+
+    let hpc_3d = ROUTER.call(TOOL, map{
+        mode: "hpc_pde",
+        nx: 16,
+        ny: 16,
+        nz: 16,
+        tol: 1e-8
+    });
+    expect(hpc_3d.ok and hpc_3d.value.ok and hpc_3d.value.dimension == 3 and
+           hpc_3d.value.dof == 4096 and hpc_3d.value.relative_residual <= 1e-8 and hpc_3d.value.u_max > 0.0,
+        "3D 16x16x16 Poisson converges below 1e-8 relative residual");
+
+    // 8. Negative MCP schema & router validation
+    let unknown_prop = MCP.handle(map{
+        jsonrpc: "2.0",
+        id: 80,
+        method: "tools/call",
+        params: map{
+            name: TOOL,
+            arguments: map{ mode: "cad", formula: "x == 0", bogus_field: 1 }
+        }
+    });
+    expect(unknown_prop.value.error.code == -32602,
+        "MCP schema rejects unknown property bogus_field with -32602");
+
+    let bad_mode = MCP.handle(map{
+        jsonrpc: "2.0",
+        id: 81,
+        method: "tools/call",
+        params: map{
+            name: TOOL,
+            arguments: map{ mode: "remote_ssh_cluster", formula: "x == 0" }
+        }
+    });
+    expect(bad_mode.value.error.code == -32602,
+        "MCP schema rejects invalid mode enum with -32602");
+
+    print "pb_mcp_formal_prover_cad_hpc_test_pass checks=" + str(checks);
+}
+
+main();

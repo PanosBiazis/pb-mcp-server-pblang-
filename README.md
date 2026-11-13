@@ -6,6 +6,17 @@
 [Documentation](docs) · [Examples](examples) · [Tests](tests) · [Release guide](RELEASES.md) · [Releases](https://github.com/PanosBiazis/pb-mcp-server-pblang-/releases)
 <!-- repository-navigation:end -->
 
+## `v0.4.0` — Tarski CAD, Cooper Presburger, Lean-4-Class CIC Proof Kernel, Neural Handwritten 2D Math OCR & Native SIMD/OpenCL HPC (`PBLang v2.7.0`)
+
+`pb-mcp-server` **`v0.4.0`** upgrades to **`PBLang v2.7.0`** (`stdlib:mathematics.sapp`) and exposes the deterministic, 100% offline Sovereign MCP tool **`pblang_formal_prover_cad_and_hpc`** (`src/formal_prover_cad_hpc_tools.sapp`) with zero network, cloud, or SSH effects:
+
+- **`mode: "cad"`** — Tarski–Collins–Hong Cylindrical Algebraic Decomposition quantifier elimination and decision over $\mathbb{R}$ (`formula`, optional `vars`) via exact Subresultant PRS & Sturm-D5 isolation.
+- **`mode: "presburger"`** — Cooper's exact quantifier elimination and decision over $\mathbb{Z}$ (`formula`, optional `vars`) with divisibility certificates and witnesses.
+- **`mode: "cic_prove"`** — Lean-4-class De Bruijn Calculus of Inductive Constructions (`CIC`) dependent type kernel proof verification (`goal` or standard library theorem name, optional `tactics` array or `;`-delimited script, or `"--library"` returning the 37-theorem `PBLib` summary with `sorry_count == 0`).
+- **`mode: "diophantine_lll"`** — Diophantine local Hasse–Minkowski / Hensel modular obstruction audit (`equation`) and exact-rational `LLL` integer relation / $\overline{\mathbb{Q}}$ algebraic minimal polynomial recovery (`values` or `expr`).
+- **`mode: "handwriting_ocr"`** — Offline 154D MLP Neural Handwritten 2D Math OCR (`bitmap`, `strokes`, or `synthesize_expr` freehand roundtrip) with automatic step-by-step symbolic CAS solution.
+- **`mode: "hpc_pde"`** — Local workstation C99 SIMD (`AVX-512`/`AVX2`/`SSE2`) + Multi-Core + OpenCL GPU device probe and 2D/3D MG-PCG Poisson PDE solver (`nx`, `ny`, `nz`, `tol`).
+
 ## `v0.3.0` — Universal 10-Domain Math Concept Cards, Symbolic 9D SI + Currency + Information Dimensional Analysis & Exact Buckingham Pi (`PBLang v2.6.0`)
 
 `pb-mcp-server` **`v0.3.0`** integrates **`PBLang v2.6.0`** (`stdlib:mathematics.sapp`) and exposes the deterministic, 100% offline MCP tool **`pblang_universal_math_concept_and_si_card`** (`src/math_concept_si_tools.sapp`):

@@ -2,6 +2,11 @@
 
 This project uses named source snapshots so a checkout can be reproduced and compared without replacing a working installation.
 
+## `v0.4.0` · 2026-11-13 (`PBLang v2.7.0` Tarski CAD, Cooper Presburger, Lean-4 CIC Proof Kernel, Neural Handwritten Math OCR & Native SIMD/OpenCL HPC)
+
+- **New deterministic offline Sovereign MCP tool (`pblang_formal_prover_cad_and_hpc`):** Added `src/formal_prover_cad_hpc_tools.sapp` wired into `src/catalog.sapp`, `src/router.sapp`, `src/functional_registry.sapp`, and `main.sapp` `selftest`, exposing `cad` (Tarski–Collins–Hong RCF quantifier elimination & decision), `presburger` (Cooper exact $\mathbb{Z}$ quantifier elimination), `cic_prove` (Lean-4-class De Bruijn `CIC` dependent type kernel & 37-theorem `PBLib` with `sorry_count == 0`), `diophantine_lll` (local modular/Hensel obstruction & `LLL`/$\overline{\mathbb{Q}}$ minimal polynomials), `handwriting_ocr` (154D MLP handwritten 2D math OCR + symbolic CAS), and `hpc_pde` (local C99 SIMD + Multi-Core + OpenCL 2D/3D MG-PCG Poisson solver).
+- **Sovereign runtime & lockfile upgrade:** Upgraded `stdlib` portable `pblang-package-tree-v2` lock digest to `PBLang v2.7.0` and bumped package/MCP `serverInfo` version from `0.3.0` to `0.4.0`.
+
 ## `v0.3.0` · 2026-11-13 (`PBLang v2.6.0` Universal Math Concept Cards, 9D SI/Currency/Bit Dimensional Analysis & Buckingham Pi)
 
 - **New deterministic offline MCP tool (`pblang_universal_math_concept_and_si_card`):** Added `src/math_concept_si_tools.sapp` wired into `src/catalog.sapp`, `src/router.sapp`, `src/functional_registry.sapp`, and `main.sapp` `selftest`, exposing `concept_card` (compact JSON default + optional `<svg>`), `si_dimensions` (9D SI + `EUR`/`USD`/`GBP` + `bit`/`B`/`KiB`/`MiB`/`GiB`/`TiB`/`Gbps`), `buckingham_pi` (exact rational dimensionless $\Pi$ groups), and `convert_unit` (including affine `degC`/`degF`/`K`).

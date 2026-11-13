@@ -1,0 +1,1183 @@
+// src/formal_prover_cad_hpc_tools.sapp
+// Deterministic, 100% offline Sovereign MCP tool `pblang_formal_prover_cad_and_hpc`
+// powered by PBLang v2.7.0 `stdlib:mathematics.sapp` (zero servers, zero SSH):
+//   - `cad`: Tarski-Collins-Hong Cylindrical Algebraic Decomposition quantifier elimination & decision over R
+//   - `presburger`: Cooper exact quantifier elimination & decision over Z
+//   - `cic_prove`: Lean-4-class De Bruijn CIC dependent type kernel proof verification & 37-theorem PBLib
+//   - `diophantine_lll`: Diophantine local obstruction audit over Z/mZ & LLL integer relation / algebraic minimal polynomial
+//   - `handwriting_ocr`: Offline 154D MLP Neural Handwritten 2D Math OCR + automatic symbolic CAS solution
+//   - `hpc_pde`: Native C99 SIMD + Multi-Core + OpenCL GPU device probe & 2D/3D MG-PCG Poisson PDE solver
+
+let JSON = import("stdlib:json.sapp");
+let _math_cache = map{};
+
+fn _math() {
+    if not map_has(_math_cache, "mod") {
+        _math_cache["mod"] = import("stdlib:mathematics.sapp");
+    }
+    return _math_cache["mod"];
+}
+
+let TOOL_NAME = "pblang_formal_prover_cad_and_hpc";
+let MAX_FORMULA_CHARS = 16384;
+let MAX_BITMAP_JSON_CHARS = 262144;
+let MAX_PDE_DOF = 2000000;
+
+fn _allowed_keys(args) {
+    if type(args) != "map" {
+        throw TOOL_NAME + ": arguments must be an object";
+    }
+    let allowed = [
+        "mode",
+        "formula", "vars",
+        "goal", "tactics", "univ_params",
+        "equation", "values", "expr", "degree", "search_bound",
+        "bitmap", "strokes", "synthesize_expr", "seed", "width", "height",
+        "nx", "ny", "nz", "tol", "max_iter"
+    ];
+    let ks = map_keys(args);
+    for i len(ks) {
+        let k = ks[i];
+        let ok = false;
+        for j len(allowed) {
+            if k == allowed[j] { ok = true; }
+        }
+        if not ok {
+            throw TOOL_NAME + ": unknown argument '" + str(k) + "'";
+        }
+    }
+}
+
+fn _is_ident_char(ch) {
+    return (ch >= "a" and ch <= "z") or (ch >= "A" and ch <= "Z") or (ch >= "0" and ch <= "9") or ch == "_";
+}
+
+fn _is_alpha_start(ch) {
+    return (ch >= "a" and ch <= "z") or (ch >= "A" and ch <= "Z") or ch == "_";
+}
+
+fn _skip_ws(s, i) {
+    let n = len(s);
+    while i < n {
+        let ch = str_slice(s, i, i + 1);
+        if ch == " " or ch == "\t" or ch == "\n" or ch == "\r" {
+            i = i + 1;
+        } else {
+            return i;
+        }
+    }
+    return i;
+}
+
+fn _read_ident(s, i) {
+    let n = len(s);
+    if i >= n or not _is_alpha_start(str_slice(s, i, i + 1)) {
+        return nil;
+    }
+    let j = i + 1;
+    while j < n and _is_ident_char(str_slice(s, j, j + 1)) {
+        j = j + 1;
+    }
+    return map{ word: str_slice(s, i, j), next: j };
+}
+
+fn _is_fol_keyword(w) {
+    return w == "forall" or w == "exists" or w == "and" or w == "or" or w == "not" or w == "true" or w == "false";
+}
+
+// Rewrites Lean/Coq-style quantifier commas (`forall x, P(x)` / `forall a, forall b, ...`)
+// into `forall x: P(x)` while preserving multi-variable lists (`forall a, b: P(a, b)`).
+fn _normalize_lean_fol_commas(raw_formula) {
+    let s = str(raw_formula);
+    s = str_replace_all(s, "∀", " forall ");
+    s = str_replace_all(s, "∃", " exists ");
+    let n = len(s);
+    let out = "";
+    let i = 0;
+    let in_quant_header = false;
+
+    while i < n {
+        let id_tok = _read_ident(s, i);
+        if id_tok != nil {
+            let w = id_tok.word;
+            out = out + w;
+            i = id_tok.next;
+            if w == "forall" or w == "exists" {
+                in_quant_header = true;
+            }
+        } else {
+            let ch = str_slice(s, i, i + 1);
+            if in_quant_header and (ch == ":" or ch == ".") {
+                in_quant_header = false;
+                out = out + ch;
+                i = i + 1;
+            } elif in_quant_header and ch == "," {
+                // Keep `,` only if followed by `<var_id>` and then `,`, `:`, `.`, or a guard (`>=`, `<=`, `>`, `<`)
+                let k = _skip_ws(s, i + 1);
+                let nxt_id = _read_ident(s, k);
+                let keep_comma = false;
+                if nxt_id != nil and not _is_fol_keyword(nxt_id.word) {
+                    let after_id = _skip_ws(s, nxt_id.next);
+                    if after_id < n {
+                        let c2 = str_slice(s, after_id, after_id + 1);
+                        if c2 == "," or c2 == ":" or c2 == "." {
+                            keep_comma = true;
+                        }
+                    }
+                }
+                if keep_comma {
+                    out = out + ",";
+                } else {
+                    out = out + ":";
+                    in_quant_header = false;
+                }
+                i = i + 1;
+            } else {
+                out = out + ch;
+                i = i + 1;
+            }
+        }
+    }
+    return out;
+}
+
+fn _parse_fol_flexible(dec, raw_formula) {
+    let f1 = try dec.parse_first_order_formula(raw_formula) catch nil;
+    if f1 != nil {
+        return map{ formula_str: raw_formula, ast: f1 };
+    }
+    let norm = _normalize_lean_fol_commas(raw_formula);
+    let f2 = dec.parse_first_order_formula(norm);
+    return map{ formula_str: norm, ast: f2 };
+}
+
+fn _extract_vars_arg(args) {
+    if not map_has(args, "vars") or args["vars"] == nil {
+        return nil;
+    }
+    if type(args["vars"]) != "array" {
+        throw TOOL_NAME + ": 'vars' must be an array of variable names";
+    }
+    let out = [];
+    for i len(args["vars"]) {
+        let v = str_trim(str(args["vars"][i]));
+        if v == "" {
+            throw TOOL_NAME + ": 'vars' entries must be non-empty strings";
+        }
+        out[len(out)] = v;
+    }
+    return out;
+}
+
+fn _require_formula(args, mode_name) {
+    let f = "";
+    if map_has(args, "formula") and type(args["formula"]) == "string" {
+        f = str_trim(args["formula"]);
+    } elif map_has(args, "expr") and type(args["expr"]) == "string" {
+        f = str_trim(args["expr"]);
+    }
+    if f == "" {
+        throw TOOL_NAME + ": mode '" + mode_name + "' requires a non-empty 'formula'";
+    }
+    return f;
+}
+
+// ── Mode 1: `cad` (Tarski–Collins–Hong Real Closed Field CAD QE & Decision) ──
+
+fn _handle_cad(args) {
+    let raw_formula = _require_formula(args, "cad");
+    let vars_arg = _extract_vars_arg(args);
+    let M = _math();
+    let dec = M.decidable();
+    let parsed = _parse_fol_flexible(dec, raw_formula);
+    let eff_formula = parsed.formula_str;
+    let detected_free = dec.formula_free_vars(parsed.ast);
+
+    let r = nil;
+    if (vars_arg != nil and len(vars_arg) > 0) or len(detected_free) > 0 {
+        r = M.quantifier_eliminate_real(eff_formula, vars_arg);
+    } else {
+        r = M.cad_decide(eff_formula);
+    }
+
+    let truth_val = if map_has(r, "truth") { r["truth"] } else { nil };
+    return map{
+        ok: true,
+        mode: "cad",
+        formula: raw_formula,
+        normalized_formula: eff_formula,
+        decidable: if map_has(r, "decidable") { r["decidable"] } else { true },
+        theory: if map_has(r, "theory") { r["theory"] } else { "Tarski-Seidenberg Real Closed Field (CAD)" },
+        free_vars: if map_has(r, "free_vars") { r["free_vars"] } else { detected_free },
+        bound_vars: if map_has(r, "bound_vars") { r["bound_vars"] } else { [] },
+        eliminated_formula: if map_has(r, "eliminated_formula") { r["eliminated_formula"] } else { nil },
+        truth: truth_val,
+        truth_value: truth_val,
+        proved: if map_has(r, "proved") { r["proved"] } else { truth_val == true },
+        cell_count: if map_has(r, "cell_count") { r["cell_count"] } else { 0 },
+        leaf_cell_count: if map_has(r, "leaf_cell_count") { r["leaf_cell_count"] } else { 0 },
+        projection_levels: if map_has(r, "projection_levels") { r["projection_levels"] } else { [] },
+        witness_or_counterexample: if map_has(r, "witness_or_counterexample") { r["witness_or_counterexample"] } else { nil },
+        proof_certificate_el: if map_has(r, "proof_certificate_el") { r["proof_certificate_el"] } else { "" },
+        proof_certificate_en: if map_has(r, "proof_certificate_en") { r["proof_certificate_en"] } else { "" },
+        pblang_math_version: M.VERSION
+    };
+}
+
+// ── Mode 2: `presburger` (Cooper Exact Quantifier Elimination over Z) ────────
+
+fn _handle_presburger(args) {
+    let raw_formula = _require_formula(args, "presburger");
+    let vars_arg = _extract_vars_arg(args);
+    let M = _math();
+    let dec = M.decidable();
+    let parsed = _parse_fol_flexible(dec, raw_formula);
+    let eff_formula = parsed.formula_str;
+    let detected_free = dec.formula_free_vars(parsed.ast);
+
+    let r = nil;
+    if (vars_arg != nil and len(vars_arg) > 0) or len(detected_free) > 0 {
+        r = M.presburger_eliminate(eff_formula, vars_arg);
+    } else {
+        r = M.presburger_decide(eff_formula);
+    }
+
+    let truth_val = if map_has(r, "truth") { r["truth"] } else { nil };
+    return map{
+        ok: true,
+        mode: "presburger",
+        formula: raw_formula,
+        normalized_formula: eff_formula,
+        decidable: if map_has(r, "decidable") { r["decidable"] } else { true },
+        theory: if map_has(r, "theory") { r["theory"] } else { "Presburger Arithmetic (Cooper Quantifier Elimination over Z)" },
+        free_vars: if map_has(r, "free_vars") { r["free_vars"] } else { detected_free },
+        eliminated_formula: if map_has(r, "eliminated_formula") { r["eliminated_formula"] } else { nil },
+        truth: truth_val,
+        truth_value: truth_val,
+        witness: if map_has(r, "witness") { r["witness"] } else { nil },
+        counterexample: if map_has(r, "counterexample") { r["counterexample"] } else { nil },
+        witness_or_counterexample: if map_has(r, "witness_or_counterexample") { r["witness_or_counterexample"] } else { nil },
+        proof_certificate_el: if map_has(r, "proof_certificate_el") { r["proof_certificate_el"] } else { "" },
+        proof_certificate_en: if map_has(r, "proof_certificate_en") { r["proof_certificate_en"] } else { "" },
+        pblang_math_version: M.VERSION
+    };
+}
+
+// ── Mode 3: `cic_prove` (Lean-4-Class De Bruijn CIC Kernel & 37-Theorem PBLib) ──
+
+fn _split_words(s) {
+    let parts = str_split(str_trim(s), " ");
+    let out = [];
+    for i len(parts) {
+        let p = str_trim(parts[i]);
+        if p != "" { out[len(out)] = p; }
+    }
+    return out;
+}
+
+fn _compile_tactic_item(c_mod, raw_cmd) {
+    let s = str_trim(str(raw_cmd));
+    let words = _split_words(s);
+    if len(words) >= 3 and (words[0] == "cases" or words[0] == "induction") {
+        let target_var = words[1];
+        let names = [];
+        let start_idx = if words[2] == "with" { 3 } else { 2 };
+        let k = start_idx;
+        while k < len(words) {
+            names[len(names)] = words[k];
+            k = k + 1;
+        }
+        if words[0] == "cases" {
+            return c_mod.tac_cases(target_var, names);
+        }
+        return c_mod.tac_induction(target_var, names);
+    }
+    return s;
+}
+
+fn _parse_tactics_arg(c_mod, raw_tactics) {
+    if raw_tactics == nil { return nil; }
+    let raw_list = [];
+    if type(raw_tactics) == "string" {
+        let chunks = str_split(raw_tactics, ";");
+        for i len(chunks) {
+            let t = str_trim(chunks[i]);
+            if t != "" { raw_list[len(raw_list)] = t; }
+        }
+    } elif type(raw_tactics) == "array" {
+        for i len(raw_tactics) {
+            let t = str_trim(str(raw_tactics[i]));
+            if t != "" { raw_list[len(raw_list)] = t; }
+        }
+    } else {
+        throw TOOL_NAME + ": 'tactics' must be an array of strings or a semicolon-separated string";
+    }
+    if len(raw_list) == 0 { return nil; }
+    let compiled = [];
+    for j len(raw_list) {
+        compiled[len(compiled)] = _compile_tactic_item(c_mod, raw_list[j]);
+    }
+    return compiled;
+}
+
+fn _resolve_pblib_theorem_name(lib, raw_goal) {
+    let thms = lib["theorems"];
+    if map_has(thms, raw_goal) {
+        return raw_goal;
+    }
+    let dot_idx = str_index_of(raw_goal, ".");
+    if dot_idx >= 0 {
+        let suffix = str_slice(raw_goal, dot_idx + 1, len(raw_goal));
+        if map_has(thms, suffix) {
+            return suffix;
+        }
+    }
+    return nil;
+}
+
+fn _handle_cic_prove(args) {
+    let raw_goal = "";
+    if map_has(args, "goal") and type(args["goal"]) == "string" {
+        raw_goal = str_trim(args["goal"]);
+    } elif map_has(args, "formula") and type(args["formula"]) == "string" {
+        raw_goal = str_trim(args["formula"]);
+    } elif map_has(args, "expr") and type(args["expr"]) == "string" {
+        raw_goal = str_trim(args["expr"]);
+    }
+    if raw_goal == "" {
+        throw TOOL_NAME + ": mode 'cic_prove' requires non-empty 'goal' (proposition, PBLib theorem name, or '--library')";
+    }
+
+    let M = _math();
+    let c_mod = M.cic();
+    let lib = M.cic_standard_library(true);
+
+    if raw_goal == "--library" or raw_goal == "library" {
+        return map{
+            ok: true,
+            mode: "cic_prove",
+            submode: "library",
+            theorem_count: lib["theorem_count"],
+            sorry_count: lib["sorry_count"],
+            constructive_count: lib["constructive_count"],
+            classical_count: lib["classical_count"],
+            all_kernel_verified: lib["all_kernel_verified"],
+            catalog: lib["catalog"],
+            pblang_math_version: M.VERSION
+        };
+    }
+
+    let tactics = _parse_tactics_arg(c_mod, if map_has(args, "tactics") { args["tactics"] } else { nil });
+    let univ_params = nil;
+    if map_has(args, "univ_params") and args["univ_params"] != nil {
+        univ_params = [];
+        for i len(args["univ_params"]) {
+            univ_params[len(univ_params)] = str_trim(str(args["univ_params"][i]));
+        }
+    }
+
+    // Standard library theorem lookup & transitive axiom audit when goal names a PBLib theorem
+    let thm_key = _resolve_pblib_theorem_name(lib, raw_goal);
+    if thm_key != nil and tactics == nil {
+        let entry = lib["theorems"][thm_key];
+        let audit = M.cic_audit_axioms(thm_key, lib["env"]);
+        return map{
+            ok: true,
+            mode: "cic_prove",
+            submode: "library_theorem",
+            theorem_name: thm_key,
+            category: entry["category"],
+            goal: raw_goal,
+            goal_unicode: entry["statement"],
+            verified: entry["kernel_verified"],
+            kernel_verified: entry["kernel_verified"],
+            constructive: audit["constructive"],
+            axioms_used: audit["axioms_used"],
+            tactics_count: entry["tactics_count"],
+            sorry_count: 0,
+            pblang_math_version: M.VERSION
+        };
+    }
+
+    // Interactive/automated tactic proof machine-checked by the trusted De Bruijn CIC kernel
+    let res = nil;
+    let err_msg = nil;
+    if tactics != nil {
+        res = try c_mod.prove_with_tactics(lib["env"], raw_goal, tactics, univ_params) catch fn_err {
+            err_msg = str(fn_err);
+            nil
+        };
+    } else {
+        let auto_scripts = [
+            ["rfl"],
+            ["intros", "rfl"],
+            ["intros", "assumption"]
+        ];
+        let ai = 0;
+        while ai < len(auto_scripts) and res == nil {
+            let cand = try c_mod.prove_with_tactics(lib["env"], raw_goal, auto_scripts[ai], univ_params) catch fn_err {
+                err_msg = str(fn_err);
+                nil
+            };
+            if cand != nil and cand["verified"] == true {
+                res = cand;
+                err_msg = nil;
+            }
+            ai = ai + 1;
+        }
+    }
+
+    if res == nil {
+        return map{
+            ok: false,
+            mode: "cic_prove",
+            submode: "tactic_proof",
+            goal: raw_goal,
+            verified: false,
+            kernel_verified: false,
+            sorry_count: 0,
+            error: if err_msg != nil { err_msg } else { "CIC kernel rejected proof or unsolved subgoals remain" },
+            pblang_math_version: M.VERSION
+        };
+    }
+
+    return map{
+        ok: res["verified"] == true,
+        mode: "cic_prove",
+        submode: "tactic_proof",
+        goal: raw_goal,
+        goal_unicode: res["goal_unicode"],
+        verified: res["verified"],
+        kernel_verified: res["kernel_verified"],
+        tactics_count: res["tactics_count"],
+        univ_params: res["univ_params"],
+        sorry_count: 0,
+        pblang_math_version: M.VERSION
+    };
+}
+
+// ── Mode 4: `diophantine_lll` (Diophantine Local Obstruction & LLL / Algebraic Q-bar) ──
+
+fn _alg_pow_int(dec, base_alg, exp_int) {
+    if exp_int == 0 { return dec.alg_from_rat(1); }
+    if exp_int < 0 { return nil; }
+    let acc = dec.alg_from_rat(1);
+    let k = 0;
+    while k < exp_int {
+        acc = dec.alg_mul(acc, base_alg);
+        k = k + 1;
+    }
+    return acc;
+}
+
+fn _eval_exact_algebraic_ast(dec, ex_mod, node) {
+    if node == nil or type(node) != "map" { return nil; }
+    let kind = node["kind"];
+    if kind == "num" {
+        let v = node["val"];
+        if num_floor(v) == v {
+            return dec.alg_from_rat(num_round(v));
+        }
+        return nil;
+    }
+    if kind == "rat" {
+        return dec.alg_from_rat(ex_mod.rat(node["p"], node["q"]));
+    }
+    if kind == "neg" {
+        let sub = _eval_exact_algebraic_ast(dec, ex_mod, node["arg"]);
+        if sub == nil { return nil; }
+        return dec.alg_neg(sub);
+    }
+    if kind == "add" or kind == "sub" or kind == "mul" {
+        let args = if map_has(node, "args") { node["args"] } else { [node["left"], node["right"]] };
+        if len(args) == 0 { return nil; }
+        let acc = _eval_exact_algebraic_ast(dec, ex_mod, args[0]);
+        if acc == nil { return nil; }
+        let i = 1;
+        while i < len(args) {
+            let rhs = _eval_exact_algebraic_ast(dec, ex_mod, args[i]);
+            if rhs == nil { return nil; }
+            if kind == "add" { acc = dec.alg_add(acc, rhs); }
+            elif kind == "sub" { acc = dec.alg_sub(acc, rhs); }
+            else { acc = dec.alg_mul(acc, rhs); }
+            i = i + 1;
+        }
+        return acc;
+    }
+    if kind == "div" {
+        let num_a = _eval_exact_algebraic_ast(dec, ex_mod, node["num"]);
+        let den_a = _eval_exact_algebraic_ast(dec, ex_mod, node["den"]);
+        if num_a == nil or den_a == nil { return nil; }
+        if den_a["is_rational"] and not ex_mod.rat_is_zero(den_a["rat"]) {
+            let inv_r = ex_mod.rat_div(ex_mod.rat(1, 1), den_a["rat"]);
+            return dec.alg_mul(num_a, dec.alg_from_rat(inv_r));
+        }
+        return nil;
+    }
+    if kind == "call" and len(node["args"]) == 1 {
+        let cname = if map_has(node, "fn_name") { node["fn_name"] } elif map_has(node, "name") { node["name"] } else { "" };
+        if cname == "sqrt" {
+            let inner = _eval_exact_algebraic_ast(dec, ex_mod, node["args"][0]);
+            if inner != nil and inner["is_rational"] {
+                return try dec.alg_sqrt(inner["rat"]) catch nil;
+            }
+        }
+        return nil;
+    }
+    if kind == "pow" {
+        let base_a = _eval_exact_algebraic_ast(dec, ex_mod, node["base"]);
+        if base_a == nil { return nil; }
+        let exp_n = node["exp"];
+        if exp_n["kind"] == "rat" and exp_n["q"] == 1 and exp_n["p"] >= 0 and exp_n["p"] <= 12 {
+            return _alg_pow_int(dec, base_a, exp_n["p"]);
+        }
+        if exp_n["kind"] == "rat" and exp_n["p"] == 1 and exp_n["q"] == 2 and base_a["is_rational"] {
+            return try dec.alg_sqrt(base_a["rat"]) catch nil;
+        }
+        if exp_n["kind"] == "num" and num_floor(exp_n["val"]) == exp_n["val"] and exp_n["val"] >= 0 and exp_n["val"] <= 12 {
+            return _alg_pow_int(dec, base_a, num_round(exp_n["val"]));
+        }
+        if exp_n["kind"] == "div" {
+            let exp_eval = _eval_exact_algebraic_ast(dec, ex_mod, exp_n);
+            if exp_eval != nil and exp_eval["is_rational"] and exp_eval["rat"]["p"] == 1 and exp_eval["rat"]["q"] == 2 and base_a["is_rational"] {
+                return try dec.alg_sqrt(base_a["rat"]) catch nil;
+            }
+        }
+        return nil;
+    }
+    return nil;
+}
+
+fn _coeffs_desc_from_asc(asc) {
+    let out = [];
+    let i = len(asc) - 1;
+    while i >= 0 {
+        out[len(out)] = asc[i];
+        i = i - 1;
+    }
+    return out;
+}
+
+fn _eval_poly_asc_float(asc, x) {
+    let acc = 0.0;
+    let p = 1.0;
+    for i len(asc) {
+        acc = acc + (asc[i] * 1.0) * p;
+        p = p * x;
+    }
+    return acc;
+}
+
+fn _handle_diophantine_lll(args) {
+    let M = _math();
+    let dec = M.decidable();
+    let ex_mod = M.exact();
+
+    let eq_str = "";
+    if map_has(args, "equation") and type(args["equation"]) == "string" {
+        eq_str = str_trim(args["equation"]);
+    } elif map_has(args, "formula") and type(args["formula"]) == "string" {
+        eq_str = str_trim(args["formula"]);
+    }
+
+    if eq_str != "" {
+        let vars_opt = _extract_vars_arg(args);
+        let bnd = if map_has(args, "search_bound") and type(args["search_bound"]) == "number" { num_round(args["search_bound"]) } else { 20 };
+        let r = M.diophantine_obstruction_audit(eq_str, vars_opt, bnd);
+        return map{
+            ok: true,
+            mode: "diophantine_lll",
+            submode: "diophantine_obstruction",
+            equation: eq_str,
+            status: r["status"],
+            has_local_obstruction: r["has_local_obstruction"],
+            obstruction_type: if map_has(r, "obstruction_type") { r["obstruction_type"] } else { nil },
+            place: if map_has(r, "place") { r["place"] } else { nil },
+            modulus: if map_has(r, "modulus") { r["modulus"] } else { nil },
+            prime: if map_has(r, "prime") { r["prime"] } else { nil },
+            exponent: if map_has(r, "exponent") { r["exponent"] } else { nil },
+            witness: if map_has(r, "witness") { r["witness"] } else { nil },
+            certificate: if map_has(r, "certificate") { r["certificate"] } else { "" },
+            certificate_el: if map_has(r, "certificate_el") { r["certificate_el"] } else { "" },
+            details: if map_has(r, "details") { r["details"] } else { nil },
+            pblang_math_version: M.VERSION
+        };
+    }
+
+    if map_has(args, "values") and args["values"] != nil {
+        let vals = args["values"];
+        if type(vals) != "array" or len(vals) == 0 {
+            throw TOOL_NAME + ": 'values' must be a non-empty array";
+        }
+        // 2D matrix -> LLL lattice basis reduction
+        if type(vals[0]) == "array" {
+            let red = M.lll_reduce(vals);
+            return map{
+                ok: true,
+                mode: "diophantine_lll",
+                submode: "lll_basis_reduction",
+                reduced_basis: red["reduced_basis"],
+                lovasz_verified: red["lovasz_verified"],
+                is_lll_reduced: red["is_lll_reduced"],
+                swaps: red["swaps"],
+                pblang_math_version: M.VERSION
+            };
+        }
+        // 1D vector -> LLL integer relation / minimal polynomial
+        let vec = vals;
+        if len(vec) == 1 {
+            let alpha = vec[0] * 1.0;
+            let max_d = if map_has(args, "degree") and type(args["degree"]) == "number" { num_round(args["degree"]) } else { 4 };
+            vec = [];
+            let pw = 1.0;
+            let di = 0;
+            while di <= max_d {
+                vec[len(vec)] = pw;
+                pw = pw * alpha;
+                di = di + 1;
+            }
+        }
+        let ir = M.find_integer_relation(vec);
+        return map{
+            ok: ir["found"] == true,
+            mode: "diophantine_lll",
+            submode: "lll_integer_relation",
+            found: ir["found"],
+            relation: ir["relation"],
+            coeffs_asc: ir["coeffs_asc"],
+            coeffs_desc: ir["coeffs_desc"],
+            polynomial_unicode: ir["polynomial_unicode"],
+            polynomial_latex: ir["polynomial_latex"],
+            residual: ir["residual"],
+            pblang_math_version: M.VERSION
+        };
+    }
+
+    if map_has(args, "expr") and type(args["expr"]) == "string" and str_trim(args["expr"]) != "" {
+        let expr_str = str_trim(args["expr"]);
+        if str_contains(expr_str, "=") {
+            let bnd2 = if map_has(args, "search_bound") and type(args["search_bound"]) == "number" { num_round(args["search_bound"]) } else { 20 };
+            let r2 = M.diophantine_obstruction_audit(expr_str, _extract_vars_arg(args), bnd2);
+            return map{
+                ok: true,
+                mode: "diophantine_lll",
+                submode: "diophantine_obstruction",
+                equation: expr_str,
+                status: r2["status"],
+                has_local_obstruction: r2["has_local_obstruction"],
+                obstruction_type: if map_has(r2, "obstruction_type") { r2["obstruction_type"] } else { nil },
+                place: if map_has(r2, "place") { r2["place"] } else { nil },
+                modulus: if map_has(r2, "modulus") { r2["modulus"] } else { nil },
+                witness: if map_has(r2, "witness") { r2["witness"] } else { nil },
+                certificate: if map_has(r2, "certificate") { r2["certificate"] } else { "" },
+                certificate_el: if map_has(r2, "certificate_el") { r2["certificate_el"] } else { "" },
+                pblang_math_version: M.VERSION
+            };
+        }
+
+        let ast = M.cas().parse_math(expr_str);
+        let exact_alg = _eval_exact_algebraic_ast(dec, ex_mod, ast);
+        if exact_alg != nil {
+            let asc = dec.alg_minpoly_coeffs_asc(exact_alg);
+            let desc = _coeffs_desc_from_asc(asc);
+            let approx_v = dec.alg_to_float(exact_alg);
+            let rat_poly = ex_mod.poly_from_coeffs_asc(asc);
+            return map{
+                ok: true,
+                mode: "diophantine_lll",
+                submode: "algebraic_minpoly",
+                expr: expr_str,
+                approx_value: approx_v,
+                degree: len(asc) - 1,
+                coeffs_asc: asc,
+                coeffs_desc: desc,
+                relation: asc,
+                polynomial_unicode: ex_mod.poly_to_unicode(rat_poly, "x"),
+                polynomial_latex: ex_mod.poly_to_latex(rat_poly, "x"),
+                exact_algebraic_verified: true,
+                residual: num_abs(_eval_poly_asc_float(asc, approx_v)),
+                pblang_math_version: M.VERSION
+            };
+        }
+
+        // Numeric + LLL integer-relation minimal polynomial recovery fallback
+        let approx_val = M.cas().eval_ast(ast, map{});
+        let max_deg = if map_has(args, "degree") and type(args["degree"]) == "number" { num_round(args["degree"]) } else { 4 };
+        let d_try = 1;
+        let best_ir = nil;
+        while d_try <= max_deg {
+            let pvec = [];
+            let pk = 1.0;
+            let k = 0;
+            while k <= d_try {
+                pvec[len(pvec)] = pk;
+                pk = pk * approx_val;
+                k = k + 1;
+            }
+            let cand_ir = M.find_integer_relation(pvec);
+            if cand_ir["found"] and cand_ir["coeffs_asc"][len(cand_ir["coeffs_asc"]) - 1] != 0 {
+                best_ir = cand_ir;
+                d_try = max_deg + 1;
+            } else {
+                d_try = d_try + 1;
+            }
+        }
+        if best_ir == nil {
+            let full_vec = [];
+            let pk2 = 1.0;
+            for k2 (max_deg + 1) {
+                full_vec[len(full_vec)] = pk2;
+                pk2 = pk2 * approx_val;
+            }
+            best_ir = M.find_integer_relation(full_vec);
+        }
+        return map{
+            ok: best_ir["found"] == true,
+            mode: "diophantine_lll",
+            submode: "algebraic_minpoly",
+            expr: expr_str,
+            approx_value: approx_val,
+            degree: len(best_ir["coeffs_asc"]) - 1,
+            coeffs_asc: best_ir["coeffs_asc"],
+            coeffs_desc: best_ir["coeffs_desc"],
+            relation: best_ir["relation"],
+            polynomial_unicode: best_ir["polynomial_unicode"],
+            polynomial_latex: best_ir["polynomial_latex"],
+            exact_algebraic_verified: false,
+            residual: best_ir["residual"],
+            pblang_math_version: M.VERSION
+        };
+    }
+
+    throw TOOL_NAME + ": mode 'diophantine_lll' requires 'equation', 'values', or 'expr'";
+}
+
+// ── Mode 5: `handwriting_ocr` (Offline 154D MLP Neural Handwritten 2D Math OCR) ──
+
+fn _maybe_parse_json_array(raw, field_name) {
+    if type(raw) == "array" { return raw; }
+    if type(raw) == "string" {
+        let parsed = try JSON.parse(str_trim(raw)) catch nil;
+        if parsed != nil and type(parsed) == "array" {
+            return parsed;
+        }
+    }
+    throw TOOL_NAME + ": '" + field_name + "' must be an array or valid JSON array string";
+}
+
+fn _canonical_math_compact(s) {
+    let out = str_replace_all(str_trim(str(s)), " ", "");
+    out = str_replace_all(out, "*", "");
+    return out;
+}
+
+fn _handle_handwriting_ocr(args) {
+    let M = _math();
+    let hw = M.handwriting();
+
+    let has_synth = map_has(args, "synthesize_expr") and type(args["synthesize_expr"]) == "string" and str_trim(args["synthesize_expr"]) != "";
+    let has_bmp = map_has(args, "bitmap") and args["bitmap"] != nil;
+    let has_strokes = map_has(args, "strokes") and args["strokes"] != nil;
+
+    if not has_synth and not has_bmp and not has_strokes {
+        throw TOOL_NAME + ": mode 'handwriting_ocr' requires 'synthesize_expr', 'bitmap', or 'strokes'";
+    }
+
+    if has_synth {
+        let target_expr = str_trim(args["synthesize_expr"]);
+        let seed = if map_has(args, "seed") and type(args["seed"]) == "number" { num_round(args["seed"]) } else { 42 };
+        let rendered = hw.render_handwritten_expression_bitmap(target_expr, seed, nil);
+        let solved = M.solve_handwritten_math(rendered.bitmap, nil);
+        let roundtrip_match = _canonical_math_compact(solved.recognized_expr) == _canonical_math_compact(target_expr);
+        return map{
+            ok: solved.ok,
+            mode: "handwriting_ocr",
+            source: "synthesize_expr",
+            synthesized_expr: target_expr,
+            seed: seed,
+            bitmap_width: rendered.width,
+            bitmap_height: rendered.height,
+            stroke_count: len(rendered.strokes),
+            feature_dim: hw.FEATURE_DIM,
+            num_classes: hw.NUM_CLASSES,
+            recognized_expr: solved.recognized_expr,
+            recognized_latex: solved.recognized_latex,
+            exact_roundtrip_match: roundtrip_match,
+            mean_confidence: solved.mean_confidence,
+            symbol_confidences: solved.symbol_confidences,
+            layout_2d_nodes: solved.layout_2d_nodes,
+            cas_solution: solved.cas_solution,
+            steps: solved.steps,
+            pblang_math_version: M.VERSION
+        };
+    }
+
+    if has_bmp {
+        let bmp = _maybe_parse_json_array(args["bitmap"], "bitmap");
+        let solved_b = M.solve_handwritten_math(bmp, nil);
+        return map{
+            ok: solved_b.ok,
+            mode: "handwriting_ocr",
+            source: "bitmap",
+            bitmap_height: len(bmp),
+            bitmap_width: if len(bmp) > 0 and type(bmp[0]) == "array" { len(bmp[0]) } else { 0 },
+            feature_dim: hw.FEATURE_DIM,
+            num_classes: hw.NUM_CLASSES,
+            recognized_expr: solved_b.recognized_expr,
+            recognized_latex: solved_b.recognized_latex,
+            mean_confidence: solved_b.mean_confidence,
+            symbol_confidences: solved_b.symbol_confidences,
+            layout_2d_nodes: solved_b.layout_2d_nodes,
+            cas_solution: solved_b.cas_solution,
+            steps: solved_b.steps,
+            pblang_math_version: M.VERSION
+        };
+    }
+
+    let strokes = _maybe_parse_json_array(args["strokes"], "strokes");
+    let opts = map{};
+    if map_has(args, "width") and type(args["width"]) == "number" { opts["width"] = num_round(args["width"]); }
+    if map_has(args, "height") and type(args["height"]) == "number" { opts["height"] = num_round(args["height"]); }
+    let solved_s = M.solve_handwritten_math(strokes, if len(map_keys(opts)) > 0 { opts } else { nil });
+    return map{
+        ok: solved_s.ok,
+        mode: "handwriting_ocr",
+        source: "strokes",
+        stroke_count: len(strokes),
+        feature_dim: hw.FEATURE_DIM,
+        num_classes: hw.NUM_CLASSES,
+        recognized_expr: solved_s.recognized_expr,
+        recognized_latex: solved_s.recognized_latex,
+        mean_confidence: solved_s.mean_confidence,
+        symbol_confidences: solved_s.symbol_confidences,
+        layout_2d_nodes: solved_s.layout_2d_nodes,
+        cas_solution: solved_s.cas_solution,
+        steps: solved_s.steps,
+        pblang_math_version: M.VERSION
+    };
+}
+
+// ── Mode 6: `hpc_pde` (Local Native C99 SIMD + Multi-Core + OpenCL Probe & Poisson Solver) ──
+
+fn _handle_hpc_pde(args) {
+    let M = _math();
+    let nx = if map_has(args, "nx") and args["nx"] != nil { num_round(args["nx"]) } else { 64 };
+    let ny = if map_has(args, "ny") and args["ny"] != nil { num_round(args["ny"]) } else { 64 };
+    let nz = if map_has(args, "nz") and args["nz"] != nil { num_round(args["nz"]) } else { 1 };
+    let tol = if map_has(args, "tol") and args["tol"] != nil { args["tol"] * 1.0 } else { 1e-8 };
+    let max_iter = if map_has(args, "max_iter") and args["max_iter"] != nil { num_round(args["max_iter"]) } else { 1500 };
+
+    if nx < 4 or ny < 4 or nz < 1 {
+        throw TOOL_NAME + ": mode 'hpc_pde' requires nx >= 4, ny >= 4, nz >= 1";
+    }
+    let total_dof = nx * ny * nz;
+    if total_dof > MAX_PDE_DOF {
+        throw TOOL_NAME + ": requested DOF (" + str(total_dof) + ") exceeds local safety cap (" + str(MAX_PDE_DOF) + ")";
+    }
+    if tol <= 0.0 or tol > 1.0 {
+        throw TOOL_NAME + ": 'tol' must be in (0, 1]";
+    }
+
+    let device_probe = M.hpc_status();
+    let pde = M.solve_pde_1m_dof(nx, ny, nz, tol, max_iter);
+
+    return map{
+        ok: pde["ok"] == true,
+        mode: "hpc_pde",
+        execution_policy: "local_workstation_only_zero_servers",
+        dimension: if nz > 1 { 3 } else { 2 },
+        nx: nx,
+        ny: ny,
+        nz: nz,
+        dof: pde["dof"],
+        tol: tol,
+        device_probe: device_probe,
+        backend: pde["backend"],
+        threads_used: pde["threads_used"],
+        gpu_used: pde["gpu_used"],
+        iterations: pde["iterations"],
+        outer_refinements: if map_has(pde, "outer_refinements") { pde["outer_refinements"] } else { 1 },
+        relative_residual: pde["relative_residual"],
+        residual_l2: pde["residual_l2"],
+        u_center: pde["u_center"],
+        u_max: pde["u_max"],
+        u_l2_norm: pde["u_l2_norm"],
+        elapsed_ms: pde["elapsed_ms"],
+        throughput_mdof_per_sec: pde["throughput_mdof_per_sec"],
+        pblang_math_version: M.VERSION
+    };
+}
+
+// ── Public Router Entrypoint, Schema, Catalog & Functional Registry ──────────
+
+fn call_formal_prover_cad_hpc(tool, args = nil) {
+    if tool != TOOL_NAME {
+        return nil;
+    }
+    if args == nil { args = map{}; }
+    _allowed_keys(args);
+
+    let mode = "";
+    if map_has(args, "mode") and args["mode"] != nil {
+        if type(args["mode"]) != "string" {
+            throw TOOL_NAME + ": 'mode' must be a string";
+        }
+        mode = str_trim(args["mode"]);
+    }
+    if mode == "" {
+        if map_has(args, "goal") { mode = "cic_prove"; }
+        elif map_has(args, "equation") or map_has(args, "values") { mode = "diophantine_lll"; }
+        elif map_has(args, "synthesize_expr") or map_has(args, "bitmap") or map_has(args, "strokes") { mode = "handwriting_ocr"; }
+        elif map_has(args, "nx") or map_has(args, "ny") or map_has(args, "nz") { mode = "hpc_pde"; }
+        else { mode = "cad"; }
+    }
+
+    if mode == "cad" { return _handle_cad(args); }
+    if mode == "presburger" { return _handle_presburger(args); }
+    if mode == "cic_prove" { return _handle_cic_prove(args); }
+    if mode == "diophantine_lll" { return _handle_diophantine_lll(args); }
+    if mode == "handwriting_ocr" { return _handle_handwriting_ocr(args); }
+    if mode == "hpc_pde" { return _handle_hpc_pde(args); }
+
+    throw TOOL_NAME + ": unsupported mode '" + mode + "' (expected cad, presburger, cic_prove, diophantine_lll, handwriting_ocr, or hpc_pde)";
+}
+
+fn _input_schema() {
+    return map{
+        type: "object",
+        properties: map{
+            mode: map{
+                type: "string",
+                enum: ["cad", "presburger", "cic_prove", "diophantine_lll", "handwriting_ocr", "hpc_pde"],
+                description: "Operation mode: 'cad' (Tarski-Collins-Hong RCF quantifier elimination & decision), 'presburger' (Cooper exact Z quantifier elimination), 'cic_prove' (Lean-4-class De Bruijn CIC proof kernel & 37-theorem PBLib), 'diophantine_lll' (Diophantine local obstruction or LLL integer relation / algebraic minpoly), 'handwriting_ocr' (offline 154D MLP handwritten 2D math OCR + CAS), or 'hpc_pde' (local C99 SIMD + Multi-Core + OpenCL device probe & 2D/3D Poisson PDE solver)."
+            },
+            formula: map{
+                type: "string",
+                minLength: 1,
+                maxLength: MAX_FORMULA_CHARS,
+                description: "First-order polynomial formula over R ('cad') or linear arithmetic formula over Z ('presburger')."
+            },
+            vars: map{
+                type: "array",
+                minItems: 1,
+                maxItems: 16,
+                items: map{ type: "string", minLength: 1, maxLength: 64 },
+                description: "Optional variable ordering / free variable list for 'cad', 'presburger', or 'diophantine_lll'."
+            },
+            goal: map{
+                type: "string",
+                minLength: 1,
+                maxLength: MAX_FORMULA_CHARS,
+                description: "Dependent type goal proposition, standard library theorem name (e.g. 'add_comm', 'mul_comm'), or '--library' for the 37-theorem PBLib summary in 'cic_prove' mode."
+            },
+            tactics: map{
+                oneOf: [
+                    map{
+                        type: "array",
+                        minItems: 0,
+                        maxItems: 256,
+                        items: map{ type: "string", minLength: 1, maxLength: 1024 }
+                    },
+                    map{
+                        type: "string",
+                        minLength: 1,
+                        maxLength: MAX_FORMULA_CHARS
+                    }
+                ],
+                description: "Optional tactic list or semicolon-separated tactic script for 'cic_prove' (e.g. ['intros P Q hp hq', 'exact hp'])."
+            },
+            univ_params: map{
+                type: "array",
+                minItems: 0,
+                maxItems: 16,
+                items: map{ type: "string", minLength: 1, maxLength: 32 },
+                description: "Optional universe level parameter names (e.g. ['u']) for polymorphic goals in 'cic_prove'."
+            },
+            equation: map{
+                type: "string",
+                minLength: 1,
+                maxLength: MAX_FORMULA_CHARS,
+                description: "Polynomial Diophantine equation over Z (e.g. 'x^2 + y^2 - 3 == 0') for local Hasse-Minkowski / Hensel obstruction audit in 'diophantine_lll'."
+            },
+            values: map{
+                oneOf: [
+                    map{
+                        type: "array",
+                        minItems: 1,
+                        maxItems: 32,
+                        items: map{ type: "number" }
+                    },
+                    map{
+                        type: "array",
+                        minItems: 1,
+                        maxItems: 32,
+                        items: map{
+                            type: "array",
+                            minItems: 1,
+                            maxItems: 32,
+                            items: map{ type: "number" }
+                        }
+                    }
+                ],
+                description: "1D real vector for LLL integer-relation / minimal-polynomial recovery or 2D lattice basis matrix for LLL reduction in 'diophantine_lll'."
+            },
+            expr: map{
+                type: "string",
+                minLength: 1,
+                maxLength: MAX_FORMULA_CHARS,
+                description: "Algebraic expression (e.g. 'sqrt(2) + sqrt(3)') for exact Q-bar / LLL minimal polynomial recovery in 'diophantine_lll', or fallback formula."
+            },
+            degree: map{
+                type: "integer",
+                minimum: 1,
+                maximum: 16,
+                description: "Optional maximum polynomial degree when recovering minimal polynomials via LLL in 'diophantine_lll'."
+            },
+            search_bound: map{
+                type: "integer",
+                minimum: 1,
+                maximum: 200,
+                description: "Optional integer witness search bound for 'diophantine_lll' (default 20)."
+            },
+            bitmap: map{
+                oneOf: [
+                    map{
+                        type: "array",
+                        minItems: 1,
+                        maxItems: 512,
+                        items: map{
+                            type: "array",
+                            minItems: 1,
+                            maxItems: 512,
+                            items: map{ type: "number" }
+                        }
+                    },
+                    map{
+                        type: "string",
+                        minLength: 2,
+                        maxLength: MAX_BITMAP_JSON_CHARS
+                    }
+                ],
+                description: "2D grayscale/binary bitmap array (or JSON array string) for offline 154D MLP handwritten math OCR."
+            },
+            strokes: map{
+                oneOf: [
+                    map{
+                        type: "array",
+                        minItems: 1,
+                        maxItems: 256,
+                        items: map{
+                            type: "array",
+                            minItems: 1,
+                            maxItems: 512
+                        }
+                    },
+                    map{
+                        type: "string",
+                        minLength: 2,
+                        maxLength: MAX_BITMAP_JSON_CHARS
+                    }
+                ],
+                description: "Freehand stroke polylines [[[x, y], ...], ...] (or JSON array string) for 'handwriting_ocr'."
+            },
+            synthesize_expr: map{
+                type: "string",
+                minLength: 1,
+                maxLength: 256,
+                description: "Mathematical expression (e.g. '2x + 3 = 11') to synthesize into freehand strokes/bitmap and roundtrip through 154D MLP OCR + symbolic CAS."
+            },
+            seed: map{
+                type: "integer",
+                minimum: 0,
+                maximum: 1000000,
+                description: "Optional deterministic freehand style seed for 'synthesize_expr' in 'handwriting_ocr' (default 42)."
+            },
+            width: map{
+                type: "integer",
+                minimum: 32,
+                maximum: 2048,
+                description: "Optional rasterization canvas width for 'strokes' in 'handwriting_ocr'."
+            },
+            height: map{
+                type: "integer",
+                minimum: 32,
+                maximum: 2048,
+                description: "Optional rasterization canvas height for 'strokes' in 'handwriting_ocr'."
+            },
+            nx: map{
+                type: "integer",
+                minimum: 4,
+                maximum: 2048,
+                description: "Interior grid points along X for 'hpc_pde' Poisson solver (default 64)."
+            },
+            ny: map{
+                type: "integer",
+                minimum: 4,
+                maximum: 2048,
+                description: "Interior grid points along Y for 'hpc_pde' Poisson solver (default 64)."
+            },
+            nz: map{
+                type: "integer",
+                minimum: 1,
+                maximum: 256,
+                description: "Interior grid points along Z for 'hpc_pde' (1 for 2D Poisson, >1 for 3D Poisson; default 1)."
+            },
+            tol: map{
+                type: "number",
+                minimum: 1e-14,
+                maximum: 1.0,
+                description: "Relative residual convergence tolerance for 'hpc_pde' MG-PCG solver (default 1e-8)."
+            },
+            max_iter: map{
+                type: "integer",
+                minimum: 1,
+                maximum: 10000,
+                description: "Maximum MG-PCG iterations for 'hpc_pde' (default 1500)."
+            }
+        },
+        required: [],
+        additionalProperties: false
+    };
+}
+
+fn implemented_tools() {
+    return [TOOL_NAME];
+}
+
+fn catalog_entries() {
+    return [
+        map{
+            name: TOOL_NAME,
+            category: "formal-prover-cad-hpc",
+            profile: "core-code",
+            read_only: true,
+            destructive: false,
+            open_world: false,
+            source: "src/formal_prover_cad_hpc_tools.sapp",
+            description: "Deterministic 100% offline Sovereign Formal Prover, Decidable Algebra, Neural Math OCR & Native HPC MCP tool powered by PBLang v2.7.0: Tarski-Collins-Hong CAD over R, Cooper Presburger QE over Z, Lean-4-class De Bruijn CIC proof kernel & 37-theorem PBLib, Diophantine local obstruction & LLL/Q-bar minimal polynomials, offline 154D MLP handwritten 2D math OCR + CAS, and local C99 SIMD + Multi-Core + OpenCL 2D/3D Poisson PDE solver.",
+            input_schema: _input_schema()
+        }
+    ];
+}
+
+fn functional_records() {
+    return [
+        map{
+            name: TOOL_NAME,
+            status: "complete",
+            public_mcp: true,
+            input_schema: _input_schema(),
+            reason: "deterministic 100% local offline PBLang v2.7.0 Tarski CAD, Cooper Presburger, Lean-4 CIC kernel, Diophantine/LLL, 154D MLP Math OCR, and native SIMD/OpenCL Poisson PDE solver; zero network, SSH, or filesystem effects",
+            evidence_ids: [
+                "pb_mcp_formal_prover_cad_hpc_test:cad",
+                "pb_mcp_formal_prover_cad_hpc_test:presburger",
+                "pb_mcp_formal_prover_cad_hpc_test:cic_prove",
+                "pb_mcp_formal_prover_cad_hpc_test:diophantine_lll",
+                "pb_mcp_formal_prover_cad_hpc_test:handwriting_ocr",
+                "pb_mcp_formal_prover_cad_hpc_test:hpc_pde"
+            ]
+        }
+    ];
+}
+
+export call_formal_prover_cad_hpc, implemented_tools, catalog_entries, functional_records;
