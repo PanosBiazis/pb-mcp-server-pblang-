@@ -1,0 +1,358 @@
+// Copyright (c) 2026 Panagiotis (Panos) Biazis. All Rights Reserved.
+// Comprehensive unit, router & MCP JSON-RPC protocol verification for
+// `pblang_v4_omni_studio_ip_and_quantum` (PBLang v4.0.0 & PB Cleanroom v0.2.0, pb-mcp-server v0.5.0).
+// Runs 100% locally offline (zero cloud calls, zero SSH, 0,00 EUR cost).
+
+let ROUTER = import("src/router.sapp");
+let MCP = import("src/mcp_protocol.sapp");
+let CATALOG = import("src/catalog.sapp");
+let FUNCTIONAL = import("src/functional_registry.sapp");
+let JSON = import("stdlib:json.sapp");
+
+let TOOL = "pblang_v4_omni_studio_ip_and_quantum";
+let checks = 0;
+
+fn expect(cond, msg) {
+    if not cond {
+        throw "FAIL [pb_mcp_v4_omni_studio_ip_quantum_test]: " + msg;
+    }
+    checks = checks + 1;
+}
+
+fn main() {
+    // ── 1. Server version 0.5.0, catalog, multi-user safety & MCP tools/list discovery ──
+    let init = MCP.handle(map{
+        jsonrpc: "2.0",
+        id: 1,
+        method: "initialize",
+        params: map{
+            protocolVersion: "2025-06-18",
+            capabilities: map{},
+            clientInfo: map{ name: "v4-omni-studio-test", version: "0.5.0" }
+        }
+    });
+    expect(init.kind == "response" and init.value.result.serverInfo.version == "0.5.0",
+        "MCP initialize reports serverInfo.version == 0.5.0");
+
+    let fclass = FUNCTIONAL.classify(TOOL, true);
+    expect(fclass.status == "complete" and fclass.public_mcp == true,
+        "functional registry classifies pblang_v4_omni_studio_ip_and_quantum as complete & public_mcp");
+    expect(ROUTER.multi_user_available(TOOL) == true,
+        "router marks deterministic pure v4.0 tool as stateless multi-user safe");
+
+    let cat_meta = CATALOG.find_tool(TOOL);
+    expect(cat_meta != nil and cat_meta.native_pblang == true and cat_meta.functional_status == "complete",
+        "catalog registers pblang_v4_omni_studio_ip_and_quantum as native complete");
+
+    let found_tool = nil;
+    let cursor = "0";
+    let done = false;
+    let pages = 0;
+    while not done and pages < 14 {
+        let page = MCP.handle(map{
+            jsonrpc: "2.0",
+            id: 10 + pages,
+            method: "tools/list",
+            params: map{ cursor: cursor }
+        });
+        let tools = page.value.result.tools;
+        for i len(tools) {
+            if tools[i].name == TOOL {
+                found_tool = tools[i];
+            }
+        }
+        let nxt = try page.value.result.nextCursor catch nil;
+        if nxt == nil { done = true; } else { cursor = nxt; }
+        pages = pages + 1;
+    }
+    expect(found_tool != nil, "tools/list publishes pblang_v4_omni_studio_ip_and_quantum");
+    expect(found_tool.annotations.readOnlyHint == true and
+           found_tool.annotations.destructiveHint == false and
+           found_tool.annotations.openWorldHint == false,
+        "MCP tool annotations advertise pure offline read-only behavior");
+    expect(found_tool._meta["pblang/functionalStatus"] == "complete",
+        "MCP _meta reports complete functionalStatus");
+
+    // ── 2. Mode 1: `ip_provenance` across all 4 actions ──
+    let ip_def = MCP.handle(map{
+        jsonrpc: "2.0",
+        id: 20,
+        method: "tools/call",
+        params: map{
+            name: TOOL,
+            arguments: map{
+                mode: "ip_provenance",
+                action: "policy_default",
+                author: "Sovereign Labs"
+            }
+        }
+    });
+    expect(ip_def.kind == "response" and ip_def.value.result.isError == false,
+        "MCP tools/call succeeds for ip_provenance policy_default");
+    let ip_def_res = ip_def.value.result.structuredContent;
+    expect(ip_def_res.ok == true and ip_def_res.policy.mode == "proprietary" and ip_def_res.policy.privacy_clean == true,
+        "policy_default builds proprietary policy with privacy_clean == true");
+
+    let ip_free = ROUTER.call(TOOL, map{
+        mode: "ip_provenance",
+        action: "policy_free",
+        spdx_license: "Apache-2.0",
+        author: "Open Studio"
+    });
+    expect(ip_free.ok and ip_free.value.ok and ip_free.value.policy.free_redistribution == true and ip_free.value.policy.spdx_license == "Apache-2.0",
+        "policy_free sets free_redistribution and SPDX Apache-2.0");
+
+    let ip_stealth = ROUTER.call(TOOL, map{
+        mode: "ip_provenance",
+        action: "policy_stealth",
+        author: "Private Operator"
+    });
+    expect(ip_stealth.ok and ip_stealth.value.ok and ip_stealth.value.identity_redacted == true and ip_stealth.value.deterministic_epoch == 0,
+        "policy_stealth redacts holder identity and sets deterministic epoch 0");
+
+    let ip_seal_wasm = MCP.handle(map{
+        jsonrpc: "2.0",
+        id: 21,
+        method: "tools/call",
+        params: map{
+            name: TOOL,
+            arguments: map{
+                mode: "ip_provenance",
+                action: "seal_verify_demo",
+                format_kind: "wasm",
+                spdx_license: "MIT"
+            }
+        }
+    });
+    let seal_res = ip_seal_wasm.value.result.structuredContent;
+    expect(seal_res.ok == true and seal_res.integrity_ok == true and seal_res.authorship_verified == true,
+        "seal_verify_demo seals Wasm binary and verifies integrity + authorship");
+    expect(seal_res.ownership_proven == true and seal_res.wrong_claim_rejected == true,
+        "seal_verify_demo proves rightful ownership and rejects wrong key");
+    expect(seal_res.tamper_detected_on_byte_flip == true and seal_res.strip_roundtrip_exact == true,
+        "seal_verify_demo detects 1-byte tamper and restores exact raw bytes on strip");
+
+    let ip_seal_svg = ROUTER.call(TOOL, map{
+        mode: "ip_provenance",
+        action: "seal_verify_demo",
+        format_kind: "svg"
+    });
+    expect(ip_seal_svg.ok and ip_seal_svg.value.ok and ip_seal_svg.value.strip_roundtrip_exact == true,
+        "seal_verify_demo also seals and unseals SVG artifacts losslessly");
+
+    // ── 3. Mode 2: `3d_pbr_bvh` (Cook-Torrance PBR + SAH-BVH + Rigid-Body Physics) ──
+    let pbr_call = MCP.handle(map{
+        jsonrpc: "2.0",
+        id: 30,
+        method: "tools/call",
+        params: map{
+            name: TOOL,
+            arguments: map{
+                mode: "3d_pbr_bvh",
+                width: 20,
+                height: 14,
+                metallic: 0.9,
+                roughness: 0.2,
+                physics_steps: 20,
+                include_svg: true
+            }
+        }
+    });
+    expect(pbr_call.kind == "response" and pbr_call.value.result.isError == false,
+        "MCP tools/call succeeds for 3d_pbr_bvh");
+    let pbr_res = pbr_call.value.result.structuredContent;
+    expect(pbr_res.ok == true and pbr_res.bvh.primitive_count > 10 and pbr_res.bvh.node_count >= 3,
+        "3d_pbr_bvh builds multi-node SAH-BVH over scene primitives");
+    expect(pbr_res.raytrace.rgba_byte_length == 20 * 14 * 4 and len(pbr_res.cook_torrance_brdf_rgb) == 3,
+        "3d_pbr_bvh raytraces exact RGBA buffer and evaluates Cook-Torrance BRDF");
+    expect(pbr_res.physics.energy_bounded == true and str_contains(pbr_res.svg, "<svg"),
+        "3d_pbr_bvh steps rigid-body physics with bounded energy and renders SVG");
+
+    // ── 4. Mode 3: `enterprise_ui_68` (68 Widgets + 1,000,000-Row DataGrid + WCAG AAA) ──
+    let ui_call = MCP.handle(map{
+        jsonrpc: "2.0",
+        id: 40,
+        method: "tools/call",
+        params: map{
+            name: TOOL,
+            arguments: map{
+                mode: "enterprise_ui_68",
+                theme: "high_contrast_aaa",
+                total_rows: 1000000,
+                scroll_top: 64000.0,
+                include_html: true
+            }
+        }
+    });
+    expect(ui_call.kind == "response" and ui_call.value.result.isError == false,
+        "MCP tools/call succeeds for enterprise_ui_68");
+    let ui_res = ui_call.value.result.structuredContent;
+    expect(ui_res.ok == true and ui_res.registered_component_count == 68,
+        "enterprise_ui_68 registers all 68 enterprise UI widgets");
+    expect(ui_res.virtual_datagrid.total_rows == 1000000 and
+           ui_res.virtual_datagrid.rendered_row_count <= 20 and
+           ui_res.virtual_datagrid.o_visible_memory_verified == true,
+        "enterprise_ui_68 virtualizes 1,000,000 rows in O(visible) DOM nodes");
+    expect(ui_res.wcag_audit.ok == true and ui_res.wcag_audit.wcag_level == "AAA" and
+           ui_res.wcag_audit.min_contrast_ratio >= 7.0,
+        "enterprise_ui_68 passes WCAG 2.1 AAA contrast & ARIA audit");
+    expect(ui_res.desktop_renderer.command_count > 0 and str_contains(ui_res.web_html, "<!DOCTYPE html>"),
+        "enterprise_ui_68 emits desktop draw commands and standalone HTML");
+
+    // ── 5. Mode 4: `mobile_native` (Android DEX/APK + Apple iOS ARM64 Mach-O) ──
+    let mob_call = MCP.handle(map{
+        jsonrpc: "2.0",
+        id: 50,
+        method: "tools/call",
+        params: map{
+            name: TOOL,
+            arguments: map{
+                mode: "mobile_native",
+                mobile_target: "both",
+                app_name: "SovereignMobile",
+                bundle_id: "org.pblang.sovereignmobile"
+            }
+        }
+    });
+    expect(mob_call.kind == "response" and mob_call.value.result.isError == false,
+        "MCP tools/call succeeds for mobile_native");
+    let mob_res = mob_call.value.result.structuredContent;
+    expect(mob_res.ok == true and mob_res.external_sdk_dependencies == 0,
+        "mobile_native synthesizes mobile binaries with 0 external SDKs");
+    expect(mob_res.android.ok == true and mob_res.android.dex_format == "dex-035" and
+           mob_res.android.dalvik_opcodes_verified == true and mob_res.android.zipaligned_4byte == true and
+           mob_res.android.axml_magic_hex == "0x00080003" and mob_res.android.manifest_sha256_verified == true,
+        "mobile_native verifies Dalvik classes.dex, binary AXML, 4-byte zipalign, and MANIFEST.MF SHA-256");
+    expect(mob_res.ios.ok == true and mob_res.ios.magic_hex == "0xFEEDFACF" and
+           mob_res.ios.arm64_isa_verified == true and mob_res.ios.pkginfo == "APPL????",
+        "mobile_native verifies Apple iOS ARM64 Mach-O 0xFEEDFACF and ARMv8-A A64 instructions");
+
+    // ── 6. Mode 5: `polyglot_iso_qr` (OpenAPI 3.1 SDK + ISO-20022/IBAN + QR Code SVG) ──
+    let poly_call = MCP.handle(map{
+        jsonrpc: "2.0",
+        id: 60,
+        method: "tools/call",
+        params: map{
+            name: TOOL,
+            arguments: map{
+                mode: "polyglot_iso_qr",
+                polyglot_task: "all",
+                iban: "GR1601101250000000012300695",
+                amount_eur: "1250.50",
+                qr_text: "PBLANG-V4-QR-ISO18004",
+                qr_level: "M"
+            }
+        }
+    });
+    expect(poly_call.kind == "response" and poly_call.value.result.isError == false,
+        "MCP tools/call succeeds for polyglot_iso_qr");
+    let poly_res = poly_call.value.result.structuredContent;
+    expect(poly_res.ok == true and poly_res.openapi_sdk.ok == true and poly_res.openapi_sdk.operation_count == 2,
+        "polyglot_iso_qr synthesizes .sapp client SDK from OpenAPI 3.1 spec");
+    expect(poly_res.iso20022_iban.ok == true and poly_res.iso20022_iban.iban_validation.valid == true and
+           poly_res.iso20022_iban.iban_validation.mod97 == 1 and poly_res.iso20022_iban.pain001.ctrl_sum_cents == 125050,
+        "polyglot_iso_qr verifies IBAN MOD-97 == 1 and generates exact-cents ISO-20022 pain.001 XML");
+    expect(poly_res.qr_code.ok == true and poly_res.qr_code.standard == "ISO/IEC 18004" and
+           poly_res.qr_code.ecc_level == "M" and str_contains(poly_res.qr_code.svg, "<svg"),
+        "polyglot_iso_qr encodes ISO/IEC 18004 Reed-Solomon QR Code SVG");
+
+    // ── 7. Mode 6: `quantum_full_stack` (Willow 105q QVM + 1,000q Stabilizer + Surface-17 QEC) ──
+    let q_call = MCP.handle(map{
+        jsonrpc: "2.0",
+        id: 70,
+        method: "tools/call",
+        params: map{
+            name: TOOL,
+            arguments: map{
+                mode: "quantum_full_stack",
+                quantum_task: "full_stack",
+                willow_qubits: 3,
+                shots: 256,
+                stabilizer_qubits: 1000,
+                surface_distance: 3,
+                seed: 42
+            }
+        }
+    });
+    expect(q_call.kind == "response" and q_call.value.result.isError == false,
+        "MCP tools/call succeeds for quantum_full_stack");
+    let q_res = q_call.value.result.structuredContent;
+    expect(q_res.ok == true and q_res.cloud_calls == 0 and q_res.cost_eur == "0,00 €",
+        "quantum_full_stack executes 100% locally offline at 0,00 EUR");
+    expect(q_res.willow_105q_qvm.ok == true and q_res.willow_105q_qvm.chip_physical_qubits == 105 and
+           q_res.willow_105q_qvm.hellinger_fidelity > 0.85 and q_res.willow_105q_qvm.photonic_hom_coincidence_prob == 0.0,
+        "quantum_full_stack runs Google Willow 105q QVM with high fidelity and HOM bunching == 0");
+    expect(q_res.stabilizer_1000q.ok == true and q_res.stabilizer_1000q.n_qubits == 1000 and
+           q_res.stabilizer_1000q.ghz_parity_correlated == true,
+        "quantum_full_stack simulates 1,000-qubit GHZ state with exact parity correlation");
+    expect(q_res.surface_code_qec.ok == true and q_res.surface_code_qec.total_physical_qubits == 17 and
+           q_res.surface_code_qec.syndrome_cleared == true and q_res.surface_code_qec.logical_error == false,
+        "quantum_full_stack decodes Surface-17 QEC fault with zero logical error");
+
+    // ── 8. Mode 7: `cleanroom_v020_spectral` (2D DCT/Haar-DWT Spectral + Telea-Bilateral Inpainting) ──
+    let cln_call = MCP.handle(map{
+        jsonrpc: "2.0",
+        id: 80,
+        method: "tools/call",
+        params: map{
+            name: TOOL,
+            arguments: map{
+                mode: "cleanroom_v020_spectral",
+                cleanroom_task: "both",
+                inpaint_radius: 3
+            }
+        }
+    });
+    expect(cln_call.kind == "response" and cln_call.value.result.isError == false,
+        "MCP tools/call succeeds for cleanroom_v020_spectral");
+    let cln_res = cln_call.value.result.structuredContent;
+    expect(cln_res.ok == true and cln_res.pb_cleanroom_version == "0.2.0",
+        "cleanroom_v020_spectral reports PB Cleanroom v0.2.0");
+    expect(cln_res.spectral_audit.ok == true and cln_res.spectral_audit.carrier_detected == true and
+           cln_res.spectral_audit.cryptographic_certainty == false and cln_res.spectral_audit.statistical_anomaly_only == true,
+        "cleanroom_v020_spectral detects mid-band spectral carrier without claiming cryptographic certainty");
+    expect(cln_res.spectral_clean.ok == true and cln_res.spectral_clean.shrunk_midband_coefficients > 0 and
+           cln_res.spectral_clean.after_midband_ratio < cln_res.spectral_clean.before_midband_ratio and
+           cln_res.spectral_clean.dc_and_lowfreq_preserved == true,
+        "cleanroom_v020_spectral shrinks mid-band energy while preserving DC/low frequencies");
+    expect(cln_res.telea_bilateral_inpaint.ok == true and
+           cln_res.telea_bilateral_inpaint.fast_marching_eikonal == true and
+           cln_res.telea_bilateral_inpaint.bilateral_edge_preserving == true and
+           cln_res.telea_bilateral_inpaint.unmasked_pixels_preserved == true and
+           cln_res.telea_bilateral_inpaint.psnr_vs_reference_db > 25.0,
+        "cleanroom_v020_spectral runs Telea-Bilateral edge-preserving inpainting with high PSNR");
+
+    // ── 9. Strict MCP JSON-RPC schema validation (-32602 on unknown property & invalid mode) ──
+    let bad_prop = MCP.handle(map{
+        jsonrpc: "2.0",
+        id: 90,
+        method: "tools/call",
+        params: map{
+            name: TOOL,
+            arguments: map{
+                mode: "ip_provenance",
+                unexpected_field: 123
+            }
+        }
+    });
+    expect(bad_prop.kind == "response" and bad_prop.value.error.code == -32602,
+        "MCP schema validator rejects unknown argument with -32602");
+
+    let bad_mode = MCP.handle(map{
+        jsonrpc: "2.0",
+        id: 91,
+        method: "tools/call",
+        params: map{
+            name: TOOL,
+            arguments: map{
+                mode: "nonexistent_mode"
+            }
+        }
+    });
+    expect(bad_mode.kind == "response" and bad_mode.value.error.code == -32602,
+        "MCP schema validator rejects unsupported mode enum with -32602");
+
+    print "pb_mcp_v4_omni_studio_ip_quantum_test_pass checks=" + str(checks);
+}
+
+main();

@@ -6,6 +6,18 @@
 [Documentation](docs) · [Examples](examples) · [Tests](tests) · [Release guide](RELEASES.md) · [Releases](https://github.com/PanosBiazis/pb-mcp-server-pblang-/releases)
 <!-- repository-navigation:end -->
 
+## `v0.5.0` — Sovereign IP & Binary Provenance, 3D PBR + SAH-BVH Engine, 68-Widget Enterprise UI, Pure-PBLang Mobile DEX/APK & Mach-O, Polyglot OpenAPI/ISO-20022/QR, Full-Stack Local Quantum & Cleanroom v0.2.0 (`PBLang v4.0.0` & `PB Cleanroom v0.2.0`)
+
+`pb-mcp-server` **`v0.5.0`** upgrades to **`PBLang v4.0.0`** and **`PB Cleanroom v0.2.0`** and exposes the deterministic, 100% offline Sovereign MCP tool **`pblang_v4_omni_studio_ip_and_quantum`** (`src/v4_omni_studio_ip_quantum_tools.sapp`) with zero cloud calls, zero SSH, and `0,00 €` external runtime cost:
+
+- **`mode: "ip_provenance"`** — Sovereign IP, Copyright, SPDX licensing (`MIT`, `Apache-2.0`, `BSD-3-Clause`, `GPL-3.0-only`, `MPL-2.0`, `Unlicense`), Stealth identity redaction (`policy_stealth`), deterministic epoch `1970-01-01T00:00:00Z`, and binary/web provenance sealing, inspection, tamper detection, ownership claim verification, and lossless unsealing (`policy_default`, `policy_free`, `policy_stealth`, `seal_verify_demo`).
+- **`mode: "3d_pbr_bvh"`** — Cook–Torrance metallic-roughness PBR BRDF evaluation, multi-mesh SAH-BVH spatial acceleration, bounded deterministic ray-tracing (with optional `<svg>` projection), GPU/SIMD backend probing, and impulse-based rigid-body physics simulation.
+- **`mode: "enterprise_ui_68"`** — 68-component Enterprise UI registry, $O(\text{visible})$ virtualized `DataGrid` scaling to `1,000,000+` rows, WCAG 2.1 `AAA` contrast & ARIA accessibility auditing (`high_contrast_aaa` theme), desktop GPU command batching, and optional standalone HTML rendering.
+- **`mode: "mobile_native"`** — Zero-SDK pure-PBLang in-memory synthesis and independent binary verification of Android Dalvik `classes.dex` (`dex-035`) + 4-byte zipaligned `.apk` (`0x00080003` binary `AXML`, `MANIFEST.MF` SHA-256) and Apple iOS `ARM64 Mach-O` (`0xFEEDFACF` with genuine ARMv8-A A64 instructions).
+- **`mode: "polyglot_iso_qr"`** — OpenAPI 3.1 to zero-dependency `.sapp` SDK synthesis, ISO-13616 `IBAN` MOD-97 verification + ISO-20022 `pain.001.001.03` SEPA credit transfer XML generation, and ISO/IEC 18004 Reed–Solomon QR Code `<svg>` encoding.
+- **`mode: "quantum_full_stack"`** — 100% local offline `Google Willow` 105-qubit QVM simulation (native `PhasedXZ` + `CZ` ISA transpilation & Hellinger fidelity) + photonic Hong–Ou–Mandel bunching, `1,000`-qubit Aaronson–Gottesman packed stabilizer `GHZ` benchmark, and Rotated `Surface-17` ($d=3,5,7$) QEC syndrome extraction & MWPM decoding.
+- **`mode: "cleanroom_v020_spectral"`** — `PB Cleanroom v0.2.0` 2D `8x8` DCT-II + 2D Haar DWT + 2D Radix-2 FFT spectral watermark anomaly detection (`cryptographic_certainty: false`), adaptive mid-band shrinkage cleaning, and Telea Fast-Marching Eikonal + joint bilateral edge-preserving inpainting.
+
 ## `v0.4.0` — Tarski CAD, Cooper Presburger, Lean-4-Class CIC Proof Kernel, Neural Handwritten 2D Math OCR & Native SIMD/OpenCL HPC (`PBLang v2.7.0`)
 
 `pb-mcp-server` **`v0.4.0`** upgrades to **`PBLang v2.7.0`** (`stdlib:mathematics.sapp`) and exposes the deterministic, 100% offline Sovereign MCP tool **`pblang_formal_prover_cad_and_hpc`** (`src/formal_prover_cad_hpc_tools.sapp`) with zero network, cloud, or SSH effects:
