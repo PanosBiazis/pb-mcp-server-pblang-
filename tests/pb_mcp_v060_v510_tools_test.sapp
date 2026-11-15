@@ -1,0 +1,238 @@
+// Copyright (c) 2026 Panagiotis (Panos) Biazis. All Rights Reserved.
+// Comprehensive unit, router & MCP JSON-RPC protocol verification for
+// pb-mcp-server v0.6.0 Sovereign PBLang v5.1.0 Pillars MCP tools:
+//   - `pbdb_acid_query`
+//   - `pdfa3_mydata_invoice_build`
+//   - `pikevm_safe_regex`
+//   - `gpu_live_spirv_compute`
+//   - `cyclonedx_sbom_generate`
+
+let ROUTER = import("src/router.sapp");
+let MCP = import("src/mcp_protocol.sapp");
+let CATALOG = import("src/catalog.sapp");
+let FUNCTIONAL = import("src/functional_registry.sapp");
+let JSON = import("stdlib:json.sapp");
+
+let TOOLS = [
+    "pbdb_acid_query",
+    "pdfa3_mydata_invoice_build",
+    "pikevm_safe_regex",
+    "gpu_live_spirv_compute",
+    "cyclonedx_sbom_generate"
+];
+
+let checks = 0;
+
+fn expect(cond, msg) {
+    if not cond {
+        throw "FAIL [pb_mcp_v060_v510_tools_test]: " + msg;
+    }
+    checks = checks + 1;
+}
+
+fn approx(a, b, tol = 0.0001) {
+    return type(a) == "number" and type(b) == "number" and num_abs(a - b) <= tol;
+}
+
+fn call_mcp_tool(id_num, tool_name, args) {
+    let resp = MCP.handle(map{
+        jsonrpc: "2.0",
+        id: id_num,
+        method: "tools/call",
+        params: map{
+            name: tool_name,
+            arguments: args
+        }
+    });
+    expect(resp.kind == "response" and resp.value.result.isError == false,
+        "MCP tools/call succeeded for " + tool_name);
+    let txt = resp.value.result.content[0].text;
+    expect(type(txt) == "string" and len(txt) > 2,
+        "MCP tools/call emitted JSON text content for " + tool_name);
+    return resp.value.result.structuredContent;
+}
+
+fn main() {
+    // ── 1. Server version 0.6.0, catalog, functional registry & MCP tools/list discovery ──
+    let init = MCP.handle(map{
+        jsonrpc: "2.0",
+        id: 1,
+        method: "initialize",
+        params: map{
+            protocolVersion: "2025-06-18",
+            capabilities: map{},
+            clientInfo: map{ name: "v060-v510-pillars-test", version: "0.6.0" }
+        }
+    });
+    expect(init.kind == "response" and init.value.result.serverInfo.version == "0.6.0",
+        "MCP initialize reports serverInfo.version == 0.6.0");
+
+    let discovered = map{};
+    let cursor = "0";
+    let done = false;
+    let pages = 0;
+    while not done and pages < 18 {
+        let page = MCP.handle(map{
+            jsonrpc: "2.0",
+            id: 100 + pages,
+            method: "tools/list",
+            params: map{ cursor: cursor }
+        });
+        let list_tools = page.value.result.tools;
+        for i len(list_tools) {
+            discovered[list_tools[i].name] = list_tools[i];
+        }
+        let nxt = try page.value.result.nextCursor catch nil;
+        if nxt == nil { done = true; } else { cursor = nxt; }
+        pages = pages + 1;
+    }
+
+    for i len(TOOLS) {
+        let tname = TOOLS[i];
+        let fc = FUNCTIONAL.classify(tname, true);
+        expect(fc.status == "complete" and fc.public_mcp == true,
+            "functional registry marks " + tname + " complete & public_mcp");
+        expect(ROUTER.multi_user_available(tname) == true,
+            "router marks " + tname + " stateless multi-user safe");
+        let cm = CATALOG.find_tool(tname);
+        expect(cm != nil and cm.native_pblang == true and cm.functional_status == "complete",
+            "catalog registers " + tname + " as native complete");
+        expect(map_has(discovered, tname), "tools/list publishes " + tname);
+        let pub_t = discovered[tname];
+        expect(pub_t.annotations.readOnlyHint == true and
+               pub_t.annotations.destructiveHint == false and
+               pub_t.annotations.openWorldHint == false,
+            tname + " advertises pure offline read-only MCP annotations");
+    }
+
+    // ── 2. `pbdb_acid_query` (PBDB ACID SQL + Greek/English BM25 FTS + Parquet v1) ──
+    let db_out = call_mcp_tool(10, "pbdb_acid_query", map{
+        statements: [
+            "CREATE TABLE ledger (id INT PRIMARY KEY, party TEXT, net_eur FLOAT)",
+            "INSERT INTO ledger VALUES (10, 'Αθηναϊκή Τεχνολογική ΑΕ', 500.0)",
+            "INSERT INTO ledger VALUES (20, 'Nordic Sovereign Lab', 1250.5)",
+            "INSERT INTO ledger VALUES (30, 'Ελληνικά Συστήματα ΤΝ', 800.0)"
+        ],
+        sql: "SELECT id, party, net_eur FROM ledger WHERE net_eur >= 600.0 ORDER BY id ASC",
+        fts_index: "contracts_fts",
+        fts_docs: [
+            map{ id: "c1", text: "Ηλεκτρονική τιμολόγηση ΑΑΔΕ myDATA και αρχειακή υπογραφή PDF/A-3b" },
+            map{ id: "c2", text: "Vulkan SPIR-V GPU compute shaders and zero-copy matrix kernels" }
+        ],
+        fts_query: "τιμολόγησης mydata",
+        export_parquet_table: "ledger"
+    });
+    expect(db_out.ok == true and db_out.acid_committed == true, "pbdb_acid_query ACID commit ok");
+    expect(db_out.row_count == 2 and db_out.rows[0].id == 20 and db_out.rows[1].id == 30,
+        "pbdb_acid_query SQL WHERE + ORDER BY returns exact rows");
+    expect(db_out.fts_indexed_count == 2 and len(db_out.fts_hits) >= 1 and db_out.fts_hits[0].doc_id == "c1",
+        "pbdb_acid_query Greek inflectional BM25 FTS ranks c1 first");
+    expect(db_out.parquet != nil and db_out.parquet.ok == true and db_out.parquet.magic_par1_valid == true and db_out.parquet.roundtrip_rows == 3,
+        "pbdb_acid_query exports valid PAR1 Parquet v1 binary and roundtrips all 3 rows");
+
+    // ── 3. `pdfa3_mydata_invoice_build` (PDF/A-3b + AADE myDATA XML + PAdES) ──
+    let pdf_out = call_mcp_tool(20, "pdfa3_mydata_invoice_build", map{
+        title: "Τιμολόγιο Παροχής Υπηρεσιών #2026-510",
+        issuer_vat: "094123456",
+        country: "GR",
+        net_value: "1000.00",
+        vat_amount: "240.00",
+        gross_value: "1240.00",
+        invoice_mark: "400009998887771",
+        include_base64: true
+    });
+    expect(pdf_out.ok == true and pdf_out.pdfa_conformance == "PDF/A-3b", "PDF/A-3b conformance reported");
+    expect(pdf_out.byte_length > 1200 and len(pdf_out.pdf_sha256) == 64, "PDF/A-3b non-trivial bytes & SHA-256");
+    expect(pdf_out.verification.ok == true and
+           pdf_out.verification.pdfa3b_xmp == true and
+           pdf_out.verification.utf16be_bom == true and
+           pdf_out.verification.tounicode_cmap == true and
+           pdf_out.verification.embedded_xml_af == true and
+           pdf_out.verification.pades_signature_valid == true,
+        "PDF/A-3b XMP, UTF-16BE BOM, ToUnicode CMap, myDATA XML AF, and PAdES seal all verify");
+    expect(type(pdf_out.pdf_base64) == "string" and len(pdf_out.pdf_base64) > 1000,
+        "PDF/A-3b Base64 envelope returned when requested");
+
+    // ── 4. `pikevm_safe_regex` (Linear-Time O(M*N) Zero-ReDoS PikeVM) ──
+    let redos_input = str_repeat("a", 80) + "!";
+    let rx_redos = call_mcp_tool(30, "pikevm_safe_regex", map{
+        pattern: "(a+)+b",
+        text: redos_input,
+        operation: "is_match"
+    });
+    expect(rx_redos.ok == true and rx_redos.matched == false and rx_redos.complexity_guarantee == "O(M*N)_zero_ReDoS",
+        "pikevm_safe_regex evaluates adversarial (a+)+b in instant linear time without ReDoS");
+
+    let rx_caps = call_mcp_tool(31, "pikevm_safe_regex", map{
+        pattern: "INV-([0-9]{4})-([A-Z]+)",
+        text: "Order INV-2026-GR settled",
+        operation: "captures"
+    });
+    expect(rx_caps.ok == true and rx_caps.matched == true and rx_caps.captures.groups[1] == "2026" and rx_caps.captures.groups[2] == "GR",
+        "pikevm_safe_regex submatch capture groups extract exact tokens");
+
+    let rx_rep = call_mcp_tool(32, "pikevm_safe_regex", map{
+        pattern: "[0-9]+",
+        text: "v5.1.0-build42",
+        operation: "replace_all",
+        replacement: "#"
+    });
+    expect(rx_rep.ok == true and rx_rep.output == "v#.#.#-build#",
+        "pikevm_safe_regex replace_all substitutes all non-overlapping matches");
+
+    // ── 5. `gpu_live_spirv_compute` (Vulkan SPIR-V 1.5 + Live Vulkan/OpenCL Compute) ──
+    let gpu_out = call_mcp_tool(40, "gpu_live_spirv_compute", map{
+        op: "saxpy",
+        a: [1.5, 2.5, 3.5, 4.5],
+        b: [10.0, 20.0, 30.0, 40.0],
+        alpha: 2.0,
+        include_shaders: true
+    });
+    expect(gpu_out.ok == true and gpu_out.spirv_validation.ok == true,
+        "gpu_live_spirv_compute emits valid Khronos SPIR-V 1.5 binary");
+    expect(gpu_out.vulkan_live.spirv_valid == true,
+        "vulkan_validate_and_load_spirv_live confirms SPIR-V binary integrity");
+    let vec_res = gpu_out.opencl_live.output;
+    expect(len(vec_res) == 4 and approx(vec_res[0], 13.0) and approx(vec_res[1], 25.0) and approx(vec_res[2], 37.0) and approx(vec_res[3], 49.0),
+        "opencl_execute_gpu_kernel_live computes exact SAXPY vector [13, 25, 37, 49]");
+    expect(str_contains(gpu_out.wgsl, "@compute") and str_contains(gpu_out.ptx, ".version 8.0"),
+        "gpu_live_spirv_compute emits WebGPU WGSL and CUDA PTX 8.0 shaders");
+
+    // ── 6. `cyclonedx_sbom_generate` (CycloneDX 1.5 & SPDX 2.3 JSON SBOMs) ──
+    let sbom_out = call_mcp_tool(50, "cyclonedx_sbom_generate", map{
+        project_name: "pb-mcp-server-pblang",
+        project_version: "0.6.0",
+        license: "Apache-2.0",
+        format: "both",
+        timestamp: "2026-11-15T18:00:00Z",
+        packages: [
+            map{ name: "pblang-stdlib", version: "5.1.0", license: "Apache-2.0", sha256: sha256("stdlib-5.1.0") },
+            map{ name: "pbwatermarks-remover", version: "0.3.0", license: "Apache-2.0", sha256: sha256("cleanroom-0.3.0") }
+        ]
+    });
+    expect(sbom_out.ok == true and sbom_out.component_count == 2, "SBOM generator accepts 2 components");
+    expect(sbom_out.cyclonedx.ok == true and sbom_out.cyclonedx.spec == "CycloneDX-1.5" and
+           sbom_out.cyclonedx.root_purl == "pkg:pblang/pb-mcp-server-pblang@0.6.0",
+        "CycloneDX 1.5 SBOM root purl and spec valid");
+    expect(sbom_out.spdx.ok == true and sbom_out.spdx.spec == "SPDX-2.3" and sbom_out.spdx.package_count == 3,
+        "SPDX 2.3 SBOM includes root + 2 dependency packages");
+
+    // ── 7. Fail-closed unknown argument guard ──
+    let bad_call = ROUTER.call("pikevm_safe_regex", map{ pattern: "a", text: "a", unexpected_key: 1 });
+    expect(bad_call.ok == false, "ROUTER.call rejects unknown arguments fail-closed");
+    let bad_mcp = MCP.handle(map{
+        jsonrpc: "2.0",
+        id: 99,
+        method: "tools/call",
+        params: map{
+            name: "pikevm_safe_regex",
+            arguments: map{ pattern: "a", text: "a", unexpected_key: 1 }
+        }
+    });
+    expect(bad_mcp.kind == "response" and bad_mcp.value.error.code == -32602,
+        "MCP JSON-RPC schema validator rejects unknown arguments with -32602");
+
+    print "pb_mcp_v060_v510_tools_test_pass checks=" + str(checks);
+}
+
+main();

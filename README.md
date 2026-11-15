@@ -6,6 +6,16 @@
 [Documentation](docs) · [Examples](examples) · [Tests](tests) · [Release guide](RELEASES.md) · [Releases](https://github.com/PanosBiazis/pb-mcp-server-pblang-/releases)
 <!-- repository-navigation:end -->
 
+## `v0.6.0` — Sovereign `PBLang v5.1.0` Pillars: Embedded ACID/SQL/BM25/Parquet `PBDB`, `PDF/A-3b` + AADE `myDATA` + `PAdES`, Linear-Time `PikeVM` Regex, Live Vulkan `SPIR-V 1.5` & OpenCL GPU Compute, and `CycloneDX 1.5` / `SPDX 2.3` SBOMs (`PBLang v5.1.0` & `PB Cleanroom v0.3.0`)
+
+`pb-mcp-server` **`v0.6.0`** upgrades to 100% pure **`PBLang v5.1.0`** (`sovereign zero-rust runtime`) and **`PB Cleanroom v0.3.0`**, eliminates `python3` from CI validation (`tools/ci_source_validation.sapp`), and exposes **5 new deterministic, 100% offline Sovereign MCP tools** (`src/v510_sovereign_pillars_mcp_tools.sapp`) with zero cloud calls, zero SSH, and `0,00 €` external runtime cost:
+
+- **`pbdb_acid_query`** — Embedded ACID B+Tree + WAL SQL engine (`CREATE TABLE`, `INSERT`, `SELECT`, `UPDATE`, `DELETE`, `WHERE`, `ORDER BY`, `LIMIT`, parameterized `?` queries), Greek inflectional `BM25` Full-Text Search (`pbdb_fts_index` / `pbdb_fts_search`), and Apache `Parquet v1` (`PAR1` magic + Thrift footer) binary columnar roundtrip (`stdlib:db/pbdb_sovereign_acid_engine.sapp`).
+- **`pdfa3_mydata_invoice_build`** — Archival `PDF/A-3b` (`ISO 19005-3`) document & invoice synthesis with `UTF-16BE` Greek/Unicode strings + `ToUnicode` CMap, embedded `AADE myDATA` XML `Associated Files` (`/AF`), `PAdES` `ByteRange` cryptographic digital seal, and independent structural/seal verification (`stdlib:desktop_media/audio_image_pdfa3_engine.sapp`).
+- **`pikevm_safe_regex`** — Russ Cox Thompson NFA / `PikeVM` linear-time $O(M \cdot N)$ regular-expression engine (`is_match`, `find`, `captures`, `find_all`, `replace_all`) with formal zero-`ReDoS` guarantee on adversarial nested quantifiers (`stdlib:text/pikevm_linear_regex.sapp`).
+- **`gpu_live_spirv_compute`** — Multi-target `@gpu` shader compiler (`Vulkan SPIR-V 1.5` binary words/bytes, `WebGPU WGSL`, `CUDA PTX 8.0`) + live physical `Vulkan` `vkCreateShaderModule` validation and `OpenCL` hardware compute execution with deterministic CPU SIMD fallback (`stdlib:ai/gpu_spirv_wgsl_ptx_npu_compiler.sapp`).
+- **`cyclonedx_sbom_generate`** — Canonical reproducible `CycloneDX 1.5` (`pkg:pblang/...` purls + SHA-256 hashes) and `SPDX 2.3` JSON Software Bill of Materials generator (`stdlib:devtools/pkg_init_bench_sbom.sapp`).
+
 ## `v0.5.0` — Sovereign IP & Binary Provenance, 3D PBR + SAH-BVH Engine, 68-Widget Enterprise UI, Pure-PBLang Mobile DEX/APK & Mach-O, Polyglot OpenAPI/ISO-20022/QR, Full-Stack Local Quantum & Cleanroom v0.2.0 (`PBLang v4.0.0` & `PB Cleanroom v0.2.0`)
 
 `pb-mcp-server` **`v0.5.0`** upgrades to **`PBLang v4.0.0`** and **`PB Cleanroom v0.2.0`** and exposes the deterministic, 100% offline Sovereign MCP tool **`pblang_v4_omni_studio_ip_and_quantum`** (`src/v4_omni_studio_ip_quantum_tools.sapp`) with zero cloud calls, zero SSH, and `0,00 €` external runtime cost:

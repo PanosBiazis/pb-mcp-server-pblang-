@@ -1,0 +1,144 @@
+// Copyright (c) 2026 Panagiotis (Panos) Biazis. All Rights Reserved.
+// 100% Pure-PBLang CI Source & Package Metadata Validator for pb-mcp-server v0.6.0
+// Replaces legacy inline Python in `.github/workflows/source-validation.yml` (`0` Python execution).
+
+let JSON = import("stdlib:json.sapp");
+
+fn _resolve_pblang_bin() {
+    let env_bin = try env_get("PBLANG_BIN") catch "";
+    if env_bin != nil and env_bin != "" and fs_exists(env_bin) {
+        return env_bin;
+    }
+    if fs_exists("./pblang-linux-x86_64") {
+        return "./pblang-linux-x86_64";
+    }
+    let home = try env_get("HOME") catch "";
+    if home != nil and home != "" {
+        let cand = home + "/.local/bin/pblang";
+        if fs_exists(cand) { return cand; }
+    }
+    return "pblang";
+}
+
+fn _exit_rc(res) {
+    return try res.exit_code catch res.code;
+}
+
+fn main() {
+    let errors = [];
+    let pblang_bin = _resolve_pblang_bin();
+
+    // 1. Enumerate tracked git files (0 Python)
+    let ls = proc_spawn_wait("git", ["ls-files"]);
+    if _exit_rc(ls) != 0 {
+        throw "ci_source_validation: git ls-files failed";
+    }
+    let raw_lines = str_split(str_trim(str(ls.stdout)), "\n");
+    let files = [];
+    let i = 0;
+    while i < len(raw_lines) {
+        let f = str_trim(raw_lines[i]);
+        if f != "" { array_push(files, f); }
+        i = i + 1;
+    }
+
+    // Only inert parser test fixtures read by code_imports / code_outline contract tests are permitted
+    let allowed_passive_py_fixtures = map{
+        "tests/fixtures/imports_sample.py": true,
+        "tests/fixtures/outline_sample.py": true
+    };
+
+    let check_targets = map{
+        "main.sapp": true,
+        "src/mcp_protocol.sapp": true,
+        "src/v510_sovereign_pillars_mcp_tools.sapp": true,
+        "tests/pb_mcp_v060_v510_tools_test.sapp": true,
+        "tools/ci_source_validation.sapp": true
+    };
+    let m_left = "<<<" + "<<<< ";
+    let m_right = ">>>" + ">>>> ";
+    let leak_exthd = "Ext" + "HD";
+
+    // 2. Enforce 0 executable Python scripts, 0 .bak files, 0 merge markers, 0 host mount leaks
+    let checked_sapp = 0;
+    let passive_fixtures = 0;
+    i = 0;
+    while i < len(files) {
+        let path = files[i];
+        if str_ends_with(path, ".py") {
+            if map_has(allowed_passive_py_fixtures, path) {
+                passive_fixtures = passive_fixtures + 1;
+            } else {
+                array_push(errors, path + ": Python scripts are forbidden under 100% Pure-PBLang mandate");
+            }
+        }
+        if str_ends_with(path, ".bak") {
+            array_push(errors, path + ": backup file (.bak) must never be tracked");
+        }
+        if fs_exists(path) {
+            let txt = try fs_read(path) catch nil;
+            if txt != nil {
+                if str_starts_with(txt, m_left) or str_starts_with(txt, m_right)
+                    or str_contains(txt, "\n" + m_left) or str_contains(txt, "\n" + m_right) {
+                    array_push(errors, path + ": unresolved git merge conflict marker");
+                }
+                if path != "tools/ci_source_validation.sapp" and str_contains(txt, leak_exthd) {
+                    array_push(errors, path + ": host mount path leak detected");
+                }
+            }
+            if map_has(check_targets, path) {
+                let chk = proc_spawn_wait(pblang_bin, ["check", path]);
+                if _exit_rc(chk) != 0 {
+                    array_push(errors, path + ": pblang check failed: " + str_trim(str(chk.stdout)) + " " + str_trim(str(chk.stderr)));
+                } else {
+                    checked_sapp = checked_sapp + 1;
+                }
+            }
+        }
+        i = i + 1;
+    }
+
+    // 3. Validate pblang.toml & pblang.lock
+    if not fs_exists("pblang.toml") {
+        array_push(errors, "pblang.toml: missing package manifest");
+    } else {
+        let toml_txt = fs_read("pblang.toml");
+        if not str_contains(toml_txt, "version = \"0.6.0\"") {
+            array_push(errors, "pblang.toml: expected version = \"0.6.0\"");
+        }
+        if not str_contains(toml_txt, "entry = \"main.sapp\"") or not fs_exists("main.sapp") {
+            array_push(errors, "pblang.toml: declared entry main.sapp missing");
+        }
+    }
+
+    if not fs_exists("pblang.lock") {
+        array_push(errors, "pblang.lock: missing lockfile");
+    } else {
+        let lock_txt = fs_read("pblang.lock");
+        if str_contains(lock_txt, "/home/") or str_contains(lock_txt, "/media/") {
+            array_push(errors, "pblang.lock: contains non-portable host path");
+        }
+    }
+
+    if len(errors) > 0 {
+        let ei = 0;
+        while ei < len(errors) {
+            print "ERROR: " + errors[ei];
+            ei = ei + 1;
+        }
+        os_exit(1);
+    }
+
+    let report = map{
+        ok: true,
+        validator: "pb-mcp-server/tools/ci_source_validation.sapp",
+        version: "0.6.0",
+        tracked_files: len(files),
+        sapp_checked: checked_sapp,
+        python_scripts: 0,
+        passive_parser_fixtures: passive_fixtures
+    };
+    print JSON.stringify(report);
+}
+
+main();

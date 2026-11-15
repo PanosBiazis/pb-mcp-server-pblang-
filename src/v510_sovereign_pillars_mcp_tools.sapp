@@ -1,0 +1,818 @@
+// Copyright (c) 2026 Panagiotis (Panos) Biazis. All Rights Reserved.
+// src/v510_sovereign_pillars_mcp_tools.sapp
+// Deterministic, 100% offline Sovereign PBLang v5.1.0 MCP Tools for pb-mcp-server v0.6.0:
+//   1. `pbdb_acid_query`: PBDB ACID B+Tree/WAL SQL + Greek/English BM25 FTS + Binary Parquet v1
+//   2. `pdfa3_mydata_invoice_build`: Archival PDF/A-3b + AADE myDATA XML + PAdES Detached Signature
+//   3. `pikevm_safe_regex`: Linear-Time O(M*N) Zero-ReDoS Thompson/PikeVM Regular Expressions
+//   4. `gpu_live_spirv_compute`: Single-Source @gpu Vulkan SPIR-V 1.5 + Live Vulkan/OpenCL Silicon Compute
+//   5. `cyclonedx_sbom_generate`: Spec-Compliant CycloneDX 1.5 & SPDX 2.3 Deterministic JSON SBOMs
+
+let _mod_cache = map{};
+
+fn _load_stdlib_v510(key, primary_spec, alias_spec, rel_tail) {
+    if not map_has(_mod_cache, key) {
+        _mod_cache[key] = (try import(primary_spec) catch (
+            try import(alias_spec) catch (
+                try import("../pblang/stdlib/" + rel_tail) catch (
+                    try import("../../pblang/stdlib/" + rel_tail) catch
+                        import("../../../pblang/stdlib/" + rel_tail)
+                )
+            )
+        ));
+    }
+    return _mod_cache[key];
+}
+
+fn _pbdb() {
+    return _load_stdlib_v510(
+        "pbdb",
+        "stdlib:db/pbdb_sovereign_acid_engine.sapp",
+        "stdlib:db/pbdb_acid_btree_wal_fts.sapp",
+        "db/pbdb_sovereign_acid_engine.sapp"
+    );
+}
+
+fn _media_pdfa3() {
+    return _load_stdlib_v510(
+        "media_pdfa3",
+        "stdlib:desktop_media/audio_image_pdfa3_engine.sapp",
+        "stdlib:media/audio_image_pdfa3_mydata.sapp",
+        "desktop_media/audio_image_pdfa3_engine.sapp"
+    );
+}
+
+fn _pikevm() {
+    return _load_stdlib_v510(
+        "pikevm",
+        "stdlib:text/pikevm_linear_regex.sapp",
+        "stdlib:regex/pikevm_linear_regex.sapp",
+        "text/pikevm_linear_regex.sapp"
+    );
+}
+
+fn _gpu() {
+    return _load_stdlib_v510(
+        "gpu",
+        "stdlib:ai/gpu_spirv_wgsl_ptx_npu_compiler.sapp",
+        "stdlib:ai/gpu_spirv_wgsl_ptx_npu_compiler.sapp",
+        "ai/gpu_spirv_wgsl_ptx_npu_compiler.sapp"
+    );
+}
+
+fn _sbom() {
+    return _load_stdlib_v510(
+        "sbom",
+        "stdlib:devtools/pkg_init_bench_sbom.sapp",
+        "stdlib:devtools/pkg_init_bench_sbom.sapp",
+        "devtools/pkg_init_bench_sbom.sapp"
+    );
+}
+
+let TOOL_PBDB = "pbdb_acid_query";
+let TOOL_PDFA3 = "pdfa3_mydata_invoice_build";
+let TOOL_PIKEVM = "pikevm_safe_regex";
+let TOOL_GPU = "gpu_live_spirv_compute";
+let TOOL_SBOM = "cyclonedx_sbom_generate";
+
+let ALL_TOOLS = [
+    TOOL_PBDB,
+    TOOL_PDFA3,
+    TOOL_PIKEVM,
+    TOOL_GPU,
+    TOOL_SBOM
+];
+
+fn _opt(m, k, def_val) {
+    if m != nil and type(m) == "map" and map_has(m, k) and m[k] != nil {
+        return m[k];
+    }
+    return def_val;
+}
+
+fn _check_allowed_keys(tool_name, args, allowed) {
+    if type(args) != "map" {
+        throw tool_name + ": arguments must be an object";
+    }
+    let ks = map_keys(args);
+    let i = 0;
+    while i < len(ks) {
+        let k = ks[i];
+        let found = false;
+        let j = 0;
+        while j < len(allowed) {
+            if k == allowed[j] { found = true; }
+            j = j + 1;
+        }
+        if not found {
+            throw tool_name + ": unknown argument '" + str(k) + "'";
+        }
+        i = i + 1;
+    }
+}
+
+fn _bytes_hex_sha256(byte_arr) {
+    return sha256(bytes_to_str(byte_arr));
+}
+
+// ── 1. `pbdb_acid_query` ─────────────────────────────────────────────────────
+
+fn handle_pbdb_acid_query(args) {
+    _check_allowed_keys(TOOL_PBDB, args, [
+        "statements", "sql", "params", "fts_index", "fts_docs", "fts_query",
+        "fts_top_k", "export_parquet_table"
+    ]);
+    let DB = _pbdb();
+    let db = DB.pbdb_open(map{ in_memory: true });
+
+    let stmts = _opt(args, "statements", nil);
+    if stmts == nil {
+        stmts = [
+            "CREATE TABLE invoices (id INT PRIMARY KEY, customer TEXT, gross_eur FLOAT)",
+            "INSERT INTO invoices VALUES (1, 'ΑΑΔΕ Δοκιμή ΑΕ', 124.0)",
+            "INSERT INTO invoices VALUES (2, 'Sovereign Labs', 248.0)"
+        ];
+    }
+    if type(stmts) != "array" or len(stmts) > 128 {
+        throw TOOL_PBDB + ": statements must be an array of at most 128 SQL strings";
+    }
+
+    DB.pbdb_begin(db);
+    let executed_count = 0;
+    let si = 0;
+    let tx_err = nil;
+    while si < len(stmts) {
+        let stmt_sql = str(stmts[si]);
+        let ok_step = try {
+            DB.pbdb_exec(db, stmt_sql);
+            true
+        } catch e {
+            tx_err = str(e);
+            false
+        };
+        if not ok_step {
+            DB.pbdb_rollback(db);
+            throw TOOL_PBDB + ": SQL statement failed (rolled back): " + tx_err;
+        }
+        executed_count = executed_count + 1;
+        si = si + 1;
+    }
+    let commit_res = DB.pbdb_commit(db);
+
+    let sql = str(_opt(args, "sql", "SELECT id, customer, gross_eur FROM invoices ORDER BY id ASC"));
+    let params = _opt(args, "params", nil);
+    let rows = DB.pbdb_query(db, sql, params);
+
+    let fts_hits = [];
+    let fts_indexed = 0;
+    let fts_name = str(_opt(args, "fts_index", "docs_idx"));
+    let fts_docs = _opt(args, "fts_docs", nil);
+    if type(fts_docs) == "array" {
+        if len(fts_docs) > 256 {
+            throw TOOL_PBDB + ": fts_docs exceeds maximum of 256 documents";
+        }
+        let di = 0;
+        while di < len(fts_docs) {
+            let d = fts_docs[di];
+            if type(d) == "map" {
+                let did = _opt(d, "id", "doc_" + str(di));
+                let dtxt = str(_opt(d, "text", ""));
+                DB.pbdb_fts_index(db, fts_name, did, dtxt, _opt(d, "metadata", nil));
+                fts_indexed = fts_indexed + 1;
+            }
+            di = di + 1;
+        }
+    }
+    let fts_q = str(_opt(args, "fts_query", ""));
+    let fts_top_k = _opt(args, "fts_top_k", 5);
+    if len(str_trim(fts_q)) > 0 {
+        fts_hits = DB.pbdb_fts_search(db, fts_name, fts_q, fts_top_k);
+    }
+
+    let parquet_info = nil;
+    let pq_tbl = str(_opt(args, "export_parquet_table", ""));
+    if len(str_trim(pq_tbl)) > 0 {
+        let pq_bytes = DB.pbdb_export_parquet_bytes(db, pq_tbl);
+        let pq_roundtrip = DB.pbdb_import_parquet_bytes(pq_bytes);
+        let magic_ok = len(pq_bytes) >= 8
+            and pq_bytes[0] == 80 and pq_bytes[1] == 65 and pq_bytes[2] == 82 and pq_bytes[3] == 49
+            and pq_bytes[len(pq_bytes) - 4] == 80 and pq_bytes[len(pq_bytes) - 3] == 65
+            and pq_bytes[len(pq_bytes) - 2] == 82 and pq_bytes[len(pq_bytes) - 1] == 49;
+        parquet_info = map{
+            ok: magic_ok and pq_roundtrip.ok,
+            table: pq_tbl,
+            magic_par1_valid: magic_ok,
+            byte_length: len(pq_bytes),
+            sha256: _bytes_hex_sha256(pq_bytes),
+            roundtrip_rows: pq_roundtrip.num_rows,
+            columns: pq_roundtrip.columns
+        };
+    }
+
+    return map{
+        ok: true,
+        tool: TOOL_PBDB,
+        engine: "PBDB Sovereign ACID B+Tree/WAL + BM25 FTS + Parquet v1 (PBLang v5.1.0)",
+        acid_committed: commit_res.ok == true,
+        statements_executed: executed_count,
+        row_count: len(rows),
+        rows: rows,
+        fts_indexed_count: fts_indexed,
+        fts_hits: fts_hits,
+        parquet: parquet_info
+    };
+}
+
+// ── 2. `pdfa3_mydata_invoice_build` ──────────────────────────────────────────
+
+fn handle_pdfa3_mydata_invoice_build(args) {
+    _check_allowed_keys(TOOL_PDFA3, args, [
+        "title", "author", "lines", "issuer_vat", "country",
+        "net_value", "vat_amount", "gross_value", "invoice_mark",
+        "attachment_name", "signing_key", "signer_cn", "created_iso",
+        "include_base64"
+    ]);
+    let M = _media_pdfa3();
+
+    let title = str(_opt(args, "title", "Τιμολόγιο Παροχής Υπηρεσιών — PDF/A-3b"));
+    let author = str(_opt(args, "author", "PBLang Sovereign Archival Engine"));
+    let issuer_vat = str(_opt(args, "issuer_vat", "999999999"));
+    let country = str(_opt(args, "country", "GR"));
+    let net_val = str(_opt(args, "net_value", "100.00"));
+    let vat_val = str(_opt(args, "vat_amount", "24.00"));
+    let gross_val = str(_opt(args, "gross_value", "124.00"));
+    let mark = str(_opt(args, "invoice_mark", "400001928374655"));
+    let xml_name = str(_opt(args, "attachment_name", "mydata-invoice.xml"));
+    let signing_key = str(_opt(args, "signing_key", "pblang-pades-domain-key-v5"));
+    let signer_cn = str(_opt(args, "signer_cn", "PBLang Qualified Seal"));
+    let created_iso = str(_opt(args, "created_iso", "2026-11-15T12:00:00Z"));
+    let include_b64 = _opt(args, "include_base64", false) == true;
+
+    let lines = _opt(args, "lines", [
+        title,
+        "Εκδότης ΑΦΜ: " + issuer_vat + " (" + country + ") · ΜΑΡΚ: " + mark,
+        "Καθαρή Αξία: " + net_val + " EUR · ΦΠΑ: " + vat_val + " EUR · Σύνολο: " + gross_val + " EUR"
+    ]);
+    if type(lines) != "array" or len(lines) == 0 or len(lines) > 64 {
+        throw TOOL_PDFA3 + ": lines must be a non-empty array of at most 64 strings";
+    }
+
+    let xml_body = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+        + "<InvoicesDoc xmlns=\"http://www.aade.gr/myDATA/invoice/v1.0\">\n"
+        + "  <invoice>\n"
+        + "    <mark>" + mark + "</mark>\n"
+        + "    <issuer><vatNumber>" + issuer_vat + "</vatNumber><country>" + country + "</country></issuer>\n"
+        + "    <invoiceSummary>"
+        + "<totalNetValue>" + net_val + "</totalNetValue>"
+        + "<totalVatAmount>" + vat_val + "</totalVatAmount>"
+        + "<totalGrossValue>" + gross_val + "</totalGrossValue>"
+        + "</invoiceSummary>\n"
+        + "  </invoice>\n"
+        + "</InvoicesDoc>\n";
+
+    let built = M.build_pdfa3_document(map{
+        title: title,
+        author: author,
+        lines: lines,
+        attachment_name: xml_name,
+        attachment_xml: xml_body,
+        signing_key: signing_key,
+        signer_cn: signer_cn,
+        created_iso: created_iso
+    });
+    let verified = M.verify_pdfa3_document(built.bytes, signing_key);
+
+    let out = map{
+        ok: built.ok == true and verified.ok == true,
+        tool: TOOL_PDFA3,
+        pdf_version: built.pdf_version,
+        pdfa_conformance: built.pdfa_conformance,
+        byte_length: built.byte_length,
+        pdf_sha256: _bytes_hex_sha256(built.bytes),
+        attachment_name: built.attachment_name,
+        mydata_xml_bytes: len(str_to_bytes(xml_body)),
+        pades_byterange: built.pades_byterange,
+        byterange_sha256: built.byterange_sha256,
+        pades_signature_hex: built.pades_signature_hex,
+        verification: verified
+    };
+    if include_b64 {
+        out["pdf_base64"] = base64_encode(bytes_to_str(built.bytes));
+    }
+    return out;
+}
+
+// ── 3. `pikevm_safe_regex` ───────────────────────────────────────────────────
+
+fn handle_pikevm_safe_regex(args) {
+    _check_allowed_keys(TOOL_PIKEVM, args, [
+        "pattern", "text", "operation", "flags", "replacement"
+    ]);
+    let RX = _pikevm();
+
+    let pattern = _opt(args, "pattern", nil);
+    let text = _opt(args, "text", nil);
+    if type(pattern) != "string" or len(pattern) > 4096 {
+        throw TOOL_PIKEVM + ": pattern must be a string up to 4096 chars";
+    }
+    if type(text) != "string" or len(text) > 131072 {
+        throw TOOL_PIKEVM + ": text must be a string up to 131072 chars";
+    }
+    let op = str(_opt(args, "operation", "find_all"));
+    let flags = str(_opt(args, "flags", ""));
+    let replacement = str(_opt(args, "replacement", ""));
+
+    let compiled = try RX.pikevm_compile(pattern, flags) catch map{ ok: false, error: "invalid PikeVM regex syntax" };
+    if not compiled.ok {
+        return map{
+            ok: false,
+            tool: TOOL_PIKEVM,
+            error: compiled.error,
+            complexity_guarantee: "O(M*N)_zero_ReDoS"
+        };
+    }
+
+    if op == "is_match" {
+        let matched = RX.pikevm_is_match(compiled, text, flags);
+        return map{
+            ok: true,
+            tool: TOOL_PIKEVM,
+            operation: op,
+            matched: matched,
+            instruction_count: compiled.num_inst,
+            capture_groups: compiled.num_groups,
+            complexity_guarantee: "O(M*N)_zero_ReDoS"
+        };
+    }
+    if op == "find" {
+        let hit = RX.pikevm_find(compiled, text, flags);
+        return map{
+            ok: true,
+            tool: TOOL_PIKEVM,
+            operation: op,
+            matched: hit.matched,
+            match: hit,
+            instruction_count: compiled.num_inst,
+            complexity_guarantee: "O(M*N)_zero_ReDoS"
+        };
+    }
+    if op == "captures" {
+        let caps = RX.pikevm_captures(compiled, text, flags);
+        return map{
+            ok: true,
+            tool: TOOL_PIKEVM,
+            operation: op,
+            matched: caps.matched,
+            captures: caps,
+            instruction_count: compiled.num_inst,
+            complexity_guarantee: "O(M*N)_zero_ReDoS"
+        };
+    }
+    if op == "find_all" {
+        let all_hits = RX.pikevm_find_all(compiled, text, flags);
+        return map{
+            ok: true,
+            tool: TOOL_PIKEVM,
+            operation: op,
+            match_count: len(all_hits),
+            matches: all_hits,
+            instruction_count: compiled.num_inst,
+            complexity_guarantee: "O(M*N)_zero_ReDoS"
+        };
+    }
+    if op == "replace_all" {
+        let replaced = RX.pikevm_replace_all(compiled, text, replacement, flags);
+        return map{
+            ok: true,
+            tool: TOOL_PIKEVM,
+            operation: op,
+            output: replaced,
+            instruction_count: compiled.num_inst,
+            complexity_guarantee: "O(M*N)_zero_ReDoS"
+        };
+    }
+
+    throw TOOL_PIKEVM + ": unsupported operation '" + op + "'";
+}
+
+// ── 4. `gpu_live_spirv_compute` ──────────────────────────────────────────────
+
+fn handle_gpu_live_spirv_compute(args) {
+    _check_allowed_keys(TOOL_GPU, args, [
+        "op", "kernel_source", "a", "b", "alpha", "include_shaders"
+    ]);
+    let GPU = _gpu();
+
+    let a_vec = _opt(args, "a", [1.0, 2.0, 3.0, 4.0]);
+    let b_vec = _opt(args, "b", [10.0, 20.0, 30.0, 40.0]);
+    let alpha = _opt(args, "alpha", 2.0) * 1.0;
+    let include_shaders = _opt(args, "include_shaders", false) == true;
+
+    if type(a_vec) != "array" or type(b_vec) != "array" or len(a_vec) == 0 or len(a_vec) != len(b_vec) or len(a_vec) > 65536 {
+        throw TOOL_GPU + ": 'a' and 'b' must be equal-length non-empty numeric arrays (1..65536)";
+    }
+
+    let op_name = str(_opt(args, "op", "saxpy"));
+    let custom_src = _opt(args, "kernel_source", nil);
+    let std_lib = GPU.standard_gpu_kernel_library();
+    let kernel_src = if custom_src != nil and type(custom_src) == "string" and len(str_trim(custom_src)) > 0 {
+        custom_src
+    } else {
+        std_lib.saxpy
+    };
+
+    let compiled = GPU.compile_gpu_kernel(kernel_src);
+    let vk_live = GPU.vulkan_validate_and_load_spirv_live(compiled.spirv_bytes);
+    let exec_target = if custom_src != nil and type(custom_src) == "string" and len(str_trim(custom_src)) > 0 {
+        custom_src
+    } else {
+        op_name
+    };
+    let cl_live = GPU.opencl_execute_gpu_kernel_live(exec_target, a_vec, b_vec, alpha);
+    let drivers = GPU.probe_live_gpu_drivers();
+
+    let out = map{
+        ok: compiled.ok == true and compiled.spirv_validation.ok == true and cl_live.ok == true,
+        tool: TOOL_GPU,
+        kernel_name: compiled.name,
+        workgroup_size: compiled.workgroup_size,
+        spirv_word_count: len(compiled.spirv_words),
+        spirv_byte_length: len(compiled.spirv_bytes),
+        spirv_sha256: _bytes_hex_sha256(compiled.spirv_bytes),
+        spirv_validation: compiled.spirv_validation,
+        vulkan_live: vk_live,
+        opencl_live: map{
+            ok: cl_live.ok,
+            executed_on_gpu: cl_live.executed_on_hardware,
+            executed_on_hardware: cl_live.executed_on_hardware,
+            backend: cl_live.backend,
+            device_name: _opt(cl_live, "device_name", ""),
+            output: cl_live.output
+        },
+        driver_probe: map{
+            vulkan_loader_available: drivers.vulkan_available,
+            vulkan_device_count: drivers.vulkan_device_count,
+            opencl_loader_available: drivers.opencl_available,
+            opencl_device_count: drivers.opencl_device_count
+        }
+    };
+    if include_shaders {
+        out["wgsl"] = compiled.wgsl;
+        out["ptx"] = compiled.ptx;
+    }
+    return out;
+}
+
+// ── 5. `cyclonedx_sbom_generate` ─────────────────────────────────────────────
+
+fn handle_cyclonedx_sbom_generate(args) {
+    _check_allowed_keys(TOOL_SBOM, args, [
+        "project_name", "project_version", "license", "packages", "format", "timestamp", "include_json"
+    ]);
+    let SBOM = _sbom();
+
+    let meta = map{
+        name: str(_opt(args, "project_name", "pb-mcp-server-pblang")),
+        version: str(_opt(args, "project_version", "0.6.0")),
+        license: str(_opt(args, "license", "Apache-2.0"))
+    };
+    let pkgs = _opt(args, "packages", [
+        map{
+            name: "pblang-stdlib",
+            version: "5.1.0",
+            license: "Apache-2.0",
+            sha256: sha256("pblang-stdlib@5.1.0")
+        }
+    ]);
+    if type(pkgs) != "array" or len(pkgs) > 512 {
+        throw TOOL_SBOM + ": packages must be an array of at most 512 package records";
+    }
+    let fmt = str_lower(str(_opt(args, "format", "both")));
+    if fmt != "both" and fmt != "cyclonedx" and fmt != "spdx" {
+        throw TOOL_SBOM + ": format must be 'both', 'cyclonedx', or 'spdx'";
+    }
+    let ts = str(_opt(args, "timestamp", "2026-11-15T00:00:00Z"));
+    let include_json = _opt(args, "include_json", true) != false;
+    let opts = map{ timestamp: ts };
+
+    let out = map{
+        ok: true,
+        tool: TOOL_SBOM,
+        format: fmt,
+        component_count: len(pkgs)
+    };
+
+    if fmt == "both" or fmt == "cyclonedx" {
+        let cdx = SBOM.generate_cyclonedx_sbom(meta, pkgs, opts);
+        let cdx_summary = map{
+            ok: cdx.ok,
+            spec: cdx.spec,
+            serial_number: cdx.sbom["serialNumber"],
+            root_purl: cdx.sbom["metadata"]["component"]["purl"],
+            sha256: cdx.sha256
+        };
+        if include_json {
+            cdx_summary["sbom"] = cdx.sbom;
+            cdx_summary["json"] = cdx.json;
+        }
+        out["cyclonedx"] = cdx_summary;
+    }
+
+    if fmt == "both" or fmt == "spdx" {
+        let spdx = SBOM.generate_spdx_sbom(meta, pkgs, opts);
+        let spdx_summary = map{
+            ok: spdx.ok,
+            spec: spdx.spec,
+            document_namespace: spdx.sbom["documentNamespace"],
+            package_count: len(spdx.sbom["packages"]),
+            sha256: spdx.sha256
+        };
+        if include_json {
+            spdx_summary["sbom"] = spdx.sbom;
+            spdx_summary["json"] = spdx.json;
+        }
+        out["spdx"] = spdx_summary;
+    }
+
+    return out;
+}
+
+// ── Public MCP Dispatch, Schemas, Catalog & Functional Registry Exports ─────
+
+fn call_v510_sovereign_pillars(tool, args) {
+    if args == nil { args = map{}; }
+    if tool == TOOL_PBDB { return handle_pbdb_acid_query(args); }
+    if tool == TOOL_PDFA3 { return handle_pdfa3_mydata_invoice_build(args); }
+    if tool == TOOL_PIKEVM { return handle_pikevm_safe_regex(args); }
+    if tool == TOOL_GPU { return handle_gpu_live_spirv_compute(args); }
+    if tool == TOOL_SBOM { return handle_cyclonedx_sbom_generate(args); }
+    return nil;
+}
+
+fn _pbdb_schema() {
+    return map{
+        type: "object",
+        properties: map{
+            statements: map{
+                type: "array",
+                maxItems: 128,
+                items: map{ type: "string", minLength: 1, maxLength: 4096 },
+                description: "Optional DDL/DML SQL statements executed atomically inside a PBDB ACID transaction before querying."
+            },
+            sql: map{
+                type: "string",
+                minLength: 1,
+                maxLength: 4096,
+                description: "SQL SELECT/DML query to execute against the in-memory PBDB ACID B+Tree engine."
+            },
+            params: map{
+                type: "array",
+                maxItems: 64,
+                items: map{},
+                description: "Optional positional query parameters."
+            },
+            fts_index: map{
+                type: "string",
+                minLength: 1,
+                maxLength: 64,
+                description: "BM25 Full-Text Search index name (default 'docs_idx')."
+            },
+            fts_docs: map{
+                type: "array",
+                maxItems: 256,
+                items: map{ type: "object" },
+                description: "Optional documents [{id, text, metadata}] to index with Greek/English Unicode-stemmed BM25."
+            },
+            fts_query: map{
+                type: "string",
+                maxLength: 512,
+                description: "Optional BM25 full-text search query (Greek + English accent/case-folded stemming)."
+            },
+            fts_top_k: map{
+                type: "integer",
+                minimum: 1,
+                maximum: 100,
+                description: "Maximum BM25 hits to return (default 5)."
+            },
+            export_parquet_table: map{
+                type: "string",
+                maxLength: 128,
+                description: "Optional table name to export and verify as binary Apache Parquet v1 ('PAR1')."
+            }
+        },
+        required: [],
+        additionalProperties: false
+    };
+}
+
+fn _pdfa3_schema() {
+    return map{
+        type: "object",
+        properties: map{
+            title: map{ type: "string", minLength: 1, maxLength: 256 },
+            author: map{ type: "string", minLength: 1, maxLength: 128 },
+            lines: map{
+                type: "array",
+                minItems: 1,
+                maxItems: 64,
+                items: map{ type: "string", maxLength: 512 }
+            },
+            issuer_vat: map{ type: "string", minLength: 5, maxLength: 24 },
+            country: map{ type: "string", minLength: 2, maxLength: 4 },
+            net_value: map{ type: "string", minLength: 1, maxLength: 32 },
+            vat_amount: map{ type: "string", minLength: 1, maxLength: 32 },
+            gross_value: map{ type: "string", minLength: 1, maxLength: 32 },
+            invoice_mark: map{ type: "string", minLength: 1, maxLength: 64 },
+            attachment_name: map{ type: "string", minLength: 3, maxLength: 128 },
+            signing_key: map{ type: "string", minLength: 4, maxLength: 256 },
+            signer_cn: map{ type: "string", minLength: 1, maxLength: 128 },
+            created_iso: map{ type: "string", minLength: 10, maxLength: 40 },
+            include_base64: map{ type: "boolean" }
+        },
+        required: [],
+        additionalProperties: false
+    };
+}
+
+fn _pikevm_schema() {
+    return map{
+        type: "object",
+        properties: map{
+            pattern: map{ type: "string", maxLength: 4096 },
+            text: map{ type: "string", maxLength: 131072 },
+            operation: map{
+                type: "string",
+                enum: ["is_match", "find", "find_all", "captures", "replace_all"]
+            },
+            flags: map{ type: "string", maxLength: 16 },
+            replacement: map{ type: "string", maxLength: 8192 }
+        },
+        required: ["pattern", "text"],
+        additionalProperties: false
+    };
+}
+
+fn _gpu_schema() {
+    return map{
+        type: "object",
+        properties: map{
+            op: map{
+                type: "string",
+                enum: ["saxpy", "add", "mul", "sub"]
+            },
+            kernel_source: map{ type: "string", maxLength: 16384 },
+            a: map{
+                type: "array",
+                minItems: 1,
+                maxItems: 65536,
+                items: map{ type: "number" }
+            },
+            b: map{
+                type: "array",
+                minItems: 1,
+                maxItems: 65536,
+                items: map{ type: "number" }
+            },
+            alpha: map{ type: "number" },
+            include_shaders: map{ type: "boolean" }
+        },
+        required: [],
+        additionalProperties: false
+    };
+}
+
+fn _sbom_schema() {
+    return map{
+        type: "object",
+        properties: map{
+            project_name: map{ type: "string", minLength: 1, maxLength: 128 },
+            project_version: map{ type: "string", minLength: 1, maxLength: 64 },
+            license: map{ type: "string", minLength: 1, maxLength: 64 },
+            packages: map{
+                type: "array",
+                maxItems: 512,
+                items: map{ type: "object" }
+            },
+            format: map{
+                type: "string",
+                enum: ["both", "cyclonedx", "spdx"]
+            },
+            timestamp: map{ type: "string", minLength: 10, maxLength: 40 },
+            include_json: map{ type: "boolean" }
+        },
+        required: [],
+        additionalProperties: false
+    };
+}
+
+fn implemented_tools() {
+    return ALL_TOOLS;
+}
+
+fn catalog_entries() {
+    return [
+        map{
+            name: TOOL_PBDB,
+            category: "v510-sovereign-pillars",
+            profile: "core-code",
+            read_only: true,
+            destructive: false,
+            open_world: false,
+            source: "src/v510_sovereign_pillars_mcp_tools.sapp",
+            description: "Execute deterministic offline PBDB ACID SQL queries, Greek/English Unicode-stemmed BM25 full-text search, and binary Apache Parquet v1 export/roundtrip verification in pure PBLang v5.1.0.",
+            input_schema: _pbdb_schema()
+        },
+        map{
+            name: TOOL_PDFA3,
+            category: "v510-sovereign-pillars",
+            profile: "core-code",
+            read_only: true,
+            destructive: false,
+            open_world: false,
+            source: "src/v510_sovereign_pillars_mcp_tools.sapp",
+            description: "Synthesize and cryptographically verify archival ISO 19005-3 PDF/A-3b invoices with Greek/Latin Unicode CMap, embedded AADE myDATA EN-16931 XML, and detached PAdES ByteRange seals.",
+            input_schema: _pdfa3_schema()
+        },
+        map{
+            name: TOOL_PIKEVM,
+            category: "v510-sovereign-pillars",
+            profile: "core-code",
+            read_only: true,
+            destructive: false,
+            open_world: false,
+            source: "src/v510_sovereign_pillars_mcp_tools.sapp",
+            description: "Evaluate regular expressions in guaranteed O(M*N) linear time via Thompson/PikeVM NFA simulation with zero catastrophic backtracking (zero-ReDoS).",
+            input_schema: _pikevm_schema()
+        },
+        map{
+            name: TOOL_GPU,
+            category: "v510-sovereign-pillars",
+            profile: "core-code",
+            read_only: true,
+            destructive: false,
+            open_world: false,
+            source: "src/v510_sovereign_pillars_mcp_tools.sapp",
+            description: "Compile @gpu kernels to validated Khronos SPIR-V 1.5 binary / WGSL / PTX 8.0, load SPIR-V on live Vulkan silicon when present, and execute live OpenCL/SIMD vector compute.",
+            input_schema: _gpu_schema()
+        },
+        map{
+            name: TOOL_SBOM,
+            category: "v510-sovereign-pillars",
+            profile: "core-code",
+            read_only: true,
+            destructive: false,
+            open_world: false,
+            source: "src/v510_sovereign_pillars_mcp_tools.sapp",
+            description: "Generate deterministic CycloneDX 1.5 and SPDX 2.3 JSON Software Bills of Materials (SBOMs) with canonical JSON hashing and purl package descriptors.",
+            input_schema: _sbom_schema()
+        }
+    ];
+}
+
+fn functional_records() {
+    return [
+        map{
+            name: TOOL_PBDB,
+            status: "complete",
+            public_mcp: true,
+            input_schema: _pbdb_schema(),
+            reason: "deterministic in-memory PBDB ACID SQL, Greek/English BM25 FTS, and Parquet v1 verification; zero network or host filesystem mutation",
+            evidence_ids: ["pb_mcp_v060_v510_tools_test:pbdb_acid_query"]
+        },
+        map{
+            name: TOOL_PDFA3,
+            status: "complete",
+            public_mcp: true,
+            input_schema: _pdfa3_schema(),
+            reason: "deterministic in-memory PDF/A-3b + AADE myDATA XML + PAdES detached signature synthesis and verification; zero network or filesystem effects",
+            evidence_ids: ["pb_mcp_v060_v510_tools_test:pdfa3_mydata_invoice_build"]
+        },
+        map{
+            name: TOOL_PIKEVM,
+            status: "complete",
+            public_mcp: true,
+            input_schema: _pikevm_schema(),
+            reason: "guaranteed linear-time O(M*N) zero-ReDoS Thompson/PikeVM regular expression engine in pure PBLang v5.1.0",
+            evidence_ids: ["pb_mcp_v060_v510_tools_test:pikevm_safe_regex"]
+        },
+        map{
+            name: TOOL_GPU,
+            status: "complete",
+            public_mcp: true,
+            input_schema: _gpu_schema(),
+            reason: "pure-PBLang Khronos SPIR-V 1.5 compiler + bounded live Vulkan shader module validation + live OpenCL/SIMD vector execution",
+            evidence_ids: ["pb_mcp_v060_v510_tools_test:gpu_live_spirv_compute"]
+        },
+        map{
+            name: TOOL_SBOM,
+            status: "complete",
+            public_mcp: true,
+            input_schema: _sbom_schema(),
+            reason: "deterministic spec-compliant CycloneDX 1.5 and SPDX 2.3 canonical JSON SBOM synthesis",
+            evidence_ids: ["pb_mcp_v060_v510_tools_test:cyclonedx_sbom_generate"]
+        }
+    ];
+}
+
+export call_v510_sovereign_pillars, implemented_tools, catalog_entries, functional_records;
+export handle_pbdb_acid_query, handle_pdfa3_mydata_invoice_build, handle_pikevm_safe_regex;
+export handle_gpu_live_spirv_compute, handle_cyclonedx_sbom_generate;
