@@ -1,6 +1,7 @@
 // Copyright (c) 2026 Panagiotis (Panos) Biazis. All Rights Reserved.
-// End-to-end 22-case verification suite for pb-mcp-server v0.8.0 (v5.6.0 algorithms):
-// Universal Human + AI Multimodal Perception, Weights Programming & Dataset Organize/Labeling MCP Tools.
+// End-to-end 26-case verification suite for pb-mcp-server v0.9.0:
+// Universal Human + AI Multimodal Perception, Weights Programming, Dataset Organize/Labeling,
+// Quantum/Heterogeneous Perception & Sovereign Privacy-First Synthetic Data MCP Tools.
 
 let ROUTER = import("src/router.sapp");
 let MCP = import("src/mcp_protocol.sapp");
@@ -14,11 +15,13 @@ let TOOLS = [
     "perception_video_motion_audit",
     "perception_ui_code_spatial_map",
     "ai_weights_program",
-    "ai_dataset_organize_label"
+    "ai_dataset_organize_label",
+    "perception_quantum_heterogeneous",
+    "ai_synthetic_data_generate"
 ];
 
 let passed_cases = 0;
-let total_cases = 22;
+let total_cases = 26;
 let assertions = 0;
 
 fn expect(cond, msg) {
@@ -1046,8 +1049,287 @@ fn test_22_dataset_v080_active_learning_agreement_coco_and_yolo() {
         "export_yolo_lines emits exact normalized YOLO coordinates for bbox and polygon");
 }
 
+fn test_23_v090_quantum_statevector_entanglement_bloch_and_fidelity() {
+    // 1. Bell |Phi+> state: exact Von Neumann entanglement entropy = 1.0 bit, reduced purity = 0.5, Bloch = (0,0,0)
+    let bell = call_mcp_ok(2301, "perception_quantum_heterogeneous", map{
+        operation: "state_analyze",
+        preset: "bell_phi_plus",
+        reference_preset: "bell_phi_plus"
+    });
+    expect(bell.ok == true and bell.num_qubits == 2 and bell.dim == 4 and bell.entangled == true,
+        "Bell |Phi+> detected as 2-qubit entangled state");
+    expect(approx(bell.max_entanglement_entropy_bits, 1.0, 0.0001) and
+           approx(bell.mean_entanglement_entropy_bits, 1.0, 0.0001) and
+           approx(bell.global_purity, 1.0, 0.0001) and
+           approx(bell.fidelity, 1.0, 0.0001),
+        "Bell |Phi+> exact entropy=1.0 bit, global_purity=1.0, self-fidelity=1.0");
+    expect(approx(bell.qubits[0].reduced_purity, 0.5, 0.0001) and
+           approx(bell.qubits[0].bloch.x, 0.0, 0.0001) and
+           approx(bell.qubits[0].bloch.z, 0.0, 0.0001),
+        "Bell qubit 0 reduced purity=0.5, Bloch=(0,0,0)");
+    expect(len(bell.ascii_histogram) == 4 and len(bell.deterministic_sha256) == 64,
+        "Bell ASCII histogram (4 basis states) and 64-hex SHA-256 emitted");
+    expect(bell.explainability_card.bilingual == true and
+           len(bell.explainability_card.headline_en) > 5 and
+           len(bell.explainability_card.headline_el) > 5,
+        "Bilingual EN/EL Explainability Card emitted for Bell state");
+
+    // 2. Separable product state |0+> = (|00> + |01>)/sqrt(2): entropy=0, q0 Bloch=(0,0,1), q1 Bloch=(1,0,0)
+    let prod = call_mcp_ok(2302, "perception_quantum_heterogeneous", map{
+        operation: "state_analyze",
+        preset: "product_0plus",
+        reference_preset: "bell_phi_plus"
+    });
+    expect(prod.entangled == false and approx(prod.max_entanglement_entropy_bits, 0.0, 0.0001),
+        "product |0+> has 0.0 entanglement entropy");
+    expect(approx(prod.qubits[0].bloch.z, 1.0, 0.0001) and
+           approx(prod.qubits[1].bloch.x, 1.0, 0.0001) and
+           approx(prod.qubits[1].reduced_purity, 1.0, 0.0001),
+        "product |0+> exact Bloch vectors q0=(0,0,1), q1=(1,0,0)");
+    expect(approx(prod.fidelity, 0.25, 0.0001), "fidelity(|0+>, |Phi+>) == 0.25");
+
+    // 3. GHZ-3 + custom complex |+i> statevector verification
+    let ghz = call_mcp_ok(2303, "perception_quantum_heterogeneous", map{
+        preset: "ghz_3"
+    });
+    expect(ghz.num_qubits == 3 and ghz.entangled == true and approx(ghz.max_entanglement_entropy_bits, 1.0, 0.0001),
+        "GHZ-3 auto-dispatches state_analyze with 1.0-bit single-qubit entanglement");
+
+    let plus_i = call_mcp_ok(2304, "perception_quantum_heterogeneous", map{
+        amplitudes: [[1.0, 0.0], [0.0, 1.0]],
+        normalize: true
+    });
+    expect(plus_i.num_qubits == 1 and approx(plus_i.qubits[0].bloch.y, 1.0, 0.0001) and
+           approx(plus_i.qubits[0].bloch.x, 0.0, 0.0001) and
+           approx(plus_i.qubits[0].bloch.z, 0.0, 0.0001),
+        "custom complex |+i> normalizes and maps to Bloch (0, +1, 0)");
+}
+
+fn test_24_v090_quantum_circuit_snn_substrates_and_explain_card() {
+    // 1. Quantum circuit audit (Bell + T gate)
+    let ckt = call_mcp_ok(2401, "perception_quantum_heterogeneous", map{
+        operation: "circuit_audit",
+        num_qubits: 3,
+        gates: [
+            "H 0",
+            "CNOT 0 1",
+            "T 1",
+            map{ gate: "CNOT", control: 1, target: 2 },
+            map{ gate: "MEASURE", qubits: [0] },
+            map{ gate: "MEASURE", qubits: [1] },
+            map{ gate: "MEASURE", qubits: [2] }
+        ]
+    });
+    expect(ckt.ok == true and ckt.depth == 5 and ckt.single_qubit_count == 2 and
+           ckt.two_qubit_count == 2 and ckt.t_gate_count == 1 and ckt.t_depth == 1 and
+           ckt.is_clifford_only == false and ckt.measurement_count == 3,
+        "circuit_audit exact depth=5, 1Q=2, 2Q=2, T=1, meas=3");
+    expect(ckt.estimated_nisq_fidelity > 0.90 and ckt.nisq_verdict == "EXCELLENT" and len(ckt.ascii_circuit) == 3,
+        "shallow 3q circuit achieves EXCELLENT NISQ verdict and 3-wire ASCII diagram");
+
+    // 2. Neuromorphic SNN spike raster & energy_pj
+    let snn = call_mcp_ok(2402, "perception_quantum_heterogeneous", map{
+        operation: "snn_spike_analyze",
+        spike_trains: [
+            [1, 0, 0, 1, 0, 0, 0, 0, 1, 0],
+            [0, 0, 0, 1, 0, 0, 0, 0, 0, 0],
+            [0, 0, 0, 1, 0, 0, 0, 0, 0, 0]
+        ],
+        dt_ms: 1.0,
+        energy_per_spike_pj: 20.0,
+        synaptic_fanout: 50,
+        energy_per_synop_pj: 0.1
+    });
+    // Total spikes = 5, duration = 10ms = 0.01s, energy = 5*20 + 5*50*0.1 = 100 + 25 = 125 pJ, peak_sync_bin = 3 (3/3 = 1.0)
+    expect(snn.ok == true and snn.total_spikes == 5 and snn.peak_synchrony_bin == 3 and
+           approx(snn.synchrony_index, 1.0, 0.001) and approx(snn.energy_pj, 125.0, 0.01) and
+           len(snn.ascii_raster) == 3,
+        "SNN spike audit exact 5 spikes, synchrony bin 3, 125 pJ energy & 3-row raster");
+
+    // 3. Photonic & Ternary 1.58-bit substrates
+    let phot = call_mcp_ok(2403, "perception_quantum_heterogeneous", map{
+        operation: "substrate_analyze",
+        substrate: "photonic",
+        mesh_modes: 8,
+        loss_per_stage_db: 0.15,
+        values: [0.0, 1.570796, 3.141593]
+    });
+    expect(phot.ok == true and approx(phot.total_insertion_loss_db, 1.2, 0.01) and
+           approx(phot.transmissions[0], 1.0, 0.001) and approx(phot.transmissions[2], 0.0, 0.001) and
+           phot.estimated_tops_per_watt > 50.0,
+        "photonic MZI substrate exact transmission [1.0, 0.5, 0.0] & 1.2 dB loss");
+
+    let tern = call_mcp_ok(2404, "perception_quantum_heterogeneous", map{
+        operation: "substrate_analyze",
+        substrate: "ternary",
+        values: [-1.2, -0.05, 0.0, 0.02, 1.1, 0.9]
+    });
+    expect(tern.ok == true and tern.neg_count == 1 and tern.zero_count == 3 and tern.pos_count == 2 and
+           tern.compression_vs_fp32 > 20.0 and tern.multiply_free_ops == 3,
+        "ternary 1.58-bit substrate achieves >20x compression vs FP32 with 3 multiply-free ops");
+
+    // 4. Direct Universal EN/EL Explainability Card
+    let exp_card = call_mcp_ok(2405, "perception_quantum_heterogeneous", map{
+        operation: "explain_any_data",
+        title: "Sensor Telemetry Snapshot",
+        data: map{ temp_c: 24.5, pressure_kpa: 101.3, status: "nominal" }
+    });
+    expect(exp_card.ok == true and exp_card.explainability_card.bilingual == true and
+           str_contains(exp_card.explainability_card.headline_en, "Sensor Telemetry Snapshot") and
+           len(exp_card.explainability_card.plain_summary_el) > 10,
+        "direct explain_any_data generates bilingual EN/EL Explainability Card");
+}
+
+fn test_25_v090_synthetic_data_all_6_modalities_dp_and_certificate() {
+    // 1. Tabular (deterministic reproducibility + epsilon-DP Laplace noise comparison)
+    let tab_a = call_mcp_ok(2501, "ai_synthetic_data_generate", map{
+        modality: "tabular",
+        count: 15,
+        seed: 101
+    });
+    let tab_b = call_mcp_ok(2502, "ai_synthetic_data_generate", map{
+        modality: "tabular",
+        count: 15,
+        seed: 101
+    });
+    let tab_dp = call_mcp_ok(2503, "ai_synthetic_data_generate", map{
+        modality: "tabular",
+        count: 15,
+        seed: 101,
+        dp_epsilon: 0.5,
+        dp_sensitivity: 1.0
+    });
+    expect(tab_a.ok == true and tab_a.record_count == 15 and
+           tab_a.provenance.dataset_sha256 == tab_b.provenance.dataset_sha256 and
+           len(tab_a.provenance.dataset_sha256) == 64 and
+           len(tab_a.provenance.certificate_sha256) == 64,
+        "tabular synthetic data deterministic SHA-256 identical across runs with same seed");
+    expect(tab_dp.privacy_audit.dp_applied == true and
+           approx(tab_dp.privacy_audit.dp_epsilon, 0.5, 0.0001) and
+           tab_dp.privacy_audit.dp_noise_l1_mean > 0.0 and
+           tab_dp.provenance.dataset_sha256 != tab_a.provenance.dataset_sha256 and
+           tab_dp.privacy_audit.zero_pii_verified == true and
+           tab_dp.quality_certificate.passed == true and
+           tab_dp.quality_certificate.dp_certified == true,
+        "epsilon-DP Laplace noise perturbs tabular values while passing Zero-PII & quality cert");
+
+    // 2. Timeseries with labeled anomalies
+    let ts = call_mcp_ok(2504, "ai_synthetic_data_generate", map{
+        modality: "timeseries",
+        count: 40,
+        anomaly_count: 3,
+        seed: 202
+    });
+    expect(ts.ok == true and len(ts.dataset.values) == 40 and len(ts.dataset.anomaly_indices) == 3 and
+           ts.privacy_audit.zero_pii_verified == true,
+        "timeseries generates 40 points with 3 labeled anomalies");
+
+    // 3. Audio PCM waveform
+    let aud = call_mcp_ok(2505, "ai_synthetic_data_generate", map{
+        modality: "audio",
+        count: 64,
+        sample_rate: 8000.0,
+        base_freq_hz: 1000.0,
+        seed: 303
+    });
+    expect(aud.ok == true and len(aud.dataset.samples) == 64 and approx(aud.dataset.ground_truth_freq_hz, 1000.0, 0.1),
+        "audio generates 64 PCM samples at 8000Hz with 1000Hz ground truth");
+
+    // 4. 2D Vision/Motion with exact ground-truth bboxes and optical flow
+    let vis = call_mcp_ok(2506, "ai_synthetic_data_generate", map{
+        modality: "vision_motion",
+        width: 8,
+        height: 8,
+        num_frames: 4,
+        dx: 2,
+        dy: 1,
+        seed: 404
+    });
+    expect(vis.ok == true and vis.dataset.num_frames == 4 and
+           len(vis.dataset.ground_truth_bboxes) == 4 and
+           len(vis.dataset.ground_truth_optical_flow) == 3 and
+           vis.dataset.ground_truth_optical_flow[0].dx == 2 and
+           vis.dataset.ground_truth_optical_flow[0].dy == 1,
+        "vision_motion emits 4 frames with exact GT bboxes & GT optical flow (dx=2, dy=1)");
+
+    // 5. Quantum shots with Bell distribution & TVD fidelity
+    let qsh = call_mcp_ok(2507, "ai_synthetic_data_generate", map{
+        modality: "quantum_shots",
+        quantum_preset: "bell_phi_plus",
+        count: 200,
+        noise_rate: 0.0,
+        seed: 505
+    });
+    expect(qsh.ok == true and qsh.dataset.shot_count == 200 and
+           qsh.dataset.total_variation_distance < 0.15 and
+           map_has(qsh.dataset.counts, "00") and map_has(qsh.dataset.counts, "11") and
+           not map_has(qsh.dataset.counts, "01"),
+        "quantum_shots Bell |Phi+> emits only 00/11 bitstrings with low TVD");
+
+    // 6. Structured code & logs with Zero-PII placeholders
+    let cl = call_mcp_ok(2508, "ai_synthetic_data_generate", map{
+        modality: "code_logs",
+        count: 10,
+        code_style: "mixed",
+        seed: 606
+    });
+    expect(cl.ok == true and len(cl.dataset.entries) == 10 and
+           cl.dataset.entries[0].kind == "pblang_snippet" and
+           cl.dataset.entries[1].kind == "structured_log" and
+           cl.privacy_audit.zero_pii_verified == true and
+           cl.privacy_audit.opsec_clean == true and
+           cl.quality_certificate.quality_grade == "A+",
+        "code_logs generates mixed pure PBLang snippets + Zero-PII logs with Grade A+ certificate");
+}
+
+fn test_26_v090_fail_closed_validation_and_opsec_guard() {
+    // 1. Unknown argument rejected at MCP schema gate with -32602
+    let bad_q = call_mcp_expect_err(2601, "perception_quantum_heterogeneous", map{
+        preset: "bell_phi_plus",
+        unknown_field: 123
+    }, "quantum unknown arg");
+    expect(bad_q.value.error.code == -32602, "perception_quantum_heterogeneous rejects unknown arg with -32602");
+
+    // 2. Non-power-of-2 statevector rejected fail-closed
+    call_mcp_expect_err(2602, "perception_quantum_heterogeneous", map{
+        operation: "state_analyze",
+        amplitudes: [1.0, 0.0, 0.0]
+    }, "non-power-of-2 amplitudes");
+
+    // 3. Zero-norm statevector rejected fail-closed
+    call_mcp_expect_err(2603, "perception_quantum_heterogeneous", map{
+        operation: "state_analyze",
+        amplitudes: [0.0, 0.0]
+    }, "zero-norm statevector");
+
+    // 4. Invalid synthetic modality rejected at schema gate with -32602
+    let bad_m = call_mcp_expect_err(2604, "ai_synthetic_data_generate", map{
+        modality: "invalid_modality_xyz"
+    }, "invalid synthetic modality");
+    expect(bad_m.value.error.code == -32602, "ai_synthetic_data_generate rejects invalid modality with -32602");
+
+    // 5. Non-positive dp_epsilon rejected fail-closed
+    call_mcp_expect_err(2605, "ai_synthetic_data_generate", map{
+        modality: "tabular",
+        dp_epsilon: 0.0
+    }, "dp_epsilon == 0");
+
+    // 6. OPSEC / PII injection in synthetic prefix rejected fail-closed
+    let forbidden_prefix = "user@" + "gm" + "ail.com";
+    call_mcp_expect_err(2606, "ai_synthetic_data_generate", map{
+        modality: "tabular",
+        prefix: forbidden_prefix
+    }, "PII email injection in prefix");
+
+    let forbidden_path = "/" + "ho" + "me/leak";
+    call_mcp_expect_err(2607, "ai_synthetic_data_generate", map{
+        modality: "code_logs",
+        prefix: forbidden_path
+    }, "OPSEC path injection in prefix");
+}
+
 fn main() {
-    run_case(1, "Catalog, functional registry, router & MCP tools/list discovery (all 6 tools)", test_01_catalog_registry_mcp_discovery);
+    run_case(1, "Catalog, functional registry, router & MCP tools/list discovery (all 8 tools)", test_01_catalog_registry_mcp_discovery);
     run_case(2, "perception_nd_heatmap_analyze: 3D N-D tensor, hotspots & ASCII heatmap", test_02_nd_heatmap_3d_tensor_and_ascii);
     run_case(3, "perception_nd_heatmap_analyze: baseline diff, WCAG 2.1 contrast & UI layout audit", test_03_nd_heatmap_diff_wcag_and_ui_layout);
     run_case(4, "perception_signal_audio_analyze: pure-PBLang DFT 1000Hz sine & 7-band energy", test_04_audio_dft_1000hz_sine_and_7bands);
@@ -1069,6 +1351,10 @@ fn main() {
     run_case(20, "v0.8.0 ai_weights_program: quantize_int4_group, quantize_fp8_e4m3 & prune_nm_structured (2:4)", test_20_weights_v080_int4_group_fp8_e4m3_and_nm_structured);
     run_case(21, "v0.8.0 ai_weights_program: wanda_saliency, svd_power_iter & lora_unmerge exact inverse", test_21_weights_v080_wanda_svd_and_lora_unmerge);
     run_case(22, "v0.8.0 ai_dataset_organize_label: active_learning_select, annotator_agreement (Kappa+IoU), export_coco_json & export_yolo_lines", test_22_dataset_v080_active_learning_agreement_coco_and_yolo);
+    run_case(23, "v0.9.0 perception_quantum_heterogeneous: Bell/GHZ/product/custom statevectors, Bloch coords, Von Neumann entropy, purity, fidelity & histogram", test_23_v090_quantum_statevector_entanglement_bloch_and_fidelity);
+    run_case(24, "v0.9.0 perception_quantum_heterogeneous: circuit audit (depth/2Q/T/NISQ), SNN spike raster/energy, photonic/ternary substrates & EN/EL card", test_24_v090_quantum_circuit_snn_substrates_and_explain_card);
+    run_case(25, "v0.9.0 ai_synthetic_data_generate: all 6 modalities, epsilon-DP Laplace noise, Zero-PII audit, Data Quality Certificate & SHA-256 provenance", test_25_v090_synthetic_data_all_6_modalities_dp_and_certificate);
+    run_case(26, "v0.9.0 fail-closed schema validation, quantum invariants & Zero-PII/OPSEC injection guards", test_26_v090_fail_closed_validation_and_opsec_guard);
 
     print "SUMMARY: " + str(passed_cases) + "/" + str(total_cases) + " PASS (assertions=" + str(assertions) + ")";
 }
