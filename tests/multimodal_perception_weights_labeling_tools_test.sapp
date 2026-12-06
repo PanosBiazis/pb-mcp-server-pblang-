@@ -1,0 +1,633 @@
+// Copyright (c) 2026 Panagiotis (Panos) Biazis. All Rights Reserved.
+// End-to-end 16-case verification suite for pb-mcp-server v0.7.0:
+// Universal Human + AI Multimodal Perception, Weights Programming & Dataset Organize/Labeling MCP Tools.
+
+let ROUTER = import("src/router.sapp");
+let MCP = import("src/mcp_protocol.sapp");
+let CATALOG = import("src/catalog.sapp");
+let FUNCTIONAL = import("src/functional_registry.sapp");
+let JSON = import("stdlib:json.sapp");
+
+let TOOLS = [
+    "perception_nd_heatmap_analyze",
+    "perception_signal_audio_analyze",
+    "perception_video_motion_audit",
+    "perception_ui_code_spatial_map",
+    "ai_weights_program",
+    "ai_dataset_organize_label"
+];
+
+let passed_cases = 0;
+let total_cases = 16;
+let assertions = 0;
+
+fn expect(cond, msg) {
+    if not cond {
+        throw "FAIL [multimodal_perception_weights_labeling_tools_test]: " + msg;
+    }
+    assertions = assertions + 1;
+}
+
+fn approx(a, b, tol = 0.001) {
+    return type(a) == "number" and type(b) == "number" and num_abs(a - b) <= tol;
+}
+
+fn call_mcp_ok(id_num, tool_name, args) {
+    let resp = MCP.handle(map{
+        jsonrpc: "2.0",
+        id: id_num,
+        method: "tools/call",
+        params: map{
+            name: tool_name,
+            arguments: args
+        }
+    });
+    expect(resp.kind == "response" and resp.value.result.isError == false,
+        "MCP tools/call ok for " + tool_name);
+    let txt = resp.value.result.content[0].text;
+    expect(type(txt) == "string" and len(txt) > 2,
+        "MCP tools/call emitted text payload for " + tool_name);
+    return resp.value.result.structuredContent;
+}
+
+fn call_mcp_expect_err(id_num, tool_name, args, label) {
+    let resp = MCP.handle(map{
+        jsonrpc: "2.0",
+        id: id_num,
+        method: "tools/call",
+        params: map{
+            name: tool_name,
+            arguments: args
+        }
+    });
+    let is_jsonrpc_err = resp.kind == "response" and map_has(resp.value, "error");
+    let is_tool_err = resp.kind == "response" and map_has(resp.value, "result") and (try resp.value.result.isError catch false);
+    expect(is_jsonrpc_err or is_tool_err, "Fail-closed rejection expected for " + label);
+    return resp;
+}
+
+fn run_case(num, title, f) {
+    f();
+    passed_cases = passed_cases + 1;
+    print "PASS [" + str(num) + "/" + str(total_cases) + "] " + title;
+}
+
+fn test_01_catalog_registry_mcp_discovery() {
+    let discovered = map{};
+    let cursor = "0";
+    let done = false;
+    let pages = 0;
+    while not done and pages < 24 {
+        let page = MCP.handle(map{
+            jsonrpc: "2.0",
+            id: 1000 + pages,
+            method: "tools/list",
+            params: map{ cursor: cursor }
+        });
+        let list_tools = page.value.result.tools;
+        let i = 0;
+        while i < len(list_tools) {
+            discovered[list_tools[i].name] = list_tools[i];
+            i = i + 1;
+        }
+        let nxt = try page.value.result.nextCursor catch nil;
+        if nxt == nil { done = true; } else { cursor = nxt; }
+        pages = pages + 1;
+    }
+
+    let i = 0;
+    while i < len(TOOLS) {
+        let tname = TOOLS[i];
+        let fc = FUNCTIONAL.classify(tname, true);
+        expect(fc.status == "complete" and fc.public_mcp == true,
+            "functional registry complete+public for " + tname);
+        expect(ROUTER.multi_user_available(tname) == true,
+            "router stateless multi-user available for " + tname);
+        let cm = CATALOG.find_tool(tname);
+        expect(cm != nil and cm.native_pblang == true and cm.functional_status == "complete",
+            "catalog finds native complete " + tname);
+        expect(map_has(discovered, tname), "MCP tools/list discovers " + tname);
+        let entry = discovered[tname];
+        expect(entry.annotations.readOnlyHint == true and
+               entry.annotations.destructiveHint == false and
+               entry.annotations.openWorldHint == false,
+            "offline read-only annotations set for " + tname);
+        i = i + 1;
+    }
+}
+
+fn test_02_nd_heatmap_3d_tensor_and_ascii() {
+    let vals = [
+        0.0, 0.2, 0.5,
+        0.1, 1.0, 0.4,
+        0.3, 0.6, 0.8,
+        0.2, 0.9, 0.0
+    ];
+    let out = call_mcp_ok(2, "perception_nd_heatmap_analyze", map{
+        values: vals,
+        shape: [2, 2, 3],
+        top_k: 3,
+        threshold: 0.8
+    });
+    expect(out.ok == true and out.ndim == 3 and out.total_elements == 12, "3D tensor shape metadata");
+    expect(approx(out.stats.min, 0.0) and approx(out.stats.max, 1.0), "3D tensor min/max exact");
+    expect(out.above_threshold_count == 3, "3 values >= 0.8 threshold (1.0, 0.9, 0.8)");
+    expect(len(out.hotspots) == 3, "top_k=3 hotspots returned");
+    expect(out.hotspots[0].flat_index == 4 and
+           out.hotspots[0].coords[0] == 0 and
+           out.hotspots[0].coords[1] == 1 and
+           out.hotspots[0].coords[2] == 1,
+        "top hotspot exact 3D coordinates [0, 1, 1]");
+    expect(out.hotspots[1].coords[0] == 1 and
+           out.hotspots[1].coords[1] == 1 and
+           out.hotspots[1].coords[2] == 1,
+        "second hotspot exact 3D coordinates [1, 1, 1]");
+    expect(len(out.ascii_heatmap) == 2 and len(out.ascii_heatmap[0]) == 3, "ASCII 2x3 slice rendered");
+    expect(len(out.deterministic_sha256) == 64, "deterministic SHA-256 fingerprint");
+}
+
+fn test_03_nd_heatmap_diff_wcag_and_ui_layout() {
+    let out = call_mcp_ok(3, "perception_nd_heatmap_analyze", map{
+        values: [0.0, 0.5, 1.0, 0.5],
+        shape: [2, 2],
+        baseline: [0.0, 0.5, 0.0, 0.5],
+        wcag_pairs: [
+            map{ name: "high_contrast", fg: [0, 0, 0], bg: [255, 255, 255] },
+            map{ name: "low_contrast", fg: [140, 140, 140], bg: [180, 180, 180] }
+        ],
+        ui_boxes: [
+            map{ id: "btn_a", x: 10, y: 10, w: 100, h: 40 },
+            map{ id: "btn_b", x: 60, y: 20, w: 100, h: 40 },
+            map{ id: "overflow_chip", x: 280, y: 10, w: 60, h: 30 }
+        ],
+        viewport: map{ width: 320, height: 240 }
+    });
+    expect(out.baseline_diff.changed_count == 1 and approx(out.baseline_diff.l1_diff, 1.0) and approx(out.baseline_diff.rmse, 0.5),
+        "baseline diff L1=1.0, RMSE=0.5, changed=1");
+    expect(out.baseline_diff.diff_hotspots[0].coords[0] == 1 and out.baseline_diff.diff_hotspots[0].coords[1] == 0,
+        "diff hotspot located at [1, 0]");
+    expect(out.wcag_audit.pair_count == 2 and out.wcag_audit.all_pass_aa_normal == false and out.wcag_audit.failing_aa_normal_count == 1,
+        "WCAG audit detects 1 passing and 1 failing contrast pair");
+    expect(approx(out.wcag_audit.pairs[0].contrast_ratio, 21.0, 0.05) and out.wcag_audit.pairs[0].pass_aaa_normal == true,
+        "black-on-white WCAG contrast ratio == 21.0 AAA");
+    expect(out.wcag_audit.pairs[1].pass_aa_normal == false, "low contrast fails AA normal");
+    expect(out.ui_layout_audit.clean_layout == false and
+           out.ui_layout_audit.overlap_count == 1 and
+           out.ui_layout_audit.clipping_count == 1,
+        "UI layout audit detects 1 overlap and 1 right-edge viewport clip");
+    expect(out.ui_layout_audit.overlaps[0].box_a == "btn_a" and
+           out.ui_layout_audit.overlaps[0].box_b == "btn_b" and
+           approx(out.ui_layout_audit.overlaps[0].intersection_area, 1500.0, 0.1),
+        "exact AABB overlap area 50*30 = 1500");
+    expect(out.ui_layout_audit.clippings[0].id == "overflow_chip" and
+           approx(out.ui_layout_audit.clippings[0].overflow_right, 20.0, 0.1),
+        "overflow_chip clips right edge by 20px");
+}
+
+fn test_04_audio_dft_1000hz_sine_and_7bands() {
+    let sr = 8000.0;
+    let n = 64;
+    let samples = [];
+    let two_pi = 6.283185307179586;
+    let half_pi = 1.5707963267948966;
+    let i = 0;
+    while i < n {
+        // Pure 1000 Hz sine wave (exact bin k = 8 since 8 * 8000 / 64 = 1000 Hz)
+        let theta = two_pi * 1000.0 * i / sr;
+        samples[i] = 0.8 * num_cos(theta - half_pi);
+        i = i + 1;
+    }
+    let out = call_mcp_ok(4, "perception_signal_audio_analyze", map{
+        samples: samples,
+        sample_rate: sr,
+        top_peaks: 3
+    });
+    expect(out.ok == true and out.sample_count == 64 and out.dft_window_size == 64, "audio DFT window size");
+    expect(approx(out.time_domain.dc_offset, 0.0, 0.001), "pure sine zero DC offset");
+    expect(approx(out.time_domain.peak_abs, 0.8, 0.001), "pure sine peak == 0.8");
+    expect(approx(out.time_domain.rms, 0.8 / num_sqrt(2.0), 0.01), "pure sine RMS == A/sqrt(2)");
+    expect(approx(out.time_domain.crest_factor, num_sqrt(2.0), 0.02), "pure sine crest factor == sqrt(2)");
+    expect(out.dominant_peaks[0].bin == 8 and approx(out.dominant_peaks[0].freq_hz, 1000.0, 0.1),
+        "dominant DFT peak at exact 1000 Hz (bin 8)");
+    expect(approx(out.dominant_peaks[0].magnitude, 0.8, 0.01), "dominant DFT peak magnitude == 0.8");
+    expect(len(out.bands_7) == 7, "7 acoustic frequency bands returned");
+    expect(out.bands_7[3].band == "mid" and out.bands_7[3].energy_ratio > 0.99,
+        "mid band (500..2000 Hz) captures >99% of 1000 Hz energy");
+}
+
+fn test_05_audio_clipping_silence_dc_anomalies() {
+    let samples = [
+        0.0, 0.001, 0.0, -0.002, 0.0, 0.003,
+        0.5, 0.99, 1.0, 1.0, 0.995, 0.99,
+        0.4, 0.3, 0.25, 0.25
+    ];
+    let out = call_mcp_ok(5, "perception_signal_audio_analyze", map{
+        samples: samples,
+        sample_rate: 1000.0,
+        clip_threshold: 0.98,
+        silence_threshold: 0.01,
+        min_span_samples: 4
+    });
+    expect(out.anomalies.silence_span_count == 1 and
+           out.anomalies.silence_spans[0].start_sample == 0 and
+           out.anomalies.silence_spans[0].length_samples == 6,
+        "detects 6-sample leading silence span [0..5]");
+    expect(out.anomalies.clipping_span_count == 1 and
+           out.anomalies.clipping_spans[0].start_sample == 7 and
+           out.anomalies.clipping_spans[0].length_samples == 5,
+        "detects 5-sample clipping span [7..11]");
+    expect(out.anomalies.dc_bias_warning == true, "positive DC bias warning flagged");
+}
+
+fn test_06_video_motion_frozen_and_stutter() {
+    let f0 = [[0.0, 0.0], [0.0, 0.0]];
+    let f1 = [[0.0, 1.0], [0.0, 0.0]];
+    let f2 = [[0.0, 1.0], [0.0, 0.0]];
+    let f3 = [[0.0, 1.0], [0.0, 0.0]];
+    let f4 = [[0.0, 0.0], [0.0, 0.5]];
+    let out = call_mcp_ok(6, "perception_video_motion_audit", map{
+        frames: [f0, f1, f2, f3, f4],
+        timestamps_ms: [0.0, 33.3, 66.6, 186.6, 220.0],
+        target_fps: 30.0,
+        freeze_diff_threshold: 0.01,
+        stutter_ratio_threshold: 1.5
+    });
+    expect(out.ok == true and out.frame_count == 5 and out.width == 2 and out.height == 2, "5 frames 2x2 audited");
+    expect(out.health_summary.ok_smooth == false, "video audit flags anomalies");
+    expect(out.health_summary.frozen_window_count == 1 and
+           out.frozen_windows[0].start_frame == 1 and
+           out.frozen_windows[0].end_frame == 3,
+        "frozen window detected across frames 1..3");
+    expect(out.health_summary.stutter_count == 1 and
+           out.stutter_spikes[0].from_frame == 2 and
+           out.stutter_spikes[0].to_frame == 3 and
+           out.stutter_spikes[0].kind == "frame_drop_or_stall",
+        "stutter spike detected on 120ms stall transition 2->3");
+    expect(out.peak_motion_pixel.x == 1 and out.peak_motion_pixel.y == 0,
+        "peak motion pixel at (x=1, y=0)");
+    expect(len(out.ascii_motion_heatmap) == 2, "ASCII motion heatmap rendered");
+}
+
+fn test_07_video_tearing_hint_and_flat_frames() {
+    // 4x4 flat frames: frame 0 -> frame 1 keeps upper 2 rows unchanged (0.1) and flips lower 2 rows to 0.95.
+    let f0 = [
+        0.1, 0.1, 0.1, 0.1,
+        0.1, 0.1, 0.1, 0.1,
+        0.1, 0.1, 0.1, 0.1,
+        0.1, 0.1, 0.1, 0.1
+    ];
+    let f1 = [
+        0.1, 0.1, 0.1, 0.1,
+        0.1, 0.1, 0.1, 0.1,
+        0.95, 0.95, 0.95, 0.95,
+        0.95, 0.95, 0.95, 0.95
+    ];
+    let out = call_mcp_ok(7, "perception_video_motion_audit", map{
+        frames: [f0, f1],
+        width: 4,
+        height: 4,
+        target_fps: 60.0,
+        tearing_band_threshold: 0.3
+    });
+    expect(out.health_summary.tearing_hint_count == 1, "horizontal screen tearing hint detected");
+    expect(out.tearing_hints[0].frame_index == 1 and out.tearing_hints[0].split_row == 2,
+        "tearing split_row accurately identified at row 2");
+    expect(out.tearing_hints[0].discontinuity_score > 0.8, "high tearing discontinuity score > 0.8");
+}
+
+fn test_08_ui_code_spatial_map_live_sapp_scan() {
+    let sample_src =
+        "fn draw_toolbar(ctx, fb) {\n" +
+        "    _fb_fill_rrect(fb, 0, 0, 800, 48, 8, 0x1e293b);\n" +
+        "    _d_draw_pill(ctx, 16, 8, 120, 32, \"btn_compile\", 0x3b82f6);\n" +
+        "    _d_add_hit(ctx, \"btn_run\", 150, 8, 100, 32);\n" +
+        "}\n" +
+        "fn draw_sidebar(ctx) {\n" +
+        "    _d_draw_pill(ctx, 16, 64, 180, 28, \"nav_weights\", 0x22c55e);\n" +
+        "}\n";
+    let out = call_mcp_ok(8, "perception_ui_code_spatial_map", map{
+        source_code: sample_src,
+        file_label: "ui/studio_view.sapp",
+        query_points: [
+            map{ px: 40, py: 20 },
+            map{ px: 200, py: 20 },
+            map{ px: 50, py: 75 },
+            map{ px: 750, py: 300 }
+        ],
+        query_symbol: "draw_toolbar",
+        query_line: 3
+    });
+    expect(out.ok == true and out.scanned_function_count == 2 and out.spatial_node_count == 4,
+        "scanned 2 functions and 4 spatial UI nodes");
+    // Point (40, 20) hits both toolbar fill_rrect (z=0) and btn_compile pill (z=1) -> top_hit must be btn_compile at line 3!
+    expect(out.point_lookups[0].hit_count == 2 and
+           out.point_lookups[0].top_hit.id == "btn_compile" and
+           out.point_lookups[0].top_hit.location == "ui/studio_view.sapp:3:draw_toolbar",
+        "point (40,20) resolves to innermost pill ui/studio_view.sapp:3:draw_toolbar");
+    expect(out.point_lookups[1].top_hit.id == "btn_run" and
+           out.point_lookups[1].top_hit.line == 4,
+        "point (200,20) resolves to btn_run at line 4");
+    expect(out.point_lookups[2].top_hit.id == "nav_weights" and
+           out.point_lookups[2].top_hit.symbol == "draw_sidebar" and
+           out.point_lookups[2].top_hit.line == 7,
+        "point (50,75) resolves to nav_weights in draw_sidebar line 7");
+    expect(out.point_lookups[3].hit_count == 0 and out.point_lookups[3].top_hit == nil,
+        "point outside all boxes returns 0 hits");
+    expect(len(out.symbol_matches) == 3, "reverse query_symbol draw_toolbar returns 3 nodes");
+    expect(len(out.line_matches) == 1 and out.line_matches[0].id == "btn_compile",
+        "reverse query_line 3 returns btn_compile");
+}
+
+fn test_09_ui_code_spatial_map_confined_file_and_bindings() {
+    let out = call_mcp_ok(9, "perception_ui_code_spatial_map", map{
+        source_path: "src/multimodal_perception_weights_labeling_tools.sapp",
+        bindings: [
+            map{ id: "overlay_hud", file: "ui/hud.sapp", line: 42, symbol: "render_hud", x: 10, y: 10, w: 200, h: 60, z_index: 99 }
+        ],
+        query_points: [map{ x: 50, y: 30 }]
+    });
+    expect(out.ok == true and out.scanned_function_count >= 10,
+        "live confined read scanned >= 10 functions in source_path");
+    expect(out.point_lookups[0].top_hit.id == "overlay_hud" and
+           out.point_lookups[0].top_hit.location == "ui/hud.sapp:42:render_hud",
+        "explicit binding merges cleanly with confined file scan");
+}
+
+fn test_10_weights_inspect_and_patch_neuron() {
+    let base_w = [1.0, -2.0, 0.0, 4.0, 0.5, -0.5];
+    let insp = call_mcp_ok(10, "ai_weights_program", map{
+        operation: "inspect",
+        weights: base_w,
+        shape: [2, 3]
+    });
+    expect(insp.ok == true and insp.before_telemetry.zero_count == 1, "inspect counts 1 zero");
+    expect(approx(insp.before_telemetry.l2_norm, num_sqrt(21.5), 0.001), "inspect exact L2 norm sqrt(21.5)");
+    expect(approx(insp.comparison.cosine_similarity, 1.0, 0.0001) and approx(insp.comparison.mse, 0.0, 0.0001),
+        "inspect identity comparison cosine=1, mse=0");
+    expect(len(insp.weight_heatmap.ascii_lines) == 2 and len(insp.weight_heatmap.ascii_lines[0]) == 3,
+        "2x3 ASCII weight heatmap generated");
+
+    let patched = call_mcp_ok(11, "ai_weights_program", map{
+        operation: "patch_neuron",
+        weights: base_w,
+        shape: [2, 3],
+        patches: [
+            map{ row: 0, col: 2, value: 3.0 },
+            map{ index: 0, delta: 0.5 },
+            map{ row: 1, col: 0, scale: 0.5 }
+        ]
+    });
+    expect(patched.operation_detail.patched_count == 3, "3 patches applied");
+    expect(approx(patched.updated_weights[0], 1.5) and
+           approx(patched.updated_weights[2], 3.0) and
+           approx(patched.updated_weights[3], 2.0),
+        "patch_neuron value/delta/scale exact results");
+    expect(patched.after_telemetry.zero_count == 0 and patched.comparison.changed_count == 3,
+        "telemetry tracks updated zeros and changed_count");
+}
+
+fn test_11_weights_prune_magnitude() {
+    let w = [0.05, -0.9, 0.2, 1.5, -0.02, 0.75, -0.1, 2.0];
+    let p_th = call_mcp_ok(12, "ai_weights_program", map{
+        operation: "prune_magnitude",
+        weights: w,
+        shape: [2, 4],
+        threshold: 0.25
+    });
+    expect(p_th.operation_detail.pruned_count == 4 and approx(p_th.after_telemetry.sparsity, 0.5, 0.001),
+        "threshold=0.25 prunes 4/8 weights -> 50% sparsity");
+
+    let p_sp = call_mcp_ok(13, "ai_weights_program", map{
+        operation: "prune_magnitude",
+        weights: w,
+        shape: [2, 4],
+        target_sparsity: 0.75
+    });
+    expect(p_sp.operation_detail.pruned_count == 6 and approx(p_sp.after_telemetry.sparsity, 0.75, 0.001),
+        "target_sparsity=0.75 prunes smallest 6/8 weights");
+    expect(approx(p_sp.updated_weights[3], 1.5) and approx(p_sp.updated_weights[7], 2.0),
+        "largest magnitude weights survive pruning");
+}
+
+fn test_12_weights_quantize_int8_and_diff() {
+    let w = [-1.27, -0.635, 0.0, 0.635, 1.27, 0.3175];
+    let q = call_mcp_ok(14, "ai_weights_program", map{
+        operation: "quantize_int8",
+        weights: w,
+        shape: [2, 3],
+        symmetric: true
+    });
+    expect(approx(q.operation_detail.scale, 0.01, 0.0001) and q.operation_detail.zero_point == 0,
+        "symmetric int8 scale == 0.01, zero_point == 0");
+    expect(q.operation_detail.quantized_int8[0] == -127 and q.operation_detail.quantized_int8[4] == 127,
+        "int8 endpoints map to [-127, 127]");
+    expect(q.comparison.cosine_similarity > 0.999 and q.operation_detail.sqnr_db > 40.0,
+        "high-fidelity int8 quantization cosine > 0.999 & SQNR > 40 dB");
+
+    let d = call_mcp_ok(15, "ai_weights_program", map{
+        operation: "diff",
+        weights: [1.0, 2.0, 3.0, 4.0],
+        compare_weights: [1.0, 2.5, 3.0, 3.0]
+    });
+    expect(d.comparison.changed_count == 2 and approx(d.comparison.max_abs_diff, 1.0) and approx(d.comparison.mse, 0.3125, 0.0001),
+        "weights diff computes exact changed_count=2, max_abs=1.0, mse=0.3125");
+}
+
+fn test_13_weights_lora_merge() {
+    // W (2x3) = [[1, 2, 3], [4, 5, 6]], rank = 2, alpha = 4.0 -> scale = 2.0
+    // A (2x2) = [[1, 0], [0, 1]], B (2x3) = [[0.5, 1.0, 0.0], [0.0, 0.5, 1.0]]
+    // A @ B = B, scale * (A @ B) = [[1, 2, 0], [0, 1, 2]]
+    // W' = [[2, 4, 3], [4, 6, 8]]
+    let merged = call_mcp_ok(16, "ai_weights_program", map{
+        operation: "lora_merge",
+        weights: [1.0, 2.0, 3.0, 4.0, 5.0, 6.0],
+        shape: [2, 3],
+        rank: 2,
+        alpha: 4.0,
+        lora_a: [1.0, 0.0, 0.0, 1.0],
+        lora_b: [0.5, 1.0, 0.0, 0.0, 0.5, 1.0]
+    });
+    expect(approx(merged.operation_detail.scaling_factor, 2.0), "LoRA alpha/rank == 2.0");
+    let uw = merged.updated_weights;
+    expect(approx(uw[0], 2.0) and approx(uw[1], 4.0) and approx(uw[2], 3.0) and
+           approx(uw[3], 4.0) and approx(uw[4], 6.0) and approx(uw[5], 8.0),
+        "LoRA merge produces exact matrix [2, 4, 3, 4, 6, 8]");
+}
+
+fn test_14_dataset_taxonomy_and_all_6_annotation_kinds() {
+    let tax = map{
+        name: "multimodal_studio_v1",
+        version: "1.0.0",
+        classes: [
+            map{ id: "ui_button", name: "UI Button", modality: "image", keywords: ["button", "pill"] },
+            map{ id: "speech_spike", name: "Speech Spike", modality: "audio", keywords: ["clip", "speech"] },
+            map{ id: "code_hotspot", name: "Code Hotspot", modality: "code", keywords: ["fn", "render"] }
+        ]
+    };
+    let t_out = call_mcp_ok(17, "ai_dataset_organize_label", map{
+        operation: "define_taxonomy",
+        taxonomy: tax
+    });
+    expect(t_out.ok == true and t_out.taxonomy.class_count == 3 and len(t_out.taxonomy.taxonomy_sha256) == 64,
+        "taxonomy defined with 3 classes and SHA-256");
+
+    let items = [
+        map{ id: "img_1", modality: "image", uri: "frames/screen01.png" },
+        map{ id: "aud_1", modality: "audio", uri: "audio/clip01.wav" },
+        map{ id: "cod_1", modality: "code", uri: "src/view.sapp" }
+    ];
+    let ann_out = call_mcp_ok(18, "ai_dataset_organize_label", map{
+        operation: "annotate",
+        taxonomy: tax,
+        items: items,
+        annotations: [
+            map{ item_id: "img_1", kind: "bbox", label: "ui_button", confidence: 0.95, bbox: map{ x: 10, y: 20, w: 80, h: 30 } },
+            map{ item_id: "img_1", kind: "polygon", label: "ui_button", confidence: 0.9, polygon: [[0, 0], [10, 0], [10, 10]] },
+            map{ item_id: "aud_1", kind: "time_span", label: "speech_spike", confidence: 0.88, time_span: map{ start_ms: 100, end_ms: 350 } },
+            map{ item_id: "aud_1", kind: "freq_band", label: "speech_spike", confidence: 0.92, freq_band: map{ min_hz: 500, max_hz: 2000 } },
+            map{ item_id: "cod_1", kind: "code_span", label: "code_hotspot", confidence: 0.99, code_span: map{ file: "src/view.sapp", start_line: 10, end_line: 25, symbol: "draw_ui" } },
+            map{ item_id: "cod_1", kind: "tag", label: "code_hotspot", confidence: 0.91, tag: "verified" }
+        ]
+    });
+    expect(ann_out.ok == true and ann_out.applied_count == 6, "all 6 annotation kinds applied");
+    expect(len(ann_out.items[0].annotations) == 2 and
+           len(ann_out.items[1].annotations) == 2 and
+           len(ann_out.items[2].annotations) == 2,
+        "annotations attached to each multimodal item");
+}
+
+fn test_15_dataset_auto_label_organize_audit_and_jsonl() {
+    let tax = map{
+        name: "qa_tax",
+        classes: [
+            map{ id: "defect", modality: "multimodal", keywords: ["clip", "tear"] },
+            map{ id: "clean", modality: "multimodal", keywords: ["smooth", "ok"] }
+        ]
+    };
+    let raw_items = [
+        map{ id: "s1", modality: "audio", uri: "a/1.wav", text: "clip anomaly detected", features: map{ peak: 0.99 } },
+        map{ id: "s2", modality: "video", uri: "v/2.raw", text: "tear line at row 120", features: map{ score: 0.8 } },
+        map{ id: "s3", modality: "audio", uri: "a/3.wav", text: "clip burst", features: map{ peak: 1.0 } },
+        map{ id: "s4", modality: "video", uri: "v/4.raw", text: "tear frame", features: map{ score: 0.7 } },
+        map{ id: "s5", modality: "image", uri: "i/5.png", text: "smooth ui render ok", features: map{ contrast: 12.0 } },
+        map{ id: "s6", modality: "image", uri: "i/6.png", text: "smooth frame ok", features: map{ contrast: 15.0 } }
+    ];
+
+    let lbl_out = call_mcp_ok(19, "ai_dataset_organize_label", map{
+        operation: "auto_label",
+        taxonomy: tax,
+        items: raw_items
+    });
+    expect(lbl_out.ok == true and lbl_out.added_annotation_count == 6, "auto_label tagged all 6 items");
+
+    let org_out = call_mcp_ok(20, "ai_dataset_organize_label", map{
+        operation: "auto_organize",
+        items: lbl_out.items,
+        split_ratios: map{ train: 0.5, val: 0.25, test: 0.25 },
+        seed: 77
+    });
+    let total_split = org_out.split_counts.train + org_out.split_counts.val + org_out.split_counts.test;
+    expect(total_split == 6 and org_out.split_counts.train >= 2 and org_out.folder_count >= 3,
+        "auto_organize partitioned all 6 items across stratified splits and modality/label folders");
+
+    // Audit quality on a dataset with intentional issues: duplicate content, unlabeled item, low-confidence, imbalance.
+    let audit_items = [
+        map{ id: "q1", modality: "audio", uri: "same.wav", text: "dup", annotations: [map{ kind: "tag", label: "defect", confidence: 0.9 }] },
+        map{ id: "q2", modality: "audio", uri: "same.wav", text: "dup", annotations: [map{ kind: "tag", label: "defect", confidence: 0.4 }] },
+        map{ id: "q3", modality: "audio", uri: "u3.wav", text: "d3", annotations: [map{ kind: "tag", label: "defect", confidence: 0.9 }] },
+        map{ id: "q4", modality: "audio", uri: "u4.wav", text: "d4", annotations: [map{ kind: "tag", label: "defect", confidence: 0.9 }] },
+        map{ id: "q5", modality: "audio", uri: "u5.wav", text: "d5", annotations: [map{ kind: "tag", label: "clean", confidence: 0.9 }] },
+        map{ id: "q6", modality: "audio", uri: "u6.wav", text: "d6", annotations: [] }
+    ];
+    let aud_out = call_mcp_ok(21, "ai_dataset_organize_label", map{
+        operation: "audit_quality",
+        taxonomy: tax,
+        items: audit_items,
+        min_confidence: 0.6,
+        imbalance_ratio_threshold: 3.0
+    });
+    expect(aud_out.duplicate_content_count == 1 and
+           aud_out.unlabeled_count == 1 and
+           aud_out.low_confidence_count == 1 and
+           aud_out.imbalance.imbalanced == true,
+        "audit_quality detects duplicate content, unlabeled item, low confidence, and 4:1 imbalance");
+
+    let exp_out = call_mcp_ok(22, "ai_dataset_organize_label", map{
+        operation: "export_jsonl",
+        items: lbl_out.items
+    });
+    expect(exp_out.ok == true and exp_out.record_count == 6 and len(exp_out.jsonl_lines) == 6 and len(exp_out.jsonl_sha256) == 64,
+        "export_jsonl emits 6 valid JSONL records with SHA-256");
+    let parsed_first = JSON.parse(exp_out.jsonl_lines[0]);
+    expect(parsed_first.id == "s1" and parsed_first.primary_label == "defect",
+        "exported JSONL line parses cleanly with primary_label");
+}
+
+fn test_16_fail_closed_validation_and_security() {
+    // 1. Unknown argument rejected at MCP JSON-RPC schema gate with -32602
+    let bad_arg = call_mcp_expect_err(901, "perception_nd_heatmap_analyze", map{
+        values: [1.0, 2.0],
+        shape: [1, 2],
+        unknown_extra: true
+    }, "unknown argument");
+    expect(bad_arg.value.error.code == -32602, "MCP schema validator emits -32602 for unknown arg");
+
+    // 2. Shape product mismatch rejected fail-closed
+    call_mcp_expect_err(902, "perception_nd_heatmap_analyze", map{
+        values: [1.0, 2.0, 3.0],
+        shape: [2, 2]
+    }, "shape mismatch");
+
+    // 3. Invalid LoRA matrix dimensions rejected fail-closed
+    call_mcp_expect_err(903, "ai_weights_program", map{
+        operation: "lora_merge",
+        weights: [1.0, 2.0, 3.0, 4.0],
+        shape: [2, 2],
+        rank: 2,
+        lora_a: [1.0, 2.0],
+        lora_b: [1.0, 2.0, 3.0, 4.0]
+    }, "lora_a dimension mismatch");
+
+    // 4. Invalid bbox width <= 0 rejected fail-closed
+    call_mcp_expect_err(904, "ai_dataset_organize_label", map{
+        operation: "annotate",
+        items: [map{ id: "x1", modality: "image" }],
+        annotations: [map{ item_id: "x1", kind: "bbox", label: "bad", bbox: map{ x: 0, y: 0, w: -5, h: 10 } }]
+    }, "negative bbox width");
+
+    // 5. Path traversal in perception_ui_code_spatial_map rejected fail-closed
+    let trav = call_mcp_expect_err(905, "perception_ui_code_spatial_map", map{
+        source_path: "../etc/passwd"
+    }, "path traversal");
+    expect(trav.value.error.code == -32602, "project-relative-path schema blocks ../ traversal");
+
+    // 6. Router direct call fail-closed on non-monotonic video timestamps
+    let bad_vid = ROUTER.call("perception_video_motion_audit", map{
+        frames: [[[0.0]], [[1.0]]],
+        timestamps_ms: [100.0, 50.0]
+    });
+    expect(bad_vid.ok == false, "ROUTER.call rejects decreasing video timestamps");
+}
+
+fn main() {
+    run_case(1, "Catalog, functional registry, router & MCP tools/list discovery (all 6 tools)", test_01_catalog_registry_mcp_discovery);
+    run_case(2, "perception_nd_heatmap_analyze: 3D N-D tensor, hotspots & ASCII heatmap", test_02_nd_heatmap_3d_tensor_and_ascii);
+    run_case(3, "perception_nd_heatmap_analyze: baseline diff, WCAG 2.1 contrast & UI layout audit", test_03_nd_heatmap_diff_wcag_and_ui_layout);
+    run_case(4, "perception_signal_audio_analyze: pure-PBLang DFT 1000Hz sine & 7-band energy", test_04_audio_dft_1000hz_sine_and_7bands);
+    run_case(5, "perception_signal_audio_analyze: clipping, silence & DC bias anomaly spans", test_05_audio_clipping_silence_dc_anomalies);
+    run_case(6, "perception_video_motion_audit: motion heatmap, frozen window & stutter spike", test_06_video_motion_frozen_and_stutter);
+    run_case(7, "perception_video_motion_audit: horizontal tearing hint & flat frame input", test_07_video_tearing_hint_and_flat_frames);
+    run_case(8, "perception_ui_code_spatial_map: live .sapp scan & bidirectional point-to-code lookup", test_08_ui_code_spatial_map_live_sapp_scan);
+    run_case(9, "perception_ui_code_spatial_map: confined project file read & explicit bindings", test_09_ui_code_spatial_map_confined_file_and_bindings);
+    run_case(10, "ai_weights_program: inspect, patch_neuron, telemetry & ASCII weight heatmap", test_10_weights_inspect_and_patch_neuron);
+    run_case(11, "ai_weights_program: prune_magnitude (threshold & target_sparsity)", test_11_weights_prune_magnitude);
+    run_case(12, "ai_weights_program: quantize_int8 & diff telemetry", test_12_weights_quantize_int8_and_diff);
+    run_case(13, "ai_weights_program: exact LoRA rank-2 merge W + (alpha/rank)*(A@B)", test_13_weights_lora_merge);
+    run_case(14, "ai_dataset_organize_label: define_taxonomy & all 6 annotation kinds", test_14_dataset_taxonomy_and_all_6_annotation_kinds);
+    run_case(15, "ai_dataset_organize_label: auto_label, auto_organize, audit_quality & export_jsonl", test_15_dataset_auto_label_organize_audit_and_jsonl);
+    run_case(16, "Fail-closed schema validation, traversal guard & invalid input rejection", test_16_fail_closed_validation_and_security);
+
+    print "SUMMARY: " + str(passed_cases) + "/" + str(total_cases) + " PASS (assertions=" + str(assertions) + ")";
+}
+
+main();

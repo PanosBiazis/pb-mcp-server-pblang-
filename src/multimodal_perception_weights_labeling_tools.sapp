@@ -1,0 +1,2688 @@
+// Copyright (c) 2026 Panagiotis (Panos) Biazis. All Rights Reserved.
+// src/multimodal_perception_weights_labeling_tools.sapp
+// Deterministic, 100% pure-PBLang Universal Human + AI Multimodal Perception,
+// Weights Programming & Dataset Organize/Labeling MCP Tools (pb-mcp-server v0.7.0):
+//   1. `perception_nd_heatmap_analyze`
+//   2. `perception_signal_audio_analyze`
+//   3. `perception_video_motion_audit`
+//   4. `perception_ui_code_spatial_map`
+//   5. `ai_weights_program`
+//   6. `ai_dataset_organize_label`
+
+let SEC = import("src/security.sapp");
+let JSON = import("stdlib:json.sapp");
+
+let PI = 3.141592653589793;
+let HALF_PI = 1.5707963267948966;
+let TWO_PI = 6.283185307179586;
+let LN_10 = 2.302585092994046;
+
+let TOOL_ND_HEATMAP = "perception_nd_heatmap_analyze";
+let TOOL_SIGNAL_AUDIO = "perception_signal_audio_analyze";
+let TOOL_VIDEO_MOTION = "perception_video_motion_audit";
+let TOOL_UI_CODE_MAP = "perception_ui_code_spatial_map";
+let TOOL_WEIGHTS_PROG = "ai_weights_program";
+let TOOL_DATASET_ORG = "ai_dataset_organize_label";
+
+let ALL_TOOLS = [
+    TOOL_ND_HEATMAP,
+    TOOL_SIGNAL_AUDIO,
+    TOOL_VIDEO_MOTION,
+    TOOL_UI_CODE_MAP,
+    TOOL_WEIGHTS_PROG,
+    TOOL_DATASET_ORG
+];
+
+// ── Common Pure-PBLang Math, Validation & Formatting Helpers ────────────────
+
+fn _opt(m, k, def_val) {
+    if m != nil and type(m) == "map" and map_has(m, k) and m[k] != nil {
+        return m[k];
+    }
+    return def_val;
+}
+
+fn _is_finite_num(v) {
+    if type(v) != "number" { return false; }
+    let s = str_lower(str(v));
+    if s == "nan" or s == "+nan" or s == "-nan" or
+       s == "inf" or s == "+inf" or s == "-inf" or
+       s == "infinity" or s == "+infinity" or s == "-infinity" {
+        return false;
+    }
+    return true;
+}
+
+fn _is_int(v) {
+    return _is_finite_num(v) and num_floor(v) == v;
+}
+
+fn _check_allowed_keys(tool_name, args, allowed) {
+    if type(args) != "map" {
+        throw tool_name + ": arguments must be an object";
+    }
+    let ks = map_keys(args);
+    let i = 0;
+    while i < len(ks) {
+        let k = ks[i];
+        let found = false;
+        let j = 0;
+        while j < len(allowed) {
+            if k == allowed[j] { found = true; }
+            j = j + 1;
+        }
+        if not found {
+            throw tool_name + ": unknown argument '" + str(k) + "'";
+        }
+        i = i + 1;
+    }
+}
+
+fn _sin(x) {
+    return num_cos(x - HALF_PI);
+}
+
+fn _log10(x) {
+    if x <= 0.0 { return -120.0; }
+    return num_ln(x) / LN_10;
+}
+
+fn _round_dp(v, dp) {
+    let factor = num_pow(10.0, dp);
+    return num_round(v * factor) / factor;
+}
+
+fn _clamp_num(v, lo, hi) {
+    if v < lo { return lo; }
+    if v > hi { return hi; }
+    return v;
+}
+
+fn _arr_contains_str(arr, needle) {
+    let i = 0;
+    while i < len(arr) {
+        if arr[i] == needle { return true; }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn _validate_num_array(tool_name, field_name, arr, min_len, max_len) {
+    if type(arr) != "array" {
+        throw tool_name + ": '" + field_name + "' must be an array of numbers";
+    }
+    if len(arr) < min_len or len(arr) > max_len {
+        throw tool_name + ": '" + field_name + "' length must be in [" + str(min_len) + ", " + str(max_len) + "]";
+    }
+    let out = [];
+    let i = 0;
+    while i < len(arr) {
+        if not _is_finite_num(arr[i]) {
+            throw tool_name + ": '" + field_name + "[" + str(i) + "]' must be a finite number";
+        }
+        out[len(out)] = arr[i] + 0.0;
+        i = i + 1;
+    }
+    return out;
+}
+
+fn _validate_shape(tool_name, shape, expected_len) {
+    if type(shape) != "array" or len(shape) < 1 or len(shape) > 8 {
+        throw tool_name + ": 'shape' must be an array of 1..8 positive integers";
+    }
+    let prod = 1;
+    let out = [];
+    let i = 0;
+    while i < len(shape) {
+        let d = shape[i];
+        if not _is_int(d) or d < 1 or d > 65536 {
+            throw tool_name + ": 'shape[" + str(i) + "]' must be a positive integer";
+        }
+        prod = prod * d;
+        out[len(out)] = d;
+        i = i + 1;
+    }
+    if expected_len >= 0 and prod != expected_len {
+        throw tool_name + ": shape product (" + str(prod) + ") does not match values length (" + str(expected_len) + ")";
+    }
+    return out;
+}
+
+fn _flat_to_nd_coords(flat_idx, shape) {
+    let nd = len(shape);
+    let coords = [];
+    let i = 0;
+    while i < nd {
+        coords[i] = 0;
+        i = i + 1;
+    }
+    let rem = flat_idx;
+    let d = nd - 1;
+    while d >= 0 {
+        let dim = shape[d];
+        let q = num_floor(rem / dim);
+        coords[d] = rem - q * dim;
+        rem = q;
+        d = d - 1;
+    }
+    return coords;
+}
+
+fn _stats_vec(vals) {
+    let n = len(vals);
+    if n == 0 {
+        return map{
+            count: 0, min: 0.0, max: 0.0, mean: 0.0, std: 0.0,
+            l1_norm: 0.0, l2_norm: 0.0, zero_count: 0, sparsity: 0.0
+        };
+    }
+    let mn = vals[0];
+    let mx = vals[0];
+    let sum = 0.0;
+    let l1 = 0.0;
+    let sq = 0.0;
+    let zeros = 0;
+    let i = 0;
+    while i < n {
+        let v = vals[i];
+        if v < mn { mn = v; }
+        if v > mx { mx = v; }
+        sum = sum + v;
+        let av = num_abs(v);
+        l1 = l1 + av;
+        sq = sq + v * v;
+        if av <= 0.000000000001 { zeros = zeros + 1; }
+        i = i + 1;
+    }
+    let mean = sum / n;
+    let var_sum = 0.0;
+    let j = 0;
+    while j < n {
+        let diff = vals[j] - mean;
+        var_sum = var_sum + diff * diff;
+        j = j + 1;
+    }
+    let std = num_sqrt(var_sum / n);
+    return map{
+        count: n,
+        min: _round_dp(mn, 6),
+        max: _round_dp(mx, 6),
+        mean: _round_dp(mean, 6),
+        std: _round_dp(std, 6),
+        l1_norm: _round_dp(l1, 6),
+        l2_norm: _round_dp(num_sqrt(sq), 6),
+        zero_count: zeros,
+        sparsity: _round_dp(zeros / n, 6)
+    };
+}
+
+fn _normalize_vec(vals) {
+    let n = len(vals);
+    if n == 0 { return []; }
+    let mn = vals[0];
+    let mx = vals[0];
+    let i = 1;
+    while i < n {
+        if vals[i] < mn { mn = vals[i]; }
+        if vals[i] > mx { mx = vals[i]; }
+        i = i + 1;
+    }
+    let span = mx - mn;
+    let out = [];
+    let j = 0;
+    while j < n {
+        if span <= 0.000000000001 {
+            out[j] = if mx > 0.0 { 1.0 } else { 0.0 };
+        } else {
+            out[j] = _round_dp((vals[j] - mn) / span, 6);
+        }
+        j = j + 1;
+    }
+    return out;
+}
+
+fn _render_ascii_grid(norm_vals, rows, cols, ramp) {
+    let rlen = len(ramp);
+    if rlen < 2 { ramp = " .:-=+*#%@"; rlen = len(ramp); }
+    let lines = [];
+    let r = 0;
+    while r < rows {
+        let row_s = "";
+        let c = 0;
+        while c < cols {
+            let idx = r * cols + c;
+            let v = if idx < len(norm_vals) { norm_vals[idx] } else { 0.0 };
+            let clamped = _clamp_num(v, 0.0, 1.0);
+            let ri = num_floor(clamped * (rlen - 1) + 0.5);
+            if ri < 0 { ri = 0; }
+            if ri >= rlen { ri = rlen - 1; }
+            row_s = row_s + str_slice(ramp, ri, ri + 1);
+            c = c + 1;
+        }
+        lines[len(lines)] = row_s;
+        r = r + 1;
+    }
+    return lines;
+}
+
+fn _srgb_channel_linear(c255) {
+    let c = _clamp_num(c255, 0.0, 255.0) / 255.0;
+    if c <= 0.03928 { return c / 12.92; }
+    return num_pow((c + 0.055) / 1.055, 2.4);
+}
+
+fn _wcag_rel_luminance(rgb) {
+    let r = _srgb_channel_linear(rgb[0]);
+    let g = _srgb_channel_linear(rgb[1]);
+    let b = _srgb_channel_linear(rgb[2]);
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+}
+
+fn _sort_desc_by_key(items, key_name) {
+    let out = [];
+    let i = 0;
+    while i < len(items) {
+        out[i] = items[i];
+        i = i + 1;
+    }
+    let a = 0;
+    while a < len(out) {
+        let best = a;
+        let b = a + 1;
+        while b < len(out) {
+            if out[b][key_name] > out[best][key_name] {
+                best = b;
+            }
+            b = b + 1;
+        }
+        if best != a {
+            let tmp = out[a];
+            out[a] = out[best];
+            out[best] = tmp;
+        }
+        a = a + 1;
+    }
+    return out;
+}
+
+fn _deterministic_hash_int(text) {
+    let bytes = str_to_bytes(text);
+    let h = 2166136261;
+    let i = 0;
+    while i < len(bytes) {
+        h = num_mod(h * 16777619 + bytes[i] + 31, 2147483647);
+        i = i + 1;
+    }
+    if h < 0 { h = -h; }
+    return h;
+}
+
+// ── 1. `perception_nd_heatmap_analyze` ───────────────────────────────────────
+
+fn handle_perception_nd_heatmap_analyze(args) {
+    _check_allowed_keys(TOOL_ND_HEATMAP, args, [
+        "values", "shape", "baseline", "top_k", "threshold",
+        "wcag_pairs", "ui_boxes", "viewport", "ascii_ramp"
+    ]);
+    let vals = _validate_num_array(TOOL_ND_HEATMAP, "values", _opt(args, "values", nil), 1, 65536);
+    let shape = _validate_shape(TOOL_ND_HEATMAP, _opt(args, "shape", nil), len(vals));
+    let top_k = _opt(args, "top_k", 5);
+    if not _is_int(top_k) or top_k < 1 or top_k > 64 {
+        throw TOOL_ND_HEATMAP + ": 'top_k' must be an integer in 1..64";
+    }
+    let threshold = _opt(args, "threshold", 0.75);
+    if not _is_finite_num(threshold) or threshold < 0.0 or threshold > 1.0 {
+        throw TOOL_ND_HEATMAP + ": 'threshold' must be in [0.0, 1.0]";
+    }
+    let ramp = str(_opt(args, "ascii_ramp", " .:-=+*#%@"));
+    if len(ramp) < 2 or len(ramp) > 64 {
+        throw TOOL_ND_HEATMAP + ": 'ascii_ramp' must have length 2..64";
+    }
+
+    let stats = _stats_vec(vals);
+    let norm = _normalize_vec(vals);
+
+    // Collect top-K hotspots (exact N-D coordinates) and threshold count.
+    let threshold_count = 0;
+    let candidates = [];
+    let i = 0;
+    while i < len(vals) {
+        if norm[i] >= threshold { threshold_count = threshold_count + 1; }
+        candidates[len(candidates)] = map{
+            flat_index: i,
+            value: _round_dp(vals[i], 6),
+            normalized: norm[i]
+        };
+        i = i + 1;
+    }
+    let sorted_cands = _sort_desc_by_key(candidates, "value");
+    let hotspots = [];
+    let hk = if top_k < len(sorted_cands) { top_k } else { len(sorted_cands) };
+    let hi = 0;
+    while hi < hk {
+        let c = sorted_cands[hi];
+        hotspots[len(hotspots)] = map{
+            rank: hi + 1,
+            flat_index: c.flat_index,
+            coords: _flat_to_nd_coords(c.flat_index, shape),
+            value: c.value,
+            normalized: c.normalized,
+            above_threshold: c.normalized >= threshold
+        };
+        hi = hi + 1;
+    }
+
+    // Optional baseline diff.
+    let baseline_diff = nil;
+    let base_raw = _opt(args, "baseline", nil);
+    if base_raw != nil {
+        let base_vals = _validate_num_array(TOOL_ND_HEATMAP, "baseline", base_raw, len(vals), len(vals));
+        let l1 = 0.0;
+        let sq = 0.0;
+        let max_d = 0.0;
+        let changed = 0;
+        let diff_cands = [];
+        let bi = 0;
+        while bi < len(vals) {
+            let d = vals[bi] - base_vals[bi];
+            let ad = num_abs(d);
+            l1 = l1 + ad;
+            sq = sq + d * d;
+            if ad > max_d { max_d = ad; }
+            if ad > 0.000001 { changed = changed + 1; }
+            diff_cands[len(diff_cands)] = map{
+                flat_index: bi,
+                delta: _round_dp(d, 6),
+                abs_delta: _round_dp(ad, 6)
+            };
+            bi = bi + 1;
+        }
+        let sorted_diff = _sort_desc_by_key(diff_cands, "abs_delta");
+        let diff_hotspots = [];
+        let dk = if top_k < len(sorted_diff) { top_k } else { len(sorted_diff) };
+        let di = 0;
+        while di < dk {
+            let dc = sorted_diff[di];
+            diff_hotspots[len(diff_hotspots)] = map{
+                rank: di + 1,
+                flat_index: dc.flat_index,
+                coords: _flat_to_nd_coords(dc.flat_index, shape),
+                delta: dc.delta,
+                abs_delta: dc.abs_delta
+            };
+            di = di + 1;
+        }
+        let n_el = len(vals);
+        baseline_diff = map{
+            l1_diff: _round_dp(l1, 6),
+            l2_diff: _round_dp(num_sqrt(sq), 6),
+            mae: _round_dp(l1 / n_el, 6),
+            mse: _round_dp(sq / n_el, 6),
+            rmse: _round_dp(num_sqrt(sq / n_el), 6),
+            max_abs_diff: _round_dp(max_d, 6),
+            changed_count: changed,
+            changed_ratio: _round_dp(changed / n_el, 6),
+            diff_hotspots: diff_hotspots
+        };
+    }
+
+    // Optional WCAG 2.1 contrast check.
+    let wcag_audit = nil;
+    let wcag_raw = _opt(args, "wcag_pairs", nil);
+    if wcag_raw != nil {
+        if type(wcag_raw) != "array" or len(wcag_raw) > 128 {
+            throw TOOL_ND_HEATMAP + ": 'wcag_pairs' must be an array of at most 128 pairs";
+        }
+        let results = [];
+        let fail_aa = 0;
+        let wi = 0;
+        while wi < len(wcag_raw) {
+            let pair = wcag_raw[wi];
+            if type(pair) != "map" {
+                throw TOOL_ND_HEATMAP + ": wcag_pairs[" + str(wi) + "] must be an object";
+            }
+            let fg = _validate_num_array(TOOL_ND_HEATMAP, "wcag_pairs.fg", _opt(pair, "fg", nil), 3, 3);
+            let bg = _validate_num_array(TOOL_ND_HEATMAP, "wcag_pairs.bg", _opt(pair, "bg", nil), 3, 3);
+            let l_fg = _wcag_rel_luminance(fg);
+            let l_bg = _wcag_rel_luminance(bg);
+            let lighter = if l_fg >= l_bg { l_fg } else { l_bg };
+            let darker = if l_fg < l_bg { l_fg } else { l_bg };
+            let ratio = (lighter + 0.05) / (darker + 0.05);
+            let aa_norm = ratio >= 4.5;
+            let aa_large = ratio >= 3.0;
+            let aaa_norm = ratio >= 7.0;
+            let aaa_large = ratio >= 4.5;
+            if not aa_norm { fail_aa = fail_aa + 1; }
+            results[len(results)] = map{
+                name: str(_opt(pair, "name", "pair_" + str(wi))),
+                fg_luminance: _round_dp(l_fg, 6),
+                bg_luminance: _round_dp(l_bg, 6),
+                contrast_ratio: _round_dp(ratio, 4),
+                pass_aa_normal: aa_norm,
+                pass_aa_large: aa_large,
+                pass_aaa_normal: aaa_norm,
+                pass_aaa_large: aaa_large
+            };
+            wi = wi + 1;
+        }
+        wcag_audit = map{
+            pair_count: len(results),
+            all_pass_aa_normal: fail_aa == 0,
+            failing_aa_normal_count: fail_aa,
+            pairs: results
+        };
+    }
+
+    // Optional UI bounding-box overlap & viewport clipping audit.
+    let ui_layout_audit = nil;
+    let boxes_raw = _opt(args, "ui_boxes", nil);
+    if boxes_raw != nil {
+        if type(boxes_raw) != "array" or len(boxes_raw) > 256 {
+            throw TOOL_ND_HEATMAP + ": 'ui_boxes' must be an array of at most 256 boxes";
+        }
+        let vp = _opt(args, "viewport", nil);
+        let vp_w = nil;
+        let vp_h = nil;
+        if vp != nil {
+            if type(vp) != "map" { throw TOOL_ND_HEATMAP + ": 'viewport' must be an object"; }
+            vp_w = _opt(vp, "width", nil);
+            vp_h = _opt(vp, "height", nil);
+            if not _is_finite_num(vp_w) or vp_w <= 0 or not _is_finite_num(vp_h) or vp_h <= 0 {
+                throw TOOL_ND_HEATMAP + ": 'viewport' width and height must be positive numbers";
+            }
+        }
+        let parsed_boxes = [];
+        let clippings = [];
+        let bi = 0;
+        while bi < len(boxes_raw) {
+            let bx = boxes_raw[bi];
+            if type(bx) != "map" { throw TOOL_ND_HEATMAP + ": ui_boxes[" + str(bi) + "] must be an object"; }
+            let bid = str(_opt(bx, "id", "box_" + str(bi)));
+            let x = _opt(bx, "x", nil);
+            let y = _opt(bx, "y", nil);
+            let w = _opt(bx, "w", nil);
+            let h = _opt(bx, "h", nil);
+            if not _is_finite_num(x) or not _is_finite_num(y) or not _is_finite_num(w) or not _is_finite_num(h) {
+                throw TOOL_ND_HEATMAP + ": ui_boxes[" + str(bi) + "] requires finite numeric x, y, w, h";
+            }
+            parsed_boxes[len(parsed_boxes)] = map{ id: bid, x: x + 0.0, y: y + 0.0, w: w + 0.0, h: h + 0.0 };
+            if w <= 0 or h <= 0 {
+                clippings[len(clippings)] = map{ id: bid, issue: "degenerate_size", x: x, y: y, w: w, h: h };
+            } elif vp_w != nil {
+                let edges = [];
+                if x < 0 { edges[len(edges)] = "left"; }
+                if y < 0 { edges[len(edges)] = "top"; }
+                if x + w > vp_w { edges[len(edges)] = "right"; }
+                if y + h > vp_h { edges[len(edges)] = "bottom"; }
+                if len(edges) > 0 {
+                    clippings[len(clippings)] = map{
+                        id: bid,
+                        issue: "viewport_clipped",
+                        clipped_edges: edges,
+                        overflow_right: _round_dp(if x + w > vp_w { x + w - vp_w } else { 0.0 }, 4),
+                        overflow_bottom: _round_dp(if y + h > vp_h { y + h - vp_h } else { 0.0 }, 4)
+                    };
+                }
+            }
+            bi = bi + 1;
+        }
+        let overlaps = [];
+        let a = 0;
+        while a < len(parsed_boxes) {
+            let b = a + 1;
+            while b < len(parsed_boxes) {
+                let ba = parsed_boxes[a];
+                let bb = parsed_boxes[b];
+                let ix1 = if ba.x > bb.x { ba.x } else { bb.x };
+                let iy1 = if ba.y > bb.y { ba.y } else { bb.y };
+                let ix2 = if (ba.x + ba.w) < (bb.x + bb.w) { ba.x + ba.w } else { bb.x + bb.w };
+                let iy2 = if (ba.y + ba.h) < (bb.y + bb.h) { ba.y + ba.h } else { bb.y + bb.h };
+                let iw = ix2 - ix1;
+                let ih = iy2 - iy1;
+                if iw > 0.0 and ih > 0.0 {
+                    let inter = iw * ih;
+                    let area_a = ba.w * ba.h;
+                    let area_b = bb.w * bb.h;
+                    let union_a = area_a + area_b - inter;
+                    let iou = if union_a > 0.0 { inter / union_a } else { 0.0 };
+                    overlaps[len(overlaps)] = map{
+                        box_a: ba.id,
+                        box_b: bb.id,
+                        intersection: map{
+                            x: _round_dp(ix1, 4), y: _round_dp(iy1, 4),
+                            w: _round_dp(iw, 4), h: _round_dp(ih, 4)
+                        },
+                        intersection_area: _round_dp(inter, 4),
+                        iou: _round_dp(iou, 6)
+                    };
+                }
+                b = b + 1;
+            }
+            a = a + 1;
+        }
+        ui_layout_audit = map{
+            box_count: len(parsed_boxes),
+            overlap_count: len(overlaps),
+            clipping_count: len(clippings),
+            clean_layout: len(overlaps) == 0 and len(clippings) == 0,
+            overlaps: overlaps,
+            clippings: clippings
+        };
+    }
+
+    // ASCII visualization of the 2D projection (last 2 dims for N-D, or 1xN for 1-D).
+    let vis_rows = 1;
+    let vis_cols = shape[len(shape) - 1];
+    if len(shape) >= 2 {
+        vis_rows = shape[len(shape) - 2];
+    }
+    let slice_len = vis_rows * vis_cols;
+    let slice_norm = [];
+    let si = 0;
+    while si < slice_len and si < len(norm) {
+        slice_norm[si] = norm[si];
+        si = si + 1;
+    }
+    let ascii_lines = _render_ascii_grid(slice_norm, vis_rows, vis_cols, ramp);
+
+    let out = map{
+        ok: true,
+        tool: TOOL_ND_HEATMAP,
+        shape: shape,
+        ndim: len(shape),
+        total_elements: len(vals),
+        stats: stats,
+        normalized_heatmap: norm,
+        hotspot_threshold: threshold,
+        above_threshold_count: threshold_count,
+        hotspots: hotspots,
+        baseline_diff: baseline_diff,
+        wcag_audit: wcag_audit,
+        ui_layout_audit: ui_layout_audit,
+        ascii_dimensions: map{ rows: vis_rows, cols: vis_cols },
+        ascii_heatmap: ascii_lines,
+        ascii_text: str_join(ascii_lines, "\n")
+    };
+    out["deterministic_sha256"] = sha256(JSON.stringify(out));
+    return out;
+}
+
+// ── 2. `perception_signal_audio_analyze` ─────────────────────────────────────
+
+fn _detect_spans(samples, sample_rate, is_clip_mode, thresh, min_len) {
+    let spans = [];
+    let n = len(samples);
+    let in_span = false;
+    let start_i = 0;
+    let span_peak = 0.0;
+    let span_sq = 0.0;
+    let i = 0;
+    while i < n {
+        let av = num_abs(samples[i]);
+        let hit = if is_clip_mode { av >= thresh } else { av <= thresh };
+        if hit {
+            if not in_span {
+                in_span = true;
+                start_i = i;
+                span_peak = av;
+                span_sq = av * av;
+            } else {
+                if av > span_peak { span_peak = av; }
+                span_sq = span_sq + av * av;
+            }
+        } elif in_span {
+            let slen = i - start_i;
+            if slen >= min_len {
+                spans[len(spans)] = map{
+                    start_sample: start_i,
+                    end_sample: i - 1,
+                    length_samples: slen,
+                    start_ms: _round_dp(start_i * 1000.0 / sample_rate, 3),
+                    end_ms: _round_dp((i - 1) * 1000.0 / sample_rate, 3),
+                    peak_abs: _round_dp(span_peak, 6),
+                    rms: _round_dp(num_sqrt(span_sq / slen), 6)
+                };
+            }
+            in_span = false;
+        }
+        i = i + 1;
+    }
+    if in_span {
+        let slen = n - start_i;
+        if slen >= min_len {
+            spans[len(spans)] = map{
+                start_sample: start_i,
+                end_sample: n - 1,
+                length_samples: slen,
+                start_ms: _round_dp(start_i * 1000.0 / sample_rate, 3),
+                end_ms: _round_dp((n - 1) * 1000.0 / sample_rate, 3),
+                peak_abs: _round_dp(span_peak, 6),
+                rms: _round_dp(num_sqrt(span_sq / slen), 6)
+            };
+        }
+    }
+    return spans;
+}
+
+fn handle_perception_signal_audio_analyze(args) {
+    _check_allowed_keys(TOOL_SIGNAL_AUDIO, args, [
+        "samples", "sample_rate", "top_peaks", "clip_threshold",
+        "silence_threshold", "min_span_samples", "max_dft_bins"
+    ]);
+    let samples = _validate_num_array(TOOL_SIGNAL_AUDIO, "samples", _opt(args, "samples", nil), 4, 8192);
+    let sample_rate = _opt(args, "sample_rate", 8000.0);
+    if not _is_finite_num(sample_rate) or sample_rate < 1.0 or sample_rate > 384000.0 {
+        throw TOOL_SIGNAL_AUDIO + ": 'sample_rate' must be in [1, 384000]";
+    }
+    let top_peaks = _opt(args, "top_peaks", 5);
+    if not _is_int(top_peaks) or top_peaks < 1 or top_peaks > 32 {
+        throw TOOL_SIGNAL_AUDIO + ": 'top_peaks' must be an integer in 1..32";
+    }
+    let clip_th = _opt(args, "clip_threshold", 0.98);
+    if not _is_finite_num(clip_th) or clip_th <= 0.0 {
+        throw TOOL_SIGNAL_AUDIO + ": 'clip_threshold' must be positive";
+    }
+    let sil_th = _opt(args, "silence_threshold", 0.01);
+    if not _is_finite_num(sil_th) or sil_th < 0.0 {
+        throw TOOL_SIGNAL_AUDIO + ": 'silence_threshold' must be non-negative";
+    }
+    let min_span = _opt(args, "min_span_samples", 4);
+    if not _is_int(min_span) or min_span < 1 or min_span > 4096 {
+        throw TOOL_SIGNAL_AUDIO + ": 'min_span_samples' must be an integer in 1..4096";
+    }
+    let max_dft = _opt(args, "max_dft_bins", 256);
+    if not _is_int(max_dft) or max_dft < 4 or max_dft > 1024 {
+        throw TOOL_SIGNAL_AUDIO + ": 'max_dft_bins' must be an integer in 4..1024";
+    }
+
+    let n = len(samples);
+    let sum = 0.0;
+    let sq = 0.0;
+    let peak = 0.0;
+    let zcr = 0;
+    let i = 0;
+    while i < n {
+        let v = samples[i];
+        sum = sum + v;
+        sq = sq + v * v;
+        let av = num_abs(v);
+        if av > peak { peak = av; }
+        if i > 0 {
+            let prev = samples[i - 1];
+            if (prev >= 0.0 and v < 0.0) or (prev < 0.0 and v >= 0.0) {
+                zcr = zcr + 1;
+            }
+        }
+        i = i + 1;
+    }
+    let dc_offset = sum / n;
+    let rms = num_sqrt(sq / n);
+    let rms_db = if rms > 0.000001 { 20.0 * _log10(rms) } else { -120.0 };
+    let peak_db = if peak > 0.000001 { 20.0 * _log10(peak) } else { -120.0 };
+    let crest_factor = if rms > 0.000001 { peak / rms } else { 0.0 };
+    let crest_db = if crest_factor > 0.000001 { 20.0 * _log10(crest_factor) } else { 0.0 };
+
+    // Pure-PBLang DFT over N = min(n, max_dft) samples (DC-centered for clean spectral peaks).
+    let dft_n = if n < max_dft { n } else { max_dft };
+    let half_n = num_floor(dft_n / 2);
+    let bins = [];
+    let total_power = 0.0;
+
+    // 7 standard acoustic frequency bands (Hz).
+    let band_defs = [
+        map{ name: "sub_bass", min_hz: 20.0, max_hz: 60.0, energy: 0.0 },
+        map{ name: "bass", min_hz: 60.0, max_hz: 250.0, energy: 0.0 },
+        map{ name: "low_mid", min_hz: 250.0, max_hz: 500.0, energy: 0.0 },
+        map{ name: "mid", min_hz: 500.0, max_hz: 2000.0, energy: 0.0 },
+        map{ name: "upper_mid", min_hz: 2000.0, max_hz: 4000.0, energy: 0.0 },
+        map{ name: "presence", min_hz: 4000.0, max_hz: 6000.0, energy: 0.0 },
+        map{ name: "brilliance", min_hz: 6000.0, max_hz: 20000.0, energy: 0.0 }
+    ];
+
+    let k = 0;
+    while k <= half_n {
+        let re = 0.0;
+        let im = 0.0;
+        let angle_step = TWO_PI * k / dft_n;
+        let m = 0;
+        while m < dft_n {
+            let x = samples[m] - dc_offset;
+            let theta = angle_step * m;
+            re = re + x * num_cos(theta);
+            im = im - x * _sin(theta);
+            m = m + 1;
+        }
+        let scale = if k == 0 or (k == half_n and dft_n == half_n * 2) { 1.0 / dft_n } else { 2.0 / dft_n };
+        let mag = num_sqrt(re * re + im * im) * scale;
+        let power = mag * mag;
+        let freq_hz = k * sample_rate / dft_n;
+        let mag_db = if mag > 0.000001 { 20.0 * _log10(mag) } else { -120.0 };
+        if k > 0 {
+            total_power = total_power + power;
+            let bi = 0;
+            while bi < len(band_defs) {
+                let bd = band_defs[bi];
+                if freq_hz >= bd.min_hz and freq_hz < bd.max_hz {
+                    bd.energy = bd.energy + power;
+                }
+                bi = bi + 1;
+            }
+            bins[len(bins)] = map{
+                bin: k,
+                freq_hz: _round_dp(freq_hz, 3),
+                magnitude: _round_dp(mag, 6),
+                power: _round_dp(power, 6),
+                db: _round_dp(mag_db, 3)
+            };
+        }
+        k = k + 1;
+    }
+
+    let sorted_bins = _sort_desc_by_key(bins, "magnitude");
+    let peaks = [];
+    let pk_lim = if top_peaks < len(sorted_bins) { top_peaks } else { len(sorted_bins) };
+    let pi = 0;
+    while pi < pk_lim {
+        let b = sorted_bins[pi];
+        peaks[len(peaks)] = map{
+            rank: pi + 1,
+            bin: b.bin,
+            freq_hz: b.freq_hz,
+            magnitude: b.magnitude,
+            power: b.power,
+            db: b.db
+        };
+        pi = pi + 1;
+    }
+
+    let bands_7 = [];
+    let bj = 0;
+    while bj < len(band_defs) {
+        let bd = band_defs[bj];
+        let ratio = if total_power > 0.000000001 { bd.energy / total_power } else { 0.0 };
+        let bdb = if bd.energy > 0.000000001 { 10.0 * _log10(bd.energy) } else { -120.0 };
+        bands_7[len(bands_7)] = map{
+            band: bd.name,
+            min_hz: bd.min_hz,
+            max_hz: bd.max_hz,
+            energy: _round_dp(bd.energy, 6),
+            energy_ratio: _round_dp(ratio, 6),
+            db: _round_dp(bdb, 3)
+        };
+        bj = bj + 1;
+    }
+
+    let clip_spans = _detect_spans(samples, sample_rate, true, clip_th, min_span);
+    let silence_spans = _detect_spans(samples, sample_rate, false, sil_th, min_span);
+
+    let out = map{
+        ok: true,
+        tool: TOOL_SIGNAL_AUDIO,
+        sample_count: n,
+        sample_rate_hz: sample_rate,
+        duration_ms: _round_dp(n * 1000.0 / sample_rate, 3),
+        dft_window_size: dft_n,
+        freq_resolution_hz: _round_dp(sample_rate / dft_n, 4),
+        time_domain: map{
+            dc_offset: _round_dp(dc_offset, 6),
+            rms: _round_dp(rms, 6),
+            rms_db: _round_dp(rms_db, 3),
+            peak_abs: _round_dp(peak, 6),
+            peak_db: _round_dp(peak_db, 3),
+            crest_factor: _round_dp(crest_factor, 6),
+            crest_db: _round_dp(crest_db, 3),
+            zero_crossing_rate: _round_dp(if n > 1 { zcr / (n - 1) } else { 0.0 }, 6)
+        },
+        dominant_peaks: peaks,
+        bands_7: bands_7,
+        total_spectral_power: _round_dp(total_power, 6),
+        anomalies: map{
+            clipping_span_count: len(clip_spans),
+            clipping_spans: clip_spans,
+            silence_span_count: len(silence_spans),
+            silence_spans: silence_spans,
+            dc_bias_warning: num_abs(dc_offset) > 0.05
+        }
+    };
+    out["deterministic_sha256"] = sha256(JSON.stringify(out));
+    return out;
+}
+
+// ── 3. `perception_video_motion_audit` ───────────────────────────────────────
+
+fn _normalize_frame(tool_name, raw_frame, frame_idx, expected_w, expected_h) {
+    if type(raw_frame) != "array" or len(raw_frame) == 0 {
+        throw tool_name + ": frames[" + str(frame_idx) + "] must be a non-empty array";
+    }
+    // Support both 2D array [[...], ...] and flat 1D array with explicit width/height.
+    if type(raw_frame[0]) == "array" {
+        let h = len(raw_frame);
+        let w = len(raw_frame[0]);
+        if w < 1 or h < 1 or w * h > 16384 {
+            throw tool_name + ": frames[" + str(frame_idx) + "] invalid 2D dimensions";
+        }
+        if expected_w != nil and (w != expected_w or h != expected_h) {
+            throw tool_name + ": frames[" + str(frame_idx) + "] dimensions mismatch previous frames";
+        }
+        let flat = [];
+        let r = 0;
+        while r < h {
+            let row = raw_frame[r];
+            if type(row) != "array" or len(row) != w {
+                throw tool_name + ": frames[" + str(frame_idx) + "] row " + str(r) + " width mismatch";
+            }
+            let c = 0;
+            while c < w {
+                if not _is_finite_num(row[c]) {
+                    throw tool_name + ": non-finite luma pixel in frame " + str(frame_idx);
+                }
+                flat[len(flat)] = row[c] + 0.0;
+                c = c + 1;
+            }
+            r = r + 1;
+        }
+        return map{ width: w, height: h, pixels: flat };
+    }
+    if expected_w == nil or expected_h == nil {
+        throw tool_name + ": flat 1D frames require integer 'width' and 'height'";
+    }
+    if len(raw_frame) != expected_w * expected_h {
+        throw tool_name + ": frames[" + str(frame_idx) + "] length does not equal width * height";
+    }
+    let flat = _validate_num_array(tool_name, "frames[" + str(frame_idx) + "]", raw_frame, expected_w * expected_h, expected_w * expected_h);
+    return map{ width: expected_w, height: expected_h, pixels: flat };
+}
+
+fn handle_perception_video_motion_audit(args) {
+    _check_allowed_keys(TOOL_VIDEO_MOTION, args, [
+        "frames", "width", "height", "timestamps_ms", "target_fps",
+        "freeze_diff_threshold", "stutter_ratio_threshold", "tearing_band_threshold"
+    ]);
+    let raw_frames = _opt(args, "frames", nil);
+    if type(raw_frames) != "array" or len(raw_frames) < 2 or len(raw_frames) > 128 {
+        throw TOOL_VIDEO_MOTION + ": 'frames' must be an array of 2..128 luma frames";
+    }
+    let w_arg = _opt(args, "width", nil);
+    let h_arg = _opt(args, "height", nil);
+    if w_arg != nil and (not _is_int(w_arg) or w_arg < 1 or w_arg > 512) {
+        throw TOOL_VIDEO_MOTION + ": 'width' must be an integer in 1..512";
+    }
+    if h_arg != nil and (not _is_int(h_arg) or h_arg < 1 or h_arg > 512) {
+        throw TOOL_VIDEO_MOTION + ": 'height' must be an integer in 1..512";
+    }
+
+    let norm_frames = [];
+    let w = w_arg;
+    let h = h_arg;
+    let fi = 0;
+    while fi < len(raw_frames) {
+        let nf = _normalize_frame(TOOL_VIDEO_MOTION, raw_frames[fi], fi, w, h);
+        w = nf.width;
+        h = nf.height;
+        norm_frames[len(norm_frames)] = nf.pixels;
+        fi = fi + 1;
+    }
+
+    let n_frames = len(norm_frames);
+    let n_pix = w * h;
+
+    let target_fps = _opt(args, "target_fps", 30.0);
+    if not _is_finite_num(target_fps) or target_fps < 1.0 or target_fps > 1000.0 {
+        throw TOOL_VIDEO_MOTION + ": 'target_fps' must be in [1, 1000]";
+    }
+    let nominal_dt = 1000.0 / target_fps;
+
+    let ts = _opt(args, "timestamps_ms", nil);
+    if ts == nil {
+        ts = [];
+        let ti = 0;
+        while ti < n_frames {
+            ts[ti] = _round_dp(ti * nominal_dt, 4);
+            ti = ti + 1;
+        }
+    } else {
+        ts = _validate_num_array(TOOL_VIDEO_MOTION, "timestamps_ms", ts, n_frames, n_frames);
+        let ti = 1;
+        while ti < n_frames {
+            if ts[ti] < ts[ti - 1] {
+                throw TOOL_VIDEO_MOTION + ": 'timestamps_ms' must be non-decreasing";
+            }
+            ti = ti + 1;
+        }
+    }
+
+    let freeze_th = _opt(args, "freeze_diff_threshold", 0.005);
+    if not _is_finite_num(freeze_th) or freeze_th < 0.0 {
+        throw TOOL_VIDEO_MOTION + ": 'freeze_diff_threshold' must be non-negative";
+    }
+    let stutter_ratio = _opt(args, "stutter_ratio_threshold", 1.5);
+    if not _is_finite_num(stutter_ratio) or stutter_ratio <= 1.0 {
+        throw TOOL_VIDEO_MOTION + ": 'stutter_ratio_threshold' must be > 1.0";
+    }
+    let tear_th = _opt(args, "tearing_band_threshold", 0.25);
+    if not _is_finite_num(tear_th) or tear_th <= 0.0 {
+        throw TOOL_VIDEO_MOTION + ": 'tearing_band_threshold' must be positive";
+    }
+
+    let motion_acc = [];
+    let pi = 0;
+    while pi < n_pix {
+        motion_acc[pi] = 0.0;
+        pi = pi + 1;
+    }
+
+    let transitions = [];
+    let dts = [];
+    let stutter_spikes = [];
+    let tearing_hints = [];
+    let frozen_windows = [];
+    let in_freeze = false;
+    let freeze_start = 0;
+    let frozen_frame_count = 0;
+
+    let t = 1;
+    while t < n_frames {
+        let prev = norm_frames[t - 1];
+        let curr = norm_frames[t];
+        let dt = ts[t] - ts[t - 1];
+        dts[len(dts)] = dt;
+
+        let sum_diff = 0.0;
+        let max_diff = 0.0;
+        let active_px = 0;
+        let row_means = [];
+        let r = 0;
+        while r < h {
+            let r_sum = 0.0;
+            let c = 0;
+            while c < w {
+                let idx = r * w + c;
+                let d = num_abs(curr[idx] - prev[idx]);
+                motion_acc[idx] = motion_acc[idx] + d;
+                sum_diff = sum_diff + d;
+                r_sum = r_sum + d;
+                if d > max_diff { max_diff = d; }
+                if d > freeze_th { active_px = active_px + 1; }
+                c = c + 1;
+            }
+            row_means[r] = r_sum / w;
+            r = r + 1;
+        }
+        let mean_diff = sum_diff / n_pix;
+        let is_frozen = mean_diff <= freeze_th;
+        if is_frozen {
+            frozen_frame_count = frozen_frame_count + 1;
+            if not in_freeze {
+                in_freeze = true;
+                freeze_start = t - 1;
+            }
+        } elif in_freeze {
+            frozen_windows[len(frozen_windows)] = map{
+                start_frame: freeze_start,
+                end_frame: t - 1,
+                frozen_transitions: (t - 1) - freeze_start,
+                duration_ms: _round_dp(ts[t - 1] - ts[freeze_start], 3)
+            };
+            in_freeze = false;
+        }
+
+        let ratio = if nominal_dt > 0.0 { dt / nominal_dt } else { 1.0 };
+        let is_stutter = ratio >= stutter_ratio or (dt > 0.0 and ratio <= 1.0 / stutter_ratio);
+        if is_stutter {
+            stutter_spikes[len(stutter_spikes)] = map{
+                from_frame: t - 1,
+                to_frame: t,
+                dt_ms: _round_dp(dt, 3),
+                expected_dt_ms: _round_dp(nominal_dt, 3),
+                ratio: _round_dp(ratio, 4),
+                kind: if ratio >= stutter_ratio { "frame_drop_or_stall" } else { "burst_early_frame" }
+            };
+        }
+
+        // Screen tearing heuristic: sharp horizontal split line between upper & lower scanlines
+        // where row-level motion jumps abruptly across a single row boundary.
+        let best_tear_score = 0.0;
+        let best_tear_row = -1;
+        let best_upper = 0.0;
+        let best_lower = 0.0;
+        if h >= 2 {
+            let sr = 1;
+            while sr < h {
+                let jump = num_abs(row_means[sr] - row_means[sr - 1]);
+                if jump > best_tear_score {
+                    best_tear_score = jump;
+                    best_tear_row = sr;
+                    let u_sum = 0.0;
+                    let ui = 0;
+                    while ui < sr { u_sum = u_sum + row_means[ui]; ui = ui + 1; }
+                    best_upper = u_sum / sr;
+                    let l_sum = 0.0;
+                    let li = sr;
+                    while li < h { l_sum = l_sum + row_means[li]; li = li + 1; }
+                    best_lower = l_sum / (h - sr);
+                }
+                sr = sr + 1;
+            }
+        }
+        let has_tear = best_tear_score >= tear_th and num_abs(best_upper - best_lower) >= tear_th * 0.5;
+        if has_tear {
+            tearing_hints[len(tearing_hints)] = map{
+                frame_index: t,
+                split_row: best_tear_row,
+                discontinuity_score: _round_dp(best_tear_score, 6),
+                upper_half_motion: _round_dp(best_upper, 6),
+                lower_half_motion: _round_dp(best_lower, 6)
+            };
+        }
+
+        transitions[len(transitions)] = map{
+            from_frame: t - 1,
+            to_frame: t,
+            dt_ms: _round_dp(dt, 3),
+            mean_abs_diff: _round_dp(mean_diff, 6),
+            max_abs_diff: _round_dp(max_diff, 6),
+            active_pixel_ratio: _round_dp(active_px / n_pix, 6),
+            frozen: is_frozen,
+            stutter: is_stutter,
+            tearing_score: _round_dp(best_tear_score, 6),
+            tearing_detected: has_tear
+        };
+        t = t + 1;
+    }
+    if in_freeze {
+        frozen_windows[len(frozen_windows)] = map{
+            start_frame: freeze_start,
+            end_frame: n_frames - 1,
+            frozen_transitions: (n_frames - 1) - freeze_start,
+            duration_ms: _round_dp(ts[n_frames - 1] - ts[freeze_start], 3)
+        };
+    }
+
+    let n_trans = n_frames - 1;
+    let motion_mean = [];
+    let peak_val = -1.0;
+    let peak_idx = 0;
+    let mi = 0;
+    while mi < n_pix {
+        let mv = motion_acc[mi] / n_trans;
+        motion_mean[mi] = _round_dp(mv, 6);
+        if mv > peak_val { peak_val = mv; peak_idx = mi; }
+        mi = mi + 1;
+    }
+    let motion_norm = _normalize_vec(motion_mean);
+    let ascii_motion = _render_ascii_grid(motion_norm, h, w, " .:-=+*#%@");
+
+    let dt_stats = _stats_vec(dts);
+    let measured_fps = if dt_stats.mean > 0.0001 { 1000.0 / dt_stats.mean } else { 0.0 };
+    let peak_y = num_floor(peak_idx / w);
+    let peak_x = peak_idx - peak_y * w;
+
+    let out = map{
+        ok: true,
+        tool: TOOL_VIDEO_MOTION,
+        frame_count: n_frames,
+        width: w,
+        height: h,
+        timing: map{
+            target_fps: target_fps,
+            nominal_dt_ms: _round_dp(nominal_dt, 3),
+            avg_dt_ms: dt_stats.mean,
+            jitter_std_ms: dt_stats.std,
+            min_dt_ms: dt_stats.min,
+            max_dt_ms: dt_stats.max,
+            measured_fps: _round_dp(measured_fps, 3)
+        },
+        motion_heatmap: motion_mean,
+        motion_heatmap_normalized: motion_norm,
+        peak_motion_pixel: map{ x: peak_x, y: peak_y, mean_abs_diff: _round_dp(peak_val, 6) },
+        ascii_motion_heatmap: ascii_motion,
+        frozen_windows: frozen_windows,
+        stutter_spikes: stutter_spikes,
+        tearing_hints: tearing_hints,
+        per_transition: transitions,
+        health_summary: map{
+            ok_smooth: len(frozen_windows) == 0 and len(stutter_spikes) == 0 and len(tearing_hints) == 0,
+            frozen_transition_count: frozen_frame_count,
+            frozen_window_count: len(frozen_windows),
+            stutter_count: len(stutter_spikes),
+            tearing_hint_count: len(tearing_hints)
+        }
+    };
+    out["deterministic_sha256"] = sha256(JSON.stringify(out));
+    return out;
+}
+
+// ── 4. `perception_ui_code_spatial_map` ──────────────────────────────────────
+
+fn _parse_simple_number(tok) {
+    let s = str_trim(tok);
+    if len(s) == 0 { return nil; }
+    let bs = str_to_bytes(s);
+    let i = 0;
+    let neg = false;
+    if bs[0] == 45 { neg = true; i = 1; }
+    elif bs[0] == 43 { i = 1; }
+    if i >= len(bs) { return nil; }
+    let int_part = 0.0;
+    let frac_part = 0.0;
+    let frac_div = 1.0;
+    let seen_dot = false;
+    let seen_digit = false;
+    while i < len(bs) {
+        let b = bs[i];
+        if b >= 48 and b <= 57 {
+            seen_digit = true;
+            let d = b - 48;
+            if not seen_dot {
+                int_part = int_part * 10.0 + d;
+            } else {
+                frac_div = frac_div * 10.0;
+                frac_part = frac_part + d / frac_div;
+            }
+        } elif b == 46 and not seen_dot {
+            seen_dot = true;
+        } else {
+            return nil;
+        }
+        i = i + 1;
+    }
+    if not seen_digit { return nil; }
+    let res = int_part + frac_part;
+    return if neg { -res } else { res };
+}
+
+fn _extract_call_args_str(line, marker) {
+    let pos = str_index_of(line, marker);
+    if pos < 0 { return nil; }
+    let open_p = pos + len(marker);
+    let close_p = str_index_of(str_slice(line, open_p, len(line)), ")");
+    if close_p < 0 { return nil; }
+    return str_slice(line, open_p, open_p + close_p);
+}
+
+fn _split_top_args(arg_str) {
+    let parts = [];
+    let cur = "";
+    let in_str = false;
+    let depth = 0;
+    let i = 0;
+    while i < len(arg_str) {
+        let ch = str_slice(arg_str, i, i + 1);
+        if ch == "\"" {
+            in_str = not in_str;
+            cur = cur + ch;
+        } elif not in_str and (ch == "(" or ch == "[" or ch == "{") {
+            depth = depth + 1;
+            cur = cur + ch;
+        } elif not in_str and (ch == ")" or ch == "]" or ch == "}") {
+            if depth > 0 { depth = depth - 1; }
+            cur = cur + ch;
+        } elif not in_str and depth == 0 and ch == "," {
+            parts[len(parts)] = str_trim(cur);
+            cur = "";
+        } else {
+            cur = cur + ch;
+        }
+        i = i + 1;
+    }
+    if len(str_trim(cur)) > 0 {
+        parts[len(parts)] = str_trim(cur);
+    }
+    return parts;
+}
+
+fn _extract_quoted_string(tok) {
+    let s = str_trim(tok);
+    if len(s) >= 2 and str_starts_with(s, "\"") and str_ends_with(s, "\"") {
+        return str_slice(s, 1, len(s) - 1);
+    }
+    return nil;
+}
+
+fn _extract_fn_name(trimmed) {
+    if not str_starts_with(trimmed, "fn ") { return nil; }
+    let rest = str_trim(str_slice(trimmed, 3, len(trimmed)));
+    let p = str_index_of(rest, "(");
+    if p <= 0 { return nil; }
+    return str_trim(str_slice(rest, 0, p));
+}
+
+fn _scan_sapp_ui_nodes(src, file_label) {
+    let lines = str_split(src, "\n");
+    let funcs = [];
+    let nodes = [];
+    let cur_fn = "<module>";
+    let markers = [
+        map{ token: "_d_draw_pill(", kind: "draw_pill" },
+        map{ token: "_d_add_hit(", kind: "hit_region" },
+        map{ token: "_fb_fill_rrect(", kind: "fill_rrect" }
+    ];
+
+    let li = 0;
+    while li < len(lines) {
+        let raw_line = lines[li];
+        let trimmed = str_trim(raw_line);
+        let line_no = li + 1;
+
+        let fn_name = _extract_fn_name(trimmed);
+        if fn_name != nil {
+            cur_fn = fn_name;
+            funcs[len(funcs)] = map{
+                name: fn_name,
+                file: file_label,
+                line: line_no,
+                location: file_label + ":" + str(line_no) + ":" + fn_name
+            };
+        }
+
+        let mi = 0;
+        while mi < len(markers) {
+            let mk = markers[mi];
+            let args_s = _extract_call_args_str(trimmed, mk.token);
+            if args_s != nil {
+                let toks = _split_top_args(args_s);
+                let nums = [];
+                let label_id = nil;
+                let ti = 0;
+                while ti < len(toks) {
+                    let nv = _parse_simple_number(toks[ti]);
+                    if nv != nil {
+                        nums[len(nums)] = nv;
+                    } else {
+                        let qs = _extract_quoted_string(toks[ti]);
+                        if qs != nil and label_id == nil {
+                            label_id = qs;
+                        }
+                    }
+                    ti = ti + 1;
+                }
+                if len(nums) >= 4 {
+                    let bx = nums[0];
+                    let by = nums[1];
+                    let bw = nums[2];
+                    let bh = nums[3];
+                    let nid = if label_id != nil { label_id } else { mk.kind + "_L" + str(line_no) };
+                    nodes[len(nodes)] = map{
+                        id: nid,
+                        kind: mk.kind,
+                        symbol: cur_fn,
+                        file: file_label,
+                        line: line_no,
+                        location: file_label + ":" + str(line_no) + ":" + cur_fn,
+                        bbox: map{ x: bx, y: by, w: bw, h: bh },
+                        z_index: len(nodes),
+                        source_snippet: trimmed
+                    };
+                }
+            }
+            mi = mi + 1;
+        }
+        li = li + 1;
+    }
+    return map{ functions: funcs, nodes: nodes };
+}
+
+fn handle_perception_ui_code_spatial_map(args) {
+    _check_allowed_keys(TOOL_UI_CODE_MAP, args, [
+        "source_code", "source_path", "file_label", "bindings",
+        "query_points", "query_symbol", "query_line"
+    ]);
+    let src_code = _opt(args, "source_code", nil);
+    let src_path = _opt(args, "source_path", nil);
+    let file_label = str(_opt(args, "file_label", if src_path != nil { str(src_path) } else { "inline.sapp" }));
+
+    let loaded_src = nil;
+    if src_code != nil {
+        if type(src_code) != "string" or len(src_code) > 262144 {
+            throw TOOL_UI_CODE_MAP + ": 'source_code' must be a string <= 262144 chars";
+        }
+        loaded_src = src_code;
+    } elif src_path != nil {
+        if type(src_path) != "string" or len(src_path) == 0 {
+            throw TOOL_UI_CODE_MAP + ": 'source_path' must be a non-empty project-relative path";
+        }
+        let safe_p = SEC.safe_rel_path(src_path, "");
+        loaded_src = SEC.read_project_text(safe_p, 131072);
+        file_label = safe_p;
+    }
+
+    let nodes = [];
+    let scanned_functions = [];
+    if loaded_src != nil {
+        let scanned = _scan_sapp_ui_nodes(loaded_src, file_label);
+        scanned_functions = scanned.functions;
+        let si = 0;
+        while si < len(scanned.nodes) {
+            nodes[len(nodes)] = scanned.nodes[si];
+            si = si + 1;
+        }
+    }
+
+    let extra = _opt(args, "bindings", nil);
+    if extra != nil {
+        if type(extra) != "array" or len(extra) > 512 {
+            throw TOOL_UI_CODE_MAP + ": 'bindings' must be an array of at most 512 items";
+        }
+        let ei = 0;
+        while ei < len(extra) {
+            let b = extra[ei];
+            if type(b) != "map" { throw TOOL_UI_CODE_MAP + ": bindings[" + str(ei) + "] must be an object"; }
+            let x = _opt(b, "x", nil);
+            let y = _opt(b, "y", nil);
+            let w = _opt(b, "w", nil);
+            let h = _opt(b, "h", nil);
+            if not _is_finite_num(x) or not _is_finite_num(y) or not _is_finite_num(w) or not _is_finite_num(h) or w <= 0 or h <= 0 {
+                throw TOOL_UI_CODE_MAP + ": bindings[" + str(ei) + "] requires valid x, y, w > 0, h > 0";
+            }
+            let bf = str(_opt(b, "file", file_label));
+            let bl = _opt(b, "line", 1);
+            if not _is_int(bl) or bl < 1 {
+                throw TOOL_UI_CODE_MAP + ": bindings[" + str(ei) + "].line must be integer >= 1";
+            }
+            let bsym = str(_opt(b, "symbol", "<explicit>"));
+            let bid = str(_opt(b, "id", "bind_" + str(ei)));
+            let bkind = str(_opt(b, "kind", "explicit_binding"));
+            let bz = _opt(b, "z_index", len(nodes));
+            nodes[len(nodes)] = map{
+                id: bid,
+                kind: bkind,
+                symbol: bsym,
+                file: bf,
+                line: bl,
+                location: bf + ":" + str(bl) + ":" + bsym,
+                bbox: map{ x: x + 0.0, y: y + 0.0, w: w + 0.0, h: h + 0.0 },
+                z_index: bz,
+                source_snippet: ""
+            };
+            ei = ei + 1;
+        }
+    }
+
+    if len(nodes) == 0 and loaded_src == nil {
+        throw TOOL_UI_CODE_MAP + ": provide 'source_code', 'source_path', or non-empty 'bindings'";
+    }
+
+    // Build bidirectional code -> spatial index.
+    let by_location = map{};
+    let by_symbol = map{};
+    let ni = 0;
+    while ni < len(nodes) {
+        let nd = nodes[ni];
+        let loc_key = nd.file + ":" + str(nd.line);
+        if not map_has(by_location, loc_key) { by_location[loc_key] = []; }
+        let loc_arr = by_location[loc_key];
+        loc_arr[len(loc_arr)] = nd.id;
+        by_location[loc_key] = loc_arr;
+
+        if not map_has(by_symbol, nd.symbol) { by_symbol[nd.symbol] = []; }
+        let sym_arr = by_symbol[nd.symbol];
+        sym_arr[len(sym_arr)] = nd.id;
+        by_symbol[nd.symbol] = sym_arr;
+        ni = ni + 1;
+    }
+
+    // Point-to-code lookups: (px, py) -> hit stack + top_hit (highest z_index, tie-break smallest area).
+    let point_lookups = [];
+    let qpts = _opt(args, "query_points", nil);
+    if qpts != nil {
+        if type(qpts) != "array" or len(qpts) > 256 {
+            throw TOOL_UI_CODE_MAP + ": 'query_points' must be an array of at most 256 points";
+        }
+        let qi = 0;
+        while qi < len(qpts) {
+            let pt = qpts[qi];
+            if type(pt) != "map" { throw TOOL_UI_CODE_MAP + ": query_points[" + str(qi) + "] must be an object"; }
+            let px = _opt(pt, "px", _opt(pt, "x", nil));
+            let py = _opt(pt, "py", _opt(pt, "y", nil));
+            if not _is_finite_num(px) or not _is_finite_num(py) {
+                throw TOOL_UI_CODE_MAP + ": query_points[" + str(qi) + "] requires finite px/py or x/y";
+            }
+            let hits = [];
+            let best_hit = nil;
+            let best_z = -999999999;
+            let best_area = 999999999999.0;
+            let hi = 0;
+            while hi < len(nodes) {
+                let nd = nodes[hi];
+                let bb = nd.bbox;
+                if px >= bb.x and px <= bb.x + bb.w and py >= bb.y and py <= bb.y + bb.h {
+                    let area = bb.w * bb.h;
+                    let hit_rec = map{
+                        id: nd.id,
+                        kind: nd.kind,
+                        file: nd.file,
+                        line: nd.line,
+                        symbol: nd.symbol,
+                        location: nd.location,
+                        z_index: nd.z_index,
+                        area: _round_dp(area, 4),
+                        local_x: _round_dp(px - bb.x, 4),
+                        local_y: _round_dp(py - bb.y, 4),
+                        bbox: bb
+                    };
+                    hits[len(hits)] = hit_rec;
+                    if nd.z_index > best_z or (nd.z_index == best_z and area < best_area) {
+                        best_z = nd.z_index;
+                        best_area = area;
+                        best_hit = hit_rec;
+                    }
+                }
+                hi = hi + 1;
+            }
+            point_lookups[len(point_lookups)] = map{
+                px: px,
+                py: py,
+                hit_count: len(hits),
+                top_hit: best_hit,
+                hits: hits
+            };
+            qi = qi + 1;
+        }
+    }
+
+    let q_sym = _opt(args, "query_symbol", nil);
+    let symbol_matches = nil;
+    if q_sym != nil {
+        let sm = [];
+        let si = 0;
+        while si < len(nodes) {
+            if nodes[si].symbol == str(q_sym) { sm[len(sm)] = nodes[si]; }
+            si = si + 1;
+        }
+        symbol_matches = sm;
+    }
+
+    let q_line = _opt(args, "query_line", nil);
+    let line_matches = nil;
+    if q_line != nil {
+        if not _is_int(q_line) or q_line < 1 {
+            throw TOOL_UI_CODE_MAP + ": 'query_line' must be integer >= 1";
+        }
+        let lm = [];
+        let li = 0;
+        while li < len(nodes) {
+            if nodes[li].line == q_line { lm[len(lm)] = nodes[li]; }
+            li = li + 1;
+        }
+        line_matches = lm;
+    }
+
+    let out = map{
+        ok: true,
+        tool: TOOL_UI_CODE_MAP,
+        file_label: file_label,
+        spatial_node_count: len(nodes),
+        scanned_function_count: len(scanned_functions),
+        scanned_functions: scanned_functions,
+        spatial_nodes: nodes,
+        code_to_spatial_by_line: by_location,
+        code_to_spatial_by_symbol: by_symbol,
+        point_lookups: point_lookups,
+        symbol_matches: symbol_matches,
+        line_matches: line_matches
+    };
+    out["deterministic_sha256"] = sha256(JSON.stringify(out));
+    return out;
+}
+
+// ── 5. `ai_weights_program` ──────────────────────────────────────────────────
+
+fn _compare_weight_vectors(a, b) {
+    let n = len(a);
+    let sq_diff = 0.0;
+    let l1_diff = 0.0;
+    let max_d = 0.0;
+    let dot = 0.0;
+    let norm_a = 0.0;
+    let norm_b = 0.0;
+    let changed = 0;
+    let i = 0;
+    while i < n {
+        let va = a[i];
+        let vb = b[i];
+        let d = vb - va;
+        let ad = num_abs(d);
+        sq_diff = sq_diff + d * d;
+        l1_diff = l1_diff + ad;
+        if ad > max_d { max_d = ad; }
+        if ad > 0.0000001 { changed = changed + 1; }
+        dot = dot + va * vb;
+        norm_a = norm_a + va * va;
+        norm_b = norm_b + vb * vb;
+        i = i + 1;
+    }
+    let denom = num_sqrt(norm_a) * num_sqrt(norm_b);
+    let cos_sim = if denom > 0.0000000001 { dot / denom } else { if norm_a == 0.0 and norm_b == 0.0 { 1.0 } else { 0.0 } };
+    let mse = sq_diff / n;
+    return map{
+        mse: _round_dp(mse, 8),
+        rmse: _round_dp(num_sqrt(mse), 8),
+        mae: _round_dp(l1_diff / n, 8),
+        max_abs_diff: _round_dp(max_d, 6),
+        cosine_similarity: _round_dp(cos_sim, 6),
+        changed_count: changed,
+        changed_ratio: _round_dp(changed / n, 6)
+    };
+}
+
+fn handle_ai_weights_program(args) {
+    _check_allowed_keys(TOOL_WEIGHTS_PROG, args, [
+        "operation", "weights", "shape", "patches", "threshold",
+        "target_sparsity", "symmetric", "lora_a", "lora_b",
+        "rank", "alpha", "compare_weights", "include_heatmap"
+    ]);
+    let op = str(_opt(args, "operation", ""));
+    let valid_ops = ["inspect", "patch_neuron", "prune_magnitude", "quantize_int8", "lora_merge", "diff"];
+    if not _arr_contains_str(valid_ops, op) {
+        throw TOOL_WEIGHTS_PROG + ": unsupported operation '" + op + "'";
+    }
+    let w = _validate_num_array(TOOL_WEIGHTS_PROG, "weights", _opt(args, "weights", nil), 1, 65536);
+    let shape_raw = _opt(args, "shape", nil);
+    let shape = if shape_raw == nil { [1, len(w)] } else { _validate_shape(TOOL_WEIGHTS_PROG, shape_raw, len(w)) };
+    let inc_hm = _opt(args, "include_heatmap", true);
+
+    let before_tel = _stats_vec(w);
+    let updated = [];
+    let ci = 0;
+    while ci < len(w) { updated[ci] = w[ci]; ci = ci + 1; }
+    let op_detail = map{};
+
+    if op == "inspect" {
+        op_detail = map{ mode: "read_only_inspection" };
+    } elif op == "patch_neuron" {
+        let patches = _opt(args, "patches", nil);
+        if type(patches) != "array" or len(patches) < 1 or len(patches) > 1024 {
+            throw TOOL_WEIGHTS_PROG + ": 'patches' must be a non-empty array of at most 1024 patches";
+        }
+        let cols = shape[len(shape) - 1];
+        let applied = [];
+        let pi = 0;
+        while pi < len(patches) {
+            let p = patches[pi];
+            if type(p) != "map" { throw TOOL_WEIGHTS_PROG + ": patches[" + str(pi) + "] must be an object"; }
+            let idx = _opt(p, "index", nil);
+            if idx == nil {
+                let pr = _opt(p, "row", nil);
+                let pc = _opt(p, "col", nil);
+                if not _is_int(pr) or not _is_int(pc) or pr < 0 or pc < 0 {
+                    throw TOOL_WEIGHTS_PROG + ": patch requires integer 'index' or ('row', 'col')";
+                }
+                idx = pr * cols + pc;
+            }
+            if not _is_int(idx) or idx < 0 or idx >= len(updated) {
+                throw TOOL_WEIGHTS_PROG + ": patch index out of bounds: " + str(idx);
+            }
+            let old_v = updated[idx];
+            let new_v = old_v;
+            if map_has(p, "value") and p["value"] != nil {
+                if not _is_finite_num(p["value"]) { throw TOOL_WEIGHTS_PROG + ": patch value must be finite"; }
+                new_v = p["value"] + 0.0;
+            } elif map_has(p, "delta") and p["delta"] != nil {
+                if not _is_finite_num(p["delta"]) { throw TOOL_WEIGHTS_PROG + ": patch delta must be finite"; }
+                new_v = old_v + p["delta"];
+            } elif map_has(p, "scale") and p["scale"] != nil {
+                if not _is_finite_num(p["scale"]) { throw TOOL_WEIGHTS_PROG + ": patch scale must be finite"; }
+                new_v = old_v * p["scale"];
+            } else {
+                throw TOOL_WEIGHTS_PROG + ": patch requires 'value', 'delta', or 'scale'";
+            }
+            updated[idx] = _round_dp(new_v, 6);
+            applied[len(applied)] = map{ index: idx, old_value: _round_dp(old_v, 6), new_value: updated[idx] };
+            pi = pi + 1;
+        }
+        op_detail = map{ patched_count: len(applied), applied_patches: applied };
+    } elif op == "prune_magnitude" {
+        let th = _opt(args, "threshold", nil);
+        let tsp = _opt(args, "target_sparsity", nil);
+        if th == nil and tsp == nil {
+            throw TOOL_WEIGHTS_PROG + ": prune_magnitude requires 'threshold' or 'target_sparsity'";
+        }
+        let pruned_count = 0;
+        if tsp != nil {
+            if not _is_finite_num(tsp) or tsp < 0.0 or tsp > 1.0 {
+                throw TOOL_WEIGHTS_PROG + ": 'target_sparsity' must be in [0.0, 1.0]";
+            }
+            let k_zero = num_floor(tsp * len(updated));
+            let mags = [];
+            let mi = 0;
+            while mi < len(updated) {
+                mags[mi] = map{ idx: mi, neg_abs: -num_abs(updated[mi]) };
+                mi = mi + 1;
+            }
+            // Sort descending by -abs == ascending by abs magnitude.
+            let sorted_m = _sort_desc_by_key(mags, "neg_abs");
+            let zi = 0;
+            while zi < k_zero and zi < len(sorted_m) {
+                updated[sorted_m[zi].idx] = 0.0;
+                pruned_count = pruned_count + 1;
+                zi = zi + 1;
+            }
+            op_detail = map{ mode: "target_sparsity", target_sparsity: tsp, pruned_count: pruned_count };
+        } else {
+            if not _is_finite_num(th) or th < 0.0 {
+                throw TOOL_WEIGHTS_PROG + ": 'threshold' must be >= 0.0";
+            }
+            let pi = 0;
+            while pi < len(updated) {
+                if num_abs(updated[pi]) < th {
+                    updated[pi] = 0.0;
+                    pruned_count = pruned_count + 1;
+                }
+                pi = pi + 1;
+            }
+            op_detail = map{ mode: "threshold", threshold: th, pruned_count: pruned_count };
+        }
+    } elif op == "quantize_int8" {
+        let sym = _opt(args, "symmetric", true);
+        let q_vals = [];
+        let scale = 1.0;
+        let zp = 0;
+        if sym {
+            let max_abs = 0.0;
+            let i = 0;
+            while i < len(w) {
+                let av = num_abs(w[i]);
+                if av > max_abs { max_abs = av; }
+                i = i + 1;
+            }
+            scale = if max_abs > 0.000000001 { max_abs / 127.0 } else { 1.0 };
+            let j = 0;
+            while j < len(w) {
+                let q = num_round(w[j] / scale);
+                if q > 127 { q = 127; }
+                if q < -127 { q = -127; }
+                q_vals[j] = q;
+                updated[j] = _round_dp(q * scale, 6);
+                j = j + 1;
+            }
+        } else {
+            let mn = before_tel.min;
+            let mx = before_tel.max;
+            scale = if mx - mn > 0.000000001 { (mx - mn) / 255.0 } else { 1.0 };
+            zp = num_round(-128.0 - mn / scale);
+            if zp < -128 { zp = -128; }
+            if zp > 127 { zp = 127; }
+            let j = 0;
+            while j < len(w) {
+                let q = num_round(w[j] / scale) + zp;
+                if q > 127 { q = 127; }
+                if q < -128 { q = -128; }
+                q_vals[j] = q;
+                updated[j] = _round_dp((q - zp) * scale, 6);
+                j = j + 1;
+            }
+        }
+        let cmp_q = _compare_weight_vectors(w, updated);
+        let sig_pow = before_tel.l2_norm * before_tel.l2_norm / len(w);
+        let sqnr_db = if cmp_q.mse > 0.0000000001 and sig_pow > 0.0 {
+            10.0 * _log10(sig_pow / cmp_q.mse)
+        } else { 120.0 };
+        op_detail = map{
+            symmetric: sym,
+            scale: _round_dp(scale, 8),
+            zero_point: zp,
+            quantized_int8: q_vals,
+            sqnr_db: _round_dp(sqnr_db, 3)
+        };
+    } elif op == "lora_merge" {
+        if len(shape) != 2 {
+            throw TOOL_WEIGHTS_PROG + ": lora_merge requires a 2D shape [rows, cols]";
+        }
+        let rows = shape[0];
+        let cols = shape[1];
+        let rank = _opt(args, "rank", nil);
+        if not _is_int(rank) or rank < 1 or rank > 512 {
+            throw TOOL_WEIGHTS_PROG + ": lora_merge requires integer 'rank' in 1..512";
+        }
+        let alpha = _opt(args, "alpha", rank + 0.0);
+        if not _is_finite_num(alpha) {
+            throw TOOL_WEIGHTS_PROG + ": 'alpha' must be a finite number";
+        }
+        let la = _validate_num_array(TOOL_WEIGHTS_PROG, "lora_a", _opt(args, "lora_a", nil), rows * rank, rows * rank);
+        let lb = _validate_num_array(TOOL_WEIGHTS_PROG, "lora_b", _opt(args, "lora_b", nil), rank * cols, rank * cols);
+        let scale = alpha / rank;
+        let r = 0;
+        while r < rows {
+            let c = 0;
+            while c < cols {
+                let acc = 0.0;
+                let k = 0;
+                while k < rank {
+                    acc = acc + la[r * rank + k] * lb[k * cols + c];
+                    k = k + 1;
+                }
+                let idx = r * cols + c;
+                updated[idx] = _round_dp(w[idx] + scale * acc, 6);
+                c = c + 1;
+            }
+            r = r + 1;
+        }
+        op_detail = map{
+            rows: rows, cols: cols, rank: rank, alpha: alpha,
+            scaling_factor: _round_dp(scale, 6)
+        };
+    } elif op == "diff" {
+        let cmp_raw = _opt(args, "compare_weights", nil);
+        let cw = _validate_num_array(TOOL_WEIGHTS_PROG, "compare_weights", cmp_raw, len(w), len(w));
+        updated = cw;
+        let deltas = [];
+        let di = 0;
+        while di < len(w) {
+            deltas[di] = _round_dp(cw[di] - w[di], 6);
+            di = di + 1;
+        }
+        op_detail = map{ deltas: deltas };
+    }
+
+    let after_tel = _stats_vec(updated);
+    let cmp = _compare_weight_vectors(w, updated);
+
+    let hm = nil;
+    if inc_hm {
+        let h_rows = if len(shape) >= 2 { shape[len(shape) - 2] } else { 1 };
+        let h_cols = shape[len(shape) - 1];
+        let abs_w = [];
+        let ai = 0;
+        while ai < h_rows * h_cols and ai < len(updated) {
+            abs_w[ai] = num_abs(updated[ai]);
+            ai = ai + 1;
+        }
+        let norm_hm = _normalize_vec(abs_w);
+        hm = map{
+            rows: h_rows,
+            cols: h_cols,
+            normalized_abs: norm_hm,
+            ascii_lines: _render_ascii_grid(norm_hm, h_rows, h_cols, " .:-=+*#%@")
+        };
+    }
+
+    let out = map{
+        ok: true,
+        tool: TOOL_WEIGHTS_PROG,
+        operation: op,
+        shape: shape,
+        before_telemetry: before_tel,
+        after_telemetry: after_tel,
+        comparison: cmp,
+        operation_detail: op_detail,
+        updated_weights: updated,
+        weight_heatmap: hm
+    };
+    out["weights_sha256"] = sha256(JSON.stringify(updated));
+    out["deterministic_sha256"] = sha256(JSON.stringify(out));
+    return out;
+}
+
+// ── 6. `ai_dataset_organize_label` ───────────────────────────────────────────
+
+let VALID_MODALITIES = ["image", "audio", "video", "code", "text", "tensor", "multimodal"];
+let VALID_ANN_KINDS = ["bbox", "polygon", "time_span", "freq_band", "code_span", "tag"];
+
+fn _normalize_taxonomy(tool_name, raw_tax) {
+    if raw_tax == nil { return nil; }
+    let name = "default_taxonomy";
+    let version = "1.0.0";
+    let raw_classes = nil;
+    if type(raw_tax) == "array" {
+        raw_classes = raw_tax;
+    } elif type(raw_tax) == "map" {
+        name = str(_opt(raw_tax, "name", name));
+        version = str(_opt(raw_tax, "version", version));
+        raw_classes = _opt(raw_tax, "classes", nil);
+    } else {
+        throw tool_name + ": 'taxonomy' must be an object or array";
+    }
+    if type(raw_classes) != "array" or len(raw_classes) < 1 or len(raw_classes) > 256 {
+        throw tool_name + ": taxonomy 'classes' must be a non-empty array (max 256)";
+    }
+    let classes = [];
+    let label_set = map{};
+    let i = 0;
+    while i < len(raw_classes) {
+        let rc = raw_classes[i];
+        let cid = "";
+        let cname = "";
+        let mod_name = "multimodal";
+        let desc = "";
+        let kws = [];
+        let parent = nil;
+        if type(rc) == "string" {
+            cid = str_trim(rc);
+            cname = cid;
+        } elif type(rc) == "map" {
+            cid = str_trim(str(_opt(rc, "id", _opt(rc, "name", ""))));
+            cname = str_trim(str(_opt(rc, "name", cid)));
+            mod_name = str_lower(str(_opt(rc, "modality", "multimodal")));
+            desc = str(_opt(rc, "description", ""));
+            let rk = _opt(rc, "keywords", []);
+            if type(rk) == "array" {
+                let ki = 0;
+                while ki < len(rk) { kws[len(kws)] = str_lower(str(rk[ki])); ki = ki + 1; }
+            }
+            parent = _opt(rc, "parent", nil);
+        } else {
+            throw tool_name + ": taxonomy class entry must be string or object";
+        }
+        if len(cid) == 0 {
+            throw tool_name + ": taxonomy class id cannot be empty";
+        }
+        if map_has(label_set, cid) {
+            throw tool_name + ": duplicate taxonomy class id '" + cid + "'";
+        }
+        if not _arr_contains_str(VALID_MODALITIES, mod_name) {
+            throw tool_name + ": invalid taxonomy modality '" + mod_name + "'";
+        }
+        label_set[cid] = true;
+        classes[len(classes)] = map{
+            id: cid,
+            name: cname,
+            modality: mod_name,
+            description: desc,
+            keywords: kws,
+            parent: parent
+        };
+        i = i + 1;
+    }
+    return map{
+        name: name,
+        version: version,
+        class_count: len(classes),
+        classes: classes,
+        label_ids: map_keys(label_set),
+        taxonomy_sha256: sha256(JSON.stringify(classes))
+    };
+}
+
+fn _validate_annotation(tool_name, ann, tax_obj) {
+    if type(ann) != "map" {
+        throw tool_name + ": annotation must be an object";
+    }
+    let kind = str(_opt(ann, "kind", ""));
+    if not _arr_contains_str(VALID_ANN_KINDS, kind) {
+        throw tool_name + ": unsupported annotation kind '" + kind + "'";
+    }
+    let label = str_trim(str(_opt(ann, "label", "")));
+    if len(label) == 0 {
+        throw tool_name + ": annotation 'label' must be non-empty";
+    }
+    if tax_obj != nil and not _arr_contains_str(tax_obj.label_ids, label) {
+        throw tool_name + ": annotation label '" + label + "' is not in taxonomy";
+    }
+    let conf = _opt(ann, "confidence", 1.0);
+    if not _is_finite_num(conf) or conf < 0.0 or conf > 1.0 {
+        throw tool_name + ": annotation 'confidence' must be in [0.0, 1.0]";
+    }
+    let payload = nil;
+    if kind == "bbox" {
+        let b = _opt(ann, "bbox", _opt(ann, "value", nil));
+        if type(b) != "map" { throw tool_name + ": bbox annotation requires object {x, y, w, h}"; }
+        let x = _opt(b, "x", nil); let y = _opt(b, "y", nil);
+        let w = _opt(b, "w", nil); let h = _opt(b, "h", nil);
+        if not _is_finite_num(x) or not _is_finite_num(y) or not _is_finite_num(w) or not _is_finite_num(h) or w <= 0 or h <= 0 {
+            throw tool_name + ": bbox requires finite x, y and w > 0, h > 0";
+        }
+        payload = map{ x: x + 0.0, y: y + 0.0, w: w + 0.0, h: h + 0.0 };
+    } elif kind == "polygon" {
+        let poly = _opt(ann, "polygon", _opt(ann, "value", nil));
+        if type(poly) != "array" or len(poly) < 3 or len(poly) > 256 {
+            throw tool_name + ": polygon annotation requires array of 3..256 points";
+        }
+        payload = poly;
+    } elif kind == "time_span" {
+        let ts = _opt(ann, "time_span", _opt(ann, "value", nil));
+        if type(ts) != "map" { throw tool_name + ": time_span requires object {start_ms, end_ms}"; }
+        let s_ms = _opt(ts, "start_ms", nil);
+        let e_ms = _opt(ts, "end_ms", nil);
+        if not _is_finite_num(s_ms) or not _is_finite_num(e_ms) or s_ms < 0.0 or e_ms <= s_ms {
+            throw tool_name + ": time_span requires 0 <= start_ms < end_ms";
+        }
+        payload = map{ start_ms: s_ms + 0.0, end_ms: e_ms + 0.0 };
+    } elif kind == "freq_band" {
+        let fb = _opt(ann, "freq_band", _opt(ann, "value", nil));
+        if type(fb) != "map" { throw tool_name + ": freq_band requires object {min_hz, max_hz}"; }
+        let lo = _opt(fb, "min_hz", nil);
+        let hi = _opt(fb, "max_hz", nil);
+        if not _is_finite_num(lo) or not _is_finite_num(hi) or lo < 0.0 or hi <= lo {
+            throw tool_name + ": freq_band requires 0 <= min_hz < max_hz";
+        }
+        payload = map{ min_hz: lo + 0.0, max_hz: hi + 0.0 };
+    } elif kind == "code_span" {
+        let cs = _opt(ann, "code_span", _opt(ann, "value", nil));
+        if type(cs) != "map" { throw tool_name + ": code_span requires object {file, start_line, end_line}"; }
+        let cf = str_trim(str(_opt(cs, "file", "")));
+        let sl = _opt(cs, "start_line", nil);
+        let el = _opt(cs, "end_line", nil);
+        if len(cf) == 0 or not _is_int(sl) or not _is_int(el) or sl < 1 or el < sl {
+            throw tool_name + ": code_span requires non-empty file and 1 <= start_line <= end_line";
+        }
+        payload = map{
+            file: cf,
+            start_line: sl,
+            end_line: el,
+            symbol: str(_opt(cs, "symbol", ""))
+        };
+    } elif kind == "tag" {
+        payload = str(_opt(ann, "tag", _opt(ann, "value", label)));
+    }
+    return map{
+        item_id: str(_opt(ann, "item_id", "")),
+        kind: kind,
+        label: label,
+        confidence: _round_dp(conf, 4),
+        value: payload,
+        author: str(_opt(ann, "author", "human_or_ai"))
+    };
+}
+
+fn _clone_items(tool_name, raw_items) {
+    if type(raw_items) != "array" or len(raw_items) > 1024 {
+        throw tool_name + ": 'items' must be an array of at most 1024 dataset items";
+    }
+    let out = [];
+    let i = 0;
+    while i < len(raw_items) {
+        let it = raw_items[i];
+        if type(it) != "map" {
+            throw tool_name + ": items[" + str(i) + "] must be an object";
+        }
+        let iid = str_trim(str(_opt(it, "id", "")));
+        if len(iid) == 0 {
+            throw tool_name + ": items[" + str(i) + "] requires non-empty 'id'";
+        }
+        let mod_name = str_lower(str(_opt(it, "modality", "multimodal")));
+        if not _arr_contains_str(VALID_MODALITIES, mod_name) {
+            throw tool_name + ": items[" + str(i) + "] invalid modality '" + mod_name + "'";
+        }
+        let existing_anns = _opt(it, "annotations", []);
+        let anns_copy = [];
+        if type(existing_anns) == "array" {
+            let ai = 0;
+            while ai < len(existing_anns) {
+                anns_copy[ai] = existing_anns[ai];
+                ai = ai + 1;
+            }
+        }
+        out[len(out)] = map{
+            id: iid,
+            modality: mod_name,
+            uri: str(_opt(it, "uri", "")),
+            text: str(_opt(it, "text", "")),
+            features: _opt(it, "features", map{}),
+            metadata: _opt(it, "metadata", map{}),
+            annotations: anns_copy
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn _primary_label_of(item) {
+    if len(item.annotations) == 0 { return "unlabeled"; }
+    let best = item.annotations[0];
+    let i = 1;
+    while i < len(item.annotations) {
+        let c1 = _opt(item.annotations[i], "confidence", 1.0);
+        let c0 = _opt(best, "confidence", 1.0);
+        if c1 > c0 { best = item.annotations[i]; }
+        i = i + 1;
+    }
+    return str(_opt(best, "label", "unlabeled"));
+}
+
+fn handle_ai_dataset_organize_label(args) {
+    _check_allowed_keys(TOOL_DATASET_ORG, args, [
+        "operation", "taxonomy", "items", "annotations", "rules",
+        "split_ratios", "seed", "min_confidence", "imbalance_ratio_threshold"
+    ]);
+    let op = str(_opt(args, "operation", ""));
+    let valid_ops = ["define_taxonomy", "annotate", "auto_label", "auto_organize", "audit_quality", "export_jsonl"];
+    if not _arr_contains_str(valid_ops, op) {
+        throw TOOL_DATASET_ORG + ": unsupported operation '" + op + "'";
+    }
+    let tax_obj = _normalize_taxonomy(TOOL_DATASET_ORG, _opt(args, "taxonomy", nil));
+
+    if op == "define_taxonomy" {
+        if tax_obj == nil {
+            throw TOOL_DATASET_ORG + ": define_taxonomy requires 'taxonomy'";
+        }
+        let out = map{
+            ok: true,
+            tool: TOOL_DATASET_ORG,
+            operation: op,
+            taxonomy: tax_obj
+        };
+        out["deterministic_sha256"] = sha256(JSON.stringify(out));
+        return out;
+    }
+
+    let items = _clone_items(TOOL_DATASET_ORG, _opt(args, "items", nil));
+    if len(items) == 0 {
+        throw TOOL_DATASET_ORG + ": operation '" + op + "' requires non-empty 'items'";
+    }
+
+    if op == "annotate" {
+        let raw_anns = _opt(args, "annotations", nil);
+        if type(raw_anns) != "array" or len(raw_anns) < 1 or len(raw_anns) > 2048 {
+            throw TOOL_DATASET_ORG + ": annotate requires non-empty 'annotations' array";
+        }
+        let item_idx = map{};
+        let ii = 0;
+        while ii < len(items) { item_idx[items[ii].id] = ii; ii = ii + 1; }
+        let applied = 0;
+        let ai = 0;
+        while ai < len(raw_anns) {
+            let v_ann = _validate_annotation(TOOL_DATASET_ORG, raw_anns[ai], tax_obj);
+            if not map_has(item_idx, v_ann.item_id) {
+                throw TOOL_DATASET_ORG + ": annotation references unknown item_id '" + v_ann.item_id + "'";
+            }
+            let pos = item_idx[v_ann.item_id];
+            let arr = items[pos].annotations;
+            arr[len(arr)] = v_ann;
+            items[pos].annotations = arr;
+            applied = applied + 1;
+            ai = ai + 1;
+        }
+        let out = map{
+            ok: true,
+            tool: TOOL_DATASET_ORG,
+            operation: op,
+            applied_count: applied,
+            item_count: len(items),
+            items: items
+        };
+        out["deterministic_sha256"] = sha256(JSON.stringify(out));
+        return out;
+    }
+
+    if op == "auto_label" {
+        let rules = _opt(args, "rules", []);
+        if type(rules) != "array" {
+            throw TOOL_DATASET_ORG + ": 'rules' must be an array";
+        }
+        // Combine explicit rules with taxonomy keyword matchers.
+        let eff_rules = [];
+        let ri = 0;
+        while ri < len(rules) { eff_rules[len(eff_rules)] = rules[ri]; ri = ri + 1; }
+        if tax_obj != nil {
+            let ci = 0;
+            while ci < len(tax_obj.classes) {
+                let tc = tax_obj.classes[ci];
+                if len(tc.keywords) > 0 {
+                    eff_rules[len(eff_rules)] = map{
+                        label: tc.id,
+                        modality: tc.modality,
+                        keywords: tc.keywords,
+                        confidence: 0.85
+                    };
+                }
+                ci = ci + 1;
+            }
+        }
+        let added_count = 0;
+        let ii = 0;
+        while ii < len(items) {
+            let it = items[ii];
+            let hay = str_lower(it.text + " " + it.uri);
+            let matched_labels = map{};
+            let ej = 0;
+            while ej < len(it.annotations) {
+                matched_labels[str(_opt(it.annotations[ej], "label", ""))] = true;
+                ej = ej + 1;
+            }
+            let rj = 0;
+            while rj < len(eff_rules) {
+                let r = eff_rules[rj];
+                if type(r) == "map" {
+                    let r_label = str_trim(str(_opt(r, "label", "")));
+                    let r_mod = str_lower(str(_opt(r, "modality", "multimodal")));
+                    let mod_ok = r_mod == "multimodal" or r_mod == it.modality;
+                    if len(r_label) > 0 and mod_ok and not map_has(matched_labels, r_label) {
+                        let matched = false;
+                        let reason = "";
+                        let kws = _opt(r, "keywords", nil);
+                        if type(kws) == "array" {
+                            let ki = 0;
+                            while ki < len(kws) {
+                                let kw = str_lower(str(kws[ki]));
+                                if len(kw) > 0 and str_contains(hay, kw) {
+                                    matched = true;
+                                    reason = "keyword:" + kw;
+                                }
+                                ki = ki + 1;
+                            }
+                        }
+                        let fk = _opt(r, "feature_key", nil);
+                        if not matched and fk != nil and type(it.features) == "map" and map_has(it.features, str(fk)) {
+                            let fv = it.features[str(fk)];
+                            if _is_finite_num(fv) {
+                                let mn_v = _opt(r, "min_value", -999999999.0);
+                                let mx_v = _opt(r, "max_value", 999999999.0);
+                                if fv >= mn_v and fv <= mx_v {
+                                    matched = true;
+                                    reason = "feature:" + str(fk);
+                                }
+                            }
+                        }
+                        if matched {
+                            let conf = _opt(r, "confidence", 0.8);
+                            let arr = it.annotations;
+                            arr[len(arr)] = map{
+                                item_id: it.id,
+                                kind: "tag",
+                                label: r_label,
+                                confidence: _round_dp(conf, 4),
+                                value: reason,
+                                author: "auto_label_rule"
+                            };
+                            it.annotations = arr;
+                            matched_labels[r_label] = true;
+                            added_count = added_count + 1;
+                        }
+                    }
+                }
+                rj = rj + 1;
+            }
+            items[ii] = it;
+            ii = ii + 1;
+        }
+        let out = map{
+            ok: true,
+            tool: TOOL_DATASET_ORG,
+            operation: op,
+            added_annotation_count: added_count,
+            item_count: len(items),
+            items: items
+        };
+        out["deterministic_sha256"] = sha256(JSON.stringify(out));
+        return out;
+    }
+
+    if op == "auto_organize" {
+        let ratios = _opt(args, "split_ratios", map{ train: 0.7, val: 0.15, test: 0.15 });
+        if type(ratios) != "map" { throw TOOL_DATASET_ORG + ": 'split_ratios' must be an object"; }
+        let r_tr = _opt(ratios, "train", 0.7);
+        let r_va = _opt(ratios, "val", 0.15);
+        let r_te = _opt(ratios, "test", 0.15);
+        if not _is_finite_num(r_tr) or not _is_finite_num(r_va) or not _is_finite_num(r_te) or
+           r_tr < 0.0 or r_va < 0.0 or r_te < 0.0 or num_abs((r_tr + r_va + r_te) - 1.0) > 0.01 {
+            throw TOOL_DATASET_ORG + ": split_ratios (train, val, test) must be non-negative and sum to 1.0";
+        }
+        let seed = _opt(args, "seed", 42);
+        if not _is_int(seed) { throw TOOL_DATASET_ORG + ": 'seed' must be an integer"; }
+
+        // Group items by primary label for deterministic stratified splitting.
+        let by_label = map{};
+        let ii = 0;
+        while ii < len(items) {
+            let pl = _primary_label_of(items[ii]);
+            if not map_has(by_label, pl) { by_label[pl] = []; }
+            let grp = by_label[pl];
+            grp[len(grp)] = map{
+                item: items[ii],
+                sort_key: _deterministic_hash_int(str(seed) + ":" + pl + ":" + items[ii].id)
+            };
+            by_label[pl] = grp;
+            ii = ii + 1;
+        }
+
+        let splits = map{ train: [], val: [], test: [] };
+        let folders = map{};
+        let manifest = [];
+        let lkeys = map_keys(by_label);
+        let li = 0;
+        while li < len(lkeys) {
+            let lbl = lkeys[li];
+            let grp = _sort_desc_by_key(by_label[lbl], "sort_key");
+            let gn = len(grp);
+            let n_tr = num_round(gn * r_tr);
+            let n_va = num_round(gn * r_va);
+            if gn >= 1 and n_tr == 0 and r_tr > 0.0 { n_tr = 1; }
+            if n_tr > gn { n_tr = gn; }
+            if n_tr + n_va > gn { n_va = gn - n_tr; }
+            let gi = 0;
+            while gi < gn {
+                let it = grp[gi].item;
+                let sp = "test";
+                if gi < n_tr { sp = "train"; }
+                elif gi < n_tr + n_va { sp = "val"; }
+                let sp_arr = splits[sp];
+                sp_arr[len(sp_arr)] = it.id;
+                splits[sp] = sp_arr;
+
+                let folder_path = "splits/" + sp + "/" + it.modality + "/" + lbl;
+                if not map_has(folders, folder_path) { folders[folder_path] = []; }
+                let f_arr = folders[folder_path];
+                f_arr[len(f_arr)] = it.id;
+                folders[folder_path] = f_arr;
+
+                manifest[len(manifest)] = map{
+                    item_id: it.id,
+                    split: sp,
+                    modality: it.modality,
+                    primary_label: lbl,
+                    virtual_path: folder_path + "/" + it.id
+                };
+                gi = gi + 1;
+            }
+            li = li + 1;
+        }
+
+        let out = map{
+            ok: true,
+            tool: TOOL_DATASET_ORG,
+            operation: op,
+            seed: seed,
+            split_ratios: map{ train: r_tr, val: r_va, test: r_te },
+            split_counts: map{ train: len(splits.train), val: len(splits.val), test: len(splits.test) },
+            splits: splits,
+            folders: folders,
+            folder_count: len(map_keys(folders)),
+            manifest: manifest
+        };
+        out["deterministic_sha256"] = sha256(JSON.stringify(out));
+        return out;
+    }
+
+    if op == "audit_quality" {
+        let min_conf = _opt(args, "min_confidence", 0.6);
+        if not _is_finite_num(min_conf) or min_conf < 0.0 or min_conf > 1.0 {
+            throw TOOL_DATASET_ORG + ": 'min_confidence' must be in [0.0, 1.0]";
+        }
+        let imb_th = _opt(args, "imbalance_ratio_threshold", 3.0);
+        if not _is_finite_num(imb_th) or imb_th < 1.0 {
+            throw TOOL_DATASET_ORG + ": 'imbalance_ratio_threshold' must be >= 1.0";
+        }
+        let seen_ids = map{};
+        let seen_fps = map{};
+        let dup_ids = [];
+        let dup_content = [];
+        let unlabeled = [];
+        let low_conf = [];
+        let invalid_labels = [];
+        let class_counts = map{};
+        let total_anns = 0;
+
+        let ii = 0;
+        while ii < len(items) {
+            let it = items[ii];
+            if map_has(seen_ids, it.id) {
+                dup_ids[len(dup_ids)] = it.id;
+            } else {
+                seen_ids[it.id] = true;
+            }
+            let fp = sha256(it.modality + "|" + it.uri + "|" + it.text + "|" + JSON.stringify(it.features));
+            if map_has(seen_fps, fp) {
+                dup_content[len(dup_content)] = map{ item_id: it.id, duplicate_of: seen_fps[fp] };
+            } else {
+                seen_fps[fp] = it.id;
+            }
+            if len(it.annotations) == 0 {
+                unlabeled[len(unlabeled)] = it.id;
+            } else {
+                let ai = 0;
+                while ai < len(it.annotations) {
+                    let ann = it.annotations[ai];
+                    total_anns = total_anns + 1;
+                    let lbl = str(_opt(ann, "label", ""));
+                    let conf = _opt(ann, "confidence", 1.0);
+                    let cur_c = try class_counts[lbl] catch 0;
+                    class_counts[lbl] = cur_c + 1;
+                    if _is_finite_num(conf) and conf < min_conf {
+                        low_conf[len(low_conf)] = map{ item_id: it.id, label: lbl, confidence: conf };
+                    }
+                    if tax_obj != nil and not _arr_contains_str(tax_obj.label_ids, lbl) {
+                        invalid_labels[len(invalid_labels)] = map{ item_id: it.id, label: lbl };
+                    }
+                    ai = ai + 1;
+                }
+            }
+            ii = ii + 1;
+        }
+
+        let ckeys = map_keys(class_counts);
+        let max_c = 0;
+        let min_c = 999999999;
+        let majority = "";
+        let minority = "";
+        let ci = 0;
+        while ci < len(ckeys) {
+            let k = ckeys[ci];
+            let v = class_counts[k];
+            if v > max_c { max_c = v; majority = k; }
+            if v < min_c { min_c = v; minority = k; }
+            ci = ci + 1;
+        }
+        let imb_ratio = if len(ckeys) >= 2 and min_c > 0 { max_c / min_c } else { 1.0 };
+        let is_imbalanced = len(ckeys) >= 2 and imb_ratio > imb_th;
+
+        let penalty = len(dup_ids) * 15 + len(dup_content) * 10 + len(unlabeled) * 10 +
+                      len(low_conf) * 5 + len(invalid_labels) * 15 + (if is_imbalanced { 15 } else { 0 });
+        let q_score = _clamp_num(100 - penalty, 0, 100);
+
+        let out = map{
+            ok: true,
+            tool: TOOL_DATASET_ORG,
+            operation: op,
+            item_count: len(items),
+            total_annotation_count: total_anns,
+            duplicate_id_count: len(dup_ids),
+            duplicate_ids: dup_ids,
+            duplicate_content_count: len(dup_content),
+            duplicate_content: dup_content,
+            unlabeled_count: len(unlabeled),
+            unlabeled_ids: unlabeled,
+            low_confidence_count: len(low_conf),
+            low_confidence: low_conf,
+            invalid_label_count: len(invalid_labels),
+            invalid_labels: invalid_labels,
+            class_distribution: class_counts,
+            imbalance: map{
+                max_to_min_ratio: _round_dp(imb_ratio, 4),
+                threshold: imb_th,
+                imbalanced: is_imbalanced,
+                majority_class: majority,
+                minority_class: minority
+            },
+            quality_score: q_score,
+            passed: q_score >= 80 and len(dup_ids) == 0 and len(invalid_labels) == 0
+        };
+        out["deterministic_sha256"] = sha256(JSON.stringify(out));
+        return out;
+    }
+
+    // op == "export_jsonl"
+    let jsonl_lines = [];
+    let ei = 0;
+    while ei < len(items) {
+        let it = items[ei];
+        let rec = map{
+            id: it.id,
+            modality: it.modality,
+            primary_label: _primary_label_of(it),
+            uri: it.uri,
+            text: it.text,
+            features: it.features,
+            metadata: it.metadata,
+            annotations: it.annotations
+        };
+        jsonl_lines[len(jsonl_lines)] = JSON.stringify(rec);
+        ei = ei + 1;
+    }
+    let jsonl_text = str_join(jsonl_lines, "\n");
+    let out = map{
+        ok: true,
+        tool: TOOL_DATASET_ORG,
+        operation: op,
+        record_count: len(jsonl_lines),
+        jsonl_lines: jsonl_lines,
+        jsonl_text: jsonl_text,
+        jsonl_sha256: sha256(jsonl_text)
+    };
+    out["deterministic_sha256"] = sha256(JSON.stringify(out));
+    return out;
+}
+
+// ── Public MCP Dispatch, Schemas, Catalog & Functional Registry Exports ─────
+
+fn call_multimodal_perception_weights_labeling(tool, args) {
+    if args == nil { args = map{}; }
+    if tool == TOOL_ND_HEATMAP { return handle_perception_nd_heatmap_analyze(args); }
+    if tool == TOOL_SIGNAL_AUDIO { return handle_perception_signal_audio_analyze(args); }
+    if tool == TOOL_VIDEO_MOTION { return handle_perception_video_motion_audit(args); }
+    if tool == TOOL_UI_CODE_MAP { return handle_perception_ui_code_spatial_map(args); }
+    if tool == TOOL_WEIGHTS_PROG { return handle_ai_weights_program(args); }
+    if tool == TOOL_DATASET_ORG { return handle_ai_dataset_organize_label(args); }
+    return nil;
+}
+
+fn _nd_heatmap_schema() {
+    return map{
+        type: "object",
+        properties: map{
+            values: map{ type: "array", minItems: 1, maxItems: 65536, items: map{ type: "number" } },
+            shape: map{ type: "array", minItems: 1, maxItems: 8, items: map{ type: "integer", minimum: 1, maximum: 65536 } },
+            baseline: map{ type: "array", minItems: 1, maxItems: 65536, items: map{ type: "number" } },
+            top_k: map{ type: "integer", minimum: 1, maximum: 64 },
+            threshold: map{ type: "number", minimum: 0, maximum: 1 },
+            wcag_pairs: map{ type: "array", maxItems: 128, items: map{ type: "object" } },
+            ui_boxes: map{ type: "array", maxItems: 256, items: map{ type: "object" } },
+            viewport: map{ type: "object" },
+            ascii_ramp: map{ type: "string", minLength: 2, maxLength: 64 }
+        },
+        required: ["values", "shape"],
+        additionalProperties: false
+    };
+}
+
+fn _signal_audio_schema() {
+    return map{
+        type: "object",
+        properties: map{
+            samples: map{ type: "array", minItems: 4, maxItems: 8192, items: map{ type: "number" } },
+            sample_rate: map{ type: "number", minimum: 1, maximum: 384000 },
+            top_peaks: map{ type: "integer", minimum: 1, maximum: 32 },
+            clip_threshold: map{ type: "number", minimum: 0.0001 },
+            silence_threshold: map{ type: "number", minimum: 0 },
+            min_span_samples: map{ type: "integer", minimum: 1, maximum: 4096 },
+            max_dft_bins: map{ type: "integer", minimum: 4, maximum: 1024 }
+        },
+        required: ["samples"],
+        additionalProperties: false
+    };
+}
+
+fn _video_motion_schema() {
+    return map{
+        type: "object",
+        properties: map{
+            frames: map{ type: "array", minItems: 2, maxItems: 128, items: map{ type: "array" } },
+            width: map{ type: "integer", minimum: 1, maximum: 512 },
+            height: map{ type: "integer", minimum: 1, maximum: 512 },
+            timestamps_ms: map{ type: "array", minItems: 2, maxItems: 128, items: map{ type: "number" } },
+            target_fps: map{ type: "number", minimum: 1, maximum: 1000 },
+            freeze_diff_threshold: map{ type: "number", minimum: 0 },
+            stutter_ratio_threshold: map{ type: "number", minimum: 1.01 },
+            tearing_band_threshold: map{ type: "number", minimum: 0.001 }
+        },
+        required: ["frames"],
+        additionalProperties: false
+    };
+}
+
+fn _ui_code_map_schema() {
+    return map{
+        type: "object",
+        properties: map{
+            source_code: map{ type: "string", maxLength: 262144 },
+            source_path: map{ type: "string", minLength: 1, maxLength: 512, format: "project-relative-path" },
+            file_label: map{ type: "string", minLength: 1, maxLength: 256 },
+            bindings: map{ type: "array", maxItems: 512, items: map{ type: "object" } },
+            query_points: map{ type: "array", maxItems: 256, items: map{ type: "object" } },
+            query_symbol: map{ type: "string", minLength: 1, maxLength: 128 },
+            query_line: map{ type: "integer", minimum: 1 }
+        },
+        required: [],
+        additionalProperties: false
+    };
+}
+
+fn _weights_program_schema() {
+    return map{
+        type: "object",
+        properties: map{
+            operation: map{
+                type: "string",
+                enum: ["inspect", "patch_neuron", "prune_magnitude", "quantize_int8", "lora_merge", "diff"]
+            },
+            weights: map{ type: "array", minItems: 1, maxItems: 65536, items: map{ type: "number" } },
+            shape: map{ type: "array", minItems: 1, maxItems: 8, items: map{ type: "integer", minimum: 1, maximum: 65536 } },
+            patches: map{ type: "array", minItems: 1, maxItems: 1024, items: map{ type: "object" } },
+            threshold: map{ type: "number", minimum: 0 },
+            target_sparsity: map{ type: "number", minimum: 0, maximum: 1 },
+            symmetric: map{ type: "boolean" },
+            lora_a: map{ type: "array", minItems: 1, maxItems: 65536, items: map{ type: "number" } },
+            lora_b: map{ type: "array", minItems: 1, maxItems: 65536, items: map{ type: "number" } },
+            rank: map{ type: "integer", minimum: 1, maximum: 512 },
+            alpha: map{ type: "number" },
+            compare_weights: map{ type: "array", minItems: 1, maxItems: 65536, items: map{ type: "number" } },
+            include_heatmap: map{ type: "boolean" }
+        },
+        required: ["operation", "weights"],
+        additionalProperties: false
+    };
+}
+
+fn _dataset_org_schema() {
+    return map{
+        type: "object",
+        properties: map{
+            operation: map{
+                type: "string",
+                enum: ["define_taxonomy", "annotate", "auto_label", "auto_organize", "audit_quality", "export_jsonl"]
+            },
+            taxonomy: map{},
+            items: map{ type: "array", maxItems: 1024, items: map{ type: "object" } },
+            annotations: map{ type: "array", maxItems: 2048, items: map{ type: "object" } },
+            rules: map{ type: "array", maxItems: 256, items: map{ type: "object" } },
+            split_ratios: map{ type: "object" },
+            seed: map{ type: "integer" },
+            min_confidence: map{ type: "number", minimum: 0, maximum: 1 },
+            imbalance_ratio_threshold: map{ type: "number", minimum: 1 }
+        },
+        required: ["operation"],
+        additionalProperties: false
+    };
+}
+
+fn implemented_tools() {
+    return ALL_TOOLS;
+}
+
+fn catalog_entries() {
+    return [
+        map{
+            name: TOOL_ND_HEATMAP,
+            category: "multimodal-perception-weights-labeling",
+            profile: "core-code",
+            read_only: true,
+            destructive: false,
+            open_world: false,
+            source: "src/multimodal_perception_weights_labeling_tools.sapp",
+            description: "Analyze 2D or N-D tensors, grids, and framebuffers for normalized heatmaps, N-D hotspots, baseline diffs, WCAG 2.1 contrast ratios, UI bounding-box overlap/clipping audits, and ASCII visualizations.",
+            input_schema: _nd_heatmap_schema()
+        },
+        map{
+            name: TOOL_SIGNAL_AUDIO,
+            category: "multimodal-perception-weights-labeling",
+            profile: "core-code",
+            read_only: true,
+            destructive: false,
+            open_world: false,
+            source: "src/multimodal_perception_weights_labeling_tools.sapp",
+            description: "Analyze audio PCM or sensor waveform arrays with pure-PBLang DFT spectrum, dominant frequency peaks, 7-band energy breakdown, RMS/dB/peak/crest/DC-offset metrics, and clipping/silence anomaly spans.",
+            input_schema: _signal_audio_schema()
+        },
+        map{
+            name: TOOL_VIDEO_MOTION,
+            category: "multimodal-perception-weights-labeling",
+            profile: "core-code",
+            read_only: true,
+            destructive: false,
+            open_world: false,
+            source: "src/multimodal_perception_weights_labeling_tools.sapp",
+            description: "Audit multi-frame 2D luma video sequences and timestamps to produce motion heatmaps, frozen/dead-stop frame windows, stutter/jitter spikes, and horizontal screen tearing hints.",
+            input_schema: _video_motion_schema()
+        },
+        map{
+            name: TOOL_UI_CODE_MAP,
+            category: "multimodal-perception-weights-labeling",
+            profile: "core-code",
+            read_only: true,
+            destructive: false,
+            open_world: false,
+            source: "src/multimodal_perception_weights_labeling_tools.sapp",
+            description: "Bind UI/object bounding boxes bidirectionally to exact .sapp file:line:symbol locations with live .sapp source scanning (_d_draw_pill, _d_add_hit, _fb_fill_rrect, fn) and (px, py) point-to-code hit lookup.",
+            input_schema: _ui_code_map_schema()
+        },
+        map{
+            name: TOOL_WEIGHTS_PROG,
+            category: "multimodal-perception-weights-labeling",
+            profile: "core-code",
+            read_only: true,
+            destructive: false,
+            open_world: false,
+            source: "src/multimodal_perception_weights_labeling_tools.sapp",
+            description: "Deterministic AI weights programming supporting inspect, patch_neuron, prune_magnitude, quantize_int8, lora_merge, and diff with L2 norm, sparsity, MSE, cosine similarity, and ASCII weight heatmaps.",
+            input_schema: _weights_program_schema()
+        },
+        map{
+            name: TOOL_DATASET_ORG,
+            category: "multimodal-perception-weights-labeling",
+            profile: "core-code",
+            read_only: true,
+            destructive: false,
+            open_world: false,
+            source: "src/multimodal_perception_weights_labeling_tools.sapp",
+            description: "Universal multimodal dataset organize and labeling engine supporting define_taxonomy, annotate (bbox/polygon/time_span/freq_band/code_span/tag), auto_label, auto_organize (stratified train/val/test + folders), audit_quality, and export_jsonl.",
+            input_schema: _dataset_org_schema()
+        }
+    ];
+}
+
+fn functional_records() {
+    return [
+        map{
+            name: TOOL_ND_HEATMAP,
+            status: "complete",
+            public_mcp: true,
+            input_schema: _nd_heatmap_schema(),
+            reason: "deterministic pure-PBLang N-D tensor heatmap, baseline diff, WCAG 2.1 contrast, UI box overlap/clipping audit, and ASCII visualization",
+            evidence_ids: ["multimodal_perception_weights_labeling_tools_test:perception_nd_heatmap_analyze"]
+        },
+        map{
+            name: TOOL_SIGNAL_AUDIO,
+            status: "complete",
+            public_mcp: true,
+            input_schema: _signal_audio_schema(),
+            reason: "deterministic pure-PBLang DFT spectral analyzer, 7-band energy, RMS/dB/crest/DC telemetry, and clipping/silence anomaly spans",
+            evidence_ids: ["multimodal_perception_weights_labeling_tools_test:perception_signal_audio_analyze"]
+        },
+        map{
+            name: TOOL_VIDEO_MOTION,
+            status: "complete",
+            public_mcp: true,
+            input_schema: _video_motion_schema(),
+            reason: "deterministic pure-PBLang multi-frame 2D luma motion heatmap, frozen window, stutter spike, and tearing hint analyzer",
+            evidence_ids: ["multimodal_perception_weights_labeling_tools_test:perception_video_motion_audit"]
+        },
+        map{
+            name: TOOL_UI_CODE_MAP,
+            status: "complete",
+            public_mcp: true,
+            input_schema: _ui_code_map_schema(),
+            reason: "deterministic bidirectional UI bounding-box to .sapp file:line:symbol spatial mapper with confined project reads and point-to-code lookup",
+            evidence_ids: ["multimodal_perception_weights_labeling_tools_test:perception_ui_code_spatial_map"]
+        },
+        map{
+            name: TOOL_WEIGHTS_PROG,
+            status: "complete",
+            public_mcp: true,
+            input_schema: _weights_program_schema(),
+            reason: "deterministic pure-PBLang neural weights programming (inspect, patch_neuron, prune_magnitude, quantize_int8, lora_merge, diff) with full telemetry",
+            evidence_ids: ["multimodal_perception_weights_labeling_tools_test:ai_weights_program"]
+        },
+        map{
+            name: TOOL_DATASET_ORG,
+            status: "complete",
+            public_mcp: true,
+            input_schema: _dataset_org_schema(),
+            reason: "deterministic pure-PBLang multimodal dataset taxonomy, annotation validation, auto-labeling, stratified train/val/test organization, quality audit, and JSONL export",
+            evidence_ids: ["multimodal_perception_weights_labeling_tools_test:ai_dataset_organize_label"]
+        }
+    ];
+}
+
+export call_multimodal_perception_weights_labeling, implemented_tools, catalog_entries, functional_records;
+export handle_perception_nd_heatmap_analyze, handle_perception_signal_audio_analyze;
+export handle_perception_video_motion_audit, handle_perception_ui_code_spatial_map;
+export handle_ai_weights_program, handle_ai_dataset_organize_label;
