@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Panagiotis (Panos) Biazis. All Rights Reserved.
-// End-to-end 16-case verification suite for pb-mcp-server v0.7.0:
+// End-to-end 22-case verification suite for pb-mcp-server v0.8.0 (v5.6.0 algorithms):
 // Universal Human + AI Multimodal Perception, Weights Programming & Dataset Organize/Labeling MCP Tools.
 
 let ROUTER = import("src/router.sapp");
@@ -18,7 +18,7 @@ let TOOLS = [
 ];
 
 let passed_cases = 0;
-let total_cases = 16;
+let total_cases = 22;
 let assertions = 0;
 
 fn expect(cond, msg) {
@@ -609,6 +609,443 @@ fn test_16_fail_closed_validation_and_security() {
     expect(bad_vid.ok == false, "ROUTER.call rejects decreasing video timestamps");
 }
 
+fn test_17_nd_heatmap_v080_spatial_and_accessibility_modes() {
+    // 1. Gaussian blur on 5x5 impulse grid
+    let impulse = [
+        0.0, 0.0, 0.0, 0.0, 0.0,
+        0.0, 0.0, 0.0, 0.0, 0.0,
+        0.0, 0.0, 1.0, 0.0, 0.0,
+        0.0, 0.0, 0.0, 0.0, 0.0,
+        0.0, 0.0, 0.0, 0.0, 0.0
+    ];
+    let blur_out = call_mcp_ok(1701, "perception_nd_heatmap_analyze", map{
+        values: impulse,
+        shape: [5, 5],
+        mode: "gaussian_blur",
+        blur_sigma: 1.0,
+        blur_radius: 1
+    });
+    expect(blur_out.gaussian_blur != nil and len(blur_out.gaussian_blur.kernel_1d) == 3,
+        "gaussian_blur returns 3-tap separable kernel");
+    let ksum = blur_out.gaussian_blur.kernel_1d[0] + blur_out.gaussian_blur.kernel_1d[1] + blur_out.gaussian_blur.kernel_1d[2];
+    expect(approx(ksum, 1.0, 0.001), "gaussian kernel sums to 1.0");
+    let center_b = blur_out.gaussian_blur.values[12];
+    let neigh_b = blur_out.gaussian_blur.values[7];
+    expect(center_b < 0.99 and center_b > neigh_b and neigh_b > 0.05,
+        "gaussian blur smooths center impulse and spreads energy symmetrically to neighbors");
+
+    // 2. Sobel edge detection on 5x5 vertical step edge
+    let step_img = [
+        0.0, 0.0, 1.0, 1.0, 1.0,
+        0.0, 0.0, 1.0, 1.0, 1.0,
+        0.0, 0.0, 1.0, 1.0, 1.0,
+        0.0, 0.0, 1.0, 1.0, 1.0,
+        0.0, 0.0, 1.0, 1.0, 1.0
+    ];
+    let sobel_out = call_mcp_ok(1702, "perception_nd_heatmap_analyze", map{
+        values: step_img,
+        shape: [5, 5],
+        mode: "sobel_edges",
+        threshold: 0.7
+    });
+    expect(sobel_out.sobel_edges != nil and sobel_out.sobel_edges.max_gradient >= 3.9,
+        "sobel_edges detects strong vertical step gradient >= 4.0");
+    expect(sobel_out.sobel_edges.edge_pixel_count >= 5 and
+           approx(sobel_out.sobel_edges.gy[12], 0.0, 0.001) and
+           sobel_out.sobel_edges.gx[12] > 3.5,
+        "vertical edge yields strong Gx and zero Gy");
+
+    // 3. Connected components + colorblind_wcag + touch_targets in combined modes array
+    let islands = [
+        1.0, 1.0, 0.0, 0.0, 0.0,
+        1.0, 1.0, 0.0, 0.0, 0.0,
+        0.0, 0.0, 0.0, 0.0, 0.0,
+        0.0, 0.0, 0.0, 0.9, 0.9,
+        0.0, 0.0, 0.0, 0.0, 0.0
+    ];
+    let multi_out = call_mcp_ok(1703, "perception_nd_heatmap_analyze", map{
+        values: islands,
+        shape: [5, 5],
+        modes: ["connected_components", "colorblind_wcag", "touch_targets"],
+        cc_threshold: 0.5,
+        connectivity: 4,
+        wcag_pairs: [
+            map{ name: "bw_safe", fg: [0, 0, 0], bg: [255, 255, 255] },
+            map{ name: "red_green_trap", fg: [200, 30, 30], bg: [40, 140, 40] }
+        ],
+        ui_boxes: [
+            map{ id: "ok_btn", x: 10, y: 10, w: 48, h: 48 },
+            map{ id: "crowded_btn", x: 62, y: 10, w: 48, h: 48 },
+            map{ id: "tiny_icon", x: 200, y: 10, w: 20, h: 20 }
+        ],
+        min_touch_target_px: 44.0,
+        min_touch_spacing_px: 8.0
+    });
+    expect(multi_out.connected_components.component_count == 2 and
+           multi_out.connected_components.foreground_pixel_count == 6 and
+           multi_out.connected_components.largest_component.pixel_count == 4,
+        "connected_components isolates 2 islands (4px + 2px)");
+    expect(multi_out.connected_components.largest_component.bbox.w == 2 and
+           multi_out.connected_components.largest_component.bbox.h == 2 and
+           approx(multi_out.connected_components.largest_component.centroid.x, 0.5) and
+           approx(multi_out.connected_components.largest_component.centroid.y, 0.5),
+        "largest component exact bbox 2x2 and centroid (0.5, 0.5)");
+    expect(multi_out.colorblind_wcag_audit.pair_count == 2 and
+           multi_out.colorblind_wcag_audit.pairs[0].all_cvd_pass_aa_normal == true and
+           multi_out.colorblind_wcag_audit.pairs[1].protanopia.pass_aa_normal == false and
+           multi_out.colorblind_wcag_audit.pairs[1].deuteranopia.pass_aa_normal == false and
+           multi_out.colorblind_wcag_audit.failing_protanopia_count == 1 and
+           multi_out.colorblind_wcag_audit.failing_deuteranopia_count == 1,
+        "colorblind_wcag passes B/W and flags red-on-green under Protanopia & Deuteranopia");
+    expect(multi_out.touch_targets_audit.all_pass == false and
+           multi_out.touch_targets_audit.passing_count == 2 and
+           multi_out.touch_targets_audit.undersized_count == 1 and
+           multi_out.touch_targets_audit.wcag_aa_24px_failing_count == 1 and
+           multi_out.touch_targets_audit.crowded_pair_count == 1 and
+           multi_out.touch_targets_audit.crowded_pairs[0].box_a == "ok_btn" and
+           multi_out.touch_targets_audit.crowded_pairs[0].box_b == "crowded_btn",
+        "touch_targets detects tiny_icon (<24px & <44px) and 4px crowded gap");
+}
+
+fn test_18_audio_v080_radix2_fft_and_stft_spectrogram() {
+    let sr = 8000.0;
+    let n = 256;
+    let two_pi = 6.283185307179586;
+    let half_pi = 1.5707963267948966;
+
+    // 1. Cooley-Tukey Radix-2 FFT with Hann & Hamming windows on dual-tone 1000 Hz + 2000 Hz
+    let dual = [];
+    let i = 0;
+    while i < n {
+        let t1 = two_pi * 1000.0 * i / sr;
+        let t2 = two_pi * 2000.0 * i / sr;
+        dual[i] = 0.8 * num_cos(t1 - half_pi) + 0.4 * num_cos(t2 - half_pi);
+        i = i + 1;
+    }
+    let fft_hann = call_mcp_ok(1801, "perception_signal_audio_analyze", map{
+        samples: dual,
+        sample_rate: sr,
+        mode: "fft",
+        window: "hann",
+        top_peaks: 4
+    });
+    expect(fft_hann.fft_analysis != nil and
+           fft_hann.fft_analysis.algorithm == "cooley_tukey_radix2" and
+           fft_hann.fft_analysis.fft_size == 256 and
+           fft_hann.fft_analysis.window == "hann",
+        "Radix-2 FFT metadata & Hann window verified");
+    expect(fft_hann.dominant_peaks[0].bin == 32 and
+           approx(fft_hann.dominant_peaks[0].freq_hz, 1000.0, 0.5) and
+           approx(fft_hann.dominant_peaks[0].magnitude, 0.8, 0.04),
+        "Radix-2 FFT resolves primary 1000 Hz peak (bin 32, mag ~0.8)");
+    expect(fft_hann.fft_analysis.spectral_centroid_hz > 1050.0 and
+           fft_hann.fft_analysis.spectral_centroid_hz < 1850.0,
+        "spectral centroid lies between 1000 Hz and 2000 Hz");
+
+    let fft_ham = call_mcp_ok(1802, "perception_signal_audio_analyze", map{
+        samples: dual,
+        sample_rate: sr,
+        mode: "fft",
+        window: "hamming",
+        top_peaks: 3
+    });
+    expect(fft_ham.fft_analysis.window == "hamming" and
+           approx(fft_ham.dominant_peaks[0].freq_hz, 1000.0, 0.5),
+        "Hamming-windowed Radix-2 FFT resolves 1000 Hz peak");
+
+    // 2. STFT spectrogram + onset detection on silent-then-burst signal
+    let burst = [];
+    i = 0;
+    while i < n {
+        if i < 128 {
+            burst[i] = 0.0;
+        } else {
+            let th = two_pi * 1000.0 * i / sr;
+            burst[i] = 0.9 * num_cos(th - half_pi);
+        }
+        i = i + 1;
+    }
+    let stft_out = call_mcp_ok(1803, "perception_signal_audio_analyze", map{
+        samples: burst,
+        sample_rate: sr,
+        mode: "stft_spectrogram",
+        window: "hann",
+        stft_window_size: 32,
+        stft_hop_size: 16
+    });
+    expect(stft_out.stft_spectrogram != nil and
+           stft_out.stft_spectrogram.frame_count == 15 and
+           stft_out.stft_spectrogram.freq_bin_count == 17 and
+           len(stft_out.stft_spectrogram.magnitude_matrix) == 15 and
+           len(stft_out.stft_spectrogram.ascii_spectrogram) == 17,
+        "STFT produces 15x17 time-frequency matrix and 17-row ASCII spectrogram");
+    expect(stft_out.stft_spectrogram.onset_count >= 1,
+        "STFT detects onset frame at silence-to-1000Hz-burst transition");
+    let first_onset = stft_out.stft_spectrogram.onset_frames[0];
+    expect(first_onset.sample_offset >= 96 and first_onset.sample_offset <= 144 and
+           approx(first_onset.peak_freq_hz, 1000.0, 260.0),
+        "onset localized near sample 128 with ~1000 Hz peak frequency");
+}
+
+fn test_19_video_v080_optical_flow_block_matching_sad() {
+    // 1. 3 frames (8x8) where a textured 2x2 patch translates strictly right by dx=+2, dy=0 per frame.
+    let make_frame = fn(px, py) {
+        let rows = [];
+        let r = 0;
+        while r < 8 {
+            let row = [];
+            let c = 0;
+            while c < 8 {
+                let v = 0.0;
+                if r == py and c == px { v = 0.6; }
+                elif r == py and c == px + 1 { v = 1.0; }
+                elif r == py + 1 and c == px { v = 0.8; }
+                elif r == py + 1 and c == px + 1 { v = 0.4; }
+                row[c] = v;
+                c = c + 1;
+            }
+            rows[r] = row;
+            r = r + 1;
+        }
+        return rows;
+    };
+    let out_r = call_mcp_ok(1901, "perception_video_motion_audit", map{
+        frames: [make_frame(0, 2), make_frame(2, 2), make_frame(4, 2)],
+        mode: "optical_flow",
+        block_size: 2,
+        search_radius: 3
+    });
+    expect(out_r.optical_flow != nil and out_r.optical_flow.algorithm == "block_matching_sad_2d",
+        "optical_flow uses 2D block-matching SAD");
+    expect(out_r.optical_flow.mean_dx > 0.0 and
+           approx(out_r.optical_flow.active_mean_dx, 2.0, 0.01) and
+           approx(out_r.optical_flow.mean_dy, 0.0, 0.01) and
+           out_r.optical_flow.dominant_direction == "right" and
+           approx(out_r.optical_flow.motion_coherence, 1.0, 0.01),
+        "rightward translation yields exact dx=+2, dy=0, direction=right, coherence=1.0");
+
+    // 2. Diagonal down-right shift (dx=+1, dy=+1)
+    let out_dr = call_mcp_ok(1902, "perception_video_motion_audit", map{
+        frames: [make_frame(2, 2), make_frame(3, 3)],
+        mode: "optical_flow",
+        block_size: 2,
+        search_radius: 2
+    });
+    expect(out_dr.optical_flow.dominant_direction == "down_right" and
+           out_dr.optical_flow.mean_dx > 0.0 and
+           out_dr.optical_flow.mean_dy > 0.0 and
+           out_dr.optical_flow.motion_coherence > 0.99,
+        "diagonal shift yields dominant_direction=down_right with coherence ~1.0");
+}
+
+fn test_20_weights_v080_int4_group_fp8_e4m3_and_nm_structured() {
+    // 1. Group-wise INT4 quantization with two distinct dynamic-range groups
+    let w_int4 = [0.1, -0.3, 0.5, 0.7, -7.0, 2.0, -4.0, 7.0];
+    let q4 = call_mcp_ok(2001, "ai_weights_program", map{
+        operation: "quantize_int4_group",
+        weights: w_int4,
+        shape: [2, 4],
+        group_size: 4,
+        symmetric: true
+    });
+    expect(q4.operation_detail.group_count == 2 and
+           approx(q4.operation_detail.group_scales[0], 0.1, 0.001) and
+           approx(q4.operation_detail.group_scales[1], 1.0, 0.001),
+        "quantize_int4_group computes exact per-group scales [0.1, 1.0]");
+    expect(q4.comparison.cosine_similarity > 0.999 and q4.operation_detail.compression_ratio_vs_fp32 > 2.5,
+        "quantize_int4_group achieves >0.999 cosine similarity and >2.5x compression");
+
+    // 2. OCP FP8 E4M3 quantization (exact normals, subnormal, max clamp at 448.0)
+    let w_fp8 = [0.0, 1.5, -3.25, 0.00390625, 448.0, 600.0];
+    let q8 = call_mcp_ok(2002, "ai_weights_program", map{
+        operation: "quantize_fp8_e4m3",
+        weights: w_fp8
+    });
+    expect(q8.operation_detail.format == "OCP_FP8_E4M3FN" and
+           q8.operation_detail.clamped_count == 1 and
+           q8.operation_detail.subnormal_count == 1 and
+           approx(q8.updated_weights[1], 1.5, 0.0001) and
+           approx(q8.updated_weights[2], -3.25, 0.0001) and
+           approx(q8.updated_weights[3], 0.003906, 0.0001) and
+           approx(q8.updated_weights[5], 448.0, 0.001),
+        "quantize_fp8_e4m3 preserves exact E4M3 normals/subnormals and clamps 600 -> 448");
+
+    // 3. 2:4 structured sparsity pruning
+    let w_nm = [0.1, 0.9, -0.2, -0.8, 0.5, -0.05, 0.7, -0.1];
+    let nm = call_mcp_ok(2003, "ai_weights_program", map{
+        operation: "prune_nm_structured",
+        weights: w_nm,
+        shape: [2, 4],
+        n_keep: 2,
+        m_group: 4
+    });
+    expect(nm.operation_detail.pattern == "2:4" and
+           nm.operation_detail.pruned_count == 4 and
+           approx(nm.operation_detail.achieved_sparsity, 0.5) and
+           nm.operation_detail.verified_nm_compliant == true,
+        "prune_nm_structured enforces exact 2:4 hardware sparsity");
+    expect(approx(nm.updated_weights[0], 0.0) and approx(nm.updated_weights[1], 0.9) and
+           approx(nm.updated_weights[2], 0.0) and approx(nm.updated_weights[3], -0.8) and
+           approx(nm.updated_weights[4], 0.5) and approx(nm.updated_weights[6], 0.7),
+        "2:4 pruning retains top-2 magnitudes per 4-weight block");
+}
+
+fn test_21_weights_v080_wanda_svd_and_lora_unmerge() {
+    // 1. Wanda saliency pruning: |W| * |X| preserves high-activation channel even when |W| is smaller
+    let wanda = call_mcp_ok(2101, "ai_weights_program", map{
+        operation: "wanda_saliency",
+        weights: [1.0, 0.5, 0.2, 0.4],
+        shape: [1, 4],
+        activations: [0.1, 10.0, 5.0, 0.2],
+        target_sparsity: 0.5
+    });
+    expect(wanda.operation_detail.pruned_count == 2 and
+           approx(wanda.updated_weights[0], 0.0) and
+           approx(wanda.updated_weights[1], 0.5) and
+           approx(wanda.updated_weights[2], 0.2) and
+           approx(wanda.updated_weights[3], 0.0),
+        "wanda_saliency keeps high |W|*|X| weights (0.5*10=5, 0.2*5=1) and prunes 1.0*0.1 & 0.4*0.2");
+
+    // 2. Truncated SVD via power iteration on exact rank-1 matrix [[2,4,6],[4,8,12]]
+    let svd_out = call_mcp_ok(2102, "ai_weights_program", map{
+        operation: "svd_power_iter",
+        weights: [2.0, 4.0, 6.0, 4.0, 8.0, 12.0],
+        shape: [2, 3],
+        svd_rank: 1,
+        power_iters: 40
+    });
+    expect(approx(svd_out.operation_detail.singular_values[0], num_sqrt(280.0), 0.01) and
+           approx(svd_out.operation_detail.cumulative_explained_variance, 1.0, 0.001) and
+           svd_out.operation_detail.reconstruction_error < 0.001,
+        "svd_power_iter recovers exact rank-1 singular value sqrt(280) with 100% explained variance");
+
+    // 3. LoRA merge -> lora_unmerge exact inverse round-trip
+    let orig = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0];
+    let la = [1.0, 0.0, 0.0, 1.0];
+    let lb = [0.5, 1.0, 0.0, 0.0, 0.5, 1.0];
+    let merged = call_mcp_ok(2103, "ai_weights_program", map{
+        operation: "lora_merge",
+        weights: orig,
+        shape: [2, 3],
+        rank: 2,
+        alpha: 4.0,
+        lora_a: la,
+        lora_b: lb
+    });
+    let unmerged = call_mcp_ok(2104, "ai_weights_program", map{
+        operation: "lora_unmerge",
+        weights: merged.updated_weights,
+        shape: [2, 3],
+        rank: 2,
+        alpha: 4.0,
+        lora_a: la,
+        lora_b: lb
+    });
+    expect(unmerged.operation_detail.direction == "unmerge_subtract",
+        "lora_unmerge reports unmerge_subtract direction");
+    let uw = unmerged.updated_weights;
+    expect(approx(uw[0], 1.0) and approx(uw[1], 2.0) and approx(uw[2], 3.0) and
+           approx(uw[3], 4.0) and approx(uw[4], 5.0) and approx(uw[5], 6.0),
+        "lora_unmerge exactly recovers original base weights [1,2,3,4,5,6]");
+}
+
+fn test_22_dataset_v080_active_learning_agreement_coco_and_yolo() {
+    // 1. active_learning_select picks highest uncertainty/entropy items
+    let al_out = call_mcp_ok(2201, "ai_dataset_organize_label", map{
+        operation: "active_learning_select",
+        budget: 2,
+        strategy: "hybrid",
+        items: [
+            map{ id: "easy_1", modality: "image", probs: [0.98, 0.02] },
+            map{ id: "ambig_2", modality: "image", probs: [0.51, 0.49] },
+            map{ id: "ambig_3", modality: "image", probs: [0.34, 0.33, 0.33] },
+            map{ id: "easy_4", modality: "image", probs: [0.90, 0.10] }
+        ]
+    });
+    expect(al_out.selected_count == 2 and
+           al_out.selected_ids[0] == "ambig_3" and
+           al_out.selected_ids[1] == "ambig_2" and
+           al_out.selected_items[0].entropy > 0.99,
+        "active_learning_select ranks highest-entropy & margin-uncertain items first");
+
+    // 2. annotator_agreement: Cohen's Kappa + Mean Bbox IoU
+    let agr_out = call_mcp_ok(2202, "ai_dataset_organize_label", map{
+        operation: "annotator_agreement",
+        annotator_a: [
+            map{ item_id: "i1", kind: "bbox", label: "button", bbox: map{ x: 0, y: 0, w: 10, h: 10 } },
+            map{ item_id: "i2", kind: "bbox", label: "button", bbox: map{ x: 0, y: 0, w: 10, h: 10 } },
+            map{ item_id: "i3", kind: "tag", label: "text" },
+            map{ item_id: "i4", kind: "tag", label: "text" }
+        ],
+        annotator_b: [
+            map{ item_id: "i1", kind: "bbox", label: "button", bbox: map{ x: 0, y: 0, w: 10, h: 10 } },
+            map{ item_id: "i2", kind: "bbox", label: "button", bbox: map{ x: 5, y: 0, w: 10, h: 10 } },
+            map{ item_id: "i3", kind: "tag", label: "text" },
+            map{ item_id: "i4", kind: "tag", label: "button" }
+        ]
+    });
+    // po = 3/4 = 0.75; pA=(0.5,0.5), pB=(0.75,0.25) -> pe = 0.375+0.125 = 0.5 -> kappa = (0.75-0.5)/0.5 = 0.5
+    // IoUs: i1 = 1.0, i2 = 50 / (100+100-50) = 1/3 -> mean = 2/3 = 0.666667
+    expect(agr_out.paired_item_count == 4 and
+           approx(agr_out.observed_agreement, 0.75, 0.001) and
+           approx(agr_out.expected_agreement, 0.5, 0.001) and
+           approx(agr_out.cohens_kappa, 0.5, 0.001) and
+           agr_out.kappa_interpretation == "moderate" and
+           agr_out.disagreement_count == 1,
+        "annotator_agreement computes exact Cohen's Kappa = 0.50 (moderate)");
+    expect(agr_out.bbox_pair_count == 2 and
+           approx(agr_out.mean_bbox_iou, 0.666667, 0.001) and
+           approx(agr_out.max_bbox_iou, 1.0, 0.001),
+        "annotator_agreement computes exact Mean Bbox IoU = 0.666667");
+
+    // 3. export_coco_json & 4. export_yolo_lines
+    let det_tax = map{
+        name: "ui_det",
+        version: "1.0.0",
+        classes: [
+            map{ id: "button", name: "Button", modality: "image" },
+            map{ id: "icon", name: "Icon", modality: "image" }
+        ]
+    };
+    let det_items = [
+        map{
+            id: "frame_01",
+            modality: "image",
+            uri: "frames/frame_01.png",
+            metadata: map{ width: 100, height: 200 },
+            annotations: [
+                map{ kind: "bbox", label: "button", confidence: 0.95, bbox: map{ x: 10, y: 20, w: 40, h: 60 } },
+                map{ kind: "polygon", label: "icon", confidence: 0.9, polygon: [[0, 0], [20, 0], [20, 20], [0, 20]] }
+            ]
+        }
+    ];
+    let coco_out = call_mcp_ok(2203, "ai_dataset_organize_label", map{
+        operation: "export_coco_json",
+        taxonomy: det_tax,
+        items: det_items
+    });
+    expect(coco_out.image_count == 1 and coco_out.annotation_count == 2 and coco_out.category_count == 2 and
+           len(coco_out.coco_sha256) == 64,
+        "export_coco_json emits 1 image, 2 annotations, 2 categories");
+    let coco_parsed = JSON.parse(coco_out.coco_json);
+    expect(coco_parsed.annotations[0].category_id == 1 and
+           approx(coco_parsed.annotations[0].area, 2400.0, 0.1) and
+           coco_parsed.annotations[1].category_id == 2 and
+           approx(coco_parsed.annotations[1].area, 400.0, 0.1),
+        "exported COCO JSON parses with exact category IDs and bbox/polygon areas");
+
+    let yolo_out = call_mcp_ok(2204, "ai_dataset_organize_label", map{
+        operation: "export_yolo_lines",
+        taxonomy: det_tax,
+        items: det_items
+    });
+    expect(yolo_out.line_count == 2 and yolo_out.class_count == 2 and
+           yolo_out.yolo_lines[0] == "0 0.3 0.25 0.4 0.3" and
+           yolo_out.yolo_lines[1] == "1 0.1 0.05 0.2 0.1" and
+           len(yolo_out.yolo_sha256) == 64,
+        "export_yolo_lines emits exact normalized YOLO coordinates for bbox and polygon");
+}
+
 fn main() {
     run_case(1, "Catalog, functional registry, router & MCP tools/list discovery (all 6 tools)", test_01_catalog_registry_mcp_discovery);
     run_case(2, "perception_nd_heatmap_analyze: 3D N-D tensor, hotspots & ASCII heatmap", test_02_nd_heatmap_3d_tensor_and_ascii);
@@ -626,6 +1063,12 @@ fn main() {
     run_case(14, "ai_dataset_organize_label: define_taxonomy & all 6 annotation kinds", test_14_dataset_taxonomy_and_all_6_annotation_kinds);
     run_case(15, "ai_dataset_organize_label: auto_label, auto_organize, audit_quality & export_jsonl", test_15_dataset_auto_label_organize_audit_and_jsonl);
     run_case(16, "Fail-closed schema validation, traversal guard & invalid input rejection", test_16_fail_closed_validation_and_security);
+    run_case(17, "v0.8.0 perception_nd_heatmap_analyze: gaussian_blur, sobel_edges, connected_components, colorblind_wcag & touch_targets", test_17_nd_heatmap_v080_spatial_and_accessibility_modes);
+    run_case(18, "v0.8.0 perception_signal_audio_analyze: Cooley-Tukey Radix-2 FFT (Hann/Hamming) & STFT spectrogram + onsets", test_18_audio_v080_radix2_fft_and_stft_spectrogram);
+    run_case(19, "v0.8.0 perception_video_motion_audit: 2D SAD block-matching optical_flow (dx/dy, direction & coherence)", test_19_video_v080_optical_flow_block_matching_sad);
+    run_case(20, "v0.8.0 ai_weights_program: quantize_int4_group, quantize_fp8_e4m3 & prune_nm_structured (2:4)", test_20_weights_v080_int4_group_fp8_e4m3_and_nm_structured);
+    run_case(21, "v0.8.0 ai_weights_program: wanda_saliency, svd_power_iter & lora_unmerge exact inverse", test_21_weights_v080_wanda_svd_and_lora_unmerge);
+    run_case(22, "v0.8.0 ai_dataset_organize_label: active_learning_select, annotator_agreement (Kappa+IoU), export_coco_json & export_yolo_lines", test_22_dataset_v080_active_learning_agreement_coco_and_yolo);
 
     print "SUMMARY: " + str(passed_cases) + "/" + str(total_cases) + " PASS (assertions=" + str(assertions) + ")";
 }

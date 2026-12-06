@@ -1,13 +1,13 @@
 // Copyright (c) 2026 Panagiotis (Panos) Biazis. All Rights Reserved.
 // src/multimodal_perception_weights_labeling_tools.sapp
 // Deterministic, 100% pure-PBLang Universal Human + AI Multimodal Perception,
-// Weights Programming & Dataset Organize/Labeling MCP Tools (pb-mcp-server v0.7.0):
-//   1. `perception_nd_heatmap_analyze`
-//   2. `perception_signal_audio_analyze`
-//   3. `perception_video_motion_audit`
+// Weights Programming & Dataset Organize/Labeling MCP Tools (pb-mcp-server v0.8.0 — v5.6.0 algorithms):
+//   1. `perception_nd_heatmap_analyze` (gaussian_blur, sobel_edges, connected_components, colorblind_wcag, touch_targets)
+//   2. `perception_signal_audio_analyze` (DFT, Cooley-Tukey Radix-2 FFT + Hann/Hamming, STFT spectrogram + onsets)
+//   3. `perception_video_motion_audit` (motion heatmap, freeze/stutter/tearing + 2D SAD block-matching optical_flow)
 //   4. `perception_ui_code_spatial_map`
-//   5. `ai_weights_program`
-//   6. `ai_dataset_organize_label`
+//   5. `ai_weights_program` (inspect, patch_neuron, prune_magnitude, quantize_int8/int4_group/fp8_e4m3, prune_nm_structured, wanda_saliency, svd_power_iter, lora_merge/unmerge, diff)
+//   6. `ai_dataset_organize_label` (taxonomy, annotate, auto_label, auto_organize, audit_quality, active_learning_select, annotator_agreement, export_jsonl/coco_json/yolo_lines)
 
 let SEC = import("src/security.sapp");
 let JSON = import("stdlib:json.sapp");
@@ -16,6 +16,7 @@ let PI = 3.141592653589793;
 let HALF_PI = 1.5707963267948966;
 let TWO_PI = 6.283185307179586;
 let LN_10 = 2.302585092994046;
+let LN_2 = 0.6931471805599453;
 
 let TOOL_ND_HEATMAP = "perception_nd_heatmap_analyze";
 let TOOL_SIGNAL_AUDIO = "perception_signal_audio_analyze";
@@ -319,10 +320,464 @@ fn _deterministic_hash_int(text) {
 
 // ── 1. `perception_nd_heatmap_analyze` ───────────────────────────────────────
 
+let VALID_ND_HEATMAP_MODES = [
+    "gaussian_blur", "sobel_edges", "connected_components", "colorblind_wcag", "touch_targets"
+];
+
+fn _clamp_int(v, lo, hi) {
+    if v < lo { return lo; }
+    if v > hi { return hi; }
+    return v;
+}
+
+fn _srgb_linear_to_255(lin) {
+    let c = _clamp_num(lin, 0.0, 1.0);
+    let s = if c <= 0.0031308 { 12.92 * c } else { 1.055 * num_pow(c, 1.0 / 2.4) - 0.055 };
+    return num_round(_clamp_num(s * 255.0, 0.0, 255.0));
+}
+
+fn _cvd_simulate_linear(rgb255, cvd_type) {
+    let r = _srgb_channel_linear(rgb255[0]);
+    let g = _srgb_channel_linear(rgb255[1]);
+    let b = _srgb_channel_linear(rgb255[2]);
+    let sr = r;
+    let sg = g;
+    let sb = b;
+    if cvd_type == "protanopia" {
+        sr = 0.152286 * r + 1.052583 * g - 0.204868 * b;
+        sg = 0.114503 * r + 0.786281 * g + 0.099216 * b;
+        sb = -0.003882 * r - 0.048116 * g + 1.051998 * b;
+    } elif cvd_type == "deuteranopia" {
+        sr = 0.367322 * r + 0.860646 * g - 0.227968 * b;
+        sg = 0.280085 * r + 0.672501 * g + 0.047413 * b;
+        sb = -0.011820 * r + 0.042940 * g + 0.968881 * b;
+    } elif cvd_type == "tritanopia" {
+        sr = 1.255528 * r - 0.076749 * g - 0.178779 * b;
+        sg = -0.078411 * r + 0.930809 * g + 0.147602 * b;
+        sb = 0.004733 * r + 0.691367 * g + 0.303900 * b;
+    }
+    sr = _clamp_num(sr, 0.0, 1.0);
+    sg = _clamp_num(sg, 0.0, 1.0);
+    sb = _clamp_num(sb, 0.0, 1.0);
+    return map{
+        lum: 0.2126 * sr + 0.7152 * sg + 0.0722 * sb,
+        rgb: [_srgb_linear_to_255(sr), _srgb_linear_to_255(sg), _srgb_linear_to_255(sb)]
+    };
+}
+
+fn _gaussian_blur_2d(vals, rows, cols, sigma, radius, ramp) {
+    let ksize = 2 * radius + 1;
+    let kernel = [];
+    let ksum = 0.0;
+    let two_s2 = 2.0 * sigma * sigma;
+    let d = -radius;
+    while d <= radius {
+        let w = num_exp(-(d * d) / two_s2);
+        kernel[len(kernel)] = w;
+        ksum = ksum + w;
+        d = d + 1;
+    }
+    let k_norm = [];
+    let ki = 0;
+    while ki < ksize {
+        kernel[ki] = kernel[ki] / ksum;
+        k_norm[ki] = _round_dp(kernel[ki], 6);
+        ki = ki + 1;
+    }
+    // Separable horizontal pass.
+    let horiz = [];
+    let r = 0;
+    while r < rows {
+        let c = 0;
+        while c < cols {
+            let acc = 0.0;
+            let t = -radius;
+            while t <= radius {
+                let cc = _clamp_int(c + t, 0, cols - 1);
+                acc = acc + vals[r * cols + cc] * kernel[t + radius];
+                t = t + 1;
+            }
+            horiz[r * cols + c] = acc;
+            c = c + 1;
+        }
+        r = r + 1;
+    }
+    // Separable vertical pass.
+    let blurred = [];
+    r = 0;
+    while r < rows {
+        let c = 0;
+        while c < cols {
+            let acc = 0.0;
+            let t = -radius;
+            while t <= radius {
+                let rr = _clamp_int(r + t, 0, rows - 1);
+                acc = acc + horiz[rr * cols + c] * kernel[t + radius];
+                t = t + 1;
+            }
+            blurred[r * cols + c] = _round_dp(acc, 6);
+            c = c + 1;
+        }
+        r = r + 1;
+    }
+    let norm_b = _normalize_vec(blurred);
+    return map{
+        rows: rows,
+        cols: cols,
+        sigma: _round_dp(sigma, 4),
+        radius: radius,
+        kernel_1d: k_norm,
+        values: blurred,
+        stats: _stats_vec(blurred),
+        ascii_lines: _render_ascii_grid(norm_b, rows, cols, ramp)
+    };
+}
+
+fn _sobel_edges_2d(vals, rows, cols, threshold, ramp) {
+    let gx_arr = [];
+    let gy_arr = [];
+    let mags = [];
+    let max_g = 0.0;
+    let sum_g = 0.0;
+    let peak_r = 0;
+    let peak_c = 0;
+    let peak_gx = 0.0;
+    let peak_gy = 0.0;
+
+    let r = 0;
+    while r < rows {
+        let r0 = _clamp_int(r - 1, 0, rows - 1);
+        let r1 = r;
+        let r2 = _clamp_int(r + 1, 0, rows - 1);
+        let c = 0;
+        while c < cols {
+            let c0 = _clamp_int(c - 1, 0, cols - 1);
+            let c1 = c;
+            let c2 = _clamp_int(c + 1, 0, cols - 1);
+
+            let p00 = vals[r0 * cols + c0];
+            let p01 = vals[r0 * cols + c1];
+            let p02 = vals[r0 * cols + c2];
+            let p10 = vals[r1 * cols + c0];
+            let p12 = vals[r1 * cols + c2];
+            let p20 = vals[r2 * cols + c0];
+            let p21 = vals[r2 * cols + c1];
+            let p22 = vals[r2 * cols + c2];
+
+            let gx = -p00 + p02 - 2.0 * p10 + 2.0 * p12 - p20 + p22;
+            let gy = -p00 - 2.0 * p01 - p02 + p20 + 2.0 * p21 + p22;
+            let mag = num_sqrt(gx * gx + gy * gy);
+
+            let idx = r * cols + c;
+            gx_arr[idx] = _round_dp(gx, 6);
+            gy_arr[idx] = _round_dp(gy, 6);
+            mags[idx] = _round_dp(mag, 6);
+            sum_g = sum_g + mag;
+            if mag > max_g {
+                max_g = mag;
+                peak_r = r;
+                peak_c = c;
+                peak_gx = gx;
+                peak_gy = gy;
+            }
+            c = c + 1;
+        }
+        r = r + 1;
+    }
+
+    let norm_mags = _normalize_vec(mags);
+    let edge_count = 0;
+    let i = 0;
+    while i < len(norm_mags) {
+        if mags[i] > 0.000001 and norm_mags[i] >= threshold {
+            edge_count = edge_count + 1;
+        }
+        i = i + 1;
+    }
+    let total = rows * cols;
+    return map{
+        rows: rows,
+        cols: cols,
+        magnitudes: mags,
+        normalized_magnitudes: norm_mags,
+        gx: gx_arr,
+        gy: gy_arr,
+        max_gradient: _round_dp(max_g, 6),
+        mean_gradient: _round_dp(if total > 0 { sum_g / total } else { 0.0 }, 6),
+        edge_pixel_count: edge_count,
+        peak_edge: map{
+            row: peak_r,
+            col: peak_c,
+            magnitude: _round_dp(max_g, 6),
+            gx: _round_dp(peak_gx, 6),
+            gy: _round_dp(peak_gy, 6)
+        },
+        ascii_lines: _render_ascii_grid(norm_mags, rows, cols, ramp)
+    };
+}
+
+fn _connected_components_2d(raw_vals, norm_vals, rows, cols, cc_th, connectivity) {
+    let total = rows * cols;
+    let labels = [];
+    let i = 0;
+    while i < total {
+        labels[i] = 0;
+        i = i + 1;
+    }
+    let drs = [-1, 1, 0, 0];
+    let dcs = [0, 0, -1, 1];
+    if connectivity == 8 {
+        drs = [-1, 1, 0, 0, -1, -1, 1, 1];
+        dcs = [0, 0, -1, 1, -1, 1, -1, 1];
+    }
+
+    let comps = [];
+    let next_id = 1;
+    let fg_pixels = 0;
+    let r = 0;
+    while r < rows {
+        let c = 0;
+        while c < cols {
+            let start_idx = r * cols + c;
+            if labels[start_idx] == 0 and norm_vals[start_idx] >= cc_th {
+                let cid = next_id;
+                next_id = next_id + 1;
+                labels[start_idx] = cid;
+                let q_r = [r];
+                let q_c = [c];
+                let head = 0;
+
+                let cnt = 0;
+                let min_r = r;
+                let max_r = r;
+                let min_c = c;
+                let max_c = c;
+                let sum_r = 0.0;
+                let sum_c = 0.0;
+                let sum_v = 0.0;
+                let max_v = raw_vals[start_idx];
+
+                while head < len(q_r) {
+                    let cr = q_r[head];
+                    let cc = q_c[head];
+                    head = head + 1;
+                    let cidx = cr * cols + cc;
+                    let cv = raw_vals[cidx];
+
+                    cnt = cnt + 1;
+                    fg_pixels = fg_pixels + 1;
+                    if cr < min_r { min_r = cr; }
+                    if cr > max_r { max_r = cr; }
+                    if cc < min_c { min_c = cc; }
+                    if cc > max_c { max_c = cc; }
+                    sum_r = sum_r + cr;
+                    sum_c = sum_c + cc;
+                    sum_v = sum_v + cv;
+                    if cv > max_v { max_v = cv; }
+
+                    let ni = 0;
+                    while ni < len(drs) {
+                        let nr = cr + drs[ni];
+                        let nc = cc + dcs[ni];
+                        if nr >= 0 and nr < rows and nc >= 0 and nc < cols {
+                            let nidx = nr * cols + nc;
+                            if labels[nidx] == 0 and norm_vals[nidx] >= cc_th {
+                                labels[nidx] = cid;
+                                q_r[len(q_r)] = nr;
+                                q_c[len(q_c)] = nc;
+                            }
+                        }
+                        ni = ni + 1;
+                    }
+                }
+                comps[len(comps)] = map{
+                    id: cid,
+                    pixel_count: cnt,
+                    bbox: map{ x: min_c, y: min_r, w: max_c - min_c + 1, h: max_r - min_r + 1 },
+                    centroid: map{ x: _round_dp(sum_c / cnt, 4), y: _round_dp(sum_r / cnt, 4) },
+                    max_value: _round_dp(max_v, 6),
+                    mean_value: _round_dp(sum_v / cnt, 6)
+                };
+            }
+            c = c + 1;
+        }
+        r = r + 1;
+    }
+
+    let sorted_comps = _sort_desc_by_key(comps, "pixel_count");
+    let largest = if len(sorted_comps) > 0 { sorted_comps[0] } else { nil };
+    return map{
+        rows: rows,
+        cols: cols,
+        threshold: _round_dp(cc_th, 6),
+        connectivity: connectivity,
+        component_count: len(sorted_comps),
+        foreground_pixel_count: fg_pixels,
+        largest_component: largest,
+        components: sorted_comps,
+        labels: labels
+    };
+}
+
+fn _colorblind_wcag_audit(tool_name, wcag_raw) {
+    if wcag_raw == nil or type(wcag_raw) != "array" or len(wcag_raw) == 0 or len(wcag_raw) > 128 {
+        throw tool_name + ": colorblind_wcag mode requires non-empty 'wcag_pairs' (max 128)";
+    }
+    let cvd_types = ["protanopia", "deuteranopia", "tritanopia"];
+    let fail_counts = map{ protanopia: 0, deuteranopia: 0, tritanopia: 0 };
+    let pairs_out = [];
+    let all_pass_cvd = true;
+
+    let wi = 0;
+    while wi < len(wcag_raw) {
+        let pair = wcag_raw[wi];
+        if type(pair) != "map" {
+            throw tool_name + ": wcag_pairs[" + str(wi) + "] must be an object";
+        }
+        let fg = _validate_num_array(tool_name, "wcag_pairs.fg", _opt(pair, "fg", nil), 3, 3);
+        let bg = _validate_num_array(tool_name, "wcag_pairs.bg", _opt(pair, "bg", nil), 3, 3);
+        let l_fg = _wcag_rel_luminance(fg);
+        let l_bg = _wcag_rel_luminance(bg);
+        let n_hi = if l_fg >= l_bg { l_fg } else { l_bg };
+        let n_lo = if l_fg < l_bg { l_fg } else { l_bg };
+        let norm_ratio = (n_hi + 0.05) / (n_lo + 0.05);
+
+        let rec = map{
+            name: str(_opt(pair, "name", "pair_" + str(wi))),
+            normal_contrast_ratio: _round_dp(norm_ratio, 4)
+        };
+        let worst_ratio = 999.0;
+        let worst_type = "protanopia";
+        let pair_all_aa = true;
+
+        let ci = 0;
+        while ci < len(cvd_types) {
+            let ct = cvd_types[ci];
+            let s_fg = _cvd_simulate_linear(fg, ct);
+            let s_bg = _cvd_simulate_linear(bg, ct);
+            let hi_l = if s_fg.lum >= s_bg.lum { s_fg.lum } else { s_bg.lum };
+            let lo_l = if s_fg.lum < s_bg.lum { s_fg.lum } else { s_bg.lum };
+            let ratio = (hi_l + 0.05) / (lo_l + 0.05);
+            let aa_norm = ratio >= 4.5;
+            if not aa_norm {
+                fail_counts[ct] = fail_counts[ct] + 1;
+                pair_all_aa = false;
+                all_pass_cvd = false;
+            }
+            if ratio < worst_ratio {
+                worst_ratio = ratio;
+                worst_type = ct;
+            }
+            rec[ct] = map{
+                fg_sim: s_fg.rgb,
+                bg_sim: s_bg.rgb,
+                contrast_ratio: _round_dp(ratio, 4),
+                pass_aa_normal: aa_norm,
+                pass_aa_large: ratio >= 3.0,
+                pass_aaa_normal: ratio >= 7.0,
+                pass_aaa_large: ratio >= 4.5
+            };
+            ci = ci + 1;
+        }
+        rec["worst_cvd_type"] = worst_type;
+        rec["min_cvd_contrast_ratio"] = _round_dp(worst_ratio, 4);
+        rec["all_cvd_pass_aa_normal"] = pair_all_aa;
+        pairs_out[len(pairs_out)] = rec;
+        wi = wi + 1;
+    }
+
+    return map{
+        pair_count: len(pairs_out),
+        all_cvd_pass_aa_normal: all_pass_cvd,
+        failing_protanopia_count: fail_counts.protanopia,
+        failing_deuteranopia_count: fail_counts.deuteranopia,
+        failing_tritanopia_count: fail_counts.tritanopia,
+        pairs: pairs_out
+    };
+}
+
+fn _touch_targets_audit(parsed_boxes, min_target_px, min_spacing_px) {
+    let targets = [];
+    let undersized = [];
+    let pass_cnt = 0;
+    let wcag24_fail = 0;
+
+    let i = 0;
+    while i < len(parsed_boxes) {
+        let b = parsed_boxes[i];
+        let ok_target = b.w >= min_target_px and b.h >= min_target_px;
+        let ok_wcag24 = b.w >= 24.0 and b.h >= 24.0;
+        let def_w = if b.w < min_target_px { min_target_px - b.w } else { 0.0 };
+        let def_h = if b.h < min_target_px { min_target_px - b.h } else { 0.0 };
+        if ok_target { pass_cnt = pass_cnt + 1; }
+        if not ok_wcag24 { wcag24_fail = wcag24_fail + 1; }
+        let rec = map{
+            id: b.id,
+            w: _round_dp(b.w, 4),
+            h: _round_dp(b.h, 4),
+            min_dimension_px: _round_dp(if b.w < b.h { b.w } else { b.h }, 4),
+            pass_target_size: ok_target,
+            pass_wcag_aa_24px: ok_wcag24,
+            deficit_w_px: _round_dp(def_w, 4),
+            deficit_h_px: _round_dp(def_h, 4)
+        };
+        targets[len(targets)] = rec;
+        if not ok_target { undersized[len(undersized)] = rec; }
+        i = i + 1;
+    }
+
+    let crowded = [];
+    let a = 0;
+    while a < len(parsed_boxes) {
+        let b = a + 1;
+        while b < len(parsed_boxes) {
+            let ba = parsed_boxes[a];
+            let bb = parsed_boxes[b];
+            let dx1 = ba.x - (bb.x + bb.w);
+            let dx2 = bb.x - (ba.x + ba.w);
+            let gx = if dx1 > dx2 { dx1 } else { dx2 };
+            if gx < 0.0 { gx = 0.0; }
+            let dy1 = ba.y - (bb.y + bb.h);
+            let dy2 = bb.y - (ba.y + ba.h);
+            let gy = if dy1 > dy2 { dy1 } else { dy2 };
+            if gy < 0.0 { gy = 0.0; }
+            let gap = num_sqrt(gx * gx + gy * gy);
+            if gap < min_spacing_px {
+                crowded[len(crowded)] = map{
+                    box_a: ba.id,
+                    box_b: bb.id,
+                    gap_px: _round_dp(gap, 4),
+                    required_spacing_px: _round_dp(min_spacing_px, 4),
+                    horizontal_gap_px: _round_dp(gx, 4),
+                    vertical_gap_px: _round_dp(gy, 4)
+                };
+            }
+            b = b + 1;
+        }
+        a = a + 1;
+    }
+
+    return map{
+        box_count: len(parsed_boxes),
+        min_target_px: _round_dp(min_target_px, 4),
+        min_spacing_px: _round_dp(min_spacing_px, 4),
+        passing_count: pass_cnt,
+        undersized_count: len(undersized),
+        wcag_aa_24px_failing_count: wcag24_fail,
+        crowded_pair_count: len(crowded),
+        all_pass: len(undersized) == 0 and len(crowded) == 0,
+        undersized_targets: undersized,
+        crowded_pairs: crowded,
+        targets: targets
+    };
+}
+
 fn handle_perception_nd_heatmap_analyze(args) {
     _check_allowed_keys(TOOL_ND_HEATMAP, args, [
         "values", "shape", "baseline", "top_k", "threshold",
-        "wcag_pairs", "ui_boxes", "viewport", "ascii_ramp"
+        "wcag_pairs", "ui_boxes", "viewport", "ascii_ramp",
+        "mode", "modes", "blur_sigma", "blur_radius",
+        "cc_threshold", "connectivity", "min_touch_target_px", "min_touch_spacing_px"
     ]);
     let vals = _validate_num_array(TOOL_ND_HEATMAP, "values", _opt(args, "values", nil), 1, 65536);
     let shape = _validate_shape(TOOL_ND_HEATMAP, _opt(args, "shape", nil), len(vals));
@@ -337,6 +792,34 @@ fn handle_perception_nd_heatmap_analyze(args) {
     let ramp = str(_opt(args, "ascii_ramp", " .:-=+*#%@"));
     if len(ramp) < 2 or len(ramp) > 64 {
         throw TOOL_ND_HEATMAP + ": 'ascii_ramp' must have length 2..64";
+    }
+
+    // Parse optional v0.8.0 modes (single `mode` or array `modes`).
+    let active_modes = [];
+    let single_mode = _opt(args, "mode", nil);
+    if single_mode != nil {
+        let sm = str(single_mode);
+        if not _arr_contains_str(VALID_ND_HEATMAP_MODES, sm) {
+            throw TOOL_ND_HEATMAP + ": unsupported mode '" + sm + "'";
+        }
+        active_modes[len(active_modes)] = sm;
+    }
+    let modes_raw = _opt(args, "modes", nil);
+    if modes_raw != nil {
+        if type(modes_raw) != "array" or len(modes_raw) > 16 {
+            throw TOOL_ND_HEATMAP + ": 'modes' must be an array of valid mode strings";
+        }
+        let mi = 0;
+        while mi < len(modes_raw) {
+            let ms = str(modes_raw[mi]);
+            if not _arr_contains_str(VALID_ND_HEATMAP_MODES, ms) {
+                throw TOOL_ND_HEATMAP + ": unsupported mode '" + ms + "'";
+            }
+            if not _arr_contains_str(active_modes, ms) {
+                active_modes[len(active_modes)] = ms;
+            }
+            mi = mi + 1;
+        }
     }
 
     let stats = _stats_vec(vals);
@@ -475,6 +958,7 @@ fn handle_perception_nd_heatmap_analyze(args) {
 
     // Optional UI bounding-box overlap & viewport clipping audit.
     let ui_layout_audit = nil;
+    let parsed_boxes = nil;
     let boxes_raw = _opt(args, "ui_boxes", nil);
     if boxes_raw != nil {
         if type(boxes_raw) != "array" or len(boxes_raw) > 256 {
@@ -491,7 +975,7 @@ fn handle_perception_nd_heatmap_analyze(args) {
                 throw TOOL_ND_HEATMAP + ": 'viewport' width and height must be positive numbers";
             }
         }
-        let parsed_boxes = [];
+        parsed_boxes = [];
         let clippings = [];
         let bi = 0;
         while bi < len(boxes_raw) {
@@ -577,13 +1061,68 @@ fn handle_perception_nd_heatmap_analyze(args) {
         vis_rows = shape[len(shape) - 2];
     }
     let slice_len = vis_rows * vis_cols;
+    let slice_vals = [];
     let slice_norm = [];
     let si = 0;
     while si < slice_len and si < len(norm) {
+        slice_vals[si] = vals[si];
         slice_norm[si] = norm[si];
         si = si + 1;
     }
     let ascii_lines = _render_ascii_grid(slice_norm, vis_rows, vis_cols, ramp);
+
+    // Optional v0.8.0 modes: gaussian_blur, sobel_edges, connected_components, colorblind_wcag, touch_targets.
+    let gaussian_blur_res = nil;
+    if _arr_contains_str(active_modes, "gaussian_blur") {
+        let sigma = _opt(args, "blur_sigma", 1.0);
+        if not _is_finite_num(sigma) or sigma < 0.1 or sigma > 10.0 {
+            throw TOOL_ND_HEATMAP + ": 'blur_sigma' must be in [0.1, 10.0]";
+        }
+        let radius = _opt(args, "blur_radius", 1);
+        if not _is_int(radius) or radius < 1 or radius > 5 {
+            throw TOOL_ND_HEATMAP + ": 'blur_radius' must be an integer in 1..5";
+        }
+        gaussian_blur_res = _gaussian_blur_2d(slice_vals, vis_rows, vis_cols, sigma, radius, ramp);
+    }
+
+    let sobel_edges_res = nil;
+    if _arr_contains_str(active_modes, "sobel_edges") {
+        sobel_edges_res = _sobel_edges_2d(slice_vals, vis_rows, vis_cols, threshold, ramp);
+    }
+
+    let cc_res = nil;
+    if _arr_contains_str(active_modes, "connected_components") {
+        let cc_th = _opt(args, "cc_threshold", threshold);
+        if not _is_finite_num(cc_th) or cc_th < 0.0 or cc_th > 1.0 {
+            throw TOOL_ND_HEATMAP + ": 'cc_threshold' must be in [0.0, 1.0]";
+        }
+        let conn = _opt(args, "connectivity", 4);
+        if conn != 4 and conn != 8 {
+            throw TOOL_ND_HEATMAP + ": 'connectivity' must be 4 or 8";
+        }
+        cc_res = _connected_components_2d(slice_vals, slice_norm, vis_rows, vis_cols, cc_th, conn);
+    }
+
+    let cvd_wcag_res = nil;
+    if _arr_contains_str(active_modes, "colorblind_wcag") {
+        cvd_wcag_res = _colorblind_wcag_audit(TOOL_ND_HEATMAP, wcag_raw);
+    }
+
+    let touch_targets_res = nil;
+    if _arr_contains_str(active_modes, "touch_targets") {
+        if parsed_boxes == nil or len(parsed_boxes) == 0 {
+            throw TOOL_ND_HEATMAP + ": touch_targets mode requires non-empty 'ui_boxes'";
+        }
+        let min_t = _opt(args, "min_touch_target_px", 44.0);
+        if not _is_finite_num(min_t) or min_t <= 0.0 or min_t > 512.0 {
+            throw TOOL_ND_HEATMAP + ": 'min_touch_target_px' must be in (0, 512]";
+        }
+        let min_sp = _opt(args, "min_touch_spacing_px", 8.0);
+        if not _is_finite_num(min_sp) or min_sp < 0.0 or min_sp > 256.0 {
+            throw TOOL_ND_HEATMAP + ": 'min_touch_spacing_px' must be in [0, 256]";
+        }
+        touch_targets_res = _touch_targets_audit(parsed_boxes, min_t, min_sp);
+    }
 
     let out = map{
         ok: true,
@@ -591,6 +1130,7 @@ fn handle_perception_nd_heatmap_analyze(args) {
         shape: shape,
         ndim: len(shape),
         total_elements: len(vals),
+        active_modes: active_modes,
         stats: stats,
         normalized_heatmap: norm,
         hotspot_threshold: threshold,
@@ -599,6 +1139,11 @@ fn handle_perception_nd_heatmap_analyze(args) {
         baseline_diff: baseline_diff,
         wcag_audit: wcag_audit,
         ui_layout_audit: ui_layout_audit,
+        gaussian_blur: gaussian_blur_res,
+        sobel_edges: sobel_edges_res,
+        connected_components: cc_res,
+        colorblind_wcag_audit: cvd_wcag_res,
+        touch_targets_audit: touch_targets_res,
         ascii_dimensions: map{ rows: vis_rows, cols: vis_cols },
         ascii_heatmap: ascii_lines,
         ascii_text: str_join(ascii_lines, "\n")
@@ -664,10 +1209,406 @@ fn _detect_spans(samples, sample_rate, is_clip_mode, thresh, min_len) {
     return spans;
 }
 
+let VALID_AUDIO_MODES = ["dft", "fft", "stft_spectrogram", "all"];
+let VALID_AUDIO_WINDOWS = ["rectangular", "hann", "hamming"];
+
+fn _is_pow2(n) {
+    if not _is_int(n) or n < 2 { return false; }
+    let x = n;
+    while x > 1 {
+        let q = num_floor(x / 2);
+        if x - q * 2 != 0 { return false; }
+        x = q;
+    }
+    return true;
+}
+
+fn _next_pow2_clamped(n, max_p) {
+    let p = 4;
+    while p < n and p < max_p {
+        p = p * 2;
+    }
+    return p;
+}
+
+fn _prev_pow2(n) {
+    let p = 4;
+    while p * 2 <= n {
+        p = p * 2;
+    }
+    return p;
+}
+
+fn _bit_reverse(idx, bits) {
+    let rev = 0;
+    let x = idx;
+    let b = 0;
+    while b < bits {
+        let q = num_floor(x / 2);
+        let bit = x - q * 2;
+        rev = rev * 2 + bit;
+        x = q;
+        b = b + 1;
+    }
+    return rev;
+}
+
+fn _window_coeffs(n, win_name) {
+    let ws = [];
+    let sum_w = 0.0;
+    let denom = if n > 1 { n - 1 } else { 1 };
+    let i = 0;
+    while i < n {
+        let w = 1.0;
+        if win_name == "hann" {
+            w = 0.5 * (1.0 - num_cos(TWO_PI * i / denom));
+        } elif win_name == "hamming" {
+            w = 0.54 - 0.46 * num_cos(TWO_PI * i / denom);
+        }
+        ws[i] = w;
+        sum_w = sum_w + w;
+        i = i + 1;
+    }
+    let cg = if n > 0 and sum_w > 0.0000001 { sum_w / n } else { 1.0 };
+    return map{ weights: ws, coherent_gain: cg };
+}
+
+fn _fft_radix2(re_in, im_in) {
+    let n = len(re_in);
+    let bits = num_round(num_ln(n) / LN_2);
+    let re = [];
+    let im = [];
+    let i = 0;
+    while i < n {
+        let r_idx = _bit_reverse(i, bits);
+        re[i] = re_in[r_idx];
+        im[i] = im_in[r_idx];
+        i = i + 1;
+    }
+    let size = 2;
+    while size <= n {
+        let half = num_floor(size / 2);
+        let ang = -TWO_PI / size;
+        let tw_re = [];
+        let tw_im = [];
+        let j = 0;
+        while j < half {
+            let th = ang * j;
+            tw_re[j] = num_cos(th);
+            tw_im[j] = _sin(th);
+            j = j + 1;
+        }
+        let start = 0;
+        while start < n {
+            let k = 0;
+            while k < half {
+                let idx1 = start + k;
+                let idx2 = idx1 + half;
+                let u_re = re[idx1];
+                let u_im = im[idx1];
+                let v_re = re[idx2];
+                let v_im = im[idx2];
+                let t_re = tw_re[k] * v_re - tw_im[k] * v_im;
+                let t_im = tw_re[k] * v_im + tw_im[k] * v_re;
+                re[idx1] = u_re + t_re;
+                im[idx1] = u_im + t_im;
+                re[idx2] = u_re - t_re;
+                im[idx2] = u_im - t_im;
+                k = k + 1;
+            }
+            start = start + size;
+        }
+        size = size * 2;
+    }
+    return map{ re: re, im: im };
+}
+
+fn _make_band_defs() {
+    return [
+        map{ name: "sub_bass", min_hz: 20.0, max_hz: 60.0, energy: 0.0 },
+        map{ name: "bass", min_hz: 60.0, max_hz: 250.0, energy: 0.0 },
+        map{ name: "low_mid", min_hz: 250.0, max_hz: 500.0, energy: 0.0 },
+        map{ name: "mid", min_hz: 500.0, max_hz: 2000.0, energy: 0.0 },
+        map{ name: "upper_mid", min_hz: 2000.0, max_hz: 4000.0, energy: 0.0 },
+        map{ name: "presence", min_hz: 4000.0, max_hz: 6000.0, energy: 0.0 },
+        map{ name: "brilliance", min_hz: 6000.0, max_hz: 20000.0, energy: 0.0 }
+    ];
+}
+
+fn _finalize_bands_7(band_defs, total_power) {
+    let bands_7 = [];
+    let bj = 0;
+    while bj < len(band_defs) {
+        let bd = band_defs[bj];
+        let ratio = if total_power > 0.000000001 { bd.energy / total_power } else { 0.0 };
+        let bdb = if bd.energy > 0.000000001 { 10.0 * _log10(bd.energy) } else { -120.0 };
+        bands_7[len(bands_7)] = map{
+            band: bd.name,
+            min_hz: bd.min_hz,
+            max_hz: bd.max_hz,
+            energy: _round_dp(bd.energy, 6),
+            energy_ratio: _round_dp(ratio, 6),
+            db: _round_dp(bdb, 3)
+        };
+        bj = bj + 1;
+    }
+    return bands_7;
+}
+
+fn _compute_fft_spectrum(samples, dc_offset, sample_rate, fft_n, win_name, top_peaks) {
+    let n = len(samples);
+    let win_len = if n < fft_n { n } else { fft_n };
+    let win = _window_coeffs(win_len, win_name);
+    let re_in = [];
+    let im_in = [];
+    let i = 0;
+    while i < fft_n {
+        if i < win_len {
+            re_in[i] = (samples[i] - dc_offset) * win.weights[i];
+        } else {
+            re_in[i] = 0.0;
+        }
+        im_in[i] = 0.0;
+        i = i + 1;
+    }
+    let spec = _fft_radix2(re_in, im_in);
+    let half_n = num_floor(fft_n / 2);
+    let band_defs = _make_band_defs();
+    let bins = [];
+    let total_power = 0.0;
+    let sum_mag = 0.0;
+    let sum_freq_mag = 0.0;
+    let sum_log_pow = 0.0;
+    let pos_bins = 0;
+    let norm_denom = win_len * win.coherent_gain;
+    if norm_denom <= 0.0000001 { norm_denom = fft_n + 0.0; }
+
+    let k = 1;
+    while k <= half_n {
+        let r = spec.re[k];
+        let im = spec.im[k];
+        let scale = if k == half_n { 1.0 / norm_denom } else { 2.0 / norm_denom };
+        let mag = num_sqrt(r * r + im * im) * scale;
+        let power = mag * mag;
+        let freq_hz = k * sample_rate / fft_n;
+        let mag_db = if mag > 0.000001 { 20.0 * _log10(mag) } else { -120.0 };
+
+        total_power = total_power + power;
+        sum_mag = sum_mag + mag;
+        sum_freq_mag = sum_freq_mag + freq_hz * mag;
+        let safe_p = if power > 0.000000000001 { power } else { 0.000000000001 };
+        sum_log_pow = sum_log_pow + num_ln(safe_p);
+        pos_bins = pos_bins + 1;
+
+        let bi = 0;
+        while bi < len(band_defs) {
+            let bd = band_defs[bi];
+            if freq_hz >= bd.min_hz and freq_hz < bd.max_hz {
+                bd.energy = bd.energy + power;
+            }
+            bi = bi + 1;
+        }
+        bins[len(bins)] = map{
+            bin: k,
+            freq_hz: _round_dp(freq_hz, 3),
+            magnitude: _round_dp(mag, 6),
+            power: _round_dp(power, 6),
+            db: _round_dp(mag_db, 3)
+        };
+        k = k + 1;
+    }
+
+    let centroid = if sum_mag > 0.000000001 { sum_freq_mag / sum_mag } else { 0.0 };
+    let rolloff_85 = 0.0;
+    let target_pow = total_power * 0.85;
+    let cum_pow = 0.0;
+    let ri = 0;
+    while ri < len(bins) {
+        cum_pow = cum_pow + bins[ri].power;
+        if cum_pow >= target_pow and rolloff_85 == 0.0 {
+            rolloff_85 = bins[ri].freq_hz;
+        }
+        ri = ri + 1;
+    }
+    let arith_mean_p = if pos_bins > 0 { total_power / pos_bins } else { 0.0 };
+    let geom_mean_p = if pos_bins > 0 { num_exp(sum_log_pow / pos_bins) } else { 0.0 };
+    let flatness = if arith_mean_p > 0.000000001 { _clamp_num(geom_mean_p / arith_mean_p, 0.0, 1.0) } else { 0.0 };
+
+    let sorted_bins = _sort_desc_by_key(bins, "magnitude");
+    let peaks = [];
+    let pk_lim = if top_peaks < len(sorted_bins) { top_peaks } else { len(sorted_bins) };
+    let pi = 0;
+    while pi < pk_lim {
+        let b = sorted_bins[pi];
+        peaks[len(peaks)] = map{
+            rank: pi + 1,
+            bin: b.bin,
+            freq_hz: b.freq_hz,
+            magnitude: b.magnitude,
+            power: b.power,
+            db: b.db
+        };
+        pi = pi + 1;
+    }
+    let bands_7 = _finalize_bands_7(band_defs, total_power);
+    return map{
+        fft_result: map{
+            algorithm: "cooley_tukey_radix2",
+            complexity: "O(N log N)",
+            fft_size: fft_n,
+            window: win_name,
+            coherent_gain: _round_dp(win.coherent_gain, 6),
+            freq_resolution_hz: _round_dp(sample_rate / fft_n, 4),
+            spectral_centroid_hz: _round_dp(centroid, 3),
+            spectral_rolloff_85_hz: _round_dp(rolloff_85, 3),
+            spectral_flatness: _round_dp(flatness, 6),
+            dominant_peaks: peaks,
+            bins: bins
+        },
+        dominant_peaks: peaks,
+        bands_7: bands_7,
+        total_power: total_power
+    };
+}
+
+fn _compute_stft_spectrogram(samples, sample_rate, win_n, hop_n, win_name, onset_th_opt) {
+    let n = len(samples);
+    let win = _window_coeffs(win_n, win_name);
+    let num_bins = num_floor(win_n / 2) + 1;
+    let norm_denom = win_n * win.coherent_gain;
+    if norm_denom <= 0.0000001 { norm_denom = win_n + 0.0; }
+
+    let freq_bins_hz = [];
+    let fb = 0;
+    while fb < num_bins {
+        freq_bins_hz[fb] = _round_dp(fb * sample_rate / win_n, 3);
+        fb = fb + 1;
+    }
+
+    let frame_starts = [];
+    if n <= win_n {
+        frame_starts[0] = 0;
+    } else {
+        let pos = 0;
+        while pos + win_n <= n and len(frame_starts) < 256 {
+            frame_starts[len(frame_starts)] = pos;
+            pos = pos + hop_n;
+        }
+    }
+
+    let mag_matrix = [];
+    let frame_times_ms = [];
+    let frame_peak_hz = [];
+    let flux_arr = [];
+    let prev_mags = nil;
+    let max_mag_all = 0.0;
+
+    let fi = 0;
+    while fi < len(frame_starts) {
+        let st = frame_starts[fi];
+        let re_in = [];
+        let im_in = [];
+        let i = 0;
+        while i < win_n {
+            let sv = if st + i < n { samples[st + i] } else { 0.0 };
+            re_in[i] = sv * win.weights[i];
+            im_in[i] = 0.0;
+            i = i + 1;
+        }
+        let spec = _fft_radix2(re_in, im_in);
+        let row_mags = [];
+        let best_k = 0;
+        let best_m = -1.0;
+        let flux = 0.0;
+        let k = 0;
+        while k < num_bins {
+            let r = spec.re[k];
+            let im = spec.im[k];
+            let sc = if k == 0 or k == num_bins - 1 { 1.0 / norm_denom } else { 2.0 / norm_denom };
+            let m = num_sqrt(r * r + im * im) * sc;
+            let mr = _round_dp(m, 6);
+            row_mags[k] = mr;
+            if mr > max_mag_all { max_mag_all = mr; }
+            if k > 0 and mr > best_m { best_m = mr; best_k = k; }
+            if prev_mags != nil and k > 0 {
+                let d = m - prev_mags[k];
+                if d > 0.0 { flux = flux + d; }
+            }
+            k = k + 1;
+        }
+        mag_matrix[fi] = row_mags;
+        frame_times_ms[fi] = _round_dp(st * 1000.0 / sample_rate, 3);
+        frame_peak_hz[fi] = freq_bins_hz[best_k];
+        flux_arr[fi] = _round_dp(flux, 6);
+        prev_mags = row_mags;
+        fi = fi + 1;
+    }
+
+    let flux_stats = _stats_vec(flux_arr);
+    let eff_onset_th = if onset_th_opt != nil {
+        onset_th_opt + 0.0
+    } else {
+        let adaptive = flux_stats.mean + 1.0 * flux_stats.std;
+        if adaptive < 0.05 { 0.05 } else { adaptive }
+    };
+
+    let onsets = [];
+    let oi = 1;
+    while oi < len(flux_arr) {
+        let cur_f = flux_arr[oi];
+        let prev_f = flux_arr[oi - 1];
+        let next_f = if oi + 1 < len(flux_arr) { flux_arr[oi + 1] } else { 0.0 };
+        if cur_f >= eff_onset_th and cur_f > prev_f and cur_f >= next_f {
+            onsets[len(onsets)] = map{
+                frame_index: oi,
+                sample_offset: frame_starts[oi],
+                time_ms: frame_times_ms[oi],
+                flux: cur_f,
+                peak_freq_hz: frame_peak_hz[oi]
+            };
+        }
+        oi = oi + 1;
+    }
+
+    // Render ASCII spectrogram: rows = frequency bins (top = highest freq, bottom = DC), cols = time frames.
+    let n_frames = len(mag_matrix);
+    let flat_spec = [];
+    let br = num_bins - 1;
+    while br >= 0 {
+        let fc = 0;
+        while fc < n_frames {
+            let v = mag_matrix[fc][br];
+            let nv = if max_mag_all > 0.0000001 { v / max_mag_all } else { 0.0 };
+            flat_spec[len(flat_spec)] = nv;
+            fc = fc + 1;
+        }
+        br = br - 1;
+    }
+    let ascii_lines = _render_ascii_grid(flat_spec, num_bins, n_frames, " .:-=+*#%@");
+
+    return map{
+        window_size: win_n,
+        hop_size: hop_n,
+        window: win_name,
+        frame_count: n_frames,
+        freq_bin_count: num_bins,
+        freq_bins_hz: freq_bins_hz,
+        frame_times_ms: frame_times_ms,
+        magnitude_matrix: mag_matrix,
+        spectral_flux: flux_arr,
+        onset_threshold: _round_dp(eff_onset_th, 6),
+        onset_count: len(onsets),
+        onset_frames: onsets,
+        ascii_spectrogram: ascii_lines,
+        ascii_text: str_join(ascii_lines, "\n")
+    };
+}
+
 fn handle_perception_signal_audio_analyze(args) {
     _check_allowed_keys(TOOL_SIGNAL_AUDIO, args, [
         "samples", "sample_rate", "top_peaks", "clip_threshold",
-        "silence_threshold", "min_span_samples", "max_dft_bins"
+        "silence_threshold", "min_span_samples", "max_dft_bins",
+        "mode", "window", "fft_size", "stft_window_size", "stft_hop_size", "onset_threshold"
     ]);
     let samples = _validate_num_array(TOOL_SIGNAL_AUDIO, "samples", _opt(args, "samples", nil), 4, 8192);
     let sample_rate = _opt(args, "sample_rate", 8000.0);
@@ -693,6 +1634,15 @@ fn handle_perception_signal_audio_analyze(args) {
     let max_dft = _opt(args, "max_dft_bins", 256);
     if not _is_int(max_dft) or max_dft < 4 or max_dft > 1024 {
         throw TOOL_SIGNAL_AUDIO + ": 'max_dft_bins' must be an integer in 4..1024";
+    }
+    let mode = str(_opt(args, "mode", "dft"));
+    if not _arr_contains_str(VALID_AUDIO_MODES, mode) {
+        throw TOOL_SIGNAL_AUDIO + ": unsupported mode '" + mode + "'";
+    }
+    let default_win = if mode == "dft" { "rectangular" } else { "hann" };
+    let win_name = str(_opt(args, "window", default_win));
+    if not _arr_contains_str(VALID_AUDIO_WINDOWS, win_name) {
+        throw TOOL_SIGNAL_AUDIO + ": unsupported window '" + win_name + "'";
     }
 
     let n = len(samples);
@@ -722,94 +1672,112 @@ fn handle_perception_signal_audio_analyze(args) {
     let crest_factor = if rms > 0.000001 { peak / rms } else { 0.0 };
     let crest_db = if crest_factor > 0.000001 { 20.0 * _log10(crest_factor) } else { 0.0 };
 
-    // Pure-PBLang DFT over N = min(n, max_dft) samples (DC-centered for clean spectral peaks).
     let dft_n = if n < max_dft { n } else { max_dft };
-    let half_n = num_floor(dft_n / 2);
-    let bins = [];
-    let total_power = 0.0;
-
-    // 7 standard acoustic frequency bands (Hz).
-    let band_defs = [
-        map{ name: "sub_bass", min_hz: 20.0, max_hz: 60.0, energy: 0.0 },
-        map{ name: "bass", min_hz: 60.0, max_hz: 250.0, energy: 0.0 },
-        map{ name: "low_mid", min_hz: 250.0, max_hz: 500.0, energy: 0.0 },
-        map{ name: "mid", min_hz: 500.0, max_hz: 2000.0, energy: 0.0 },
-        map{ name: "upper_mid", min_hz: 2000.0, max_hz: 4000.0, energy: 0.0 },
-        map{ name: "presence", min_hz: 4000.0, max_hz: 6000.0, energy: 0.0 },
-        map{ name: "brilliance", min_hz: 6000.0, max_hz: 20000.0, energy: 0.0 }
-    ];
-
-    let k = 0;
-    while k <= half_n {
-        let re = 0.0;
-        let im = 0.0;
-        let angle_step = TWO_PI * k / dft_n;
-        let m = 0;
-        while m < dft_n {
-            let x = samples[m] - dc_offset;
-            let theta = angle_step * m;
-            re = re + x * num_cos(theta);
-            im = im - x * _sin(theta);
-            m = m + 1;
-        }
-        let scale = if k == 0 or (k == half_n and dft_n == half_n * 2) { 1.0 / dft_n } else { 2.0 / dft_n };
-        let mag = num_sqrt(re * re + im * im) * scale;
-        let power = mag * mag;
-        let freq_hz = k * sample_rate / dft_n;
-        let mag_db = if mag > 0.000001 { 20.0 * _log10(mag) } else { -120.0 };
-        if k > 0 {
-            total_power = total_power + power;
-            let bi = 0;
-            while bi < len(band_defs) {
-                let bd = band_defs[bi];
-                if freq_hz >= bd.min_hz and freq_hz < bd.max_hz {
-                    bd.energy = bd.energy + power;
-                }
-                bi = bi + 1;
-            }
-            bins[len(bins)] = map{
-                bin: k,
-                freq_hz: _round_dp(freq_hz, 3),
-                magnitude: _round_dp(mag, 6),
-                power: _round_dp(power, 6),
-                db: _round_dp(mag_db, 3)
-            };
-        }
-        k = k + 1;
-    }
-
-    let sorted_bins = _sort_desc_by_key(bins, "magnitude");
     let peaks = [];
-    let pk_lim = if top_peaks < len(sorted_bins) { top_peaks } else { len(sorted_bins) };
-    let pi = 0;
-    while pi < pk_lim {
-        let b = sorted_bins[pi];
-        peaks[len(peaks)] = map{
-            rank: pi + 1,
-            bin: b.bin,
-            freq_hz: b.freq_hz,
-            magnitude: b.magnitude,
-            power: b.power,
-            db: b.db
-        };
-        pi = pi + 1;
-    }
-
     let bands_7 = [];
-    let bj = 0;
-    while bj < len(band_defs) {
-        let bd = band_defs[bj];
-        let ratio = if total_power > 0.000000001 { bd.energy / total_power } else { 0.0 };
-        let bdb = if bd.energy > 0.000000001 { 10.0 * _log10(bd.energy) } else { -120.0 };
-        bands_7[len(bands_7)] = map{
-            band: bd.name,
-            min_hz: bd.min_hz,
-            max_hz: bd.max_hz,
-            energy: _round_dp(bd.energy, 6),
-            energy_ratio: _round_dp(ratio, 6),
-            db: _round_dp(bdb, 3)
+    let total_power = 0.0;
+    let fft_analysis = nil;
+    let stft_res = nil;
+
+    if mode == "dft" {
+        // Legacy exact pure-PBLang DFT over N = min(n, max_dft) samples (DC-centered).
+        let half_n = num_floor(dft_n / 2);
+        let bins = [];
+        let band_defs = _make_band_defs();
+        let k = 0;
+        while k <= half_n {
+            let re = 0.0;
+            let im = 0.0;
+            let angle_step = TWO_PI * k / dft_n;
+            let m = 0;
+            while m < dft_n {
+                let x = samples[m] - dc_offset;
+                let theta = angle_step * m;
+                re = re + x * num_cos(theta);
+                im = im - x * _sin(theta);
+                m = m + 1;
+            }
+            let scale = if k == 0 or (k == half_n and dft_n == half_n * 2) { 1.0 / dft_n } else { 2.0 / dft_n };
+            let mag = num_sqrt(re * re + im * im) * scale;
+            let power = mag * mag;
+            let freq_hz = k * sample_rate / dft_n;
+            let mag_db = if mag > 0.000001 { 20.0 * _log10(mag) } else { -120.0 };
+            if k > 0 {
+                total_power = total_power + power;
+                let bi = 0;
+                while bi < len(band_defs) {
+                    let bd = band_defs[bi];
+                    if freq_hz >= bd.min_hz and freq_hz < bd.max_hz {
+                        bd.energy = bd.energy + power;
+                    }
+                    bi = bi + 1;
+                }
+                bins[len(bins)] = map{
+                    bin: k,
+                    freq_hz: _round_dp(freq_hz, 3),
+                    magnitude: _round_dp(mag, 6),
+                    power: _round_dp(power, 6),
+                    db: _round_dp(mag_db, 3)
+                };
+            }
+            k = k + 1;
+        }
+        let sorted_bins = _sort_desc_by_key(bins, "magnitude");
+        let pk_lim = if top_peaks < len(sorted_bins) { top_peaks } else { len(sorted_bins) };
+        let pi = 0;
+        while pi < pk_lim {
+            let b = sorted_bins[pi];
+            peaks[len(peaks)] = map{
+                rank: pi + 1,
+                bin: b.bin,
+                freq_hz: b.freq_hz,
+                magnitude: b.magnitude,
+                power: b.power,
+                db: b.db
+            };
+            pi = pi + 1;
+        }
+        bands_7 = _finalize_bands_7(band_defs, total_power);
+    } else {
+        // Fast O(N log N) Cooley-Tukey Radix-2 FFT with Hann/Hamming/Rectangular window.
+        let fft_size_arg = _opt(args, "fft_size", nil);
+        let fft_n = if fft_size_arg != nil {
+            if not _is_pow2(fft_size_arg) or fft_size_arg < 4 or fft_size_arg > 8192 {
+                throw TOOL_SIGNAL_AUDIO + ": 'fft_size' must be a power of 2 in 4..8192";
+            }
+            fft_size_arg
+        } else {
+            _next_pow2_clamped(n, 4096)
         };
-        bj = bj + 1;
+        let fft_bundle = _compute_fft_spectrum(samples, dc_offset, sample_rate, fft_n, win_name, top_peaks);
+        dft_n = fft_n;
+        peaks = fft_bundle.dominant_peaks;
+        bands_7 = fft_bundle.bands_7;
+        total_power = fft_bundle.total_power;
+        if mode == "fft" or mode == "all" {
+            fft_analysis = fft_bundle.fft_result;
+        }
+        if mode == "stft_spectrogram" or mode == "all" {
+            let stft_w_arg = _opt(args, "stft_window_size", nil);
+            let stft_w = if stft_w_arg != nil {
+                if not _is_pow2(stft_w_arg) or stft_w_arg < 4 or stft_w_arg > 1024 {
+                    throw TOOL_SIGNAL_AUDIO + ": 'stft_window_size' must be a power of 2 in 4..1024";
+                }
+                stft_w_arg
+            } else {
+                let p2 = _prev_pow2(n);
+                if p2 > 64 { 64 } else { p2 }
+            };
+            let stft_h = _opt(args, "stft_hop_size", num_floor(stft_w / 2));
+            if not _is_int(stft_h) or stft_h < 1 or stft_h > 1024 {
+                throw TOOL_SIGNAL_AUDIO + ": 'stft_hop_size' must be an integer in 1..1024";
+            }
+            let onset_th_opt = _opt(args, "onset_threshold", nil);
+            if onset_th_opt != nil and (not _is_finite_num(onset_th_opt) or onset_th_opt < 0.0) {
+                throw TOOL_SIGNAL_AUDIO + ": 'onset_threshold' must be >= 0.0";
+            }
+            stft_res = _compute_stft_spectrogram(samples, sample_rate, stft_w, stft_h, win_name, onset_th_opt);
+        }
     }
 
     let clip_spans = _detect_spans(samples, sample_rate, true, clip_th, min_span);
@@ -818,6 +1786,8 @@ fn handle_perception_signal_audio_analyze(args) {
     let out = map{
         ok: true,
         tool: TOOL_SIGNAL_AUDIO,
+        mode: mode,
+        window: win_name,
         sample_count: n,
         sample_rate_hz: sample_rate,
         duration_ms: _round_dp(n * 1000.0 / sample_rate, 3),
@@ -836,6 +1806,8 @@ fn handle_perception_signal_audio_analyze(args) {
         dominant_peaks: peaks,
         bands_7: bands_7,
         total_spectral_power: _round_dp(total_power, 6),
+        fft_analysis: fft_analysis,
+        stft_spectrogram: stft_res,
         anomalies: map{
             clipping_span_count: len(clip_spans),
             clipping_spans: clip_spans,
@@ -893,10 +1865,169 @@ fn _normalize_frame(tool_name, raw_frame, frame_idx, expected_w, expected_h) {
     return map{ width: expected_w, height: expected_h, pixels: flat };
 }
 
+let VALID_VIDEO_MODES = ["standard", "optical_flow"];
+
+fn _classify_direction_8(dx, dy) {
+    let adx = num_abs(dx);
+    let ady = num_abs(dy);
+    if adx < 0.000001 and ady < 0.000001 { return "static"; }
+    // tan(67.5 deg) = 1 + sqrt(2) = 2.41421356
+    if adx >= 2.41421356 * ady {
+        return if dx > 0.0 { "right" } else { "left" };
+    }
+    if ady >= 2.41421356 * adx {
+        return if dy > 0.0 { "down" } else { "up" };
+    }
+    let vert = if dy > 0.0 { "down_" } else { "up_" };
+    let horiz = if dx > 0.0 { "right" } else { "left" };
+    return vert + horiz;
+}
+
+fn _block_matching_optical_flow(prev, curr, w, h, block_size, search_radius) {
+    let bs = block_size;
+    if bs > w { bs = w; }
+    if bs > h { bs = h; }
+    if bs < 1 { bs = 1; }
+    let vectors = [];
+    let sum_dx = 0.0;
+    let sum_dy = 0.0;
+    let sum_mag = 0.0;
+    let active_blocks = 0;
+    let total_blocks = 0;
+
+    let by = 0;
+    while by + bs <= h {
+        let bx = 0;
+        while bx + bs <= w {
+            // Evaluate zero displacement SAD first.
+            let sad_zero = 0.0;
+            let r0 = 0;
+            while r0 < bs {
+                let c0 = 0;
+                while c0 < bs {
+                    let idx0 = (by + r0) * w + (bx + c0);
+                    sad_zero = sad_zero + num_abs(curr[idx0] - prev[idx0]);
+                    c0 = c0 + 1;
+                }
+                r0 = r0 + 1;
+            }
+
+            let best_sad = sad_zero;
+            let best_dx = 0;
+            let best_dy = 0;
+            let best_dist2 = 0;
+            let best_ties = 1;
+
+            if sad_zero > 0.000001 {
+                best_sad = 999999999999.0;
+                best_ties = 0;
+                let dy = -search_radius;
+                while dy <= search_radius {
+                    let ny = by + dy;
+                    if ny >= 0 and ny + bs <= h {
+                        let dx = -search_radius;
+                        while dx <= search_radius {
+                            let nx = bx + dx;
+                            if nx >= 0 and nx + bs <= w {
+                                let sad = 0.0;
+                                let br = 0;
+                                while br < bs {
+                                    let bc = 0;
+                                    while bc < bs {
+                                        let p_idx = (by + br) * w + (bx + bc);
+                                        let c_idx = (ny + br) * w + (nx + bc);
+                                        sad = sad + num_abs(curr[c_idx] - prev[p_idx]);
+                                        bc = bc + 1;
+                                    }
+                                    br = br + 1;
+                                }
+                                let d2 = dx * dx + dy * dy;
+                                if sad < best_sad - 0.000001 {
+                                    best_sad = sad;
+                                    best_dx = dx;
+                                    best_dy = dy;
+                                    best_dist2 = d2;
+                                    best_ties = 1;
+                                } elif num_abs(sad - best_sad) <= 0.000001 {
+                                    best_ties = best_ties + 1;
+                                    if d2 < best_dist2 {
+                                        best_dx = dx;
+                                        best_dy = dy;
+                                        best_dist2 = d2;
+                                    }
+                                }
+                            }
+                            dx = dx + 1;
+                        }
+                    }
+                    dy = dy + 1;
+                }
+                // Guard against aperture ambiguity (multiple equal-SAD flat background matches)
+                // or no genuine improvement over zero displacement.
+                if best_ties > 1 or best_sad >= sad_zero - 0.000001 {
+                    best_dx = 0;
+                    best_dy = 0;
+                    best_sad = sad_zero;
+                }
+            }
+
+            let mag = num_sqrt(best_dx * best_dx + best_dy * best_dy);
+            total_blocks = total_blocks + 1;
+            if mag > 0.000001 {
+                active_blocks = active_blocks + 1;
+                sum_dx = sum_dx + best_dx;
+                sum_dy = sum_dy + best_dy;
+                sum_mag = sum_mag + mag;
+            }
+            vectors[len(vectors)] = map{
+                bx: bx,
+                by: by,
+                dx: best_dx,
+                dy: best_dy,
+                magnitude: _round_dp(mag, 6),
+                sad: _round_dp(best_sad, 6)
+            };
+            bx = bx + bs;
+        }
+        by = by + bs;
+    }
+
+    let mean_dx = if total_blocks > 0 { sum_dx / total_blocks } else { 0.0 };
+    let mean_dy = if total_blocks > 0 { sum_dy / total_blocks } else { 0.0 };
+    let active_mean_dx = if active_blocks > 0 { sum_dx / active_blocks } else { 0.0 };
+    let active_mean_dy = if active_blocks > 0 { sum_dy / active_blocks } else { 0.0 };
+    let resultant_mag = num_sqrt(sum_dx * sum_dx + sum_dy * sum_dy);
+    let coherence = if sum_mag > 0.000001 {
+        _clamp_num(resultant_mag / sum_mag, 0.0, 1.0)
+    } else {
+        0.0
+    };
+    let dom_dir = _classify_direction_8(sum_dx, sum_dy);
+
+    return map{
+        block_size: bs,
+        search_radius: search_radius,
+        total_block_count: total_blocks,
+        active_block_count: active_blocks,
+        sum_dx: sum_dx,
+        sum_dy: sum_dy,
+        sum_magnitude: sum_mag,
+        mean_dx: _round_dp(mean_dx, 6),
+        mean_dy: _round_dp(mean_dy, 6),
+        active_mean_dx: _round_dp(active_mean_dx, 6),
+        active_mean_dy: _round_dp(active_mean_dy, 6),
+        mean_magnitude: _round_dp(if total_blocks > 0 { sum_mag / total_blocks } else { 0.0 }, 6),
+        dominant_direction: dom_dir,
+        motion_coherence: _round_dp(coherence, 6),
+        vectors: vectors
+    };
+}
+
 fn handle_perception_video_motion_audit(args) {
     _check_allowed_keys(TOOL_VIDEO_MOTION, args, [
         "frames", "width", "height", "timestamps_ms", "target_fps",
-        "freeze_diff_threshold", "stutter_ratio_threshold", "tearing_band_threshold"
+        "freeze_diff_threshold", "stutter_ratio_threshold", "tearing_band_threshold",
+        "mode", "enable_optical_flow", "block_size", "search_radius"
     ]);
     let raw_frames = _opt(args, "frames", nil);
     if type(raw_frames) != "array" or len(raw_frames) < 2 or len(raw_frames) > 128 {
@@ -910,6 +2041,15 @@ fn handle_perception_video_motion_audit(args) {
     if h_arg != nil and (not _is_int(h_arg) or h_arg < 1 or h_arg > 512) {
         throw TOOL_VIDEO_MOTION + ": 'height' must be an integer in 1..512";
     }
+
+    let mode = str(_opt(args, "mode", "standard"));
+    if not _arr_contains_str(VALID_VIDEO_MODES, mode) {
+        throw TOOL_VIDEO_MOTION + ": unsupported mode '" + mode + "'";
+    }
+    let flow_flag = _opt(args, "enable_optical_flow", false);
+    let bs_arg = _opt(args, "block_size", nil);
+    let sr_arg = _opt(args, "search_radius", nil);
+    let run_flow = mode == "optical_flow" or flow_flag == true or bs_arg != nil or sr_arg != nil;
 
     let norm_frames = [];
     let w = w_arg;
@@ -925,6 +2065,17 @@ fn handle_perception_video_motion_audit(args) {
 
     let n_frames = len(norm_frames);
     let n_pix = w * h;
+
+    let flow_bs = if bs_arg != nil { bs_arg } else { if w >= 8 and h >= 8 { 4 } else { 2 } };
+    let flow_sr = if sr_arg != nil { sr_arg } else { 2 };
+    if run_flow {
+        if not _is_int(flow_bs) or flow_bs < 1 or flow_bs > 32 {
+            throw TOOL_VIDEO_MOTION + ": 'block_size' must be an integer in 1..32";
+        }
+        if not _is_int(flow_sr) or flow_sr < 1 or flow_sr > 16 {
+            throw TOOL_VIDEO_MOTION + ": 'search_radius' must be an integer in 1..16";
+        }
+    }
 
     let target_fps = _opt(args, "target_fps", 30.0);
     if not _is_finite_num(target_fps) or target_fps < 1.0 or target_fps > 1000.0 {
@@ -979,6 +2130,13 @@ fn handle_perception_video_motion_audit(args) {
     let in_freeze = false;
     let freeze_start = 0;
     let frozen_frame_count = 0;
+
+    let flow_per_trans = [];
+    let flow_sum_dx = 0.0;
+    let flow_sum_dy = 0.0;
+    let flow_sum_mag = 0.0;
+    let flow_total_blocks = 0;
+    let flow_active_blocks = 0;
 
     let t = 1;
     while t < n_frames {
@@ -1075,6 +2233,29 @@ fn handle_perception_video_motion_audit(args) {
             };
         }
 
+        if run_flow {
+            let tf = _block_matching_optical_flow(prev, curr, w, h, flow_bs, flow_sr);
+            flow_sum_dx = flow_sum_dx + tf.sum_dx;
+            flow_sum_dy = flow_sum_dy + tf.sum_dy;
+            flow_sum_mag = flow_sum_mag + tf.sum_magnitude;
+            flow_total_blocks = flow_total_blocks + tf.total_block_count;
+            flow_active_blocks = flow_active_blocks + tf.active_block_count;
+            flow_per_trans[len(flow_per_trans)] = map{
+                from_frame: t - 1,
+                to_frame: t,
+                total_block_count: tf.total_block_count,
+                active_block_count: tf.active_block_count,
+                mean_dx: tf.mean_dx,
+                mean_dy: tf.mean_dy,
+                active_mean_dx: tf.active_mean_dx,
+                active_mean_dy: tf.active_mean_dy,
+                mean_magnitude: tf.mean_magnitude,
+                dominant_direction: tf.dominant_direction,
+                motion_coherence: tf.motion_coherence,
+                vectors: tf.vectors
+            };
+        }
+
         transitions[len(transitions)] = map{
             from_frame: t - 1,
             to_frame: t,
@@ -1095,6 +2276,28 @@ fn handle_perception_video_motion_audit(args) {
             end_frame: n_frames - 1,
             frozen_transitions: (n_frames - 1) - freeze_start,
             duration_ms: _round_dp(ts[n_frames - 1] - ts[freeze_start], 3)
+        };
+    }
+
+    let optical_flow_res = nil;
+    if run_flow {
+        let res_mag = num_sqrt(flow_sum_dx * flow_sum_dx + flow_sum_dy * flow_sum_dy);
+        let coh = if flow_sum_mag > 0.000001 { _clamp_num(res_mag / flow_sum_mag, 0.0, 1.0) } else { 0.0 };
+        optical_flow_res = map{
+            algorithm: "block_matching_sad_2d",
+            block_size: if flow_bs > w { w } elif flow_bs > h { h } else { flow_bs },
+            search_radius: flow_sr,
+            transition_count: len(flow_per_trans),
+            total_block_count: flow_total_blocks,
+            active_block_count: flow_active_blocks,
+            mean_dx: _round_dp(if flow_total_blocks > 0 { flow_sum_dx / flow_total_blocks } else { 0.0 }, 6),
+            mean_dy: _round_dp(if flow_total_blocks > 0 { flow_sum_dy / flow_total_blocks } else { 0.0 }, 6),
+            active_mean_dx: _round_dp(if flow_active_blocks > 0 { flow_sum_dx / flow_active_blocks } else { 0.0 }, 6),
+            active_mean_dy: _round_dp(if flow_active_blocks > 0 { flow_sum_dy / flow_active_blocks } else { 0.0 }, 6),
+            mean_magnitude: _round_dp(if flow_total_blocks > 0 { flow_sum_mag / flow_total_blocks } else { 0.0 }, 6),
+            dominant_direction: _classify_direction_8(flow_sum_dx, flow_sum_dy),
+            motion_coherence: _round_dp(coh, 6),
+            per_transition: flow_per_trans
         };
     }
 
@@ -1120,6 +2323,7 @@ fn handle_perception_video_motion_audit(args) {
     let out = map{
         ok: true,
         tool: TOOL_VIDEO_MOTION,
+        mode: mode,
         frame_count: n_frames,
         width: w,
         height: h,
@@ -1136,6 +2340,7 @@ fn handle_perception_video_motion_audit(args) {
         motion_heatmap_normalized: motion_norm,
         peak_motion_pixel: map{ x: peak_x, y: peak_y, mean_abs_diff: _round_dp(peak_val, 6) },
         ascii_motion_heatmap: ascii_motion,
+        optical_flow: optical_flow_res,
         frozen_windows: frozen_windows,
         stutter_spikes: stutter_spikes,
         tearing_hints: tearing_hints,
@@ -1565,14 +2770,300 @@ fn _compare_weight_vectors(a, b) {
     };
 }
 
+fn _fp8_e4m3_quantize_val(v) {
+    if v == 0.0 {
+        return map{ code: 0, dequant: 0.0, clamped: false, subnormal: false };
+    }
+    let sign = if v < 0.0 { 1 } else { 0 };
+    let av = num_abs(v);
+    let clamped = false;
+    let subnormal = false;
+    if av > 448.0 {
+        av = 448.0;
+        clamped = true;
+    }
+    let e = 0;
+    let m = 0;
+    let deq = 0.0;
+    if av < 0.015625 {
+        // Subnormal range: step = 2^-9 = 0.001953125
+        let m_sub = num_round(av / 0.001953125);
+        if m_sub >= 8 {
+            e = 1;
+            m = 0;
+            deq = 0.015625;
+        } else {
+            e = 0;
+            m = m_sub;
+            deq = m * 0.001953125;
+            if m > 0 { subnormal = true; }
+        }
+    } else {
+        let exp_u = num_floor(num_ln(av) / LN_2);
+        if exp_u < -6 { exp_u = -6; }
+        if exp_u > 8 { exp_u = 8; }
+        let p2 = num_pow(2.0, exp_u);
+        // Guard minor log2 rounding boundary.
+        if av >= p2 * 2.0 and exp_u < 8 {
+            exp_u = exp_u + 1;
+            p2 = p2 * 2.0;
+        } elif av < p2 and exp_u > -6 {
+            exp_u = exp_u - 1;
+            p2 = p2 * 0.5;
+        }
+        let m_norm = num_round((av / p2 - 1.0) * 8.0);
+        if m_norm >= 8 {
+            m_norm = 0;
+            exp_u = exp_u + 1;
+            p2 = p2 * 2.0;
+        }
+        if exp_u > 8 or (exp_u == 8 and m_norm > 6) {
+            exp_u = 8;
+            m_norm = 6;
+            p2 = 256.0;
+            clamped = true;
+        }
+        e = exp_u + 7;
+        m = m_norm;
+        deq = p2 * (1.0 + m / 8.0);
+    }
+    if deq == 0.0 { sign = 0; }
+    let code = sign * 128 + e * 8 + m;
+    let signed_deq = if sign == 1 { -deq } else { deq };
+    return map{ code: code, dequant: signed_deq, clamped: clamped, subnormal: subnormal };
+}
+
+fn _vec_l2(v) {
+    let s = 0.0;
+    let i = 0;
+    while i < len(v) {
+        s = s + v[i] * v[i];
+        i = i + 1;
+    }
+    return num_sqrt(s);
+}
+
+fn _svd_power_iter(w, rows, cols, rank_k, iters) {
+    let n = rows * cols;
+    let resid = [];
+    let frob_sq = 0.0;
+    let i = 0;
+    while i < n {
+        resid[i] = w[i];
+        frob_sq = frob_sq + w[i] * w[i];
+        i = i + 1;
+    }
+    let recon = [];
+    let ri = 0;
+    while ri < n { recon[ri] = 0.0; ri = ri + 1; }
+
+    let singular_values = [];
+    let explained_ratios = [];
+    let u_vecs = [];
+    let v_vecs = [];
+    let cum_var = 0.0;
+
+    let comp = 0;
+    while comp < rank_k {
+        // Deterministic initial right singular vector v (length cols).
+        let v = [];
+        let j = 0;
+        while j < cols {
+            v[j] = 1.0 + 0.13 * num_mod(j + comp * 7 + 1, 11);
+            j = j + 1;
+        }
+        let vn0 = _vec_l2(v);
+        if vn0 > 0.0000000001 {
+            j = 0;
+            while j < cols { v[j] = v[j] / vn0; j = j + 1; }
+        }
+
+        // If initial v happens to lie in nullspace of resid, pick standard basis vector with max norm.
+        let test_norm = 0.0;
+        let tr = 0;
+        while tr < rows {
+            let acc = 0.0;
+            let tc = 0;
+            while tc < cols { acc = acc + resid[tr * cols + tc] * v[tc]; tc = tc + 1; }
+            test_norm = test_norm + acc * acc;
+            tr = tr + 1;
+        }
+        if test_norm <= 0.000000000001 {
+            let best_col = 0;
+            let best_cn = 0.0;
+            let c2 = 0;
+            while c2 < cols {
+                let cn = 0.0;
+                let r2 = 0;
+                while r2 < rows {
+                    let val = resid[r2 * cols + c2];
+                    cn = cn + val * val;
+                    r2 = r2 + 1;
+                }
+                if cn > best_cn { best_cn = cn; best_col = c2; }
+                c2 = c2 + 1;
+            }
+            j = 0;
+            while j < cols { v[j] = if j == best_col { 1.0 } else { 0.0 }; j = j + 1; }
+        }
+
+        let u = [];
+        let r0 = 0;
+        while r0 < rows { u[r0] = 0.0; r0 = r0 + 1; }
+        let sigma = 0.0;
+
+        let it = 0;
+        while it < iters {
+            // u = resid @ v
+            let r = 0;
+            while r < rows {
+                let acc = 0.0;
+                let c = 0;
+                while c < cols {
+                    acc = acc + resid[r * cols + c] * v[c];
+                    c = c + 1;
+                }
+                u[r] = acc;
+                r = r + 1;
+            }
+            let un = _vec_l2(u);
+            if un <= 0.000000000001 {
+                sigma = 0.0;
+                break;
+            }
+            r = 0;
+            while r < rows { u[r] = u[r] / un; r = r + 1; }
+
+            // v = resid^T @ u
+            let c = 0;
+            while c < cols {
+                let acc = 0.0;
+                let r2 = 0;
+                while r2 < rows {
+                    acc = acc + resid[r2 * cols + c] * u[r2];
+                    r2 = r2 + 1;
+                }
+                v[c] = acc;
+                c = c + 1;
+            }
+            let vn = _vec_l2(v);
+            if vn <= 0.000000000001 {
+                sigma = 0.0;
+                break;
+            }
+            sigma = vn;
+            c = 0;
+            while c < cols { v[c] = v[c] / vn; c = c + 1; }
+            it = it + 1;
+        }
+
+        // Final u = resid @ v for exact singular value & canonical sign.
+        let r = 0;
+        while r < rows {
+            let acc = 0.0;
+            let c = 0;
+            while c < cols { acc = acc + resid[r * cols + c] * v[c]; c = c + 1; }
+            u[r] = acc;
+            r = r + 1;
+        }
+        sigma = _vec_l2(u);
+        if sigma > 0.000000000001 {
+            r = 0;
+            while r < rows { u[r] = u[r] / sigma; r = r + 1; }
+            let max_abs_u = 0.0;
+            let max_u_sign = 1.0;
+            r = 0;
+            while r < rows {
+                let au = num_abs(u[r]);
+                if au > max_abs_u {
+                    max_abs_u = au;
+                    max_u_sign = if u[r] < 0.0 { -1.0 } else { 1.0 };
+                }
+                r = r + 1;
+            }
+            if max_u_sign < 0.0 {
+                r = 0;
+                while r < rows { u[r] = -u[r]; r = r + 1; }
+                let c = 0;
+                while c < cols { v[c] = -v[c]; c = c + 1; }
+            }
+            // Deflate residual & accumulate reconstruction.
+            r = 0;
+            while r < rows {
+                let c = 0;
+                while c < cols {
+                    let contrib = sigma * u[r] * v[c];
+                    let idx = r * cols + c;
+                    resid[idx] = resid[idx] - contrib;
+                    recon[idx] = recon[idx] + contrib;
+                    c = c + 1;
+                }
+                r = r + 1;
+            }
+        } else {
+            sigma = 0.0;
+            r = 0;
+            while r < rows { u[r] = 0.0; r = r + 1; }
+            let c = 0;
+            while c < cols { v[c] = 0.0; c = c + 1; }
+        }
+
+        let var_ratio = if frob_sq > 0.000000000001 { (sigma * sigma) / frob_sq } else { 0.0 };
+        cum_var = cum_var + var_ratio;
+        let u_out = [];
+        let ur = 0;
+        while ur < rows { u_out[ur] = _round_dp(u[ur], 6); ur = ur + 1; }
+        let v_out = [];
+        let vc = 0;
+        while vc < cols { v_out[vc] = _round_dp(v[vc], 6); vc = vc + 1; }
+
+        singular_values[comp] = _round_dp(sigma, 6);
+        explained_ratios[comp] = _round_dp(var_ratio, 6);
+        u_vecs[comp] = u_out;
+        v_vecs[comp] = v_out;
+        comp = comp + 1;
+    }
+
+    let err_sq = 0.0;
+    let recon_rounded = [];
+    let k = 0;
+    while k < n {
+        let d = w[k] - recon[k];
+        err_sq = err_sq + d * d;
+        recon_rounded[k] = _round_dp(recon[k], 6);
+        k = k + 1;
+    }
+    return map{
+        updated: recon_rounded,
+        detail: map{
+            rows: rows,
+            cols: cols,
+            svd_rank: rank_k,
+            power_iters: iters,
+            singular_values: singular_values,
+            explained_variance_ratio: explained_ratios,
+            cumulative_explained_variance: _round_dp(_clamp_num(cum_var, 0.0, 1.0), 6),
+            frobenius_norm_original: _round_dp(num_sqrt(frob_sq), 6),
+            reconstruction_error: _round_dp(num_sqrt(err_sq), 6),
+            u_vectors: u_vecs,
+            v_vectors: v_vecs
+        }
+    };
+}
+
 fn handle_ai_weights_program(args) {
     _check_allowed_keys(TOOL_WEIGHTS_PROG, args, [
         "operation", "weights", "shape", "patches", "threshold",
         "target_sparsity", "symmetric", "lora_a", "lora_b",
-        "rank", "alpha", "compare_weights", "include_heatmap"
+        "rank", "alpha", "compare_weights", "include_heatmap",
+        "group_size", "n_keep", "m_group", "activations", "svd_rank", "power_iters"
     ]);
     let op = str(_opt(args, "operation", ""));
-    let valid_ops = ["inspect", "patch_neuron", "prune_magnitude", "quantize_int8", "lora_merge", "diff"];
+    let valid_ops = [
+        "inspect", "patch_neuron", "prune_magnitude", "quantize_int8",
+        "quantize_int4_group", "quantize_fp8_e4m3", "prune_nm_structured",
+        "wanda_saliency", "svd_power_iter", "lora_merge", "lora_unmerge", "diff"
+    ];
     if not _arr_contains_str(valid_ops, op) {
         throw TOOL_WEIGHTS_PROG + ": unsupported operation '" + op + "'";
     }
@@ -1724,15 +3215,295 @@ fn handle_ai_weights_program(args) {
             quantized_int8: q_vals,
             sqnr_db: _round_dp(sqnr_db, 3)
         };
-    } elif op == "lora_merge" {
+    } elif op == "quantize_int4_group" {
+        let sym = _opt(args, "symmetric", true);
+        let def_gs = if len(w) < 32 { len(w) } else { 32 };
+        if def_gs < 2 { def_gs = 2; }
+        let gs = _opt(args, "group_size", def_gs);
+        if not _is_int(gs) or gs < 2 or gs > 1024 {
+            throw TOOL_WEIGHTS_PROG + ": 'group_size' must be an integer in 2..1024";
+        }
+        let q_vals = [];
+        let g_scales = [];
+        let g_zps = [];
+        let start = 0;
+        while start < len(w) {
+            let end_i = start + gs;
+            if end_i > len(w) { end_i = len(w); }
+            if sym {
+                let max_abs = 0.0;
+                let k = start;
+                while k < end_i {
+                    let av = num_abs(w[k]);
+                    if av > max_abs { max_abs = av; }
+                    k = k + 1;
+                }
+                let sc = if max_abs > 0.000000001 { max_abs / 7.0 } else { 1.0 };
+                g_scales[len(g_scales)] = _round_dp(sc, 8);
+                g_zps[len(g_zps)] = 0;
+                k = start;
+                while k < end_i {
+                    let q = num_round(w[k] / sc);
+                    if q > 7 { q = 7; }
+                    if q < -7 { q = -7; }
+                    q_vals[k] = q;
+                    updated[k] = _round_dp(q * sc, 6);
+                    k = k + 1;
+                }
+            } else {
+                let mn = w[start];
+                let mx = w[start];
+                let k = start + 1;
+                while k < end_i {
+                    if w[k] < mn { mn = w[k]; }
+                    if w[k] > mx { mx = w[k]; }
+                    k = k + 1;
+                }
+                let sc = if mx - mn > 0.000000001 { (mx - mn) / 15.0 } else { 1.0 };
+                let zp = num_round(-mn / sc);
+                if zp < 0 { zp = 0; }
+                if zp > 15 { zp = 15; }
+                g_scales[len(g_scales)] = _round_dp(sc, 8);
+                g_zps[len(g_zps)] = zp;
+                k = start;
+                while k < end_i {
+                    let q = num_round(w[k] / sc) + zp;
+                    if q < 0 { q = 0; }
+                    if q > 15 { q = 15; }
+                    q_vals[k] = q;
+                    updated[k] = _round_dp((q - zp) * sc, 6);
+                    k = k + 1;
+                }
+            }
+            start = end_i;
+        }
+        let cmp_q = _compare_weight_vectors(w, updated);
+        let sig_pow = before_tel.l2_norm * before_tel.l2_norm / len(w);
+        let sqnr_db = if cmp_q.mse > 0.0000000001 and sig_pow > 0.0 {
+            10.0 * _log10(sig_pow / cmp_q.mse)
+        } else { 120.0 };
+        let eff_bits = 4.0 + 32.0 / gs;
+        op_detail = map{
+            symmetric: sym,
+            group_size: gs,
+            group_count: len(g_scales),
+            group_scales: g_scales,
+            group_zero_points: g_zps,
+            quantized_int4: q_vals,
+            effective_bits_per_weight: _round_dp(eff_bits, 4),
+            compression_ratio_vs_fp32: _round_dp(32.0 / eff_bits, 4),
+            sqnr_db: _round_dp(sqnr_db, 3)
+        };
+    } elif op == "quantize_fp8_e4m3" {
+        let codes = [];
+        let clamped_cnt = 0;
+        let subnorm_cnt = 0;
+        let j = 0;
+        while j < len(w) {
+            let r = _fp8_e4m3_quantize_val(w[j]);
+            codes[j] = r.code;
+            updated[j] = _round_dp(r.dequant, 6);
+            if r.clamped { clamped_cnt = clamped_cnt + 1; }
+            if r.subnormal { subnorm_cnt = subnorm_cnt + 1; }
+            j = j + 1;
+        }
+        let cmp_q = _compare_weight_vectors(w, updated);
+        let sig_pow = before_tel.l2_norm * before_tel.l2_norm / len(w);
+        let sqnr_db = if cmp_q.mse > 0.0000000001 and sig_pow > 0.0 {
+            10.0 * _log10(sig_pow / cmp_q.mse)
+        } else { 120.0 };
+        op_detail = map{
+            format: "OCP_FP8_E4M3FN",
+            max_representable: 448.0,
+            fp8_codes: codes,
+            clamped_count: clamped_cnt,
+            subnormal_count: subnorm_cnt,
+            compression_ratio_vs_fp32: 4.0,
+            sqnr_db: _round_dp(sqnr_db, 3)
+        };
+    } elif op == "prune_nm_structured" {
+        let n_keep = _opt(args, "n_keep", 2);
+        let m_grp = _opt(args, "m_group", 4);
+        if not _is_int(n_keep) or not _is_int(m_grp) or n_keep < 1 or m_grp < 2 or n_keep >= m_grp or m_grp > 64 {
+            throw TOOL_WEIGHTS_PROG + ": prune_nm_structured requires integers 1 <= n_keep < m_group <= 64";
+        }
+        let mask = [];
+        let i0 = 0;
+        while i0 < len(updated) { mask[i0] = 0; i0 = i0 + 1; }
+        let blocks = 0;
+        let pruned_cnt = 0;
+        let compliant = true;
+
+        let cols = shape[len(shape) - 1];
+        let rows_tot = num_floor(len(updated) / cols);
+        let r = 0;
+        while r < rows_tot {
+            let c = 0;
+            while c < cols {
+                let end_c = c + m_grp;
+                if end_c > cols { end_c = cols; }
+                let blk = [];
+                let k = c;
+                while k < end_c {
+                    let idx = r * cols + k;
+                    blk[len(blk)] = map{ idx: idx, abs_v: num_abs(updated[idx]) };
+                    k = k + 1;
+                }
+                let sorted_b = _sort_desc_by_key(blk, "abs_v");
+                let keep_lim = if n_keep < len(sorted_b) { n_keep } else { len(sorted_b) };
+                let bi = 0;
+                let kept_nz = 0;
+                while bi < len(sorted_b) {
+                    let elem_idx = sorted_b[bi].idx;
+                    if bi < keep_lim {
+                        mask[elem_idx] = 1;
+                        if num_abs(updated[elem_idx]) > 0.000000000001 { kept_nz = kept_nz + 1; }
+                    } else {
+                        updated[elem_idx] = 0.0;
+                        mask[elem_idx] = 0;
+                        pruned_cnt = pruned_cnt + 1;
+                    }
+                    bi = bi + 1;
+                }
+                if kept_nz > n_keep { compliant = false; }
+                blocks = blocks + 1;
+                c = end_c;
+            }
+            r = r + 1;
+        }
+        op_detail = map{
+            n_keep: n_keep,
+            m_group: m_grp,
+            pattern: str(n_keep) + ":" + str(m_grp),
+            block_count: blocks,
+            pruned_count: pruned_cnt,
+            achieved_sparsity: _round_dp(pruned_cnt / len(updated), 6),
+            verified_nm_compliant: compliant,
+            mask: mask
+        };
+    } elif op == "wanda_saliency" {
+        let act_raw = _opt(args, "activations", nil);
+        if act_raw == nil {
+            throw TOOL_WEIGHTS_PROG + ": wanda_saliency requires 'activations' array";
+        }
+        let acts = _validate_num_array(TOOL_WEIGHTS_PROG, "activations", act_raw, 1, 65536);
+        let cols = shape[len(shape) - 1];
+        let rows_tot = num_floor(len(updated) / cols);
+        let is_col_broadcast = len(acts) == cols;
+        let is_elemwise = len(acts) == len(updated);
+        if not is_col_broadcast and not is_elemwise {
+            throw TOOL_WEIGHTS_PROG + ": 'activations' length must match cols (" + str(cols) + ") or weights length (" + str(len(updated)) + ")";
+        }
+
+        let saliency = [];
+        let sal_cands = [];
+        let i = 0;
+        while i < len(updated) {
+            let act_scale = if is_elemwise { num_abs(acts[i]) } else { num_abs(acts[num_mod(i, cols)]) };
+            let s = num_abs(updated[i]) * act_scale;
+            let sr = _round_dp(s, 6);
+            saliency[i] = sr;
+            sal_cands[i] = map{ idx: i, score: sr };
+            i = i + 1;
+        }
+
+        let th = _opt(args, "threshold", nil);
+        let tsp = _opt(args, "target_sparsity", if th == nil { 0.5 } else { nil });
+        let pruned_cnt = 0;
+        let per_row_pruned = [];
+        let mode_str = "target_sparsity_per_row";
+
+        if th != nil {
+            if not _is_finite_num(th) or th < 0.0 {
+                throw TOOL_WEIGHTS_PROG + ": 'threshold' must be >= 0.0";
+            }
+            mode_str = "saliency_threshold";
+            let r = 0;
+            while r < rows_tot {
+                let rp = 0;
+                let c = 0;
+                while c < cols {
+                    let idx = r * cols + c;
+                    if saliency[idx] < th {
+                        updated[idx] = 0.0;
+                        pruned_cnt = pruned_cnt + 1;
+                        rp = rp + 1;
+                    }
+                    c = c + 1;
+                }
+                per_row_pruned[r] = rp;
+                r = r + 1;
+            }
+        } else {
+            if not _is_finite_num(tsp) or tsp < 0.0 or tsp > 1.0 {
+                throw TOOL_WEIGHTS_PROG + ": 'target_sparsity' must be in [0.0, 1.0]";
+            }
+            let k_zero_row = num_floor(tsp * cols);
+            let r = 0;
+            while r < rows_tot {
+                let row_items = [];
+                let c = 0;
+                while c < cols {
+                    let idx = r * cols + c;
+                    row_items[c] = map{ idx: idx, neg_sal: -saliency[idx] };
+                    c = c + 1;
+                }
+                let sorted_r = _sort_desc_by_key(row_items, "neg_sal");
+                let zi = 0;
+                while zi < k_zero_row and zi < len(sorted_r) {
+                    updated[sorted_r[zi].idx] = 0.0;
+                    pruned_cnt = pruned_cnt + 1;
+                    zi = zi + 1;
+                }
+                per_row_pruned[r] = zi;
+                r = r + 1;
+            }
+        }
+
+        let top_sorted = _sort_desc_by_key(sal_cands, "score");
+        let top_sal = [];
+        let tlim = if len(top_sorted) < 5 { len(top_sorted) } else { 5 };
+        let ti = 0;
+        while ti < tlim {
+            top_sal[ti] = map{ index: top_sorted[ti].idx, saliency: top_sorted[ti].score };
+            ti = ti + 1;
+        }
+        op_detail = map{
+            mode: mode_str,
+            broadcast_mode: if is_elemwise and not is_col_broadcast { "elementwise" } else { "per_input_channel" },
+            pruned_count: pruned_cnt,
+            per_row_pruned: per_row_pruned,
+            saliency_scores: saliency,
+            top_salient: top_sal
+        };
+    } elif op == "svd_power_iter" {
         if len(shape) != 2 {
-            throw TOOL_WEIGHTS_PROG + ": lora_merge requires a 2D shape [rows, cols]";
+            throw TOOL_WEIGHTS_PROG + ": svd_power_iter requires a 2D shape [rows, cols]";
+        }
+        let rows = shape[0];
+        let cols = shape[1];
+        let max_r = if rows < cols { rows } else { cols };
+        let def_r = if max_r < 2 { max_r } else { 2 };
+        let svd_k = _opt(args, "svd_rank", _opt(args, "rank", def_r));
+        if not _is_int(svd_k) or svd_k < 1 or svd_k > max_r or svd_k > 64 {
+            throw TOOL_WEIGHTS_PROG + ": 'svd_rank' must be an integer in 1..min(rows, cols, 64)";
+        }
+        let p_iters = _opt(args, "power_iters", 40);
+        if not _is_int(p_iters) or p_iters < 5 or p_iters > 200 {
+            throw TOOL_WEIGHTS_PROG + ": 'power_iters' must be an integer in 5..200";
+        }
+        let svd_res = _svd_power_iter(w, rows, cols, svd_k, p_iters);
+        updated = svd_res.updated;
+        op_detail = svd_res.detail;
+    } elif op == "lora_merge" or op == "lora_unmerge" {
+        if len(shape) != 2 {
+            throw TOOL_WEIGHTS_PROG + ": " + op + " requires a 2D shape [rows, cols]";
         }
         let rows = shape[0];
         let cols = shape[1];
         let rank = _opt(args, "rank", nil);
         if not _is_int(rank) or rank < 1 or rank > 512 {
-            throw TOOL_WEIGHTS_PROG + ": lora_merge requires integer 'rank' in 1..512";
+            throw TOOL_WEIGHTS_PROG + ": " + op + " requires integer 'rank' in 1..512";
         }
         let alpha = _opt(args, "alpha", rank + 0.0);
         if not _is_finite_num(alpha) {
@@ -1741,6 +3512,7 @@ fn handle_ai_weights_program(args) {
         let la = _validate_num_array(TOOL_WEIGHTS_PROG, "lora_a", _opt(args, "lora_a", nil), rows * rank, rows * rank);
         let lb = _validate_num_array(TOOL_WEIGHTS_PROG, "lora_b", _opt(args, "lora_b", nil), rank * cols, rank * cols);
         let scale = alpha / rank;
+        let sign = if op == "lora_unmerge" { -1.0 } else { 1.0 };
         let r = 0;
         while r < rows {
             let c = 0;
@@ -1752,12 +3524,13 @@ fn handle_ai_weights_program(args) {
                     k = k + 1;
                 }
                 let idx = r * cols + c;
-                updated[idx] = _round_dp(w[idx] + scale * acc, 6);
+                updated[idx] = _round_dp(w[idx] + sign * scale * acc, 6);
                 c = c + 1;
             }
             r = r + 1;
         }
         op_detail = map{
+            direction: if op == "lora_unmerge" { "unmerge_subtract" } else { "merge_add" },
             rows: rows, cols: cols, rank: rank, alpha: alpha,
             scaling_factor: _round_dp(scale, 6)
         };
@@ -2009,6 +3782,7 @@ fn _clone_items(tool_name, raw_items) {
             text: str(_opt(it, "text", "")),
             features: _opt(it, "features", map{}),
             metadata: _opt(it, "metadata", map{}),
+            probs: _opt(it, "probs", nil),
             annotations: anns_copy
         };
         i = i + 1;
@@ -2029,13 +3803,168 @@ fn _primary_label_of(item) {
     return str(_opt(best, "label", "unlabeled"));
 }
 
+fn _extract_ann_bbox(ann) {
+    if type(ann) != "map" { return nil; }
+    let kind = str(_opt(ann, "kind", ""));
+    let b = _opt(ann, "bbox", nil);
+    if b == nil and kind == "bbox" {
+        b = _opt(ann, "value", nil);
+    }
+    if type(b) == "map" {
+        let x = _opt(b, "x", nil);
+        let y = _opt(b, "y", nil);
+        let w = _opt(b, "w", nil);
+        let h = _opt(b, "h", nil);
+        if _is_finite_num(x) and _is_finite_num(y) and _is_finite_num(w) and _is_finite_num(h) and w > 0.0 and h > 0.0 {
+            return map{ x: x + 0.0, y: y + 0.0, w: w + 0.0, h: h + 0.0 };
+        }
+    }
+    return nil;
+}
+
+fn _extract_ann_polygon(ann) {
+    if type(ann) != "map" { return nil; }
+    let kind = str(_opt(ann, "kind", ""));
+    let poly = _opt(ann, "polygon", nil);
+    if poly == nil and kind == "polygon" {
+        poly = _opt(ann, "value", nil);
+    }
+    if type(poly) == "array" and len(poly) >= 3 {
+        return poly;
+    }
+    return nil;
+}
+
+fn _polygon_bbox_and_area(poly) {
+    let min_x = 999999999999.0;
+    let min_y = 999999999999.0;
+    let max_x = -999999999999.0;
+    let max_y = -999999999999.0;
+    let flat = [];
+    let pts = [];
+    let i = 0;
+    while i < len(poly) {
+        let pt = poly[i];
+        let px = 0.0;
+        let py = 0.0;
+        if type(pt) == "array" and len(pt) >= 2 {
+            px = pt[0] + 0.0;
+            py = pt[1] + 0.0;
+        } elif type(pt) == "map" {
+            px = _opt(pt, "x", 0.0) + 0.0;
+            py = _opt(pt, "y", 0.0) + 0.0;
+        }
+        if px < min_x { min_x = px; }
+        if px > max_x { max_x = px; }
+        if py < min_y { min_y = py; }
+        if py > max_y { max_y = py; }
+        pts[len(pts)] = [px, py];
+        flat[len(flat)] = _round_dp(px, 4);
+        flat[len(flat)] = _round_dp(py, 4);
+        i = i + 1;
+    }
+    // Shoelace polygon area.
+    let area2 = 0.0;
+    let n = len(pts);
+    let j = 0;
+    while j < n {
+        let nxt = if j + 1 < n { j + 1 } else { 0 };
+        area2 = area2 + pts[j][0] * pts[nxt][1] - pts[nxt][0] * pts[j][1];
+        j = j + 1;
+    }
+    let bw = max_x - min_x;
+    let bh = max_y - min_y;
+    return map{
+        bbox: map{ x: min_x, y: min_y, w: if bw > 0.0 { bw } else { 1.0 }, h: if bh > 0.0 { bh } else { 1.0 } },
+        area: num_abs(area2) * 0.5,
+        segmentation: flat
+    };
+}
+
+fn _bbox_iou(ba, bb) {
+    let ix1 = if ba.x > bb.x { ba.x } else { bb.x };
+    let iy1 = if ba.y > bb.y { ba.y } else { bb.y };
+    let ix2 = if (ba.x + ba.w) < (bb.x + bb.w) { ba.x + ba.w } else { bb.x + bb.w };
+    let iy2 = if (ba.y + ba.h) < (bb.y + bb.h) { ba.y + ba.h } else { bb.y + bb.h };
+    let iw = ix2 - ix1;
+    let ih = iy2 - iy1;
+    if iw <= 0.0 or ih <= 0.0 { return 0.0; }
+    let inter = iw * ih;
+    let union_a = ba.w * ba.h + bb.w * bb.h - inter;
+    return if union_a > 0.000000001 { inter / union_a } else { 0.0 };
+}
+
+fn _kappa_interpretation(k) {
+    if k < 0.0 { return "poor"; }
+    if k <= 0.20 { return "slight"; }
+    if k <= 0.40 { return "fair"; }
+    if k <= 0.60 { return "moderate"; }
+    if k <= 0.80 { return "substantial"; }
+    return "almost_perfect";
+}
+
+fn _item_probs_of(it) {
+    if type(it.probs) == "array" and len(it.probs) >= 2 { return it.probs; }
+    if type(it.features) == "map" and map_has(it.features, "probs") and type(it.features["probs"]) == "array" and len(it.features["probs"]) >= 2 {
+        return it.features["probs"];
+    }
+    if type(it.metadata) == "map" and map_has(it.metadata, "probs") and type(it.metadata["probs"]) == "array" and len(it.metadata["probs"]) >= 2 {
+        return it.metadata["probs"];
+    }
+    return nil;
+}
+
+fn _build_label_registry(tax_obj, items) {
+    let label_to_idx = map{};
+    let ordered = [];
+    if tax_obj != nil {
+        let ci = 0;
+        while ci < len(tax_obj.classes) {
+            let cid = tax_obj.classes[ci].id;
+            if not map_has(label_to_idx, cid) {
+                label_to_idx[cid] = len(ordered);
+                ordered[len(ordered)] = map{
+                    id: cid,
+                    name: tax_obj.classes[ci].name,
+                    supercategory: tax_obj.classes[ci].modality
+                };
+            }
+            ci = ci + 1;
+        }
+    }
+    let ii = 0;
+    while ii < len(items) {
+        let anns = items[ii].annotations;
+        let ai = 0;
+        while ai < len(anns) {
+            let lbl = str_trim(str(_opt(anns[ai], "label", "")));
+            if len(lbl) > 0 and not map_has(label_to_idx, lbl) {
+                label_to_idx[lbl] = len(ordered);
+                ordered[len(ordered)] = map{
+                    id: lbl,
+                    name: lbl,
+                    supercategory: items[ii].modality
+                };
+            }
+            ai = ai + 1;
+        }
+        ii = ii + 1;
+    }
+    return map{ label_to_idx: label_to_idx, ordered: ordered };
+}
+
 fn handle_ai_dataset_organize_label(args) {
     _check_allowed_keys(TOOL_DATASET_ORG, args, [
         "operation", "taxonomy", "items", "annotations", "rules",
-        "split_ratios", "seed", "min_confidence", "imbalance_ratio_threshold"
+        "split_ratios", "seed", "min_confidence", "imbalance_ratio_threshold",
+        "budget", "strategy", "annotator_a", "annotator_b", "image_width", "image_height"
     ]);
     let op = str(_opt(args, "operation", ""));
-    let valid_ops = ["define_taxonomy", "annotate", "auto_label", "auto_organize", "audit_quality", "export_jsonl"];
+    let valid_ops = [
+        "define_taxonomy", "annotate", "auto_label", "auto_organize", "audit_quality",
+        "active_learning_select", "annotator_agreement",
+        "export_jsonl", "export_coco_json", "export_yolo_lines"
+    ];
     if not _arr_contains_str(valid_ops, op) {
         throw TOOL_DATASET_ORG + ": unsupported operation '" + op + "'";
     }
@@ -2050,6 +3979,242 @@ fn handle_ai_dataset_organize_label(args) {
             tool: TOOL_DATASET_ORG,
             operation: op,
             taxonomy: tax_obj
+        };
+        out["deterministic_sha256"] = sha256(JSON.stringify(out));
+        return out;
+    }
+
+    if op == "annotator_agreement" {
+        let raw_a = _opt(args, "annotator_a", nil);
+        let raw_b = _opt(args, "annotator_b", nil);
+        let anns_a = [];
+        let anns_b = [];
+        let name_a = "annotator_a";
+        let name_b = "annotator_b";
+
+        if type(raw_a) == "array" and type(raw_b) == "array" {
+            anns_a = raw_a;
+            anns_b = raw_b;
+        } else {
+            let raw_its = _opt(args, "items", nil);
+            if raw_its == nil {
+                throw TOOL_DATASET_ORG + ": annotator_agreement requires arrays 'annotator_a' & 'annotator_b', or 'items' with authored annotations";
+            }
+            let its = _clone_items(TOOL_DATASET_ORG, raw_its);
+            if type(raw_a) == "string" and type(raw_b) == "string" {
+                name_a = raw_a;
+                name_b = raw_b;
+            } else {
+                // Auto-detect first two distinct authors across items.
+                let authors = [];
+                let ii = 0;
+                while ii < len(its) {
+                    let aj = 0;
+                    while aj < len(its[ii].annotations) {
+                        let au = str(_opt(its[ii].annotations[aj], "author", ""));
+                        if len(au) > 0 and not _arr_contains_str(authors, au) {
+                            authors[len(authors)] = au;
+                        }
+                        aj = aj + 1;
+                    }
+                    ii = ii + 1;
+                }
+                if len(authors) < 2 {
+                    throw TOOL_DATASET_ORG + ": annotator_agreement requires at least 2 distinct authors in items";
+                }
+                name_a = authors[0];
+                name_b = authors[1];
+            }
+            let ii = 0;
+            while ii < len(its) {
+                let it = its[ii];
+                let aj = 0;
+                while aj < len(it.annotations) {
+                    let ann = it.annotations[aj];
+                    let au = str(_opt(ann, "author", ""));
+                    let copy_ann = map{
+                        item_id: str(_opt(ann, "item_id", it.id)),
+                        kind: str(_opt(ann, "kind", "tag")),
+                        label: str(_opt(ann, "label", "")),
+                        bbox: _extract_ann_bbox(ann),
+                        value: _opt(ann, "value", nil)
+                    };
+                    if au == name_a { anns_a[len(anns_a)] = copy_ann; }
+                    elif au == name_b { anns_b[len(anns_b)] = copy_ann; }
+                    aj = aj + 1;
+                }
+                ii = ii + 1;
+            }
+        }
+
+        if len(anns_a) == 0 or len(anns_b) == 0 {
+            throw TOOL_DATASET_ORG + ": annotator_agreement requires non-empty annotations from both annotators";
+        }
+
+        // Index primary label and bboxes per item_id for both annotators.
+        let labels_a = map{};
+        let labels_b = map{};
+        let bboxes_a = map{};
+        let bboxes_b = map{};
+        let ia = 0;
+        while ia < len(anns_a) {
+            let a = anns_a[ia];
+            if type(a) != "map" { throw TOOL_DATASET_ORG + ": annotator_a[" + str(ia) + "] must be an object"; }
+            let iid = str_trim(str(_opt(a, "item_id", "")));
+            let lbl = str_trim(str(_opt(a, "label", "")));
+            if len(iid) > 0 and len(lbl) > 0 {
+                if not map_has(labels_a, iid) { labels_a[iid] = lbl; }
+                let bb = _extract_ann_bbox(a);
+                if bb != nil {
+                    if not map_has(bboxes_a, iid) { bboxes_a[iid] = []; }
+                    let arr = bboxes_a[iid];
+                    arr[len(arr)] = map{ label: lbl, bbox: bb };
+                    bboxes_a[iid] = arr;
+                }
+            }
+            ia = ia + 1;
+        }
+        let ib = 0;
+        while ib < len(anns_b) {
+            let b = anns_b[ib];
+            if type(b) != "map" { throw TOOL_DATASET_ORG + ": annotator_b[" + str(ib) + "] must be an object"; }
+            let iid = str_trim(str(_opt(b, "item_id", "")));
+            let lbl = str_trim(str(_opt(b, "label", "")));
+            if len(iid) > 0 and len(lbl) > 0 {
+                if not map_has(labels_b, iid) { labels_b[iid] = lbl; }
+                let bb = _extract_ann_bbox(b);
+                if bb != nil {
+                    if not map_has(bboxes_b, iid) { bboxes_b[iid] = []; }
+                    let arr = bboxes_b[iid];
+                    arr[len(arr)] = map{ label: lbl, bbox: bb };
+                    bboxes_b[iid] = arr;
+                }
+            }
+            ib = ib + 1;
+        }
+
+        let keys_a = map_keys(labels_a);
+        let paired_ids = [];
+        let ki = 0;
+        while ki < len(keys_a) {
+            if map_has(labels_b, keys_a[ki]) {
+                paired_ids[len(paired_ids)] = keys_a[ki];
+            }
+            ki = ki + 1;
+        }
+        let n_paired = len(paired_ids);
+        if n_paired == 0 {
+            throw TOOL_DATASET_ORG + ": annotator_agreement found 0 overlapping item_ids between annotators";
+        }
+
+        let agree_cnt = 0;
+        let count_a = map{};
+        let count_b = map{};
+        let all_cats = map{};
+        let disagreements = [];
+        let pi = 0;
+        while pi < n_paired {
+            let iid = paired_ids[pi];
+            let la = labels_a[iid];
+            let lb = labels_b[iid];
+            all_cats[la] = true;
+            all_cats[lb] = true;
+            count_a[la] = (try count_a[la] catch 0) + 1;
+            count_b[lb] = (try count_b[lb] catch 0) + 1;
+            if la == lb {
+                agree_cnt = agree_cnt + 1;
+            } else {
+                disagreements[len(disagreements)] = map{ item_id: iid, annotator_a: la, annotator_b: lb };
+            }
+            pi = pi + 1;
+        }
+        let po = agree_cnt / n_paired;
+        let pe = 0.0;
+        let cats = map_keys(all_cats);
+        let ci = 0;
+        while ci < len(cats) {
+            let cat = cats[ci];
+            let ca = try count_a[cat] catch 0;
+            let cb = try count_b[cat] catch 0;
+            pe = pe + (ca / n_paired) * (cb / n_paired);
+            ci = ci + 1;
+        }
+        let kappa = if num_abs(1.0 - pe) < 0.0000000001 {
+            if po >= 0.9999999999 { 1.0 } else { 0.0 }
+        } else {
+            (po - pe) / (1.0 - pe)
+        };
+
+        // Compute greedy matched Bbox IoU across paired items with bboxes.
+        let per_item_iou = [];
+        let sum_iou = 0.0;
+        let min_iou = 1.0;
+        let max_iou = 0.0;
+        let bbox_pairs = 0;
+        let bi = 0;
+        while bi < n_paired {
+            let iid = paired_ids[bi];
+            if map_has(bboxes_a, iid) and map_has(bboxes_b, iid) {
+                let list_a = bboxes_a[iid];
+                let list_b = bboxes_b[iid];
+                let used_b = [];
+                let ub = 0;
+                while ub < len(list_b) { used_b[ub] = false; ub = ub + 1; }
+                let ai = 0;
+                while ai < len(list_a) {
+                    let best_j = -1;
+                    let best_iou = -1.0;
+                    let bj = 0;
+                    while bj < len(list_b) {
+                        if not used_b[bj] {
+                            let iou_v = _bbox_iou(list_a[ai].bbox, list_b[bj].bbox);
+                            if iou_v > best_iou {
+                                best_iou = iou_v;
+                                best_j = bj;
+                            }
+                        }
+                        bj = bj + 1;
+                    }
+                    if best_j >= 0 {
+                        used_b[best_j] = true;
+                        bbox_pairs = bbox_pairs + 1;
+                        sum_iou = sum_iou + best_iou;
+                        if best_iou < min_iou { min_iou = best_iou; }
+                        if best_iou > max_iou { max_iou = best_iou; }
+                        per_item_iou[len(per_item_iou)] = map{
+                            item_id: iid,
+                            label_a: list_a[ai].label,
+                            label_b: list_b[best_j].label,
+                            iou: _round_dp(best_iou, 6)
+                        };
+                    }
+                    ai = ai + 1;
+                }
+            }
+            bi = bi + 1;
+        }
+        let mean_iou = if bbox_pairs > 0 { sum_iou / bbox_pairs } else { 0.0 };
+        if bbox_pairs == 0 { min_iou = 0.0; max_iou = 0.0; }
+
+        let out = map{
+            ok: true,
+            tool: TOOL_DATASET_ORG,
+            operation: op,
+            annotator_a: name_a,
+            annotator_b: name_b,
+            paired_item_count: n_paired,
+            agreement_count: agree_cnt,
+            disagreement_count: len(disagreements),
+            observed_agreement: _round_dp(po, 6),
+            expected_agreement: _round_dp(pe, 6),
+            cohens_kappa: _round_dp(kappa, 6),
+            kappa_interpretation: _kappa_interpretation(kappa),
+            disagreements: disagreements,
+            bbox_pair_count: bbox_pairs,
+            mean_bbox_iou: _round_dp(mean_iou, 6),
+            min_bbox_iou: _round_dp(min_iou, 6),
+            max_bbox_iou: _round_dp(max_iou, 6),
+            per_item_iou: per_item_iou
         };
         out["deterministic_sha256"] = sha256(JSON.stringify(out));
         return out;
@@ -2390,6 +4555,286 @@ fn handle_ai_dataset_organize_label(args) {
         return out;
     }
 
+    if op == "active_learning_select" {
+        let budget = _opt(args, "budget", 5);
+        if not _is_int(budget) or budget < 1 or budget > 1024 {
+            throw TOOL_DATASET_ORG + ": 'budget' must be an integer in 1..1024";
+        }
+        let strat = str(_opt(args, "strategy", "hybrid"));
+        let valid_strats = ["uncertainty", "entropy", "margin", "hybrid"];
+        if not _arr_contains_str(valid_strats, strat) {
+            throw TOOL_DATASET_ORG + ": unsupported active learning strategy '" + strat + "'";
+        }
+
+        let scored = [];
+        let ii = 0;
+        while ii < len(items) {
+            let it = items[ii];
+            let probs = _item_probs_of(it);
+            let unc = 1.0;
+            let ent = 1.0;
+            let marg = 1.0;
+            let reason = "unlabeled";
+
+            if probs != nil {
+                let p_clean = [];
+                let psum = 0.0;
+                let pk = 0;
+                while pk < len(probs) {
+                    let pv = if _is_finite_num(probs[pk]) and probs[pk] > 0.0 { probs[pk] + 0.0 } else { 0.0 };
+                    p_clean[pk] = pv;
+                    psum = psum + pv;
+                    pk = pk + 1;
+                }
+                if psum > 0.000000001 {
+                    let top1 = 0.0;
+                    let top2 = 0.0;
+                    let h_sum = 0.0;
+                    let k = len(p_clean);
+                    pk = 0;
+                    while pk < k {
+                        let p = p_clean[pk] / psum;
+                        if p > top1 {
+                            top2 = top1;
+                            top1 = p;
+                        } elif p > top2 {
+                            top2 = p;
+                        }
+                        if p > 0.000000000001 {
+                            h_sum = h_sum - p * num_ln(p);
+                        }
+                        pk = pk + 1;
+                    }
+                    unc = _clamp_num(1.0 - top1, 0.0, 1.0);
+                    ent = _clamp_num(h_sum / num_ln(k + 0.0), 0.0, 1.0);
+                    marg = _clamp_num(1.0 - (top1 - top2), 0.0, 1.0);
+                    reason = "prob_distribution";
+                }
+            } elif len(it.annotations) > 0 {
+                let best_c = 0.0;
+                let ai = 0;
+                while ai < len(it.annotations) {
+                    let c = _opt(it.annotations[ai], "confidence", 1.0);
+                    if _is_finite_num(c) and c > best_c { best_c = c; }
+                    ai = ai + 1;
+                }
+                let p = _clamp_num(best_c, 0.0, 1.0);
+                unc = 1.0 - p;
+                if p <= 0.000001 or p >= 0.999999 {
+                    ent = 0.0;
+                } else {
+                    ent = -(p * num_ln(p) + (1.0 - p) * num_ln(1.0 - p)) / LN_2;
+                }
+                marg = 1.0 - num_abs(2.0 * p - 1.0);
+                reason = "annotation_confidence";
+            }
+
+            let score = unc;
+            if strat == "entropy" { score = ent; }
+            elif strat == "margin" { score = marg; }
+            elif strat == "hybrid" { score = 0.4 * unc + 0.4 * ent + 0.2 * marg; }
+
+            scored[len(scored)] = map{
+                id: it.id,
+                modality: it.modality,
+                primary_label: _primary_label_of(it),
+                score: _round_dp(score, 6),
+                uncertainty: _round_dp(unc, 6),
+                entropy: _round_dp(ent, 6),
+                margin: _round_dp(marg, 6),
+                reason: reason
+            };
+            ii = ii + 1;
+        }
+
+        let ranked = _sort_desc_by_key(scored, "score");
+        let sel_lim = if budget < len(ranked) { budget } else { len(ranked) };
+        let selected = [];
+        let selected_ids = [];
+        let sel_sum = 0.0;
+        let si = 0;
+        while si < sel_lim {
+            selected[si] = ranked[si];
+            selected_ids[si] = ranked[si].id;
+            sel_sum = sel_sum + ranked[si].score;
+            si = si + 1;
+        }
+        let out = map{
+            ok: true,
+            tool: TOOL_DATASET_ORG,
+            operation: op,
+            strategy: strat,
+            budget: budget,
+            item_count: len(items),
+            selected_count: len(selected),
+            selected_ids: selected_ids,
+            mean_selected_score: _round_dp(if len(selected) > 0 { sel_sum / len(selected) } else { 0.0 }, 6),
+            selected_items: selected,
+            all_scores: ranked
+        };
+        out["deterministic_sha256"] = sha256(JSON.stringify(out));
+        return out;
+    }
+
+    if op == "export_coco_json" {
+        let def_w = _opt(args, "image_width", 640);
+        let def_h = _opt(args, "image_height", 480);
+        if not _is_int(def_w) or def_w < 1 or not _is_int(def_h) or def_h < 1 {
+            throw TOOL_DATASET_ORG + ": 'image_width' and 'image_height' must be positive integers";
+        }
+        let reg = _build_label_registry(tax_obj, items);
+        let categories = [];
+        let ci = 0;
+        while ci < len(reg.ordered) {
+            categories[ci] = map{
+                id: ci + 1,
+                name: reg.ordered[ci].id,
+                supercategory: reg.ordered[ci].supercategory
+            };
+            ci = ci + 1;
+        }
+        let coco_images = [];
+        let coco_anns = [];
+        let next_ann_id = 1;
+        let ii = 0;
+        while ii < len(items) {
+            let it = items[ii];
+            let img_id = ii + 1;
+            let iw = if type(it.metadata) == "map" and map_has(it.metadata, "width") and _is_int(it.metadata["width"]) { it.metadata["width"] } else { def_w };
+            let ih = if type(it.metadata) == "map" and map_has(it.metadata, "height") and _is_int(it.metadata["height"]) { it.metadata["height"] } else { def_h };
+            let fname = if len(it.uri) > 0 { it.uri } else { it.id + ".png" };
+            coco_images[len(coco_images)] = map{
+                id: img_id,
+                item_id: it.id,
+                file_name: fname,
+                width: iw,
+                height: ih
+            };
+            let ai = 0;
+            while ai < len(it.annotations) {
+                let ann = it.annotations[ai];
+                let lbl = str_trim(str(_opt(ann, "label", "")));
+                let bb = _extract_ann_bbox(ann);
+                let poly = _extract_ann_polygon(ann);
+                if (bb != nil or poly != nil) and map_has(reg.label_to_idx, lbl) {
+                    let cat_id = reg.label_to_idx[lbl] + 1;
+                    let seg = [];
+                    let area = 0.0;
+                    if bb != nil {
+                        area = bb.w * bb.h;
+                    } else {
+                        let pb = _polygon_bbox_and_area(poly);
+                        bb = pb.bbox;
+                        area = pb.area;
+                        seg = [pb.segmentation];
+                    }
+                    coco_anns[len(coco_anns)] = map{
+                        id: next_ann_id,
+                        image_id: img_id,
+                        category_id: cat_id,
+                        bbox: [_round_dp(bb.x, 4), _round_dp(bb.y, 4), _round_dp(bb.w, 4), _round_dp(bb.h, 4)],
+                        area: _round_dp(area, 4),
+                        segmentation: seg,
+                        iscrowd: 0,
+                        score: _round_dp(_opt(ann, "confidence", 1.0), 4)
+                    };
+                    next_ann_id = next_ann_id + 1;
+                }
+                ai = ai + 1;
+            }
+            ii = ii + 1;
+        }
+        let coco_obj = map{
+            info: map{
+                description: if tax_obj != nil { tax_obj.name } else { "pblang_multimodal_dataset" },
+                version: if tax_obj != nil { tax_obj.version } else { "1.0.0" },
+                generator: "pb-mcp-server-v0.8.0"
+            },
+            images: coco_images,
+            annotations: coco_anns,
+            categories: categories
+        };
+        let coco_json = JSON.stringify(coco_obj);
+        let out = map{
+            ok: true,
+            tool: TOOL_DATASET_ORG,
+            operation: op,
+            image_count: len(coco_images),
+            annotation_count: len(coco_anns),
+            category_count: len(categories),
+            coco: coco_obj,
+            coco_json: coco_json,
+            coco_sha256: sha256(coco_json)
+        };
+        out["deterministic_sha256"] = sha256(JSON.stringify(out));
+        return out;
+    }
+
+    if op == "export_yolo_lines" {
+        let def_w = _opt(args, "image_width", 640);
+        let def_h = _opt(args, "image_height", 480);
+        if not _is_int(def_w) or def_w < 1 or not _is_int(def_h) or def_h < 1 {
+            throw TOOL_DATASET_ORG + ": 'image_width' and 'image_height' must be positive integers";
+        }
+        let reg = _build_label_registry(tax_obj, items);
+        let class_names = [];
+        let ci = 0;
+        while ci < len(reg.ordered) {
+            class_names[ci] = reg.ordered[ci].id;
+            ci = ci + 1;
+        }
+        let files = map{};
+        let all_lines = [];
+        let ii = 0;
+        while ii < len(items) {
+            let it = items[ii];
+            let iw = if type(it.metadata) == "map" and map_has(it.metadata, "width") and _is_int(it.metadata["width"]) { it.metadata["width"] } else { def_w };
+            let ih = if type(it.metadata) == "map" and map_has(it.metadata, "height") and _is_int(it.metadata["height"]) { it.metadata["height"] } else { def_h };
+            let item_lines = [];
+            let ai = 0;
+            while ai < len(it.annotations) {
+                let ann = it.annotations[ai];
+                let lbl = str_trim(str(_opt(ann, "label", "")));
+                let bb = _extract_ann_bbox(ann);
+                if bb == nil {
+                    let poly = _extract_ann_polygon(ann);
+                    if poly != nil { bb = _polygon_bbox_and_area(poly).bbox; }
+                }
+                if bb != nil and map_has(reg.label_to_idx, lbl) {
+                    let cid = reg.label_to_idx[lbl];
+                    let xc = _clamp_num((bb.x + bb.w * 0.5) / iw, 0.0, 1.0);
+                    let yc = _clamp_num((bb.y + bb.h * 0.5) / ih, 0.0, 1.0);
+                    let wn = _clamp_num(bb.w / iw, 0.0, 1.0);
+                    let hn = _clamp_num(bb.h / ih, 0.0, 1.0);
+                    let line = str(cid) + " " + str(_round_dp(xc, 6)) + " " + str(_round_dp(yc, 6)) + " " +
+                               str(_round_dp(wn, 6)) + " " + str(_round_dp(hn, 6));
+                    item_lines[len(item_lines)] = line;
+                    all_lines[len(all_lines)] = line;
+                }
+                ai = ai + 1;
+            }
+            files[it.id] = item_lines;
+            ii = ii + 1;
+        }
+        let yolo_text = str_join(all_lines, "\n");
+        let out = map{
+            ok: true,
+            tool: TOOL_DATASET_ORG,
+            operation: op,
+            item_count: len(items),
+            class_count: len(class_names),
+            class_names: class_names,
+            class_map: reg.label_to_idx,
+            line_count: len(all_lines),
+            files: files,
+            yolo_lines: all_lines,
+            yolo_text: yolo_text,
+            yolo_sha256: sha256(yolo_text)
+        };
+        out["deterministic_sha256"] = sha256(JSON.stringify(out));
+        return out;
+    }
+
     // op == "export_jsonl"
     let jsonl_lines = [];
     let ei = 0;
@@ -2447,7 +4892,25 @@ fn _nd_heatmap_schema() {
             wcag_pairs: map{ type: "array", maxItems: 128, items: map{ type: "object" } },
             ui_boxes: map{ type: "array", maxItems: 256, items: map{ type: "object" } },
             viewport: map{ type: "object" },
-            ascii_ramp: map{ type: "string", minLength: 2, maxLength: 64 }
+            ascii_ramp: map{ type: "string", minLength: 2, maxLength: 64 },
+            mode: map{
+                type: "string",
+                enum: ["gaussian_blur", "sobel_edges", "connected_components", "colorblind_wcag", "touch_targets"]
+            },
+            modes: map{
+                type: "array",
+                maxItems: 16,
+                items: map{
+                    type: "string",
+                    enum: ["gaussian_blur", "sobel_edges", "connected_components", "colorblind_wcag", "touch_targets"]
+                }
+            },
+            blur_sigma: map{ type: "number", minimum: 0.1, maximum: 10 },
+            blur_radius: map{ type: "integer", minimum: 1, maximum: 5 },
+            cc_threshold: map{ type: "number", minimum: 0, maximum: 1 },
+            connectivity: map{ type: "integer", enum: [4, 8] },
+            min_touch_target_px: map{ type: "number", minimum: 1, maximum: 512 },
+            min_touch_spacing_px: map{ type: "number", minimum: 0, maximum: 256 }
         },
         required: ["values", "shape"],
         additionalProperties: false
@@ -2464,7 +4927,13 @@ fn _signal_audio_schema() {
             clip_threshold: map{ type: "number", minimum: 0.0001 },
             silence_threshold: map{ type: "number", minimum: 0 },
             min_span_samples: map{ type: "integer", minimum: 1, maximum: 4096 },
-            max_dft_bins: map{ type: "integer", minimum: 4, maximum: 1024 }
+            max_dft_bins: map{ type: "integer", minimum: 4, maximum: 1024 },
+            mode: map{ type: "string", enum: ["dft", "fft", "stft_spectrogram", "all"] },
+            window: map{ type: "string", enum: ["rectangular", "hann", "hamming"] },
+            fft_size: map{ type: "integer", minimum: 4, maximum: 8192 },
+            stft_window_size: map{ type: "integer", minimum: 4, maximum: 1024 },
+            stft_hop_size: map{ type: "integer", minimum: 1, maximum: 1024 },
+            onset_threshold: map{ type: "number", minimum: 0 }
         },
         required: ["samples"],
         additionalProperties: false
@@ -2482,7 +4951,11 @@ fn _video_motion_schema() {
             target_fps: map{ type: "number", minimum: 1, maximum: 1000 },
             freeze_diff_threshold: map{ type: "number", minimum: 0 },
             stutter_ratio_threshold: map{ type: "number", minimum: 1.01 },
-            tearing_band_threshold: map{ type: "number", minimum: 0.001 }
+            tearing_band_threshold: map{ type: "number", minimum: 0.001 },
+            mode: map{ type: "string", enum: ["standard", "optical_flow"] },
+            enable_optical_flow: map{ type: "boolean" },
+            block_size: map{ type: "integer", minimum: 1, maximum: 32 },
+            search_radius: map{ type: "integer", minimum: 1, maximum: 16 }
         },
         required: ["frames"],
         additionalProperties: false
@@ -2512,7 +4985,11 @@ fn _weights_program_schema() {
         properties: map{
             operation: map{
                 type: "string",
-                enum: ["inspect", "patch_neuron", "prune_magnitude", "quantize_int8", "lora_merge", "diff"]
+                enum: [
+                    "inspect", "patch_neuron", "prune_magnitude", "quantize_int8",
+                    "quantize_int4_group", "quantize_fp8_e4m3", "prune_nm_structured",
+                    "wanda_saliency", "svd_power_iter", "lora_merge", "lora_unmerge", "diff"
+                ]
             },
             weights: map{ type: "array", minItems: 1, maxItems: 65536, items: map{ type: "number" } },
             shape: map{ type: "array", minItems: 1, maxItems: 8, items: map{ type: "integer", minimum: 1, maximum: 65536 } },
@@ -2525,7 +5002,13 @@ fn _weights_program_schema() {
             rank: map{ type: "integer", minimum: 1, maximum: 512 },
             alpha: map{ type: "number" },
             compare_weights: map{ type: "array", minItems: 1, maxItems: 65536, items: map{ type: "number" } },
-            include_heatmap: map{ type: "boolean" }
+            include_heatmap: map{ type: "boolean" },
+            group_size: map{ type: "integer", minimum: 2, maximum: 1024 },
+            n_keep: map{ type: "integer", minimum: 1, maximum: 63 },
+            m_group: map{ type: "integer", minimum: 2, maximum: 64 },
+            activations: map{ type: "array", minItems: 1, maxItems: 65536, items: map{ type: "number" } },
+            svd_rank: map{ type: "integer", minimum: 1, maximum: 64 },
+            power_iters: map{ type: "integer", minimum: 5, maximum: 200 }
         },
         required: ["operation", "weights"],
         additionalProperties: false
@@ -2538,7 +5021,11 @@ fn _dataset_org_schema() {
         properties: map{
             operation: map{
                 type: "string",
-                enum: ["define_taxonomy", "annotate", "auto_label", "auto_organize", "audit_quality", "export_jsonl"]
+                enum: [
+                    "define_taxonomy", "annotate", "auto_label", "auto_organize", "audit_quality",
+                    "active_learning_select", "annotator_agreement",
+                    "export_jsonl", "export_coco_json", "export_yolo_lines"
+                ]
             },
             taxonomy: map{},
             items: map{ type: "array", maxItems: 1024, items: map{ type: "object" } },
@@ -2547,7 +5034,23 @@ fn _dataset_org_schema() {
             split_ratios: map{ type: "object" },
             seed: map{ type: "integer" },
             min_confidence: map{ type: "number", minimum: 0, maximum: 1 },
-            imbalance_ratio_threshold: map{ type: "number", minimum: 1 }
+            imbalance_ratio_threshold: map{ type: "number", minimum: 1 },
+            budget: map{ type: "integer", minimum: 1, maximum: 1024 },
+            strategy: map{ type: "string", enum: ["uncertainty", "entropy", "margin", "hybrid"] },
+            annotator_a: map{
+                oneOf: [
+                    map{ type: "string", minLength: 1, maxLength: 128 },
+                    map{ type: "array", maxItems: 2048, items: map{ type: "object" } }
+                ]
+            },
+            annotator_b: map{
+                oneOf: [
+                    map{ type: "string", minLength: 1, maxLength: 128 },
+                    map{ type: "array", maxItems: 2048, items: map{ type: "object" } }
+                ]
+            },
+            image_width: map{ type: "integer", minimum: 1, maximum: 65536 },
+            image_height: map{ type: "integer", minimum: 1, maximum: 65536 }
         },
         required: ["operation"],
         additionalProperties: false
@@ -2568,7 +5071,7 @@ fn catalog_entries() {
             destructive: false,
             open_world: false,
             source: "src/multimodal_perception_weights_labeling_tools.sapp",
-            description: "Analyze 2D or N-D tensors, grids, and framebuffers for normalized heatmaps, N-D hotspots, baseline diffs, WCAG 2.1 contrast ratios, UI bounding-box overlap/clipping audits, and ASCII visualizations.",
+            description: "Analyze 2D or N-D tensors, grids, and framebuffers with normalized heatmaps, N-D hotspots, baseline diffs, Gaussian blur, Sobel edges, connected components, WCAG 2.1 + colorblind (Protanopia/Deuteranopia/Tritanopia) audits, UI overlap/clipping & touch-target checks, and ASCII visualizations.",
             input_schema: _nd_heatmap_schema()
         },
         map{
@@ -2579,7 +5082,7 @@ fn catalog_entries() {
             destructive: false,
             open_world: false,
             source: "src/multimodal_perception_weights_labeling_tools.sapp",
-            description: "Analyze audio PCM or sensor waveform arrays with pure-PBLang DFT spectrum, dominant frequency peaks, 7-band energy breakdown, RMS/dB/peak/crest/DC-offset metrics, and clipping/silence anomaly spans.",
+            description: "Analyze audio PCM or sensor waveforms with pure-PBLang DFT, fast O(N log N) Cooley-Tukey Radix-2 FFT (Hann/Hamming windows), STFT time-frequency spectrogram + onset frames + ASCII spectrogram, 7-band energy, RMS/dB/crest/DC metrics, and clipping/silence spans.",
             input_schema: _signal_audio_schema()
         },
         map{
@@ -2590,7 +5093,7 @@ fn catalog_entries() {
             destructive: false,
             open_world: false,
             source: "src/multimodal_perception_weights_labeling_tools.sapp",
-            description: "Audit multi-frame 2D luma video sequences and timestamps to produce motion heatmaps, frozen/dead-stop frame windows, stutter/jitter spikes, and horizontal screen tearing hints.",
+            description: "Audit multi-frame 2D luma video sequences and timestamps for motion heatmaps, 2D block-matching SAD optical flow (mean_dx/dy, dominant_direction, motion_coherence), frozen windows, stutter spikes, and horizontal screen tearing hints.",
             input_schema: _video_motion_schema()
         },
         map{
@@ -2612,7 +5115,7 @@ fn catalog_entries() {
             destructive: false,
             open_world: false,
             source: "src/multimodal_perception_weights_labeling_tools.sapp",
-            description: "Deterministic AI weights programming supporting inspect, patch_neuron, prune_magnitude, quantize_int8, lora_merge, and diff with L2 norm, sparsity, MSE, cosine similarity, and ASCII weight heatmaps.",
+            description: "Deterministic AI weights programming supporting inspect, patch_neuron, prune_magnitude, prune_nm_structured (2:4), wanda_saliency, quantize_int8, quantize_int4_group, quantize_fp8_e4m3, svd_power_iter, lora_merge, lora_unmerge, and diff with telemetry and ASCII heatmaps.",
             input_schema: _weights_program_schema()
         },
         map{
@@ -2623,7 +5126,7 @@ fn catalog_entries() {
             destructive: false,
             open_world: false,
             source: "src/multimodal_perception_weights_labeling_tools.sapp",
-            description: "Universal multimodal dataset organize and labeling engine supporting define_taxonomy, annotate (bbox/polygon/time_span/freq_band/code_span/tag), auto_label, auto_organize (stratified train/val/test + folders), audit_quality, and export_jsonl.",
+            description: "Universal multimodal dataset organize and labeling engine supporting define_taxonomy, annotate (bbox/polygon/time_span/freq_band/code_span/tag), auto_label, auto_organize, audit_quality, active_learning_select, annotator_agreement (Cohen's Kappa + Mean Bbox IoU), and export_jsonl/export_coco_json/export_yolo_lines.",
             input_schema: _dataset_org_schema()
         }
     ];
@@ -2636,7 +5139,7 @@ fn functional_records() {
             status: "complete",
             public_mcp: true,
             input_schema: _nd_heatmap_schema(),
-            reason: "deterministic pure-PBLang N-D tensor heatmap, baseline diff, WCAG 2.1 contrast, UI box overlap/clipping audit, and ASCII visualization",
+            reason: "deterministic pure-PBLang N-D tensor heatmap, Gaussian blur, Sobel edges, connected components, WCAG 2.1 + colorblind CVD audit, UI layout & touch targets audit, and ASCII visualization",
             evidence_ids: ["multimodal_perception_weights_labeling_tools_test:perception_nd_heatmap_analyze"]
         },
         map{
@@ -2644,7 +5147,7 @@ fn functional_records() {
             status: "complete",
             public_mcp: true,
             input_schema: _signal_audio_schema(),
-            reason: "deterministic pure-PBLang DFT spectral analyzer, 7-band energy, RMS/dB/crest/DC telemetry, and clipping/silence anomaly spans",
+            reason: "deterministic pure-PBLang DFT, Cooley-Tukey Radix-2 FFT (Hann/Hamming), STFT spectrogram + onset detection, 7-band energy, RMS/dB/crest/DC telemetry, and clipping/silence spans",
             evidence_ids: ["multimodal_perception_weights_labeling_tools_test:perception_signal_audio_analyze"]
         },
         map{
@@ -2652,7 +5155,7 @@ fn functional_records() {
             status: "complete",
             public_mcp: true,
             input_schema: _video_motion_schema(),
-            reason: "deterministic pure-PBLang multi-frame 2D luma motion heatmap, frozen window, stutter spike, and tearing hint analyzer",
+            reason: "deterministic pure-PBLang multi-frame 2D luma motion heatmap, 2D block-matching SAD optical flow, frozen window, stutter spike, and tearing hint analyzer",
             evidence_ids: ["multimodal_perception_weights_labeling_tools_test:perception_video_motion_audit"]
         },
         map{
@@ -2668,7 +5171,7 @@ fn functional_records() {
             status: "complete",
             public_mcp: true,
             input_schema: _weights_program_schema(),
-            reason: "deterministic pure-PBLang neural weights programming (inspect, patch_neuron, prune_magnitude, quantize_int8, lora_merge, diff) with full telemetry",
+            reason: "deterministic pure-PBLang neural weights programming (inspect, patch_neuron, prune_magnitude, prune_nm_structured, wanda_saliency, quantize_int8/int4_group/fp8_e4m3, svd_power_iter, lora_merge/unmerge, diff) with full telemetry",
             evidence_ids: ["multimodal_perception_weights_labeling_tools_test:ai_weights_program"]
         },
         map{
@@ -2676,7 +5179,7 @@ fn functional_records() {
             status: "complete",
             public_mcp: true,
             input_schema: _dataset_org_schema(),
-            reason: "deterministic pure-PBLang multimodal dataset taxonomy, annotation validation, auto-labeling, stratified train/val/test organization, quality audit, and JSONL export",
+            reason: "deterministic pure-PBLang multimodal dataset taxonomy, annotation validation, auto-labeling, stratified organization, quality audit, active learning, annotator agreement (Kappa + IoU), and JSONL/COCO/YOLO export",
             evidence_ids: ["multimodal_perception_weights_labeling_tools_test:ai_dataset_organize_label"]
         }
     ];
