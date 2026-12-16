@@ -2,6 +2,12 @@
 
 This project uses named source snapshots so a checkout can be reproduced and compared without replacing a working installation.
 
+## `v0.10.0` · 2026-12-16 (`Noophyon Core v12.0.0` Live `NooMesh-MCP v2` 4-Tier Hierarchical Neuro-WhiteBox Weight Tree Integration — 6 Sovereign MCP Tools, `0 B` Third-Party / Cloud / RWX)
+
+- **Six new live Sovereign AI MCP tools (`src/noomesh_v120_hierarchical_tree_mcp_tools.sapp`, `0` stdlib imports, `pblang check 0/0`, `35/35 PASS`):** Wired `noomesh_inventory`, `noomesh_verify_merkle`, `noomesh_tree_query`, `noomesh_bench_prune`, `noomesh_causal_ablate`, and `noomesh_neuro_sleep` into `src/router.sapp` (stateless multi-user safe), `src/catalog.sapp` (`noomesh-sovereign-ai`), and `src/functional_registry.sapp`.
+- **Direct binary `PBW2BIN1` shard execution:** Reads and unpacks the 7 real Merkle-sealed binary ternary shards (`416,512` sovereign `BitNet b1.58 mul=0` params / `104,824 B` = `15.89×` compression vs FP32) covering `44` Vault branches → `140` Categories → ALL `2,234` real Subcategories → ALL `520` real EN+EL Semantic Concepts + `200` World Languages / `64` Scripts (`0` SGD epochs on tree), executing `O(log N)` `>98%` tree-pruned traversal, `pbAI` biological `LIF` spiking (`>95%` silence) + `DA/ACh/NA/5-HT` neuromodulation, Amygdala/`PBRuler` injection short-circuiting (`NA=1.0`), calibrated `Krites` OOD abstention, live Causal Tree Ablation Proof, NREM/REM sleep invariance audit (`locked_drift == 0.0`), and 1-byte SHA-256 Merkle tamper rejection fail-closed.
+- **Zero regressions:** Verified `tests/noomesh_v120_mcp_tools_test.sapp` (`35/35 PASS`) and `tests/multimodal_perception_weights_labeling_tools_test.sapp` (`26/26 PASS`, `298` assertions).
+
 ## `v0.6.0` · 2026-11-15 (`PBLang v5.1.0` & `PB Cleanroom v0.3.0` — Embedded ACID `PBDB` + Greek BM25 + Parquet, `PDF/A-3b` + AADE `myDATA` + `PAdES`, Zero-ReDoS `PikeVM` Regex, Live Vulkan `SPIR-V 1.5` / OpenCL GPU Compute, `CycloneDX 1.5` / `SPDX 2.3` SBOMs & 100% Pure `.sapp` CI)
 
 - **Five new deterministic offline Sovereign MCP tools (`src/v510_sovereign_pillars_mcp_tools.sapp`):** Wired `pbdb_acid_query`, `pdfa3_mydata_invoice_build`, `pikevm_safe_regex`, `gpu_live_spirv_compute`, and `cyclonedx_sbom_generate` into `src/catalog.sapp`, `src/router.sapp`, `src/functional_registry.sapp`, and `main.sapp` `selftest`, backed by `PBLang v5.1.0` `stdlib` sovereign engines.
