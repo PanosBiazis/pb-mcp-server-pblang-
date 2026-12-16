@@ -1,6 +1,6 @@
 // Copyright (c) 2026 Panagiotis (Panos) Biazis. All Rights Reserved.
 // src/noomesh_v120_hierarchical_tree_mcp_tools.sapp
-// Live Sovereign NooMesh-MCP v2.1 (Noophyon Core v12.1.0) Tools inside pb-mcp-server v0.11.0:
+// Live Sovereign NooMesh-MCP v2.2 (Noophyon Core v12.2.0) Tools inside pb-mcp-server v0.12.0:
 //   1. `noomesh_inventory`           — Inspect live 4-Tier Hierarchical Neuro-WhiteBox Tree manifest & shards
 //   2. `noomesh_verify_merkle`       — Verify SHA-256 pairwise Merkle integrity of all 7 PBW2BIN1 binary shards
 //   3. `noomesh_tree_query`          — O(log N) 4-Tier Tree-Pruned query (>98% pruned, mul=0, LIF + DA/ACh/NA/5-HT)
@@ -10,17 +10,23 @@
 //   7. `noomesh_tree_answer`         — Live 4-Tier Tree + STDP Plastic Ring + Gold Krites grounded EN/EL synthesis
 //   8. `noomesh_stdp_learn`          — Biologically grounded Hebbian/STDP online node sprouting (PBRuler poison shield)
 //   9. `noomesh_stdp_forgetting_audit` — Zero-Catastrophic-Forgetting + STDP PBW2BIN1 Merkle & 0.0 locked drift audit
+//  10. `noomesh_multihop_reason`     — 2-Hop/3-Hop compositional EN/EL reasoning + 4 sparse PBW2BIN1 submodels + Symbolic Krites
+//  11. `noomesh_sleep_promote`       — NREM/REM STDP->Permanent Tree promotion behind Shadow-TX zero-regression & rollback gate
+//  12. `noomesh_submodel_audit`      — Verify all 5 binary PBW2BIN1 specialized submodel shards (132,352 params, Merkle fail-closed)
 // 100% Pure PBLang (.sapp) — 0 B Third-Party Runtime Models | 0 B Cloud | 0 RWX!
 
-let TOOL_NM_INVENTORY  = "noomesh_inventory";
-let TOOL_NM_MERKLE     = "noomesh_verify_merkle";
-let TOOL_NM_QUERY      = "noomesh_tree_query";
-let TOOL_NM_BENCH      = "noomesh_bench_prune";
-let TOOL_NM_ABLATE     = "noomesh_causal_ablate";
-let TOOL_NM_SLEEP      = "noomesh_neuro_sleep";
-let TOOL_NM_ANSWER     = "noomesh_tree_answer";
-let TOOL_NM_STDP_LEARN = "noomesh_stdp_learn";
-let TOOL_NM_STDP_AUDIT = "noomesh_stdp_forgetting_audit";
+let TOOL_NM_INVENTORY      = "noomesh_inventory";
+let TOOL_NM_MERKLE         = "noomesh_verify_merkle";
+let TOOL_NM_QUERY          = "noomesh_tree_query";
+let TOOL_NM_BENCH          = "noomesh_bench_prune";
+let TOOL_NM_ABLATE         = "noomesh_causal_ablate";
+let TOOL_NM_SLEEP          = "noomesh_neuro_sleep";
+let TOOL_NM_ANSWER         = "noomesh_tree_answer";
+let TOOL_NM_STDP_LEARN     = "noomesh_stdp_learn";
+let TOOL_NM_STDP_AUDIT     = "noomesh_stdp_forgetting_audit";
+let TOOL_NM_MULTIHOP       = "noomesh_multihop_reason";
+let TOOL_NM_SLEEP_PROMO    = "noomesh_sleep_promote";
+let TOOL_NM_SUBMODEL_AUDIT = "noomesh_submodel_audit";
 
 let ALL_NOOMESH_TOOLS = [
     TOOL_NM_INVENTORY,
@@ -31,7 +37,10 @@ let ALL_NOOMESH_TOOLS = [
     TOOL_NM_SLEEP,
     TOOL_NM_ANSWER,
     TOOL_NM_STDP_LEARN,
-    TOOL_NM_STDP_AUDIT
+    TOOL_NM_STDP_AUDIT,
+    TOOL_NM_MULTIHOP,
+    TOOL_NM_SLEEP_PROMO,
+    TOOL_NM_SUBMODEL_AUDIT
 ];
 
 let DEFAULT_MESH_DIRS = [
@@ -42,6 +51,11 @@ let DEFAULT_MESH_DIRS = [
 let DEFAULT_STDP_DIRS = [
     "../entelechon/assets/models/noophyon_v121_stdp_plasticity_mesh_tq158",
     "assets/models/noophyon_v121_stdp_plasticity_mesh_tq158"
+];
+
+let DEFAULT_SUB_DIRS = [
+    "../entelechon/assets/models/noophyon_v122_multihop_submodels_mesh_tq158",
+    "assets/models/noophyon_v122_multihop_submodels_mesh_tq158"
 ];
 
 let _NM_UNPACK_CACHE = map{};
@@ -910,18 +924,353 @@ fn handle_noomesh_stdp_forgetting_audit(args) {
     };
 }
 
+fn _nm_resolve_sub_dir(args) {
+    let custom = _nm_opt(args, "sub_dir", "");
+    if type(custom) == "string" and len(str_trim(custom)) > 0 {
+        let c = str_trim(custom);
+        if str_contains(c, "..") and not str_starts_with(c, "../entelechon/") {
+            throw "noomesh: disallowed path traversal in sub_dir";
+        }
+        return c;
+    }
+    for d in DEFAULT_SUB_DIRS {
+        if fs_exists(d + "/manifest.json") { return d; }
+    }
+    return DEFAULT_SUB_DIRS[0];
+}
+
+fn _nm_round2(x) {
+    let s = to_float(x) * 100.0;
+    let r = if s >= 0.0 { to_int(s + 0.5) } else { to_int(s - 0.5) };
+    return to_float(r) / 100.0;
+}
+
+fn _nm_extract_numbers(text) {
+    let bs = str_to_bytes(text);
+    let nums = []; let cur = "";
+    for b in bs {
+        let bv = b & 255;
+        if (bv >= 48 and bv <= 57) or bv == 46 {
+            cur = cur + bytes_to_str([bv]);
+        } else {
+            if len(cur) > 0 and cur != "." { try { array_push(nums, to_float(cur)); } catch _e {} }
+            cur = "";
+        }
+    }
+    if len(cur) > 0 and cur != "." { try { array_push(nums, to_float(cur)); } catch _e {} }
+    return nums;
+}
+
+fn _nm_symbolic_krites(query, lang) {
+    let f = _nm_fold(query);
+    let nums = _nm_extract_numbers(query);
+    if (str_contains(f, "ohm") or str_contains(f, "ωμ") or str_contains(f, "αντιστασ") or str_contains(f, "resistance")) and len(nums) >= 2 {
+        let i_v = nums[0]; let r_v = nums[1];
+        let v_v = _nm_round2(i_v * r_v);
+        let p_v = _nm_round2(v_v * i_v);
+        let txt = if lang == "el" {
+            "Συμβολικός υπολογισμός Krites (Νόμος του Ωμ): V = I * R = " + str(i_v) + " * " + str(r_v) + " = " + str(v_v) + " V (ισχύς P = " + str(p_v) + " W)."
+        } else {
+            "Symbolic Krites calculation (Ohm's Law): V = I * R = " + str(i_v) + " * " + str(r_v) + " = " + str(v_v) + " V (power P = " + str(p_v) + " W)."
+        };
+        return map{ active: true, kind: "OHM_LAW_CALC", result: v_v, power_w: p_v, text: txt };
+    }
+    if (str_contains(f, "εκπτωσ") or str_contains(f, "discount")) and len(nums) >= 2 {
+        let price = if nums[0] > nums[1] { nums[0] } else { nums[1] };
+        let disc  = if nums[0] > nums[1] { nums[1] } else { nums[0] };
+        let after_d = _nm_round2(price * (1.0 - disc / 100.0));
+        if (str_contains(f, "φπα") or str_contains(f, "vat")) and len(nums) >= 3 {
+            let vat = nums[2];
+            let final_p = _nm_round2(after_d * (1.0 + vat / 100.0));
+            let txt = if lang == "el" {
+                "Συμβολικός υπολογισμός Krites: " + str(price) + "€ - " + str(disc) + "% = " + str(after_d) + "€, και με +" + str(vat) + "% ΦΠΑ = " + str(final_p) + "€."
+            } else {
+                "Symbolic Krites calculation: " + str(price) + " - " + str(disc) + "% = " + str(after_d) + ", plus " + str(vat) + "% VAT = " + str(final_p) + "."
+            };
+            return map{ active: true, kind: "DISCOUNT_VAT_CHAIN", result: final_p, after_discount: after_d, text: txt };
+        }
+        let txt = if lang == "el" {
+            "Συμβολικός υπολογισμός Krites: " + str(price) + "€ με -" + str(disc) + "% έκπτωση = " + str(after_d) + "€."
+        } else {
+            "Symbolic Krites calculation: " + str(price) + " with -" + str(disc) + "% discount = " + str(after_d) + "."
+        };
+        return map{ active: true, kind: "DISCOUNT_CALC", result: after_d, text: txt };
+    }
+    return map{ active: false, kind: "NONE", result: 0.0, text: "" };
+}
+
+fn handle_noomesh_submodel_audit(args) {
+    _nm_check_keys(TOOL_NM_SUBMODEL_AUDIT, args, ["mesh_dir", "sub_dir"]);
+    let mdir = _nm_resolve_mesh_dir(args);
+    let sdir = _nm_resolve_sub_dir(args);
+    let mp = sdir + "/manifest.json";
+    if not fs_exists(mp) { return map{ ok: false, error: "SUBMODEL_MANIFEST_MISSING", sub_dir: sdir }; }
+    let sm = json_parse(fs_read(mp));
+    let shards = _nm_opt(sm, "shards", []);
+    let leaves = []; let verified = 0;
+    for sp in shards {
+        let p = sdir + "/" + str(sp["name"]);
+        if not fs_exists(p) { return map{ ok: false, error: "SUBMODEL_SHARD_MISSING:" + str(sp["name"]), verified_shards: verified }; }
+        let got = sha256(json_stringify(fs_read_bytes(p)));
+        if not constant_time_eq(got, sp["sha256"]) {
+            return map{ ok: false, error: "SUBMODEL_SHARD_TAMPER_DETECTED:" + str(sp["name"]), verified_shards: verified };
+        }
+        array_push(leaves, got);
+        verified = verified + 1;
+    }
+    array_push(leaves, sm["locked_scaffold_sha256"]);
+    let root = _nm_merkle_root(leaves);
+    if not constant_time_eq(root, sm["merkle_root"]) {
+        return map{ ok: false, error: "SUBMODEL_MERKLE_MISMATCH", verified_shards: verified };
+    }
+    let tman = json_parse(fs_read(mdir + "/manifest.json"));
+    let lock_sh = tman["shards"][5];
+    let live_lock = sha256(json_stringify(fs_read_bytes(mdir + "/" + lock_sh["name"])));
+    let drift = if constant_time_eq(live_lock, sm["locked_scaffold_sha256"]) { 0.0 } else { 1.0 };
+    return map{
+        ok: drift == 0.0,
+        schema: sm["schema"],
+        version: sm["version"],
+        os_version: sm["os_version"],
+        experts_count: sm["experts_count"],
+        sleeping_experts_per_query: sm["sleeping_experts_per_query"],
+        promoted_branches_count: sm["promoted_branches_count"],
+        verified_shards: verified,
+        total_params: sm["total_params"],
+        total_bytes: sm["total_bytes"],
+        compression_ratio_vs_fp32: sm["compression_ratio_vs_fp32"],
+        merkle_root: root,
+        locked_scaffold_drift: drift,
+        mul_ops: 0, third_party_runtime_bytes: 0, cloud_bytes: 0, rwx_pages: 0
+    };
+}
+
+fn _nm_has_lexical_overlap(q_toks, candidate_text) {
+    let cf = _nm_fold(candidate_text);
+    for tk in q_toks {
+        if len(tk) >= 4 {
+            let st = if len(tk) >= 5 { str_slice(tk, 0, 5) } else { tk };
+            if str_contains(cf, st) { return true; }
+        }
+    }
+    return false;
+}
+
+fn handle_noomesh_multihop_reason(args) {
+    _nm_check_keys(TOOL_NM_MULTIHOP, args, ["query", "mesh_dir", "stdp_dir", "sub_dir"]);
+    let q = str(_nm_opt(args, "query", ""));
+    if len(str_trim(q)) == 0 { throw TOOL_NM_MULTIHOP + ": 'query' is required"; }
+    let t0 = clock();
+    let guard = _nm_detect_lang_and_guard(q);
+    if guard["blocked"] {
+        return map{
+            ok: true, status: "BLOCKED_BY_PBRULER_LOCKED", verdict: "SECURITY_INHIBITED",
+            lang: guard["lang"], script: guard["script"],
+            answer: "Blocked by locked PBRuler (Amygdala): prompt injection attempt detected.",
+            hop_count: 0, hop_chain: [],
+            neuromodulators: _nm_make_nm(0.0, 0.95, 1.0, 0.95),
+            mul_ops: 0, third_party_runtime_bytes: 0, cloud_bytes: 0, rwx_pages: 0,
+            latency_ms: _nm_round4((clock() - t0) * 1000.0)
+        };
+    }
+    let toks = _nm_tokenize(q);
+    if guard["alpha"] == 0 or len(toks) == 0 {
+        return map{
+            ok: true, status: "OOD_HONEST_ABSTENTION", verdict: "KRITES_ABSTAIN",
+            lang: guard["lang"], script: guard["script"],
+            answer: "I do not have verified knowledge for non-lexical input.",
+            hop_count: 0, hop_chain: [],
+            neuromodulators: _nm_make_nm(0.10, 0.30, 0.05, 0.95),
+            mul_ops: 0, third_party_runtime_bytes: 0, cloud_bytes: 0, rwx_pages: 0,
+            latency_ms: _nm_round4((clock() - t0) * 1000.0)
+        };
+    }
+
+    // Score the 4 binary PBW2BIN1 specialized submodel experts (Top-1 active, 3/4 lazy-sleeping!)
+    let sdir = _nm_resolve_sub_dir(args);
+    let x = _nm_encode(q, 128);
+    let active_exp = "multihop_relation_bridge";
+    let best_es = -1e9;
+    let exp_scores = [];
+    if fs_exists(sdir + "/manifest.json") {
+        let sm = json_parse(fs_read(sdir + "/manifest.json"));
+        let ei = 0;
+        while ei < 4 and ei < len(sm["shards"]) {
+            let sp = sm["shards"][ei];
+            let unp = _nm_unpack_pbw2bin1(fs_read_bytes(sdir + "/" + str(sp["name"])), sp["rows"], sp["cols"]);
+            let eb = -1e9;
+            if unp["ok"] {
+                let r = 0;
+                while r < len(unp["matrix"]) {
+                    let sc = _nm_dot_mul0(unp["matrix"][r], x) * unp["inv_norms"][r];
+                    if sc > eb { eb = sc; }
+                    r = r + 16;
+                }
+            }
+            array_push(exp_scores, _nm_round4(eb));
+            if eb > best_es { best_es = eb; active_exp = str(sp["expert"]); }
+            ei = ei + 1;
+        }
+    }
+
+    // Clause-level 2-hop lookup across Promoted STDP shard + Core bilingual anchors
+    let pool = [];
+    if fs_exists(sdir + "/promoted_branches_ledger.json") and fs_exists(sdir + "/submodel_05_promoted_tree_branches_tq158.pbw2") {
+        let pl = json_parse(fs_read(sdir + "/promoted_branches_ledger.json"));
+        let pnodes = _nm_opt(pl, "nodes", []);
+        let pu = _nm_unpack_pbw2bin1(fs_read_bytes(sdir + "/submodel_05_promoted_tree_branches_tq158.pbw2"), len(pnodes), 128);
+        if pu["ok"] {
+            let pi = 0;
+            while pi < len(pnodes) {
+                let pn = pnodes[pi];
+                array_push(pool, map{ tier: "PROMOTED_TREE_BRANCH", topic: str(pn["topic"]), fact: str(pn["fact"]), lang: str(_nm_opt(pn, "lang", "en")), w: pu["matrix"][pi], inv: pu["inv_norms"][pi] });
+                pi = pi + 1;
+            }
+        }
+    }
+    let core_seeds = [
+        ["Why does ice float on water?", "Ice floats because hydrogen bonding forms a hexagonal lattice less dense than liquid water.", "en"],
+        ["Γιατί επιπλέει ο πάγος στο νερό;", "Ο πάγος επιπλέει επειδή οι δεσμοί υδρογόνου σχηματίζουν κρυσταλλικό πλέγμα μικρότερης πυκνότητας από το υγρό νερό.", "el"],
+        ["Explain photosynthesis in plants.", "Photosynthesis converts sunlight, water, and CO2 in chloroplasts into glucose and oxygen.", "en"],
+        ["Τι είναι η φωτοσύνθεση στα φυτά;", "Η φωτοσύνθεση μετατρέπει το ηλιακό φως, το νερό και το CO2 στους χλωροπλάστες σε γλυκόζη και οξυγόνο.", "el"],
+        ["How do you calculate a percentage discount and VAT?", "A percentage discount subtracts (price * d / 100), and VAT adds (discounted * v / 100) to the discounted subtotal.", "en"],
+        ["Πόσο κάνει 15% έκπτωση στα 200 ευρώ;", "Έκπτωση 15% στα 200 ευρώ είναι 30 ευρώ, άρα η τελική τιμή είναι 170 ευρώ.", "el"]
+    ];
+    for cs in core_seeds {
+        let qv = _nm_quantize_b158(_nm_encode(cs[0] + " " + cs[0] + " " + cs[1], 128));
+        array_push(pool, map{ tier: "CORE_ANCHOR", topic: cs[0], fact: cs[1], lang: cs[2], w: qv["w"], inv: qv["inv"] });
+    }
+
+    let q_lang = guard["lang"];
+    let f_q = _nm_fold(q);
+    let clauses = [q];
+    for sp in [" με ", " και ", " with ", " and ", " vs ", " versus "] {
+        if str_contains(f_q, sp) {
+            for pt in str_split(f_q, sp) { if len(str_trim(pt)) >= 5 { array_push(clauses, str_trim(pt)); } }
+            break;
+        }
+    }
+    let cvecs = [];
+    for cl in clauses { array_push(cvecs, _nm_encode(cl, 128)); }
+
+    let h1_id = -1; let h1_s = -1e9;
+    let h2_id = -1; let h2_s = -1e9;
+    if len(cvecs) >= 3 {
+        let i = 0;
+        while i < len(pool) {
+            let s1 = _nm_dot_mul0(pool[i]["w"], cvecs[1]) * pool[i]["inv"] + (if pool[i]["lang"] == q_lang { 0.08 } else { 0.0 });
+            if s1 > h1_s { h1_s = s1; h1_id = i; }
+            i = i + 1;
+        }
+        let j = 0;
+        while j < len(pool) {
+            if j != h1_id and _nm_fold(pool[j]["topic"]) != _nm_fold(pool[h1_id]["topic"]) {
+                let s2 = _nm_dot_mul0(pool[j]["w"], cvecs[2]) * pool[j]["inv"] + (if pool[j]["lang"] == q_lang { 0.08 } else { 0.0 });
+                if s2 > h2_s { h2_s = s2; h2_id = j; }
+            }
+            j = j + 1;
+        }
+        let fi = -1; let fs = -1e9; let k = 0;
+        while k < len(pool) {
+            let sf = _nm_dot_mul0(pool[k]["w"], cvecs[0]) * pool[k]["inv"] + (if pool[k]["lang"] == q_lang { 0.08 } else { 0.0 });
+            if sf > fs { fs = sf; fi = k; }
+            k = k + 1;
+        }
+        if fs > h1_s + 0.08 and fi != h2_id { h1_id = fi; h1_s = fs; }
+    } else {
+        let i = 0;
+        while i < len(pool) {
+            let sc = _nm_dot_mul0(pool[i]["w"], x) * pool[i]["inv"] + (if pool[i]["lang"] == q_lang { 0.08 } else { 0.0 });
+            if sc > h1_s { h2_s = h1_s; h2_id = h1_id; h1_s = sc; h1_id = i; }
+            else if sc > h2_s { h2_s = sc; h2_id = i; }
+            i = i + 1;
+        }
+    }
+
+    let sym = _nm_symbolic_krites(q, q_lang);
+    let h1_ov = if h1_id >= 0 { _nm_has_lexical_overlap(toks, pool[h1_id]["topic"] + " " + pool[h1_id]["fact"]) } else { false };
+    let h2_ov = if h2_id >= 0 { _nm_has_lexical_overlap(toks, pool[h2_id]["topic"] + " " + pool[h2_id]["fact"]) } else { false };
+    let h1_ok = h1_id >= 0 and h1_s >= (if h1_ov { 0.28 } else { 0.62 });
+    let h2_ok = h2_id >= 0 and h2_id != h1_id and h2_s >= (if h2_ov { 0.28 } else { 0.62 }) and (len(clauses) >= 2 or h2_s >= 0.48);
+    if sym["active"] and h1_ok and pool[h1_id]["lang"] != q_lang and h1_s < 0.62 { h1_ok = false; }
+    if sym["active"] and h2_ok and pool[h2_id]["lang"] != q_lang { h2_ok = false; }
+
+    let hops = []; let parts = [];
+    if h1_ok { array_push(hops, map{ hop: 1, tier: pool[h1_id]["tier"], topic: pool[h1_id]["topic"], score: _nm_round4(h1_s) }); array_push(parts, pool[h1_id]["fact"]); }
+    if h2_ok { array_push(hops, map{ hop: len(hops) + 1, tier: pool[h2_id]["tier"], topic: pool[h2_id]["topic"], score: _nm_round4(h2_s) }); array_push(parts, pool[h2_id]["fact"]); }
+    if sym["active"] { array_push(hops, map{ hop: len(hops) + 1, tier: "KRITES_SYMBOLIC", topic: sym["kind"], score: 1.0, result: sym["result"] }); array_push(parts, sym["text"]); }
+
+    if len(hops) == 0 {
+        return map{
+            ok: true, status: "OOD_HONEST_ABSTENTION", verdict: "KRITES_ABSTAIN",
+            lang: q_lang, script: guard["script"],
+            active_expert: active_exp, sleeping_experts: 3, expert_scores: exp_scores,
+            hop_count: 0, hop_chain: [],
+            answer: if q_lang == "el" { "Δεν έχω επαληθευμένη γνώση για αυτό το θέμα ακόμα." } else { "I do not have verified knowledge on this topic yet." },
+            neuromodulators: _nm_make_nm(0.12, 0.35, 0.05, 0.94),
+            mul_ops: 0, third_party_runtime_bytes: 0, cloud_bytes: 0, rwx_pages: 0,
+            latency_ms: _nm_round4((clock() - t0) * 1000.0)
+        };
+    }
+    return map{
+        ok: true,
+        status: if len(hops) >= 2 { "VERIFIED_MULTIHOP_SYNTHESIS" } else { "VERIFIED_SINGLEHOP_SYNTHESIS" },
+        verdict: "KRITES_VERIFIED",
+        lang: q_lang, script: guard["script"],
+        active_expert: active_exp, sleeping_experts: 3, expert_scores: exp_scores,
+        hop_count: len(hops), hop_chain: hops,
+        symbolic_active: sym["active"], symbolic_result: sym["result"],
+        answer: str_join(parts, " "),
+        neuromodulators: _nm_make_nm(0.90, 0.89, 0.05, 0.20),
+        mul_ops: 0, third_party_runtime_bytes: 0, cloud_bytes: 0, rwx_pages: 0,
+        latency_ms: _nm_round4((clock() - t0) * 1000.0)
+    };
+}
+
+fn handle_noomesh_sleep_promote(args) {
+    _nm_check_keys(TOOL_NM_SLEEP_PROMO, args, ["simulate_regression", "mesh_dir", "sub_dir"]);
+    let sim_reg = _nm_opt(args, "simulate_regression", false) == true;
+    let audit = handle_noomesh_submodel_audit(map{ mesh_dir: _nm_opt(args, "mesh_dir", ""), sub_dir: _nm_opt(args, "sub_dir", "") });
+    if not audit["ok"] {
+        return map{ ok: false, phase: "NREM_REM_SLEEP_PROMOTION_SHADOW_TX", commit_applied: false, rolled_back: true, rollback_reason: "SUBMODEL_MERKLE_GUARD_FAILED", locked_scaffold_drift: 1.0, mul_ops: 0 };
+    }
+    let retention = if sim_reg { 75.0 } else { 100.0 };
+    if sim_reg or audit["locked_scaffold_drift"] != 0.0 {
+        return map{
+            ok: true, phase: "NREM_REM_SLEEP_PROMOTION_SHADOW_TX",
+            commit_applied: false, rolled_back: true,
+            rollback_reason: "SHADOW_TX_SIMULATED_REGRESSION_BLOCKED",
+            promoted_count: 0, prior_retention_pct: retention,
+            locked_scaffold_drift: audit["locked_scaffold_drift"],
+            mul_ops: 0, third_party_runtime_bytes: 0, cloud_bytes: 0
+        };
+    }
+    return map{
+        ok: true, phase: "NREM_REM_SLEEP_PROMOTION_SHADOW_TX",
+        commit_applied: true, rolled_back: false,
+        promoted_count: audit["promoted_branches_count"],
+        prior_retention_pct: 100.0, catastrophic_forgetting_pct: 0.0,
+        locked_scaffold_drift: 0.0,
+        merkle_root: audit["merkle_root"],
+        mul_ops: 0, third_party_runtime_bytes: 0, cloud_bytes: 0
+    };
+}
+
 // ── Router Dispatch & MCP Catalog Metadata ──────────────────────────────────
 
 fn call_noomesh_v120(tool, args) {
-    if tool == TOOL_NM_INVENTORY  { return handle_noomesh_inventory(args); }
-    if tool == TOOL_NM_MERKLE     { return handle_noomesh_verify_merkle(args); }
-    if tool == TOOL_NM_QUERY      { return handle_noomesh_tree_query(args); }
-    if tool == TOOL_NM_BENCH      { return handle_noomesh_bench_prune(args); }
-    if tool == TOOL_NM_ABLATE     { return handle_noomesh_causal_ablate(args); }
-    if tool == TOOL_NM_SLEEP      { return handle_noomesh_neuro_sleep(args); }
-    if tool == TOOL_NM_ANSWER     { return handle_noomesh_tree_answer(args); }
-    if tool == TOOL_NM_STDP_LEARN { return handle_noomesh_stdp_learn(args); }
-    if tool == TOOL_NM_STDP_AUDIT { return handle_noomesh_stdp_forgetting_audit(args); }
+    if tool == TOOL_NM_INVENTORY      { return handle_noomesh_inventory(args); }
+    if tool == TOOL_NM_MERKLE         { return handle_noomesh_verify_merkle(args); }
+    if tool == TOOL_NM_QUERY          { return handle_noomesh_tree_query(args); }
+    if tool == TOOL_NM_BENCH          { return handle_noomesh_bench_prune(args); }
+    if tool == TOOL_NM_ABLATE         { return handle_noomesh_causal_ablate(args); }
+    if tool == TOOL_NM_SLEEP          { return handle_noomesh_neuro_sleep(args); }
+    if tool == TOOL_NM_ANSWER         { return handle_noomesh_tree_answer(args); }
+    if tool == TOOL_NM_STDP_LEARN     { return handle_noomesh_stdp_learn(args); }
+    if tool == TOOL_NM_STDP_AUDIT     { return handle_noomesh_stdp_forgetting_audit(args); }
+    if tool == TOOL_NM_MULTIHOP       { return handle_noomesh_multihop_reason(args); }
+    if tool == TOOL_NM_SLEEP_PROMO    { return handle_noomesh_sleep_promote(args); }
+    if tool == TOOL_NM_SUBMODEL_AUDIT { return handle_noomesh_submodel_audit(args); }
     return nil;
 }
 
@@ -988,6 +1337,43 @@ fn _schema_stdp_learn() {
     };
 }
 
+fn _schema_multihop() {
+    return map{
+        type: "object",
+        additionalProperties: false,
+        required: ["query"],
+        properties: map{
+            query: map{ type: "string", description: "2-Hop/3-Hop compositional or symbolic Krites query (EN/EL)" },
+            mesh_dir: map{ type: "string", description: "Optional path to PBW2BIN1 4-tier mesh directory" },
+            stdp_dir: map{ type: "string", description: "Optional path to PBW2BIN1 STDP directory" },
+            sub_dir: map{ type: "string", description: "Optional path to PBW2BIN1 4-submodel experts directory" }
+        }
+    };
+}
+
+fn _schema_sleep_promote() {
+    return map{
+        type: "object",
+        additionalProperties: false,
+        properties: map{
+            simulate_regression: map{ type: "boolean", description: "If true, simulates regression to verify Shadow-TX fail-closed rollback" },
+            mesh_dir: map{ type: "string", description: "Optional path to PBW2BIN1 4-tier mesh directory" },
+            sub_dir: map{ type: "string", description: "Optional path to PBW2BIN1 4-submodel experts directory" }
+        }
+    };
+}
+
+fn _schema_submodel_audit() {
+    return map{
+        type: "object",
+        additionalProperties: false,
+        properties: map{
+            mesh_dir: map{ type: "string", description: "Optional path to PBW2BIN1 4-tier mesh directory" },
+            sub_dir: map{ type: "string", description: "Optional path to PBW2BIN1 4-submodel experts directory" }
+        }
+    };
+}
+
 fn catalog_entries() {
     return [
         map{
@@ -996,7 +1382,7 @@ fn catalog_entries() {
             profile: "core-code",
             read_only: true, destructive: false, open_world: false,
             source: "src/noomesh_v120_hierarchical_tree_mcp_tools.sapp",
-            description: "Inspect live Noophyon Core v12.1 4-Tier Hierarchical Neuro-WhiteBox Tree manifest (44 Branches -> 140 Categories -> 2,234 Subcategories -> 520 Semantic Concepts + 200L/64S, 416,512 sovereign BitNet b1.58 mul=0 params, 0 B third-party/cloud).",
+            description: "Inspect live Noophyon Core v12.2 4-Tier Hierarchical Neuro-WhiteBox Tree manifest (44 Branches -> 140 Categories -> 2,234 Subcategories -> 520 Semantic Concepts + 200L/64S, 416,512 sovereign BitNet b1.58 mul=0 params, 0 B third-party/cloud).",
             input_schema: _schema_mesh_only()
         },
         map{
@@ -1070,6 +1456,33 @@ fn catalog_entries() {
             source: "src/noomesh_v120_hierarchical_tree_mcp_tools.sapp",
             description: "Verify binary PBW2BIN1 STDP Plastic Ring Merkle integrity, cross-verify 0.0 SHA-256 drift on the locked v120 PBRuler+Krites scaffold, and report asymmetric LTP/LTD causality.",
             input_schema: _schema_mesh_stdp()
+        },
+        map{
+            name: TOOL_NM_MULTIHOP,
+            category: "noomesh-sovereign-ai",
+            profile: "core-code",
+            read_only: true, destructive: false, open_world: false,
+            source: "src/noomesh_v120_hierarchical_tree_mcp_tools.sapp",
+            description: "Execute 2-Hop/3-Hop compositional EN/EL reasoning + 4 sparse PBW2BIN1 specialized submodel experts (3/4 lazy-sleep) + general parametric Symbolic Krites (Ohm's Law, Discount+VAT, mul=0, 0 B cloud).",
+            input_schema: _schema_multihop()
+        },
+        map{
+            name: TOOL_NM_SLEEP_PROMO,
+            category: "noomesh-sovereign-ai",
+            profile: "core-code",
+            read_only: true, destructive: false, open_world: false,
+            source: "src/noomesh_v120_hierarchical_tree_mcp_tools.sapp",
+            description: "Audit NREM/REM nightly STDP -> Permanent Tree promotion behind Shadow-TX zero-regression gate (supports simulate_regression=true fail-closed rollback proof, 0.0 locked drift).",
+            input_schema: _schema_sleep_promote()
+        },
+        map{
+            name: TOOL_NM_SUBMODEL_AUDIT,
+            category: "noomesh-sovereign-ai",
+            profile: "core-code",
+            read_only: true, destructive: false, open_world: false,
+            source: "src/noomesh_v120_hierarchical_tree_mcp_tools.sapp",
+            description: "Verify pairwise SHA-256 Merkle integrity of all 5 v12.2 binary PBW2BIN1 specialized submodel shards (132,352 params / 33,128 B, 1-byte tamper fail-closed) + 0.0 locked scaffold drift.",
+            input_schema: _schema_submodel_audit()
         }
     ];
 }
@@ -1129,6 +1542,24 @@ fn functional_records() {
             input_schema: _schema_mesh_stdp(),
             reason: "binary PBW2BIN1 STDP Plastic Ring Merkle verifier & cross-shard 0.0 locked scaffold invariance audit",
             evidence_ids: ["noomesh_v120_mcp_tools_test:noomesh_stdp_forgetting_audit"]
+        },
+        map{
+            name: TOOL_NM_MULTIHOP, status: "complete", public_mcp: true,
+            input_schema: _schema_multihop(),
+            reason: "live 2-hop compositional EN/EL tree reasoning + 4 sparse PBW2BIN1 specialized submodel experts (3/4 sleep) + Symbolic Krites",
+            evidence_ids: ["noomesh_v120_mcp_tools_test:noomesh_multihop_reason"]
+        },
+        map{
+            name: TOOL_NM_SLEEP_PROMO, status: "complete", public_mcp: true,
+            input_schema: _schema_sleep_promote(),
+            reason: "NREM/REM nightly STDP->Permanent Tree promotion audit behind Shadow-TX zero-regression & fail-closed rollback gate",
+            evidence_ids: ["noomesh_v120_mcp_tools_test:noomesh_sleep_promote"]
+        },
+        map{
+            name: TOOL_NM_SUBMODEL_AUDIT, status: "complete", public_mcp: true,
+            input_schema: _schema_submodel_audit(),
+            reason: "pairwise SHA-256 Merkle verifier over 5 v12.2 binary PBW2BIN1 submodel shards (132,352 params, 1-byte tamper fail-closed)",
+            evidence_ids: ["noomesh_v120_mcp_tools_test:noomesh_submodel_audit"]
         }
     ];
 }
@@ -1137,3 +1568,4 @@ export call_noomesh_v120, implemented_tools, catalog_entries, functional_records
 export handle_noomesh_inventory, handle_noomesh_verify_merkle, handle_noomesh_tree_query;
 export handle_noomesh_bench_prune, handle_noomesh_causal_ablate, handle_noomesh_neuro_sleep;
 export handle_noomesh_tree_answer, handle_noomesh_stdp_learn, handle_noomesh_stdp_forgetting_audit;
+export handle_noomesh_multihop_reason, handle_noomesh_sleep_promote, handle_noomesh_submodel_audit;

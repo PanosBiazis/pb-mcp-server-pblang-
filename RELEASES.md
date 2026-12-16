@@ -2,6 +2,11 @@
 
 This project uses named source snapshots so a checkout can be reproduced and compared without replacing a working installation.
 
+## `v0.12.0` · 2026-12-16 (`Noophyon Core v12.2.0` Live `NooMesh-MCP v2.2` — `12` Sovereign AI MCP Tools: 4 Sparse `BitNet b1.58` Submodel Experts [`132,352` Params / `33 KB` `PBW2BIN1` Merkle], 2-Hop Compositional EN/EL Reasoning + Symbolic `Krites`, & NREM/REM `Shadow-TX` Sleep Promotion/Rollback)
+
+- **Three new live Sovereign AI MCP tools (`9 → 12` tools in `src/noomesh_v120_hierarchical_tree_mcp_tools.sapp`, `0` stdlib imports, `pblang check 0/0`, `65/65 PASS`):** Added `noomesh_multihop_reason` (live 2-hop compositional EN/EL reasoning + 4 sparse `PBW2BIN1` submodel experts `3/4` lazy-sleep + general parametric Symbolic `Krites` Ohm's Law & Discount+VAT + Amygdala/PBRuler block + OOD abstention), `noomesh_sleep_promote` (NREM/REM STDP → Permanent Tree promotion audit behind `Shadow-TX` zero-regression gate + `simulate_regression=true` fail-closed rollback proof, `0.0` locked drift), and `noomesh_submodel_audit` (pairwise SHA-256 Merkle verifier over all 5 `v12.2` `PBW2BIN1` submodel shards = `132,352` params / `33,128 B`, 1-byte tamper rejected fail-closed).
+- **Zero regressions:** Verified `tests/noomesh_v120_mcp_tools_test.sapp` (`65/65 PASS`), `tests/multimodal_perception_weights_labeling_tools_test.sapp` (`26/26 PASS`, `298` assertions), and `tools/ci_source_validation.sapp` (`0` errors, `0` Python).
+
 ## `v0.11.0` · 2026-12-16 (`Noophyon Core v12.1.0` Live `NooMesh-MCP v2.1` — `9` Sovereign AI MCP Tools: Tree-Grounded EN/EL Synthesis + Biologically Grounded Hebbian/STDP Online Plasticity & Zero-Forgetting Audit)
 
 - **Three new live Sovereign AI MCP tools (`6 → 9` tools in `src/noomesh_v120_hierarchical_tree_mcp_tools.sapp`, `0` stdlib imports, `pblang check 0/0`, `50/50 PASS`):** Added `noomesh_tree_answer` (live grounded EN/EL synthesis across 4-Tier Tree + STDP Plastic Ring + Gold Krites corpus + Amygdala/PBRuler guard + calibrated OOD abstention), `noomesh_stdp_learn` (asymmetric LTP/LTD Dopamine-gated Hebbian/STDP online node sprouting with `PBRuler` poison firewall, `0` trash persisted, `0.0` locked drift), and `noomesh_stdp_forgetting_audit` (binary `PBW2BIN1` STDP Plastic Ring Merkle verifier + cross-shard `0.0` locked scaffold drift invariance check).
