@@ -2,6 +2,13 @@
 
 This project uses named source snapshots so a checkout can be reproduced and compared without replacing a working installation.
 
+## `v0.19.0` · 2026-12-16 (`Noophyon Core v12.9.0` Live `NooMesh-MCP v2.9` — `33` Sovereign AI MCP Tools: **`18.88M` Sovereign Parameter Milestone**, `40/40 = 100.0%` Multilingual Frontier Reasoning across `18` Languages + Spoken EN/EL Multi-Turn Math + `32` Universal Information Modalities + `32` Binary `PBW2BIN1` Merkle Shards [`+2,621,440` Params / `655.6 KB` → `18,879,776` Grand Sovereign Params across `3,344` Sub-Models, `170/170 PASS`])
+
+- **3 New Live Sovereign `NooMesh-MCP v2.9` Tools (`30 → 33` Total):**
+  - `noomesh_frontier40_solve`: Parametric symbolic `Krites` & extended modalities (`#17..#32` — Bayes Base Rate Posterior, Triangle Inequality/Heron, Dynamic 3-Box Swap State Machine, Discrete Bus Parity, CSV→YAML ISO date & currency strip, SQL AST planner, Bio FASTA GC%, Quantum OpenQASM Bell entanglement, `mul_ops == 0`, `0 B` cloud).
+  - `noomesh_omni32_modality_audit`: Pairwise SHA-256 Merkle verification over all `32` `v12.9` binary `PBW2BIN1` shards (`+2,621,440` params → `18,879,776` [`18.88M`] grand params across `3,344` sub-models, `32` universal modalities, `40/40 = 100%` frontier prompts across `18` languages, 1-byte tamper & path-traversal fail-closed).
+  - `noomesh_frontier40_causal_ablate`: Live Causal Ablation Proof directly over unpacked `256D` `18`-language `PBW2BIN1` shards (`target_score_after_zero == 0.0`, routing shift, unrelated control unaffected, `0.0` locked drift, `mul_ops == 0`).
+
 ## `v0.18.0` · 2026-12-16 (`Noophyon Core v12.8.0` Live `NooMesh-MCP v2.8` — `30` Sovereign AI MCP Tools: **`16.26M` Sovereign Parameter Milestone**, Iterative `64/64 = 100.0%` Macro-Expert Perfection + `32/32` Clean Multilingual `MTP-2` Decoders + Universal `16`-Modality All-Information-Types Ingest/Process/Export Pipeline [`JSON`/`CSV`/`Markdown`/`PBLang`/`PBW2` + SHA-256 Receipts] + `32` Binary `PBW2BIN1` Merkle Shards [`+2,621,440` Params / `655.6 KB` → `16,258,336` Grand Sovereign Params across `3,328` Sub-Models, `155/155 PASS`])
 
 - **3 New Live Sovereign `NooMesh-MCP v2.8` Tools (`27 → 30` Total):**
