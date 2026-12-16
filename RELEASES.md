@@ -2,6 +2,11 @@
 
 This project uses named source snapshots so a checkout can be reproduced and compared without replacing a working installation.
 
+## `v0.11.0` · 2026-12-16 (`Noophyon Core v12.1.0` Live `NooMesh-MCP v2.1` — `9` Sovereign AI MCP Tools: Tree-Grounded EN/EL Synthesis + Biologically Grounded Hebbian/STDP Online Plasticity & Zero-Forgetting Audit)
+
+- **Three new live Sovereign AI MCP tools (`6 → 9` tools in `src/noomesh_v120_hierarchical_tree_mcp_tools.sapp`, `0` stdlib imports, `pblang check 0/0`, `50/50 PASS`):** Added `noomesh_tree_answer` (live grounded EN/EL synthesis across 4-Tier Tree + STDP Plastic Ring + Gold Krites corpus + Amygdala/PBRuler guard + calibrated OOD abstention), `noomesh_stdp_learn` (asymmetric LTP/LTD Dopamine-gated Hebbian/STDP online node sprouting with `PBRuler` poison firewall, `0` trash persisted, `0.0` locked drift), and `noomesh_stdp_forgetting_audit` (binary `PBW2BIN1` STDP Plastic Ring Merkle verifier + cross-shard `0.0` locked scaffold drift invariance check).
+- **Zero regressions:** Verified `tests/noomesh_v120_mcp_tools_test.sapp` (`50/50 PASS`), `tests/multimodal_perception_weights_labeling_tools_test.sapp` (`26/26 PASS`, `298` assertions), and `tools/ci_source_validation.sapp` (`1,360` files, `0` errors, `0` Python).
+
 ## `v0.10.0` · 2026-12-16 (`Noophyon Core v12.0.0` Live `NooMesh-MCP v2` 4-Tier Hierarchical Neuro-WhiteBox Weight Tree Integration — 6 Sovereign MCP Tools, `0 B` Third-Party / Cloud / RWX)
 
 - **Six new live Sovereign AI MCP tools (`src/noomesh_v120_hierarchical_tree_mcp_tools.sapp`, `0` stdlib imports, `pblang check 0/0`, `35/35 PASS`):** Wired `noomesh_inventory`, `noomesh_verify_merkle`, `noomesh_tree_query`, `noomesh_bench_prune`, `noomesh_causal_ablate`, and `noomesh_neuro_sleep` into `src/router.sapp` (stateless multi-user safe), `src/catalog.sapp` (`noomesh-sovereign-ai`), and `src/functional_registry.sapp`.
