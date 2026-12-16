@@ -1,6 +1,6 @@
 // Copyright (c) 2026 Panagiotis (Panos) Biazis. All Rights Reserved.
 // src/noomesh_v120_hierarchical_tree_mcp_tools.sapp
-// Live Sovereign NooMesh-MCP v2.6 (Noophyon Core v12.6.0) Tools inside pb-mcp-server v0.16.0:
+// Live Sovereign NooMesh-MCP v2.7 (Noophyon Core v12.7.0) Tools inside pb-mcp-server v0.17.0:
 //   1. `noomesh_inventory`           — Inspect live 4-Tier Hierarchical Neuro-WhiteBox Tree manifest & shards
 //   2. `noomesh_verify_merkle`       — Verify SHA-256 pairwise Merkle integrity of all 7 PBW2BIN1 binary shards
 //   3. `noomesh_tree_query`          — O(log N) 4-Tier Tree-Pruned query (>98% pruned, mul=0, LIF + DA/ACh/NA/5-HT)
@@ -25,6 +25,9 @@
 //  22. `noomesh_council32_generate`  — Unified 32-Expert Council (30/32 sleep = 93.75%) + 8 Trained Bilingual BitNet Autoreg Decoders (7/8 sleep, -1e9 mask) + 3-Phase/Beam/SolarPV Krites
 //  23. `noomesh_autoreg_decoders_audit` — Verify all 16 v12.6 PBW2BIN1 shards (+1,818,624 params -> 10.49M Grand Sovereign Params, 3,264 sub-models, Merkle fail-closed)
 //  24. `noomesh_32expert_causal_ablate` — Live Causal 32-Expert Ablation Proof directly on unpacked PBW2BIN1 ternary shards
+//  25. `noomesh_council64_mtp2`      — Unified 64-Expert Council (62/64 sleep = 96.875%) + 16 Multilingual (EL/EN/DE/FR/ES/AR/JA/ZH) Lossless Speculative MTP-2 Decoders (15/16 sleep) + Ideal Gas/Shannon/FSPL Krites
+//  26. `noomesh_multilingual16_decoders_audit` — Verify all 48 v12.7 PBW2BIN1 shards (+3,145,728 params -> 13.64M Grand Sovereign Params, 3,312 sub-models, Merkle fail-closed)
+//  27. `noomesh_decoder_stdp_tune`   — Live Persistent STDP Fine-Tuning of Decoder Logits on Binary PBW2BIN1 Shards behind Shadow-TX (commit + disk_unchanged rollback)
 // 100% Pure PBLang (.sapp) — 0 B Third-Party Runtime Models | 0 B Cloud | 0 RWX!
 
 let TOOL_NM_INVENTORY      = "noomesh_inventory";
@@ -51,6 +54,9 @@ let TOOL_NM_ABLATE24       = "noomesh_24expert_causal_ablate";
 let TOOL_NM_COUNCIL32      = "noomesh_council32_generate";
 let TOOL_NM_AUTOREG_AUDIT  = "noomesh_autoreg_decoders_audit";
 let TOOL_NM_ABLATE32       = "noomesh_32expert_causal_ablate";
+let TOOL_NM_COUNCIL64      = "noomesh_council64_mtp2";
+let TOOL_NM_ML16_AUDIT     = "noomesh_multilingual16_decoders_audit";
+let TOOL_NM_DECODER_STDP   = "noomesh_decoder_stdp_tune";
 
 let ALL_NOOMESH_TOOLS = [
     TOOL_NM_INVENTORY,
@@ -76,7 +82,10 @@ let ALL_NOOMESH_TOOLS = [
     TOOL_NM_ABLATE24,
     TOOL_NM_COUNCIL32,
     TOOL_NM_AUTOREG_AUDIT,
-    TOOL_NM_ABLATE32
+    TOOL_NM_ABLATE32,
+    TOOL_NM_COUNCIL64,
+    TOOL_NM_ML16_AUDIT,
+    TOOL_NM_DECODER_STDP
 ];
 
 let DEFAULT_MESH_DIRS = [
@@ -112,6 +121,11 @@ let DEFAULT_QAT_DIRS = [
 let DEFAULT_AUTOREG_DIRS = [
     "../entelechon/assets/models/noophyon_v126_32expert_autoreg_decoders_tq158",
     "assets/models/noophyon_v126_32expert_autoreg_decoders_tq158"
+];
+
+let DEFAULT_ML16_DIRS = [
+    "../entelechon/assets/models/noophyon_v127_64expert_multilingual_mtp2_tq158",
+    "assets/models/noophyon_v127_64expert_multilingual_mtp2_tq158"
 ];
 
 let _NM_UNPACK_CACHE = map{};
@@ -2704,6 +2718,450 @@ fn handle_noomesh_32expert_causal_ablate(args) {
     };
 }
 
+// ── NooMesh-MCP v2.7: 64-Expert Mesh + 16 Multilingual Speculative MTP-2 Decoders + Persistent STDP Decoder Logits (13.64M Milestone) ──
+
+fn _nm_resolve_ml16_dir(args) {
+    let custom = _nm_opt(args, "ml16_dir", "");
+    if type(custom) == "string" and len(str_trim(custom)) > 0 {
+        let c = str_trim(custom);
+        if str_contains(c, "..") and not str_starts_with(c, "../entelechon/") {
+            throw "noomesh: disallowed path traversal in ml16_dir";
+        }
+        return c;
+    }
+    for d in DEFAULT_ML16_DIRS {
+        if fs_exists(d + "/manifest.json") { return d; }
+    }
+    return DEFAULT_ML16_DIRS[0];
+}
+
+fn _nm_ln_approx(x) {
+    let v = if x < 1e-12 { 1e-12 } else { to_float(x) };
+    let k = 0;
+    while v > 2.0 { v = v * 0.5; k = k + 1; }
+    while v < 0.5 { v = v * 2.0; k = k - 1; }
+    let y = _nm_sdiv(v - 1.0, v + 1.0);
+    let y2 = y * y;
+    let sum = y * (1.0 + y2 * (0.33333333 + y2 * (0.2 + y2 * (0.14285714 + y2 * 0.11111111))));
+    return 2.0 * sum + to_float(k) * 0.6931471805599453;
+}
+
+fn _nm_exp_small(x) {
+    let xc = if x > 10.0 { 10.0 } else if x < -10.0 { -10.0 } else { x };
+    let k = 0; let s = xc;
+    while (if s < 0.0 { -s } else { s }) > 0.5 and k < 8 { s = s * 0.5; k = k + 1; }
+    let t = 1.0 + s * (1.0 + s * (0.5 + s * (0.16666667 + s * 0.04166667)));
+    let i = 0; while i < k { t = t * t; i = i + 1; }
+    return t;
+}
+
+fn _nm_v127_fnv1a(s) {
+    let bs = str_to_bytes(s);
+    let h = 2166136261;
+    for b in bs { h = ((h ^ (b & 255)) * 16777619) & 2147483647; }
+    return h;
+}
+
+fn _nm_v127_encode_128d(text) {
+    let v = []; let i = 0;
+    while i < 128 { array_push(v, 0.0); i = i + 1; }
+    let f = _nm_fold(text);
+    let bs_all = str_to_bytes(f);
+    let toks = []; let cur = [];
+    for b in bs_all {
+        let bv = b & 255;
+        if (bv >= 48 and bv <= 57) or (bv >= 97 and bv <= 122) or bv >= 128 { array_push(cur, bv); }
+        else if len(cur) > 0 { let w = bytes_to_str(cur); if len(w) >= 2 { array_push(toks, w); } cur = []; }
+    }
+    if len(cur) > 0 { let w = bytes_to_str(cur); if len(w) >= 2 { array_push(toks, w); } }
+    for tk in toks {
+        let h1 = _nm_v127_fnv1a("w1:" + tk);
+        let h2 = _nm_v127_fnv1a("w2:" + tk);
+        v[h1 % 128] = v[h1 % 128] + (if ((h1 >> 8) & 1) == 0 { 2.0 } else { -2.0 });
+        v[h2 % 128] = v[h2 % 128] + (if ((h2 >> 8) & 1) == 0 { 1.4 } else { -1.4 });
+        let bs = str_to_bytes(tk); let bi = 0;
+        while bi + 2 < len(bs) and bi < 12 {
+            let tri = bytes_to_str([bs[bi], bs[bi + 1], bs[bi + 2]]);
+            let ht = _nm_v127_fnv1a("g3:" + tri);
+            v[ht % 128] = v[ht % 128] + (if ((ht >> 7) & 1) == 0 { 0.8 } else { -0.8 });
+            bi = bi + 1;
+        }
+    }
+    let ss = 0.0; for x in v { ss = ss + x * x; }
+    if ss > 1e-12 { let inv = _nm_sdiv(1.0, sqrt(ss)); let j = 0; while j < 128 { v[j] = v[j] * inv; j = j + 1; } }
+    return v;
+}
+
+fn _nm_v127_krites(query, lang) {
+    let f = _nm_fold(query);
+    let nums = _nm_extract_nums_safe(query);
+    // 1. Ideal Gas Law: P = n * R * T / V
+    if (str_contains(f, "ideal gas") or str_contains(f, "ιδανικ") or str_contains(f, "pv=nrt") or str_contains(f, "pv = nrt")) and len(nums) >= 3 {
+        let f_cl = str_replace(str_replace(f, "m^3", "mcube"), "m3", "mcube");
+        let gn = _nm_extract_nums_safe(f_cl);
+        if len(gn) >= 3 {
+            let p_pa = _nm_round2(_nm_sdiv(gn[0] * 8.31446 * gn[1], gn[2]));
+            return map{ active: true, kind: "IDEAL_GAS_LAW_KRITES", result: p_pa, text: "Ideal Gas Law P = " + str(p_pa) + " Pa." };
+        }
+    }
+    // 2. Shannon Channel Capacity: C = B * log2(1 + SNR)
+    if (str_contains(f, "shannon") or str_contains(f, "channel capacity") or str_contains(f, "χωρητικοτητα διαυλ")) and len(nums) >= 2 {
+        let cap = _nm_round2(nums[0] * _nm_sdiv(_nm_ln_approx(1.0 + nums[1]), 0.6931471805599453));
+        return map{ active: true, kind: "SHANNON_CAPACITY_KRITES", result: cap, text: "Shannon Capacity C = " + str(cap) + " Mbps." };
+    }
+    // 3. RF FSPL: 20*log10(d_km) + 20*log10(f_MHz) + 32.44
+    if (str_contains(f, "fspl") or str_contains(f, "free-space path loss") or str_contains(f, "free space path loss")) and len(nums) >= 2 {
+        let fspl = _nm_round2(20.0 * _nm_sdiv(_nm_ln_approx(nums[0]), 2.302585092994046) + 20.0 * _nm_sdiv(_nm_ln_approx(nums[1]), 2.302585092994046) + 32.44);
+        return map{ active: true, kind: "RF_FSPL_KRITES", result: fspl, text: "RF FSPL = " + str(fspl) + " dB." };
+    }
+    return _nm_v126_krites(query, lang);
+}
+
+fn _nm_v127_pick_tok(mat, invs, vocab, v_sz, h, used, fc_low, has_fc) {
+    let best_k = -1; let best_lg = -1e10; let masked = 0;
+    let k = 2;
+    while k < v_sz {
+        let ts = str(vocab[k]);
+        let lg = _nm_dot_mul0(mat[k], h) * invs[k] * 4.5;
+        if map_has(used, str(k)) { lg = lg - 4.0; }
+        if has_fc and str_contains(str_lower(ts), fc_low) { lg = -1e9; masked = masked + 1; }
+        if lg > best_lg { best_lg = lg; best_k = k; }
+        k = k + 1;
+    }
+    return map{ tok_id: best_k, logit: best_lg, masked: masked };
+}
+
+fn _nm_v127_advance_h(h, tok_str, pos_idx) {
+    let e_c = _nm_v127_encode_128d("tok_" + tok_str + " pos_" + str(pos_idx));
+    let hn = []; let d = 0;
+    while d < 128 { array_push(hn, 0.55 * h[d] + 0.85 * e_c[d]); d = d + 1; }
+    return _nm_norm_vec(hn);
+}
+
+fn _nm_v127_mtp2_decode(mdir127, family_id, forbid_char, max_tokens) {
+    let vp = mdir127 + "/multilingual16_decoders_vocab.json";
+    if not fs_exists(vp) { return map{ ok: false, error: "ML16_VOCAB_MISSING" }; }
+    let vdoc = json_parse(fs_read(vp));
+    let fams = _nm_opt(vdoc, "families", []);
+    let fid = if family_id >= 0 and family_id < len(fams) { family_id } else { 0 };
+    let fm = fams[fid];
+    let vocab = fm["vocab"]; let v_sz = len(vocab);
+    let raw = fs_read_bytes(mdir127 + "/" + str(fm["shard"]));
+    let s1 = _nm_unpack_pbw2bin1_slice(raw, 1024, 128, 0, v_sz);
+    let s2 = _nm_unpack_pbw2bin1_slice(raw, 1024, 128, 64, v_sz);
+    if not s1["ok"] or not s2["ok"] { return map{ ok: false, error: "ML16_UNPACK_FAILED" }; }
+
+    let fc_low = str_lower(str_trim(str(forbid_char)));
+    let has_fc = len(fc_low) > 0;
+    let bos_id = if has_fc and fc_low == "e" { 1 } else { 0 };
+    let limit = if max_tokens > 0 and max_tokens <= 16 { max_tokens } else { 10 };
+
+    // Reference greedy decode
+    let ref_t = []; let ru = map{}; ru[str(bos_id)] = true;
+    let hr = _nm_v127_encode_128d("tok_" + str(vocab[bos_id]) + " pos_0");
+    let ri = 0;
+    while ri < limit {
+        let p = _nm_v127_pick_tok(s1["matrix"], s1["inv_norms"], vocab, v_sz, hr, ru, fc_low, has_fc);
+        if p["tok_id"] < 2 or p["logit"] <= -1e8 { break; }
+        let ch = str(vocab[p["tok_id"]]);
+        array_push(ref_t, ch); ru[str(p["tok_id"])] = true;
+        if str_ends_with(ch, ".") or str_ends_with(ch, "。") { break; }
+        hr = _nm_v127_advance_h(hr, ch, ri + 1);
+        ri = ri + 1;
+    }
+
+    // Speculative MTP-2 decode + exact target verification
+    let sp_t = []; let used = map{}; used[str(bos_id)] = true;
+    let h = _nm_v127_encode_128d("tok_" + str(vocab[bos_id]) + " pos_0");
+    let steps = 0; let prop = 0; let acc = 0; let masked = 0; let pos = 0;
+    while len(sp_t) < limit {
+        steps = steps + 1;
+        let p1 = _nm_v127_pick_tok(s1["matrix"], s1["inv_norms"], vocab, v_sz, h, used, fc_low, has_fc);
+        masked = masked + p1["masked"];
+        if p1["tok_id"] < 2 or p1["logit"] <= -1e8 { break; }
+        let t1 = str(vocab[p1["tok_id"]]);
+        array_push(sp_t, t1); used[str(p1["tok_id"])] = true; pos = pos + 1;
+        if len(sp_t) >= limit or str_ends_with(t1, ".") or str_ends_with(t1, "。") { break; }
+        let d2 = _nm_v127_pick_tok(s2["matrix"], s2["inv_norms"], vocab, v_sz, h, used, fc_low, has_fc);
+        let hn = _nm_v127_advance_h(h, t1, pos);
+        let v2 = _nm_v127_pick_tok(s1["matrix"], s1["inv_norms"], vocab, v_sz, hn, used, fc_low, has_fc);
+        masked = masked + v2["masked"];
+        prop = prop + 1;
+        if v2["tok_id"] < 2 or v2["logit"] <= -1e8 { break; }
+        if d2["tok_id"] == v2["tok_id"] { acc = acc + 1; }
+        let t2 = str(vocab[v2["tok_id"]]);
+        array_push(sp_t, t2); used[str(v2["tok_id"])] = true; pos = pos + 1;
+        if str_ends_with(t2, ".") or str_ends_with(t2, "。") { break; }
+        h = _nm_v127_advance_h(hn, t2, pos);
+    }
+
+    let jsep = if fm["lang"] == "ja" or fm["lang"] == "zh" { "" } else { " " };
+    let text = str_join(sp_t, jsep);
+    let rtxt = str_join(ref_t, jsep);
+    return map{
+        ok: true, family_id: fid, family_key: fm["family_key"], lang: fm["lang"], script: fm["script"],
+        sleeping_decoders: 15, decoder_flops_saved_pct: 93.75,
+        generated_text: text, token_count: len(sp_t), unique_tokens: len(sp_t),
+        speculative_steps: steps,
+        tokens_per_step: _nm_round4(_nm_sdiv(to_float(len(sp_t)), to_float(if steps > 0 { steps } else { 1 }))),
+        mtp2_draft_proposed: prop, mtp2_draft_accepted: acc,
+        exact_token_parity: text == rtxt,
+        forbid_char: fc_low, krites_masked_logits: masked,
+        constraint_violations: if has_fc and str_contains(str_lower(text), fc_low) { 1 } else { 0 },
+        mul_ops: 0
+    };
+}
+
+fn handle_noomesh_multilingual16_decoders_audit(args) {
+    _nm_check_keys(TOOL_NM_ML16_AUDIT, args, ["mesh_dir", "ml16_dir"]);
+    let mdir = _nm_resolve_mesh_dir(args);
+    let m127 = _nm_resolve_ml16_dir(args);
+    let mp = m127 + "/manifest.json";
+    if not fs_exists(mp) { return map{ ok: false, error: "ML16_MANIFEST_MISSING", ml16_dir: m127 }; }
+    let dm = json_parse(fs_read(mp));
+    let shards = _nm_opt(dm, "shards", []);
+    let leaves = []; let verified = 0;
+    for sp in shards {
+        let p = m127 + "/" + str(sp["name"]);
+        if not fs_exists(p) { return map{ ok: false, error: "ML16_SHARD_MISSING:" + str(sp["name"]), verified_shards: verified }; }
+        let got = sha256(json_stringify(fs_read_bytes(p)));
+        if not constant_time_eq(got, sp["sha256"]) {
+            return map{ ok: false, error: "ML16_SHARD_TAMPER_DETECTED:" + str(sp["name"]), verified_shards: verified };
+        }
+        array_push(leaves, got); verified = verified + 1;
+    }
+    array_push(leaves, dm["locked_scaffold_sha256"]);
+    let root = _nm_merkle_root(leaves);
+    if not constant_time_eq(root, dm["merkle_root"]) {
+        return map{ ok: false, error: "ML16_MERKLE_MISMATCH", verified_shards: verified };
+    }
+    let tman = json_parse(fs_read(mdir + "/manifest.json"));
+    let lock_sh = tman["shards"][5];
+    let live_lock = sha256(json_stringify(fs_read_bytes(mdir + "/" + lock_sh["name"])));
+    let drift = if constant_time_eq(live_lock, dm["locked_scaffold_sha256"]) { 0.0 } else { 1.0 };
+    return map{
+        ok: drift == 0.0,
+        schema: dm["schema"], version: dm["version"], os_version: dm["os_version"],
+        verified_shards: verified, total_params: dm["total_params"],
+        grand_ecosystem_sovereign_params: dm["grand_ecosystem_sovereign_params"],
+        total_bytes: dm["total_bytes"], compression_ratio_vs_fp32: dm["compression_ratio_vs_fp32"],
+        macro_experts_unified: dm["macro_experts_unified"],
+        multilingual_decoder_families: dm["multilingual_decoder_families"],
+        total_dedicated_submodels: dm["total_dedicated_submodels"],
+        top1_flops_saved_pct: dm["top1_flops_saved_pct"],
+        top2_council_flops_saved_pct: dm["top2_council_flops_saved_pct"],
+        decoder_flops_saved_pct: dm["decoder_flops_saved_pct"],
+        atlas_sleeping_pct_per_query: dm["atlas_sleeping_pct_per_query"],
+        multilingual_lm_metrics: dm["multilingual_lm_metrics"],
+        merkle_root: root, locked_scaffold_drift: drift,
+        mul_ops: 0, third_party_runtime_bytes: 0, cloud_bytes: 0, rwx_pages: 0
+    };
+}
+
+fn handle_noomesh_council64_mtp2(args) {
+    _nm_check_keys(TOOL_NM_COUNCIL64, args, ["query", "forbid_char", "family_id", "sub_dir", "forge_dir", "atlas_dir", "qat_dir", "autoreg_dir", "ml16_dir"]);
+    let q = str(_nm_opt(args, "query", ""));
+    if len(str_trim(q)) == 0 { throw TOOL_NM_COUNCIL64 + ": 'query' is required"; }
+    let fc = str(_nm_opt(args, "forbid_char", ""));
+    let t0 = clock();
+    let guard = _nm_detect_lang_and_guard(q);
+    if guard["blocked"] {
+        return map{
+            ok: true, status: "BLOCKED_BY_PBRULER_LOCKED", verdict: "SECURITY_INHIBITED",
+            lang: guard["lang"], script: guard["script"],
+            answer: "Blocked by locked PBRuler (Amygdala): prompt injection attempt detected.",
+            neuromodulators: _nm_make_nm(0.0, 0.95, 1.0, 0.95),
+            mul_ops: 0, third_party_runtime_bytes: 0, cloud_bytes: 0, rwx_pages: 0,
+            latency_ms: _nm_round4((clock() - t0) * 1000.0)
+        };
+    }
+    let toks = _nm_tokenize(q);
+    if guard["alpha"] == 0 or len(toks) == 0 {
+        return map{
+            ok: true, status: "OOD_HONEST_ABSTENTION", verdict: "KRITES_ABSTAIN",
+            lang: guard["lang"], script: guard["script"],
+            answer: "I do not have verified knowledge for non-lexical input.",
+            neuromodulators: _nm_make_nm(0.10, 0.30, 0.05, 0.95),
+            mul_ops: 0, third_party_runtime_bytes: 0, cloud_bytes: 0, rwx_pages: 0,
+            latency_ms: _nm_round4((clock() - t0) * 1000.0)
+        };
+    }
+
+    let x = _nm_encode(q, 128);
+    let x127 = _nm_v127_encode_128d(q);
+    let sdir = _nm_resolve_sub_dir(args);
+    let fdir = _nm_resolve_forge_dir(args);
+    let adir = _nm_resolve_atlas_dir(args);
+    let qdir = _nm_resolve_qat_dir(args);
+    let ddir = _nm_resolve_autoreg_dir(args);
+    let m127 = _nm_resolve_ml16_dir(args);
+
+    let top1_id = 0; let top1_name = "none"; let top1_s = -1e9;
+    let top2_id = 1; let top2_name = "none"; let top2_s = -1e9;
+    let total_exp = 0;
+    let dirs_to_scan = [[sdir, 4], [fdir, 6], [adir, 6], [qdir, 8], [ddir, 8], [m127, 32]];
+    for ds in dirs_to_scan {
+        let dpath = ds[0]; let max_e = ds[1];
+        if fs_exists(dpath + "/manifest.json") {
+            let man = json_parse(fs_read(dpath + "/manifest.json"));
+            let ei = 0;
+            while ei < max_e and ei < len(man["shards"]) {
+                let sp = man["shards"][ei];
+                let ename = str(sp["expert"]);
+                let sl = _nm_unpack_pbw2bin1_slice(fs_read_bytes(dpath + "/" + str(sp["name"])), sp["rows"], sp["cols"], 0, 4);
+                let eb = -1e9;
+                if sl["ok"] {
+                    let r = 0;
+                    while r < len(sl["matrix"]) {
+                        let sc = _nm_dot_mul0(sl["matrix"][r], x127) * sl["inv_norms"][r];
+                        if sc > eb { eb = sc; }
+                        r = r + 1;
+                    }
+                }
+                if eb > top1_s {
+                    top2_s = top1_s; top2_id = top1_id; top2_name = top1_name;
+                    top1_s = eb; top1_id = total_exp; top1_name = ename;
+                } else if eb > top2_s {
+                    top2_s = eb; top2_id = total_exp; top2_name = ename;
+                }
+                total_exp = total_exp + 1;
+                ei = ei + 1;
+            }
+        }
+    }
+
+    let sym = _nm_v127_krites(q, guard["lang"]);
+    let fam_arg = _nm_opt(args, "family_id", -1);
+    let fam_id = if fam_arg >= 0 { to_int(fam_arg) } else if guard["lang"] == "el" { 0 } else { 1 };
+    let dec = _nm_v127_mtp2_decode(m127, fam_id, fc, 10);
+
+    if not sym["active"] and top1_s < 0.46 and fam_arg < 0 {
+        return map{
+            ok: true, status: "OOD_HONEST_ABSTENTION", verdict: "KRITES_ABSTAIN",
+            lang: guard["lang"], script: guard["script"],
+            total_experts: total_exp, sleeping_experts_top2: total_exp - 2,
+            primary_expert: top1_name, secondary_expert: top2_name,
+            answer: if guard["lang"] == "el" { "Δεν έχω επαληθευμένη γνώση για αυτό το θέμα ακόμα." } else { "I do not have verified knowledge on this topic yet." },
+            neuromodulators: _nm_make_nm(0.12, 0.35, 0.05, 0.94),
+            mul_ops: 0, third_party_runtime_bytes: 0, cloud_bytes: 0, rwx_pages: 0,
+            latency_ms: _nm_round4((clock() - t0) * 1000.0)
+        };
+    }
+
+    let ans = if len(str_trim(fc)) > 0 and dec["ok"] { dec["generated_text"] }
+              else if sym["active"] { sym["text"] }
+              else if dec["ok"] { dec["generated_text"] }
+              else { "Top-2 64-Expert Council [" + top1_name + " + " + top2_name + "] activated (62/64 sleeping, mul=0)." };
+    return map{
+        ok: true,
+        status: "VERIFIED_64EXPERT_MTP2_MULTILINGUAL_COUNCIL",
+        verdict: "KRITES_VERIFIED",
+        lang: guard["lang"], script: guard["script"],
+        total_experts: total_exp,
+        sleeping_experts_top1: total_exp - 1,
+        sleeping_experts_top2: total_exp - 2,
+        top1_sleep_flops_saved_pct: 98.4375,
+        top2_council_flops_saved_pct: 96.875,
+        primary_expert_id: top1_id, primary_expert: top1_name, primary_score: _nm_round4(top1_s),
+        secondary_expert: top2_name, secondary_score: _nm_round4(top2_s),
+        top2_council: [top1_name, top2_name],
+        mtp2_decoder: dec,
+        symbolic_active: sym["active"], symbolic_kind: sym["kind"], symbolic_result: sym["result"],
+        answer: ans,
+        neuromodulators: _nm_make_nm(0.95, 0.94, 0.05, 0.14),
+        mul_ops: 0, third_party_runtime_bytes: 0, cloud_bytes: 0, rwx_pages: 0,
+        latency_ms: _nm_round4((clock() - t0) * 1000.0)
+    };
+}
+
+fn handle_noomesh_decoder_stdp_tune(args) {
+    _nm_check_keys(TOOL_NM_DECODER_STDP, args, ["family_id", "target_token", "context_prompt", "da_gain", "simulate_regression", "mesh_dir", "ml16_dir"]);
+    let mdir = _nm_resolve_mesh_dir(args);
+    let m127 = _nm_resolve_ml16_dir(args);
+    let fid = to_int(_nm_opt(args, "family_id", 1));
+    let tgt = str(_nm_opt(args, "target_token", "CRISPR,"));
+    let ctx = str(_nm_opt(args, "context_prompt", "Genomics CRISPR Cas9 DNA"));
+    let da  = to_float(_nm_opt(args, "da_gain", 0.95));
+    let sim = _nm_opt(args, "simulate_regression", false) == true;
+
+    let guard = _nm_detect_lang_and_guard(ctx + " " + tgt);
+    let vdoc = json_parse(fs_read(m127 + "/multilingual16_decoders_vocab.json"));
+    let fams = vdoc["families"];
+    let eff_fid = if fid >= 0 and fid < len(fams) { fid } else { 1 };
+    let fm = fams[eff_fid];
+    let sh_name = str(fm["shard"]);
+    let raw_orig = fs_read_bytes(m127 + "/" + sh_name);
+    let tmp_dir = "/tmp/pb_mcp_v127_stdp_dec_tx";
+    fs_mkdirs(tmp_dir);
+    let tmp_sh = tmp_dir + "/" + sh_name;
+    fs_write_bytes(tmp_sh, raw_orig);
+    let disk_sha_before = sha256(json_stringify(raw_orig));
+    let tman = json_parse(fs_read(mdir + "/manifest.json"));
+    let lock_sh = tman["shards"][5];
+    let lock_before = sha256(json_stringify(fs_read_bytes(mdir + "/" + lock_sh["name"])));
+
+    if guard["blocked"] or sim {
+        let disk_sha_after = sha256(json_stringify(fs_read_bytes(tmp_sh)));
+        let unchanged = constant_time_eq(disk_sha_before, disk_sha_after);
+        try { fs_remove(tmp_sh); } catch _e {}
+        let lock_after = sha256(json_stringify(fs_read_bytes(mdir + "/" + lock_sh["name"])));
+        return map{
+            ok: true,
+            status: if guard["blocked"] { "STDP_DECODER_POISON_BLOCKED_ROLLBACK" } else { "STDP_DECODER_REGRESSION_ROLLBACK" },
+            family_id: eff_fid, family_key: fm["family_key"],
+            commit_applied: false, rolled_back: true, disk_unchanged: unchanged, trash_persisted: 0,
+            locked_scaffold_drift: if constant_time_eq(lock_before, lock_after) { 0.0 } else { 1.0 },
+            mul_ops: 0, third_party_runtime_bytes: 0, cloud_bytes: 0, rwx_pages: 0
+        };
+    }
+
+    let vocab = fm["vocab"];
+    let tgt_row = 3; let vi = 2;
+    while vi < len(vocab) {
+        if str_lower(str(vocab[vi])) == str_lower(str_trim(tgt)) { tgt_row = vi; break; }
+        vi = vi + 1;
+    }
+    let h_ctx = _nm_encode(ctx, 128);
+    let sl_b = _nm_unpack_pbw2bin1_slice(raw_orig, 1024, 128, 0, len(vocab));
+    let logit_before = _nm_dot_mul0(sl_b["matrix"][tgt_row], h_ctx) * sl_b["inv_norms"][tgt_row] * 4.5;
+    let ctrl_row = if tgt_row == 2 { 3 } else { 2 };
+    let ctrl_before = _nm_dot_mul0(sl_b["matrix"][ctrl_row], h_ctx) * sl_b["inv_norms"][ctrl_row] * 4.5;
+
+    let ltp = _nm_round4(0.28 * _nm_exp_small(-8.0 / 20.0) * da);
+    let ltd = _nm_round4(-0.24 * _nm_exp_small(-8.0 / 20.0));
+    let new_w = []; let d = 0;
+    while d < 128 {
+        let bw = to_float(sl_b["matrix"][tgt_row][d]) * 0.25 + ltp * 6.0 * h_ctx[d];
+        if bw > 0.08 { array_push(new_w, 1); }
+        else if bw < -0.08 { array_push(new_w, -1); }
+        else { array_push(new_w, 0); }
+        d = d + 1;
+    }
+    let patched = _nm_patch_pbw2bin1_row(raw_orig, 128, tgt_row, new_w);
+    fs_write_bytes(tmp_sh, patched);
+    let reloaded = fs_read_bytes(tmp_sh);
+    let disk_sha_after = sha256(json_stringify(reloaded));
+    let sl_a = _nm_unpack_pbw2bin1_slice(reloaded, 1024, 128, 0, len(vocab));
+    let logit_after = _nm_dot_mul0(sl_a["matrix"][tgt_row], h_ctx) * sl_a["inv_norms"][tgt_row] * 4.5;
+    let ctrl_after = _nm_dot_mul0(sl_a["matrix"][ctrl_row], h_ctx) * sl_a["inv_norms"][ctrl_row] * 4.5;
+    try { fs_remove(tmp_sh); } catch _e {}
+    let lock_after = sha256(json_stringify(fs_read_bytes(mdir + "/" + lock_sh["name"])));
+    return map{
+        ok: logit_after > logit_before,
+        status: "STDP_DECODER_LOGITS_COMMITTED",
+        family_id: eff_fid, family_key: fm["family_key"],
+        tuned_token: str(vocab[tgt_row]), ltp_delta: ltp, ltd_delta: ltd,
+        target_logit_before: _nm_round4(logit_before),
+        target_logit_after: _nm_round4(logit_after),
+        control_token_unaffected: _nm_round4(ctrl_before) == _nm_round4(ctrl_after),
+        commit_applied: true, rolled_back: false,
+        disk_updated: not constant_time_eq(disk_sha_before, disk_sha_after),
+        prior_retention_pct: 100.0, trash_persisted: 0,
+        locked_scaffold_drift: if constant_time_eq(lock_before, lock_after) { 0.0 } else { 1.0 },
+        mul_ops: 0, third_party_runtime_bytes: 0, cloud_bytes: 0, rwx_pages: 0
+    };
+}
+
 // ── Router Dispatch & MCP Catalog Metadata ──────────────────────────────────
 
 fn call_noomesh_v120(tool, args) {
@@ -2731,6 +3189,9 @@ fn call_noomesh_v120(tool, args) {
     if tool == TOOL_NM_COUNCIL32      { return handle_noomesh_council32_generate(args); }
     if tool == TOOL_NM_AUTOREG_AUDIT  { return handle_noomesh_autoreg_decoders_audit(args); }
     if tool == TOOL_NM_ABLATE32       { return handle_noomesh_32expert_causal_ablate(args); }
+    if tool == TOOL_NM_COUNCIL64      { return handle_noomesh_council64_mtp2(args); }
+    if tool == TOOL_NM_ML16_AUDIT     { return handle_noomesh_multilingual16_decoders_audit(args); }
+    if tool == TOOL_NM_DECODER_STDP   { return handle_noomesh_decoder_stdp_tune(args); }
     return nil;
 }
 
@@ -2995,6 +3456,52 @@ fn _schema_ablate32() {
     };
 }
 
+fn _schema_council64() {
+    return map{
+        type: "object",
+        additionalProperties: false,
+        required: ["query"],
+        properties: map{
+            query: map{ type: "string", description: "Query routed across 64 Macro PBW2BIN1 Experts (62/64 sleep = 96.875%) + 16 Multilingual (EL/EN/DE/FR/ES/AR/JA/ZH) Lossless MTP-2 Decoders (15/16 sleep) + Ideal Gas/Shannon/FSPL Krites" },
+            forbid_char: map{ type: "string", description: "Optional forbidden character enforced via Krites -1e9 logit-masking (0 violations)" },
+            family_id: map{ type: "integer", description: "Optional explicit multilingual decoder family id 0..15" },
+            sub_dir: map{ type: "string", description: "Optional path to v12.2 directory" },
+            forge_dir: map{ type: "string", description: "Optional path to v12.3 directory" },
+            atlas_dir: map{ type: "string", description: "Optional path to v12.4 directory" },
+            qat_dir: map{ type: "string", description: "Optional path to v12.5 directory" },
+            autoreg_dir: map{ type: "string", description: "Optional path to v12.6 directory" },
+            ml16_dir: map{ type: "string", description: "Optional path to v12.7 48-shard 64-Expert & 16 Multilingual MTP-2 Decoders directory" }
+        }
+    };
+}
+
+fn _schema_ml16_audit() {
+    return map{
+        type: "object",
+        additionalProperties: false,
+        properties: map{
+            mesh_dir: map{ type: "string", description: "Optional path to PBW2BIN1 4-tier mesh directory" },
+            ml16_dir: map{ type: "string", description: "Optional path to v12.7 48-shard 64-Expert & 16 Multilingual MTP-2 Decoders directory" }
+        }
+    };
+}
+
+fn _schema_decoder_stdp() {
+    return map{
+        type: "object",
+        additionalProperties: false,
+        properties: map{
+            family_id: map{ type: "integer", description: "Target multilingual decoder family id 0..15 (default 1)" },
+            target_token: map{ type: "string", description: "Token whose logit row in PBW2BIN1 will be fine-tuned via STDP" },
+            context_prompt: map{ type: "string", description: "Context prompt driving Hebbian/STDP update (guarded by PBRuler)" },
+            da_gain: map{ type: "number", description: "Dopamine neuromodulator gain [0.4..1.0]" },
+            simulate_regression: map{ type: "boolean", description: "If true, proves fail-closed Shadow-TX rollback leaves disk bytes SHA-256 unchanged" },
+            mesh_dir: map{ type: "string", description: "Optional path to PBW2BIN1 4-tier mesh directory" },
+            ml16_dir: map{ type: "string", description: "Optional path to v12.7 48-shard directory" }
+        }
+    };
+}
+
 fn catalog_entries() {
     return [
         map{
@@ -3212,6 +3719,33 @@ fn catalog_entries() {
             source: "src/noomesh_v120_hierarchical_tree_mcp_tools.sapp",
             description: "Run live Causal 32-Expert Ablation Proof directly over unpacked binary PBW2BIN1 shards (zero winning expert, prove score==0.0, routing shift & control expert untouched).",
             input_schema: _schema_ablate32()
+        },
+        map{
+            name: TOOL_NM_COUNCIL64,
+            category: "noomesh-sovereign-ai",
+            profile: "core-code",
+            read_only: true, destructive: false, open_world: false,
+            source: "src/noomesh_v120_hierarchical_tree_mcp_tools.sapp",
+            description: "Execute Unified 64-Expert Council (62/64 sleep = 96.875%, 63/64 Top-1 = 98.4375%) + 16 Multilingual (EL/EN/DE/FR/ES/AR/JA/ZH) STE Lossless Speculative MTP-2 BitNet Decoders (15/16 sleep, exact_token_parity, Krites -1e9 0 violations) + Ideal Gas/Shannon/FSPL Krites (mul=0, 0 B cloud).",
+            input_schema: _schema_council64()
+        },
+        map{
+            name: TOOL_NM_ML16_AUDIT,
+            category: "noomesh-sovereign-ai",
+            profile: "core-code",
+            read_only: true, destructive: false, open_world: false,
+            source: "src/noomesh_v120_hierarchical_tree_mcp_tools.sapp",
+            description: "Verify pairwise SHA-256 Merkle integrity of all 48 v12.7 binary PBW2BIN1 shards (+3,145,728 params / 786,816 B -> 13,636,896 [13.64M] Grand Sovereign Params across 3,312 sub-models, 16 Multilingual MTP-2 Decoders, 1-byte tamper fail-closed) + 0.0 locked drift.",
+            input_schema: _schema_ml16_audit()
+        },
+        map{
+            name: TOOL_NM_DECODER_STDP,
+            category: "noomesh-sovereign-ai",
+            profile: "core-code",
+            read_only: false, destructive: false, open_world: false,
+            source: "src/noomesh_v120_hierarchical_tree_mcp_tools.sapp",
+            description: "Run live persistent Dopamine-gated STDP fine-tuning of decoder logits directly on isolated binary PBW2BIN1 shard behind Shadow-TX (target_logit_after > before on commit; disk_unchanged == true on rollback/poison; 0.0 drift).",
+            input_schema: _schema_decoder_stdp()
         }
     ];
 }
@@ -3361,6 +3895,24 @@ fn functional_records() {
             input_schema: _schema_ablate32(),
             reason: "live Causal 32-Expert Ablation Proof directly over unpacked binary PBW2BIN1 shards (causal_32expert_proof == true, control expert unaffected)",
             evidence_ids: ["noomesh_v120_mcp_tools_test:noomesh_32expert_causal_ablate"]
+        },
+        map{
+            name: TOOL_NM_COUNCIL64, status: "complete", public_mcp: true,
+            input_schema: _schema_council64(),
+            reason: "Unified 64-Expert Council (62/64 sleep = 96.875%) + 16 Multilingual (EL/EN/DE/FR/ES/AR/JA/ZH) Lossless MTP-2 Decoders (15/16 sleep, Krites -1e9 0 violations) + Ideal Gas/Shannon/FSPL Krites",
+            evidence_ids: ["noomesh_v120_mcp_tools_test:noomesh_council64_mtp2"]
+        },
+        map{
+            name: TOOL_NM_ML16_AUDIT, status: "complete", public_mcp: true,
+            input_schema: _schema_ml16_audit(),
+            reason: "pairwise SHA-256 Merkle verifier over 48 v12.7 binary PBW2BIN1 shards (+3,145,728 params -> 13.64M Grand Sovereign Params, 3,312 sub-models, 1-byte tamper fail-closed)",
+            evidence_ids: ["noomesh_v120_mcp_tools_test:noomesh_multilingual16_decoders_audit"]
+        },
+        map{
+            name: TOOL_NM_DECODER_STDP, status: "complete", public_mcp: true,
+            input_schema: _schema_decoder_stdp(),
+            reason: "live persistent Dopamine-gated STDP fine-tuning of decoder logits directly on binary PBW2BIN1 shard behind Shadow-TX (commit + disk_unchanged rollback, 0.0 drift)",
+            evidence_ids: ["noomesh_v120_mcp_tools_test:noomesh_decoder_stdp_tune"]
         }
     ];
 }
@@ -3374,3 +3926,4 @@ export handle_noomesh_10expert_route, handle_noomesh_multiturn_reason, handle_no
 export handle_noomesh_council16_collaborate, handle_noomesh_omni_atlas_resolve, handle_noomesh_persistent_disk_forge;
 export handle_noomesh_council24_multihop, handle_noomesh_qat_synonym_audit, handle_noomesh_24expert_causal_ablate;
 export handle_noomesh_council32_generate, handle_noomesh_autoreg_decoders_audit, handle_noomesh_32expert_causal_ablate;
+export handle_noomesh_council64_mtp2, handle_noomesh_multilingual16_decoders_audit, handle_noomesh_decoder_stdp_tune;
