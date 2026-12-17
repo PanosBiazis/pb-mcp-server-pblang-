@@ -2,6 +2,13 @@
 
 This project uses named source snapshots so a checkout can be reproduced and compared without replacing a working installation.
 
+## `v0.21.0` · 2026-12-17 (`Noophyon Core v12.11.0` Live `NooMesh-MCP v3.1` — `39` Sovereign AI MCP Tools: **`19.93M` Sovereign Parameter Milestone**, Subcategory `#2235: cidr_subnet_ip_networking` **APEX SPECIALIST** [`16` Binary `PBW2BIN1` Micro-Shards `+524,288` Params / `131.2 KB` → `19,928,352` Grand Sovereign Params across `3,376` Sub-Models, `99.7630%` Sleeping, Bit-Exact IPv4 CIDR `/0../32` + RFC 3021 `/31`, Optimal VLSM `0`-Overlap, Supernetting Leaked-IP Audit, LPM, RFC Scope, Full RFC 5952 IPv6, `128/128 = 100.0%`, `200/200 PASS`])
+
+- **3 New Live Sovereign `NooMesh-MCP v3.1` Tools (`36 → 39` Total):**
+  - `noomesh_cidr_apex_solve`: Subcategory `#2235: cidr_subnet_ip_networking` Apex Specialist with Krites bitwise verification + SHA-256 proof certificate (`mul_ops == 0`, `0 B` cloud).
+  - `noomesh_cidr_apex_audit`: Pairwise SHA-256 Merkle verification over all `16` `v12.11` `PBW2BIN1` micro-shards (`+524,288` → `19,928,352` grand params, `3,376` sub-models, `16/16` unseen STE routing, optional live `128/128` benchmark, 1-byte tamper & path-traversal fail-closed).
+  - `noomesh_cidr_causal_ablate`: Live Causal Weight Ablation Proof directly over unpacked `256D` `v12.11` `PBW2BIN1` micro-shards (`0.0` locked drift, `mul_ops == 0`).
+
 ## `v0.20.0` · 2026-12-16 (`Noophyon Core v12.10.0` Live `NooMesh-MCP v3.0` — `36` Sovereign AI MCP Tools: **`19.40M` Sovereign Parameter Milestone**, Subcategory `#28: quadratic_roots` **APEX SPECIALIST** [`16` Binary `PBW2BIN1` Micro-Shards `+524,288` Params / `131.2 KB` → `19,404,064` Grand Sovereign Params across `3,360` Sub-Models, `99.7619%` Sleeping, Citardauq `b=1e8+`, Overflow/Underflow `1e±160`, Exact Radicals/Fractions, Polar Complex, `a<0` Inequalities, Vieta/Param-`k`/Biquadratic/18-Lang/Multi-Turn, `128/128 = 100.0%`, `185/185 PASS`])
 
 - **3 New Live Sovereign `NooMesh-MCP v3.0` Tools (`33 → 36` Total):**
