@@ -2,6 +2,13 @@
 
 This project uses named source snapshots so a checkout can be reproduced and compared without replacing a working installation.
 
+## `v0.23.0` · 2026-12-17 (`Noophyon Core v12.13.0` Live `NooMesh-MCP v3.3` — `45` Sovereign AI MCP Tools: **`25.17M` Sovereign Parameter Milestone**, **Unified 14-Apex Specialist Grand Expansion** [Tier 1: `#820` CRT/RSA, `#2237` Unix/Cron, `#227` Loan/IRR, `#59+#60+#62` Greek myDATA/VAT/Ν.4172, `#25` LU Matrix; Tier 2: `#2238` IEEE-754, `#472` Stoichiometry/pH, `#85` Electronics/LED/RC, `#504` Regex NFA/ReDoS, `#234` Bayes; Tier 3: `#2239` Boolean/QM/SAT, `#2240` Graph/Flow, `#110` SI Dim, `#718+#877` AFM/IBAN/CRC-32] via `0`-Rule Pure-Weights `2`-Layer `BitNet b1.58 (mul=0)` MLP [`15/15 = 100%` Unseen + 3-Tier Causal Ablation + `+128` Binary `PBW2BIN1` Shards `+4,194,304` Params / `1.05 MB` → `25,171,232` Grand Sovereign Params across `3,536` Sub-Models, `99.7738%` Sleeping, `280/280 = 100.0%`, `230/230 PASS`])
+
+- **3 New Live Sovereign `NooMesh-MCP v3.3` Tools (`42 → 45` Total):**
+  - `noomesh_apex14_solve`: Unified 14-Apex Specialist solver dispatched purely via `0`-Rule 2-Layer `BitNet b1.58 (mul=0)` MLP + Clean `Krites` ALU (`mul_ops == 0`, `0 B` cloud).
+  - `noomesh_apex14_audit`: Pairwise SHA-256 Merkle verification over all `128` `v12.13` `PBW2BIN1` shards (`+4,194,304` → `25,171,232` [`25.17M`] grand params, `3,536` sub-models, `99.7738%` sleep, optional live `280/280` benchmark, 1-byte tamper & path-traversal fail-closed).
+  - `noomesh_apex14_ablation`: Honest 3-Tier Ablation (`15/15` Tier-1 Pure-Weights Unseen + Tier-2 Live 3-Tier Solving + Tier-3 Live Causal Weight Ablation across Tier 1/2/3).
+
 ## `v0.22.0` · 2026-12-17 (`Noophyon Core v12.12.0` Live `NooMesh-MCP v3.2` — `42` Sovereign AI MCP Tools: **`20.98M` Sovereign Parameter Milestone**, Pure-Weights-First `0`-Rule `2`-Layer `BitNet b1.58 (mul=0)` Neural Brain + Slot-Tagger [`16/16 = 100%` Tier-1 Unseen + `P1`/`P2`/`P3`/`P4` + Live Causal Ablation] & Subcategory `#2236: calendar_timezone_date_arithmetic` **APEX SPECIALIST** [`+32` Binary `PBW2BIN1` Shards `+1,048,576` Params / `262.4 KB` → `20,976,928` Grand Sovereign Params across `3,408` Sub-Models, `99.7653%` Sleeping, Orthodox Easter/Greek Holidays/EU-US DST/18-Lang, `128/128 = 100.0%`, `215/215 PASS`])
 
 - **3 New Live Sovereign `NooMesh-MCP v3.2` Tools (`39 → 42` Total):**
