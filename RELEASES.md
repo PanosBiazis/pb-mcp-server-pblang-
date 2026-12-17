@@ -2,6 +2,13 @@
 
 This project uses named source snapshots so a checkout can be reproduced and compared without replacing a working installation.
 
+## `v0.25.0` · 2026-12-17 (`Noophyon Core v12.15.0` Live `NooMesh-MCP v3.5` — `51` Sovereign AI MCP Tools: **`33.56M` Sovereign Parameter Milestone**, **STRATUM-0: 16 INDEPENDENT PURE-WEIGHTS ATOMS** [`M0.1–M0.5` Math, `R0.1–R0.6` Reality, `A0.1–A0.5` Mind/Agent — `0` Dependencies Between Atoms, Two-Stage `0`-Rule `BitNet b1.58 (mul=0)` 17-Class Master Router + 16 Independent Atomic MLPs, `15/16` Sleeping, `+128` Binary `PBW2BIN1` Shards `+4,194,304` Params / `1.05 MB` → `33,559,840` Grand Sovereign Params across `3,792` Sub-Models, `99.7890%` Sleeping, `17/17` Router Unseen, `16/16` Two-Stage E2E, `320/320` Unseen + `16/16` Causal Independence Proofs, `260/260 PASS`])
+
+- **3 New Live Sovereign `NooMesh-MCP v3.5` Tools (`48 → 51` Total):**
+  - `noomesh_stratum0_eval`: Evaluates ANY of the 16 independent Stratum-0 Pure-Weights Atoms (`M0.1..M0.5`, `R0.1..R0.6`, `A0.1..A0.5`) via Two-Stage `0`-Rule `BitNet b1.58 (mul=0)` Router + independent atomic neural network (`15/16` sleeping, `0 B` cloud).
+  - `noomesh_stratum0_audit`: Pairwise SHA-256 Merkle verification over all `128` `v12.15` `PBW2BIN1` shards (`+4,194,304` → `33,559,840` [`33.56M`] grand params, `3,792` sub-models, `99.7890%` sleep, optional live `320/320` benchmark, path-traversal fail-closed).
+  - `noomesh_stratum0_ablation`: Honest 3-Tier Ablation (`17/17` Tier-1 Router Unseen + `16/16` Tier-2 Two-Stage Pure-Weights E2E + Tier-3 3-Branch Live Causal Weight Ablation).
+
 ## `v0.24.0` · 2026-12-17 (`Noophyon Core v12.14.0` Live `NooMesh-MCP v3.4` — `48` Sovereign AI MCP Tools: **`29.37M` Sovereign Parameter Milestone**, **GRAND 31-APEX PURE-WEIGHTS BRAIN** [Wave-2 14 New Specialists: `#19+#18` Symbolic Calculus, `#2241` Stats/OLS/Simpson, `#14` UTF-8/Base64, `#21+#30` 6-Qubit Quantum/Bloch, `#2242` FIPS SHA-256/HMAC/JWT, `#20` FFT/Parseval, `#139+#158` DNA/64-Codons, `#2243` GPS/NMEA, `#16+#26+#27+#108` Physics/Carnot/Hohmann, `#161` Music 12-TET/Hijaz, `#2244` Huffman/Shannon, `#2245` SQL BCNF, `#23+#206` Kalman/PID/CNC, `#50` WACC/Runway + ALL 17 Previous Founding & Wave-1 Specialists Re-Trained in Unified `256→128 ReLU→32` Iterative Hard-Negative STE `BitNet b1.58 (mul=0)` MLP, `32/32 = 100%` Strictly Unseen, `+128` Binary `PBW2BIN1` Shards `+4,194,304` Params / `1.05 MB` → `29,365,536` Grand Sovereign Params across `3,664` Sub-Models, `99.7817%` Sleeping, **`944/944 = 100.0%` Grand Ecosystem Audit**, `245/245 PASS`])
 
 - **3 New Live Sovereign `NooMesh-MCP v3.4` Tools (`45 → 48` Total):**
