@@ -2,6 +2,13 @@
 
 This project uses named source snapshots so a checkout can be reproduced and compared without replacing a working installation.
 
+## `v0.24.0` · 2026-12-17 (`Noophyon Core v12.14.0` Live `NooMesh-MCP v3.4` — `48` Sovereign AI MCP Tools: **`29.37M` Sovereign Parameter Milestone**, **GRAND 31-APEX PURE-WEIGHTS BRAIN** [Wave-2 14 New Specialists: `#19+#18` Symbolic Calculus, `#2241` Stats/OLS/Simpson, `#14` UTF-8/Base64, `#21+#30` 6-Qubit Quantum/Bloch, `#2242` FIPS SHA-256/HMAC/JWT, `#20` FFT/Parseval, `#139+#158` DNA/64-Codons, `#2243` GPS/NMEA, `#16+#26+#27+#108` Physics/Carnot/Hohmann, `#161` Music 12-TET/Hijaz, `#2244` Huffman/Shannon, `#2245` SQL BCNF, `#23+#206` Kalman/PID/CNC, `#50` WACC/Runway + ALL 17 Previous Founding & Wave-1 Specialists Re-Trained in Unified `256→128 ReLU→32` Iterative Hard-Negative STE `BitNet b1.58 (mul=0)` MLP, `32/32 = 100%` Strictly Unseen, `+128` Binary `PBW2BIN1` Shards `+4,194,304` Params / `1.05 MB` → `29,365,536` Grand Sovereign Params across `3,664` Sub-Models, `99.7817%` Sleeping, **`944/944 = 100.0%` Grand Ecosystem Audit**, `245/245 PASS`])
+
+- **3 New Live Sovereign `NooMesh-MCP v3.4` Tools (`45 → 48` Total):**
+  - `noomesh_apex31_solve`: Unified Grand 31-Apex Specialist solver dispatched purely via `0`-Rule 2-Layer `BitNet b1.58 (mul=0)` `256→128→32` MLP + Clean `Krites` ALU (`mul_ops == 0`, `0 B` cloud).
+  - `noomesh_apex31_audit`: Pairwise SHA-256 Merkle verification over all `128` `v12.14` `PBW2BIN1` shards (`+4,194,304` → `29,365,536` [`29.37M`] grand params, `3,664` sub-models, `99.7817%` sleep, optional live `280/280` & `944/944` Grand Ecosystem Audit, path-traversal fail-closed).
+  - `noomesh_apex31_ablation`: Honest 3-Tier Ablation (`32/32` Tier-1 Pure-Weights Unseen + Tier-2 4-Wave Live Solving + Tier-3 4-Wave Live Causal Weight Ablation).
+
 ## `v0.23.0` · 2026-12-17 (`Noophyon Core v12.13.0` Live `NooMesh-MCP v3.3` — `45` Sovereign AI MCP Tools: **`25.17M` Sovereign Parameter Milestone**, **Unified 14-Apex Specialist Grand Expansion** [Tier 1: `#820` CRT/RSA, `#2237` Unix/Cron, `#227` Loan/IRR, `#59+#60+#62` Greek myDATA/VAT/Ν.4172, `#25` LU Matrix; Tier 2: `#2238` IEEE-754, `#472` Stoichiometry/pH, `#85` Electronics/LED/RC, `#504` Regex NFA/ReDoS, `#234` Bayes; Tier 3: `#2239` Boolean/QM/SAT, `#2240` Graph/Flow, `#110` SI Dim, `#718+#877` AFM/IBAN/CRC-32] via `0`-Rule Pure-Weights `2`-Layer `BitNet b1.58 (mul=0)` MLP [`15/15 = 100%` Unseen + 3-Tier Causal Ablation + `+128` Binary `PBW2BIN1` Shards `+4,194,304` Params / `1.05 MB` → `25,171,232` Grand Sovereign Params across `3,536` Sub-Models, `99.7738%` Sleeping, `280/280 = 100.0%`, `230/230 PASS`])
 
 - **3 New Live Sovereign `NooMesh-MCP v3.3` Tools (`42 → 45` Total):**
