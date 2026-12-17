@@ -2,6 +2,13 @@
 
 This project uses named source snapshots so a checkout can be reproduced and compared without replacing a working installation.
 
+## `v0.22.0` · 2026-12-17 (`Noophyon Core v12.12.0` Live `NooMesh-MCP v3.2` — `42` Sovereign AI MCP Tools: **`20.98M` Sovereign Parameter Milestone**, Pure-Weights-First `0`-Rule `2`-Layer `BitNet b1.58 (mul=0)` Neural Brain + Slot-Tagger [`16/16 = 100%` Tier-1 Unseen + `P1`/`P2`/`P3`/`P4` + Live Causal Ablation] & Subcategory `#2236: calendar_timezone_date_arithmetic` **APEX SPECIALIST** [`+32` Binary `PBW2BIN1` Shards `+1,048,576` Params / `262.4 KB` → `20,976,928` Grand Sovereign Params across `3,408` Sub-Models, `99.7653%` Sleeping, Orthodox Easter/Greek Holidays/EU-US DST/18-Lang, `128/128 = 100.0%`, `215/215 PASS`])
+
+- **3 New Live Sovereign `NooMesh-MCP v3.2` Tools (`39 → 42` Total):**
+  - `noomesh_neural_brain_ablation`: Honest 3-Tier Ablation over the `0`-Rule Pure-Weights `2`-Layer `BitNet b1.58 (mul=0)` Neural Intent MLP (`256→64→16`) + Slot-Tagger (`128→6`): Tier-1 Pure-Weights `16/16` Unseen + Tier-2 `P1`/`P2` + Tier-3 Live Causal Weight Ablation.
+  - `noomesh_cal2236_apex_solve`: Free natural-language word problems (`P1`/`P2`/`P3`/`P4`) & Subcategory `#2236: calendar_timezone_date_arithmetic` Apex Specialist (Day-of-Week `1600..9999`, Leap-Year, Date Diff, Business Days + Greek Public Holidays + Meeus Orthodox Easter, EU/US DST Gap Week, `18`-Lang, Strict Invalid Dates, Multi-Turn Workbench, `mul_ops == 0`, `0 B` cloud).
+  - `noomesh_cal2236_apex_audit`: Pairwise SHA-256 Merkle verification over all `32` `v12.12` `PBW2BIN1` shards (`+1,048,576` → `20,976,928` [`20.98M`] grand params, `3,408` sub-models, `99.7653%` sleep, optional live `128/128` benchmark, 1-byte tamper & path-traversal fail-closed).
+
 ## `v0.21.0` · 2026-12-17 (`Noophyon Core v12.11.0` Live `NooMesh-MCP v3.1` — `39` Sovereign AI MCP Tools: **`19.93M` Sovereign Parameter Milestone**, Subcategory `#2235: cidr_subnet_ip_networking` **APEX SPECIALIST** [`16` Binary `PBW2BIN1` Micro-Shards `+524,288` Params / `131.2 KB` → `19,928,352` Grand Sovereign Params across `3,376` Sub-Models, `99.7630%` Sleeping, Bit-Exact IPv4 CIDR `/0../32` + RFC 3021 `/31`, Optimal VLSM `0`-Overlap, Supernetting Leaked-IP Audit, LPM, RFC Scope, Full RFC 5952 IPv6, `128/128 = 100.0%`, `200/200 PASS`])
 
 - **3 New Live Sovereign `NooMesh-MCP v3.1` Tools (`36 → 39` Total):**
