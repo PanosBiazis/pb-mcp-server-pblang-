@@ -2,6 +2,13 @@
 
 This project uses named source snapshots so a checkout can be reproduced and compared without replacing a working installation.
 
+## `v0.26.0` · 2026-12-17 (`Noophyon Core v12.16.0` Live `NooMesh-MCP v3.6` — `54` Sovereign AI MCP Tools: **`37.75M` Sovereign Parameter Milestone**, **CANONICAL DUAL-INPUT STRATUM-0: Raw Binary `0/1` [8-bit UTF-8 Bitstreams + Compact `0b...` Frames] + Minimal Canonical English** across ALL 16 Independent Pure-Weights Atoms [`M0.1–M0.5`, `R0.1–R0.6`, `A0.1–A0.5` — `0` Dependencies Between Atoms, Two-Stage `0`-Rule `BitNet b1.58 (mul=0)`, `15/16` Sleeping, `+128` Binary `PBW2BIN1` Shards `+4,194,304` Params / `1.05 MB` → `37,754,144` Grand Sovereign Params across `3,920` Sub-Models, `99.7959%` Sleeping, `34/34` Dual Router Unseen, `16/16` Raw-Binary E2E, `480/480` Dual Unseen (`320` Native + `160` Pure-Binary) + `32/32` Causal Independence Proofs, `275/275 PASS`])
+
+- **3 New Live Sovereign `NooMesh-MCP v3.6` Tools (`51 → 54` Total):**
+  - `noomesh_stratum0_bin_eval`: Evaluates ANY of the 16 independent Stratum-0 atoms accepting EITHER Raw Binary `0/1` (8-bit UTF-8 bitstreams or compact `0b...` frames) OR Minimal Canonical English via Two-Stage `0`-Rule `BitNet b1.58 (mul=0)` (`15/16` sleeping, `0 B` cloud).
+  - `noomesh_stratum0_bin_audit`: Pairwise SHA-256 Merkle verification over all `128` `v12.16` `PBW2BIN1` shards (`+4,194,304` → `37,754,144` [`37.75M`] grand params, `3,920` sub-models, `99.7959%` sleep, optional `160/160` pure-binary benchmark, path-traversal fail-closed).
+  - `noomesh_stratum0_bin_ablation`: Honest 3-Tier Dual-Input Ablation (`34/34` Dual Router Unseen + `16/16` Raw-Binary E2E + `3/3` Binary Causal Weight Ablation).
+
 ## `v0.25.0` · 2026-12-17 (`Noophyon Core v12.15.0` Live `NooMesh-MCP v3.5` — `51` Sovereign AI MCP Tools: **`33.56M` Sovereign Parameter Milestone**, **STRATUM-0: 16 INDEPENDENT PURE-WEIGHTS ATOMS** [`M0.1–M0.5` Math, `R0.1–R0.6` Reality, `A0.1–A0.5` Mind/Agent — `0` Dependencies Between Atoms, Two-Stage `0`-Rule `BitNet b1.58 (mul=0)` 17-Class Master Router + 16 Independent Atomic MLPs, `15/16` Sleeping, `+128` Binary `PBW2BIN1` Shards `+4,194,304` Params / `1.05 MB` → `33,559,840` Grand Sovereign Params across `3,792` Sub-Models, `99.7890%` Sleeping, `17/17` Router Unseen, `16/16` Two-Stage E2E, `320/320` Unseen + `16/16` Causal Independence Proofs, `260/260 PASS`])
 
 - **3 New Live Sovereign `NooMesh-MCP v3.5` Tools (`48 → 51` Total):**
