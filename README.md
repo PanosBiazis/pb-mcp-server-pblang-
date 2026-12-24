@@ -1902,3 +1902,11 @@ The offline `ai_rag_context` tool can discover and read an operator-installed pr
 skill catalog using bounded, revision-bound chunks. It adds no tool names or execution
 rights and ships disabled. External providers remain external dependencies. See
 [the catalog contract](docs/SKILL_CATALOG.md); original caller-document RAG remains supported.
+
+---
+
+## Current Status, Verification Boundary & Roadmap
+
+- **Verified Scope**: Features documented above reflect the pure-PBLang (`.sapp`) codebase and local test/verification flows present in this repository. Local host runs do not imply untested external-platform, hardware, or production cloud certifications.
+- **Future Ideas & Unimplemented Concepts**: Tracked separately in [`docs/IDEAS_AND_FUTURE_ROADMAP.md`](docs/IDEAS_AND_FUTURE_ROADMAP.md) to keep verified capabilities distinct from roadmap plans.
+- **Security & Responsible Disclosure**: See [`SECURITY.md`](SECURITY.md).
