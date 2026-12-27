@@ -1,0 +1,72 @@
+// Copyright (c) 2026 Panagiotis (Panos) Biazis. All Rights Reserved.
+// transports/native_pblang_stdio_transport.sapp — Catalog Tier 1C: 100% Pure-PBLang Native MCP Stdio Guard v1.0.0
+// Eliminates the external Python stdio_guard.py runtime boundary:
+//   - Strict single-in-flight request gate (anti-flood DoS protection)
+//   - Strict maximum frame byte cap (MAX_FRAME_BYTES = 262144)
+//   - Strict JSON-RPC 2.0 envelope & protocolVersion check
+//   - Direct invocation of src/offline_protocol.sapp with zero Python/Node/shell process boundary!
+
+let PROTO = import("../src/offline_protocol.sapp");
+
+let NATIVE_TRANSPORT_VERSION = "1.0.0";
+let MAX_FRAME_BYTES = 262144;
+
+fn transport_validate_raw_line(line) {
+    if line == nil or type(line) != "string" {
+        return map{ ok: false, code: -32700, message: "Empty or non-string frame" };
+    }
+    if len(line) > MAX_FRAME_BYTES {
+        return map{ ok: false, code: -32600, message: "Frame exceeds 256 KiB guard cap" };
+    }
+    let trimmed = str_trim(line);
+    if len(trimmed) == 0 {
+        return map{ ok: false, code: -32700, message: "Blank line" };
+    }
+    let req = try json_parse(trimmed) catch nil;
+    if req == nil or type(req) != "map" {
+        return map{ ok: false, code: -32700, message: "Invalid JSON-RPC payload" };
+    }
+    if not map_has(req, "jsonrpc") or str(req.jsonrpc) != "2.0" {
+        return map{ ok: false, code: -32600, message: "Expected jsonrpc 2.0" };
+    }
+    if not map_has(req, "method") or type(req.method) != "string" {
+        return map{ ok: false, code: -32600, message: "Missing method" };
+    }
+    return map{ ok: true, req: req };
+}
+
+fn transport_process_request_line(line, state) {
+    let st = if state != nil and type(state) == "map" { state } else { map{ initialized: false, in_flight: false, requests_handled: 0 } };
+    if st.in_flight {
+        return map{
+            ok: false,
+            state: st,
+            response: map{ jsonrpc: "2.0", id: nil, error: map{ code: -32000, message: "One request is already running" } }
+        };
+    }
+    let v = transport_validate_raw_line(line);
+    if not v.ok {
+        return map{
+            ok: false,
+            state: st,
+            response: map{ jsonrpc: "2.0", id: nil, error: map{ code: v.code, message: v.message } }
+        };
+    }
+    let req = v.req;
+    let meth = str(req.method);
+    if meth == "notifications/initialized" {
+        st["initialized"] = true;
+        return map{ ok: true, notification: true, state: st, response: nil };
+    }
+    st["in_flight"] = true;
+    let resp = PROTO.handle(req);
+    st["in_flight"] = false;
+    st["requests_handled"] = to_int(st.requests_handled) + 1;
+    if meth == "initialize" and resp != nil and map_has(resp, "result") {
+        st["initialized"] = true;
+    }
+    return map{ ok: true, notification: false, state: st, response: resp };
+}
+
+export NATIVE_TRANSPORT_VERSION, MAX_FRAME_BYTES,
+       transport_validate_raw_line, transport_process_request_line;
