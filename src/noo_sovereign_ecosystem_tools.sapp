@@ -40,6 +40,7 @@ let SILICON_T1 = import("src/noo_ternary_geometry_silicon_v1.sapp");
 let OS70 = import("src/sovereign_70_problem_hardening_engine.sapp");
 let CDP_RUN = import("src/cdp_colab_runner.sapp");
 let GPU_CG = import("stdlib:native/codegen_ptx_spirv_gpu.sapp");
+let PBW5 = import("stdlib:ai/noo_pbw5_bitplane_codec.sapp");
 
 let MAX_BYTES = 131072;
 
@@ -811,6 +812,35 @@ fn _handle_cdp_colab_plan(doc) {
     );
 }
 
+fn _handle_pbw5_turbo(doc) {
+    let op = str_lower(str(_opt(doc, "op", "universal_eco_profile")));
+    if op == "adaptive_tau" {
+        return PBW5.pbw5_adaptive_tau_quantize(
+            _opt(doc, "weights_milli", [1200, -1100, 300, -250, 950, -900, 200, -150]),
+            _opt(doc, "anchor_mask", [1, 1, 0, 0, 1, 1, 0, 0]),
+            to_int(_opt(doc, "tau_milli", 650))
+        );
+    }
+    if op == "rle_pack_unpack" {
+        let tr = _opt(doc, "trits", [1, -1, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, -1, 1, 0, 1, -1]);
+        let pk = PBW5.pbw5_rle_pack_container(tr, str(_opt(doc, "model_tag", "pbw5_mcp")));
+        let un = PBW5.pbw5_rle_unpack_verified(pk);
+        return map{ ok: pk.ok and un.ok, packed: pk, unpacked: un, mul_ops: 0 };
+    }
+    if op == "verify_all" {
+        return PBW5.pbw5_verify_all_representations(
+            _opt(doc, "trits", [1, -1, 0, 1, -1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, -1, 1]),
+            _opt(doc, "activations", [12, 5, 99, 7, 3, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 4, 6, 2, 9])
+        );
+    }
+    return PBW5.pbw5_select_universal_exec_profile(
+        str(_opt(doc, "device_arch", "x86_64_avx2")),
+        to_int(_opt(doc, "ram_mb", 16384)),
+        to_int(_opt(doc, "sparsity_bps", 5800)),
+        to_int(_opt(doc, "model_params_billions", 30))
+    );
+}
+
 fn call_noo_sovereign(tool, args) {
     if tool == "noo_serve_engine_plan" { return _handle_noo_serve(_parse_spec(args, tool)); }
     if tool == "noo_gpu_ternary_codegen" { return _handle_noo_gpu(_parse_spec(args, tool)); }
@@ -835,6 +865,7 @@ fn call_noo_sovereign(tool, args) {
     if tool == "noo_os_70_problem_hardening_audit" { return _handle_os_70_problem_audit(_parse_spec(args, tool)); }
     if tool == "noo_ptx_spirv_gpu_emitter" { return _handle_ptx_spirv_emitter(_parse_spec(args, tool)); }
     if tool == "noo_cdp_colab_orchestrator_plan" { return _handle_cdp_colab_plan(_parse_spec(args, tool)); }
+    if tool == "noo_pbw5_universal_turbo_engine" { return _handle_pbw5_turbo(_parse_spec(args, tool)); }
     return nil;
 }
 
@@ -862,7 +893,8 @@ fn implemented_tools() {
         "noo_browser_dual_mode_switch",
         "noo_os_70_problem_hardening_audit",
         "noo_ptx_spirv_gpu_emitter",
-        "noo_cdp_colab_orchestrator_plan"
+        "noo_cdp_colab_orchestrator_plan",
+        "noo_pbw5_universal_turbo_engine"
     ];
 }
 
@@ -965,7 +997,10 @@ fn catalog_entries() {
             "JSON object with op (ptx|spirv), arch (sm_80|sm_89|sm_90|sm_120), kernel_kind, and group_size."),
         _entry("noo_cdp_colab_orchestrator_plan", "browser-eco",
             "Zero-JS Pure-PBLang RFC-6455 CDP Colab orchestrator verifier: hard-forbids visible :9222, enforces loopback :9223 + zero screenshots + zero benchmark leakage + live CU before/spent/remaining + clean runtime.unassign() teardown.",
-            "JSON object with op (validate_endpoint|preflight_cell|execution_plan) and parameters.")
+            "JSON object with op (validate_endpoint|preflight_cell|execution_plan) and parameters."),
+        _entry("noo_pbw5_universal_turbo_engine", "ai-compression",
+            "PBW5 v2.0 1.60-bit (5 trits/byte, -20% RAM/VRAM) + Adaptive-Tau (50-65% sparsity, 0 anchor loss) + L1 243-LUT5 (972B) + Bitplane Zero-Skip + PBW5BIN1+RLE container + Eco-Relaxed Zero-Stress Cross-Platform Auto-Tuner (mul=0).",
+            "JSON object with op (adaptive_tau|rle_pack_unpack|verify_all|universal_eco_profile) and parameters.")
     ];
 }
 
