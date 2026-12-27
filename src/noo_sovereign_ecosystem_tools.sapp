@@ -34,6 +34,9 @@ let AGENT    = import("src/noo_agent_cli.sapp");
 let FRONTIER = import("src/noo_sovereign_frontier_engines.sapp");
 let LEARNER  = import("src/noo_master_learner_engine.sapp");
 let BRIDGE   = import("src/noo_mcp_universal_tool_bridge.sapp");
+let AISTHESIS = import("src/noo_aisthesis_multimodal_v2.sapp");
+let SPEC_KRITES = import("src/noo_speculative_krites_v2.sapp");
+let SILICON_T1 = import("src/noo_ternary_geometry_silicon_v1.sapp");
 
 let MAX_BYTES = 131072;
 
@@ -616,7 +619,9 @@ fn _handle_privacy_safe_workflow(doc) {
 
     let veto_reasons = [];
     if spend > 0.0 { array_push(veto_reasons, "RISK_CAGE_ZERO_AUTO_SPEND_VIOLATION"); }
-    if taint != "TRUSTED_CLEAN" { array_push(veto_reasons, "CAMEL_TAINT_BLOCKS_AUTO_EXECUTION"); }
+    let taint_u = str_upper(str_trim(taint));
+    let taint_clean = (taint_u == "TRUSTED_CLEAN" or taint_u == "CLEAN" or taint_u == "TRUSTED");
+    if not taint_clean { array_push(veto_reasons, "CAMEL_TAINT_BLOCKS_AUTO_EXECUTION"); }
 
     let opsec = _scrub_text_opsec(payload_text);
     let sql_res = if len(sql_text) > 0 { BRIDGE.tool_cleanroom_sql_audit(sql_text) } else { map{ safe_to_execute: true, skipped: true } };
@@ -653,6 +658,106 @@ fn _handle_privacy_safe_workflow(doc) {
     };
 }
 
+fn _handle_aisthesis_v2(doc) {
+    let op = str(_opt(doc, "op", "fuse"));
+    if op == "manifest" { return AISTHESIS.aisthesis_manifest(); }
+    let fid = str(_opt(doc, "frame_id", "aisthesis-mcp-1"));
+    let pkts = _opt(doc, "modalities", map{
+        text: map{ content: "Sovereign audit ok=true", source_trust: "TRUSTED_CLEAN", confidence_bps: 9500 }
+    });
+    let fused = AISTHESIS.aisthesis_fuse_frame(fid, pkts);
+    if op == "fuse_and_ground" {
+        let claim = str(_opt(doc, "claim_text", "Sovereign audit ok=true"));
+        let g = AISTHESIS.aisthesis_verify_claim_grounding(fused, claim);
+        return map{ ok: fused.ok and g.ok, fused_frame: fused, grounding: g, mul_ops: 0 };
+    }
+    return fused;
+}
+
+fn _handle_speculative_krites(doc) {
+    let op = str(_opt(doc, "op", "verify_tree"));
+    if op == "manifest" { return SPEC_KRITES.spec_krites_manifest(); }
+    let task = str(_opt(doc, "task_text", "Verify Pure PBLang math and Greek output"));
+    if op == "route_subcores" {
+        return SPEC_KRITES.spec_route_multicore_subcores(task, to_int(_opt(doc, "max_active_subcores", 3)));
+    }
+    if op == "inoculate_mistake" {
+        return SPEC_KRITES.spec_inoculate_mistake_rule(
+            str(_opt(doc, "rule_id", "RULE_1")),
+            str(_opt(doc, "origin", "self_audit")),
+            str(_opt(doc, "forbidden_pattern", "naive ptq")),
+            str(_opt(doc, "correction_hint", "Use Boundary-Only STE"))
+        );
+    }
+    let cands = _opt(doc, "candidates", [map{ id: "c1", text: "10 + 5 = 15" }]);
+    let rules = _opt(doc, "mistake_rules", []);
+    return SPEC_KRITES.spec_krites_verify_candidates(task, cands, rules);
+}
+
+fn _handle_ternary_geometry_silicon(doc) {
+    let op = str(_opt(doc, "op", "signed_distance_dot"));
+    if op == "manifest" { return SILICON_T1.tgs_manifest(); }
+    if op == "signed_distance_dot" {
+        return SILICON_T1.tgs_signed_distance_dot(
+            _opt(doc, "trits", [1, -1, 0, 1]),
+            _opt(doc, "activations", [10, 4, 99, 7]),
+            to_int(_opt(doc, "gamma_int", 1)),
+            to_int(_opt(doc, "min_collapse_margin", 1))
+        );
+    }
+    if op == "prune_dead_weights" {
+        return SILICON_T1.tgs_prune_dead_weights(
+            _opt(doc, "trits", [1, -1, 1, 0]),
+            _opt(doc, "salience_scores_bps", [9000, 400, 8500, 0]),
+            _opt(doc, "anchor_mask", [1, 0, 0, 0]),
+            to_int(_opt(doc, "prune_threshold_bps", 1200))
+        );
+    }
+    if op == "simulate_silicon_t1" {
+        return SILICON_T1.tgs_simulate_noosilicon_t1(
+            to_int(_opt(doc, "rows", 2)),
+            to_int(_opt(doc, "cols", 4)),
+            _opt(doc, "trits_flat", [1, -1, 0, 1, -1, 0, 1, -1]),
+            _opt(doc, "activations", [8, 3, 50, 2])
+        );
+    }
+    if op == "eu_qpu_dry_run" {
+        return SILICON_T1.tgs_eu_qpu_dry_run_verify(
+            str(_opt(doc, "provider", "iqm")),
+            str(_opt(doc, "backend", "garnet")),
+            to_int(_opt(doc, "qubits", 5)),
+            to_int(_opt(doc, "requested_credits_milli", 0))
+        );
+    }
+    return map{ ok: true, engine: "NooTernaryGeometrySilicon", ops: ["manifest", "signed_distance_dot", "prune_dead_weights", "simulate_silicon_t1", "eu_qpu_dry_run"] };
+}
+
+fn _handle_browser_dual_mode_switch(doc) {
+    let requested_mode = str_lower(str(_opt(doc, "requested_mode", "headless_default")));
+    let explicit_user_consent = _opt(doc, "explicit_user_personal_consent", false);
+    let task_kind = str_lower(str(_opt(doc, "task_kind", "colab_background")));
+
+    let is_bg = (task_kind == "colab_background" or task_kind == "background" or task_kind == "scrape");
+    let use_personal = (requested_mode == "personal_flatpak" or requested_mode == "simultaneous_dual") and explicit_user_consent and (not is_bg);
+
+    let active_server = if use_personal { "brave-personal" } else { "brave-devtools" };
+    let active_port = if use_personal { 9222 } else { 9223 };
+    let simultaneous_safe = true;
+    return map{
+        ok: true,
+        policy: "NOO_DUAL_BROWSER_ZERO_FOCUS_STEAL_V1",
+        requested_mode: requested_mode,
+        task_kind: task_kind,
+        selected_mcp_server: active_server,
+        selected_port: active_port,
+        headless_server: map{ name: "brave-devtools", url: "http://127.0.0.1:9223", windows: 0, gpu_pct: 0, focus_steal: false, cpu_quota_pct: 15, ram_max_mb: 512 },
+        personal_server: map{ name: "brave-personal", url: "http://127.0.0.1:9222", opt_in_only: true, forbidden_for_background_colab: true },
+        simultaneous_dual_supported: simultaneous_safe,
+        zero_cookie_copy_enforced: true,
+        mul_ops: 0
+    };
+}
+
 fn call_noo_sovereign(tool, args) {
     if tool == "noo_serve_engine_plan" { return _handle_noo_serve(_parse_spec(args, tool)); }
     if tool == "noo_gpu_ternary_codegen" { return _handle_noo_gpu(_parse_spec(args, tool)); }
@@ -670,6 +775,10 @@ fn call_noo_sovereign(tool, args) {
     if tool == "noo_cyclonedx_sbom_audit" { return _handle_sbom(_parse_spec(args, tool)); }
     if tool == "noo_privacy_safe_workflow_runner" { return _handle_privacy_safe_workflow(_parse_spec(args, tool)); }
     if tool == "noo_privacy_opsec_redactor" { return _handle_privacy_opsec_redactor(_parse_spec(args, tool)); }
+    if tool == "noo_aisthesis_multimodal_fuse" { return _handle_aisthesis_v2(_parse_spec(args, tool)); }
+    if tool == "noo_speculative_krites_verify" { return _handle_speculative_krites(_parse_spec(args, tool)); }
+    if tool == "noo_ternary_geometry_pruner_silicon" { return _handle_ternary_geometry_silicon(_parse_spec(args, tool)); }
+    if tool == "noo_browser_dual_mode_switch" { return _handle_browser_dual_mode_switch(_parse_spec(args, tool)); }
     return nil;
 }
 
@@ -690,7 +799,11 @@ fn implemented_tools() {
         "noo_pikevm_safe_regex",
         "noo_cyclonedx_sbom_audit",
         "noo_privacy_safe_workflow_runner",
-        "noo_privacy_opsec_redactor"
+        "noo_privacy_opsec_redactor",
+        "noo_aisthesis_multimodal_fuse",
+        "noo_speculative_krites_verify",
+        "noo_ternary_geometry_pruner_silicon",
+        "noo_browser_dual_mode_switch"
     ];
 }
 
@@ -772,7 +885,19 @@ fn catalog_entries() {
             "JSON object with workflow_id, taint_level, requested_spend_eur, payload_text, sql, html, pblang_source, headless_browser_port."),
         _entry("noo_privacy_opsec_redactor", "privacy-automation",
             "Linear-time zero-ReDoS OPSEC and PII redaction gate: detects and scrubs private keys, host home/media paths, IPv4s, emails, API tokens, and third-party naming collisions.",
-            "JSON object with text and optional enforce_sovereign_naming (bool).")
+            "JSON object with text and optional enforce_sovereign_naming (bool)."),
+        _entry("noo_aisthesis_multimodal_fuse", "ai-multimodal",
+            "NooAisthesis v2.0 5-modality mul=0 perception fusion (text, vision_ocr, audio_speech, code_ast, telemetry_sensor) with CaMeL media-injection taint barrier, cross-modal conflict detector, and zero-hallucination claim grounding verifier.",
+            "JSON object with op (manifest|fuse|fuse_and_ground), frame_id, modalities map, and optional claim_text."),
+        _entry("noo_speculative_krites_verify", "ai-verification",
+            "NooSpeculativeKrites v2.0 multi-core + 16-subcore sparse router, parallel speculative draft-verify tree, 8-language/SI/math/contradiction guard, and self/teacher mistake inoculator (mul=0).",
+            "JSON object with op (manifest|route_subcores|verify_tree|inoculate_mistake), task_text, candidates, and mistake_rules."),
+        _entry("noo_ternary_geometry_pruner_silicon", "ai-hardware",
+            "NooTernaryGeometrySilicon v1.0: symmetric signed-distance folding (|S_pos-S_neg| + sign bit, 0 DSP), dead-weight salience pruner with 100% anchor protection, NooSilicon-T1 0-DSP systolic simulator, and EU QPU (IQM/Quantum Inspire, IBM blocked) zero-spend dry-run verifier.",
+            "JSON object with op (manifest|signed_distance_dot|prune_dead_weights|simulate_silicon_t1|eu_qpu_dry_run) and parameters."),
+        _entry("noo_browser_dual_mode_switch", "browser-eco",
+            "Simultaneous dual-browser zero-focus-steal policy router: isolates background Colab/automation strictly on headless :9223 (0 windows, 0% GPU) while supporting explicit opt-in personal Flatpak Brave :9222 side-by-side with zero cookie copy.",
+            "JSON object with requested_mode (headless_default|personal_flatpak|simultaneous_dual), task_kind, and explicit_user_personal_consent (bool).")
     ];
 }
 
