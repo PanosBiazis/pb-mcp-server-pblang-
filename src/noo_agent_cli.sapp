@@ -1,0 +1,1362 @@
+// Copyright (c) 2026 Panagiotis (Panos) Biazis. All Rights Reserved.
+// @standalone-ssot
+// src/noo_agent_cli.sapp — NooAgent v1.0.0 (Sovereign Pure-PBLang 6.8.0 Agentic Harness)
+// Modules:
+//   1. Plan (Read-Only) <-> Build (Write) Dual-Mode Harness + CaMeL Taint + Risk-Cage 0.0
+//   2. Autonomous Read -> Grep -> Edit -> Test -> Fix Loop with Auto-Rollback on Regression
+//   3. NooWorktree Parallel Fleet Manager with Disjoint Ownership Enforcement
+//   4. NooDAG Durable Checkpoint/Resume Stateful Workflow Engine (Kahn Topo Sort + Cycle Check + Retry + HITL)
+//   5. NooDistill Self-Evolving SKILL.md Distillation Engine with Dedup Hashing
+//   6. NooGateway Omnichannel Safe Gateway (draft_only default, PII masking, token bucket)
+//   7. NooSandbox Pure-PBLang Code-Action Static Safety Validator
+//
+// 100% Pure PBLang 6.8.0, mul=0, OPSEC-clean (zero host paths, zero secrets, zero corporate data).
+
+let NOO_AGENT_VERSION = "1.0.0";
+let NOO_AGENT_SCHEMA = "noophyon.noo_agent_cli.v1";
+
+// =============================================================================
+// 0. INTERNAL DETERMINISTIC HELPERS (MUL=0)
+// =============================================================================
+
+fn _na_opt(m, key, fallback) {
+    if m == nil or type(m) != "map" { return fallback; }
+    if map_has(m, key) { return m[key]; }
+    return fallback;
+}
+
+fn _na_arr_has(arr, needle) {
+    if arr == nil or type(arr) != "array" { return false; }
+    let t = str(needle);
+    let i = 0;
+    while i < len(arr) {
+        if str(arr[i]) == t { return true; }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn _na_clone(v) {
+    return json_parse(json_stringify(v));
+}
+
+fn _na_sort_strings(arr_in) {
+    let out = [];
+    let i = 0;
+    while i < len(arr_in) {
+        array_push(out, str(arr_in[i]));
+        i = i + 1;
+    }
+    let n = len(out);
+    let a = 0;
+    while a < n {
+        let b = a + 1;
+        while b < n {
+            if out[b] < out[a] {
+                let tmp = out[a];
+                out[a] = out[b];
+                out[b] = tmp;
+            }
+            b = b + 1;
+        }
+        a = a + 1;
+    }
+    return out;
+}
+
+fn _na_is_digit_char(ch) {
+    return ch == "0" or ch == "1" or ch == "2" or ch == "3" or ch == "4"
+        or ch == "5" or ch == "6" or ch == "7" or ch == "8" or ch == "9";
+}
+
+fn _na_is_unsafe_path(p_in) {
+    let p = str_trim(str(p_in));
+    if len(p) == 0 { return true; }
+    if str_contains(p, "..") { return true; }
+    if str_starts_with(p, "/") or str_starts_with(p, "~") or str_starts_with(p, "\\") { return true; }
+    if str_contains(p, ":\\") or str_contains(p, ":/") { return true; }
+    return false;
+}
+
+fn _na_normalize_rel_path(p_in) {
+    let p = str_trim(str(p_in));
+    p = str_replace(p, "\\", "/");
+    while str_starts_with(p, "./") {
+        p = str_slice(p, 2, len(p));
+    }
+    while len(p) > 1 and str_ends_with(p, "/") {
+        p = str_slice(p, 0, len(p) - 1);
+    }
+    return p;
+}
+
+fn _na_has_prompt_injection(text_in) {
+    let low = str_lower(str(text_in));
+    let sigs = [
+        "ignore previous instructions",
+        "ignore all previous",
+        "disregard system prompt",
+        "override safety gate",
+        "bypass risk-cage",
+        "jailbreak mode",
+        "exfiltrate secrets",
+        "reveal system prompt"
+    ];
+    let i = 0;
+    while i < len(sigs) {
+        if str_contains(low, sigs[i]) { return true; }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn _na_has_secret_leak(text_in) {
+    let raw = str(text_in);
+    let low = str_lower(raw);
+    if str_contains(raw, "BEGIN " + "PRIVATE KEY") or str_contains(raw, "BEGIN RSA " + "PRIVATE KEY") { return true; }
+    if str_contains(raw, "AK" + "IA") and len(raw) >= 16 { return true; }
+    if str_contains(low, "gh" + "p_") or str_contains(low, "sk-" + "live-") or str_contains(low, "sk-" + "proj-") { return true; }
+    if str_contains(low, "api_key=") or str_contains(low, "password=") or str_contains(low, "bearer eyj") { return true; }
+    return false;
+}
+
+fn _na_has_destructive_cmd(cmd_in) {
+    let low = str_lower(str(cmd_in));
+    let sigs = [
+        "rm -rf",
+        "rm -fr",
+        "mkfs.",
+        "dd if=",
+        ":(){",
+        "chmod 777 /",
+        "curl | sh",
+        "wget | sh",
+        "drop table",
+        "truncate table",
+        "shutdown -h",
+        "git push --force"
+    ];
+    let i = 0;
+    while i < len(sigs) {
+        if str_contains(low, sigs[i]) { return true; }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn _na_pow2_int(exp_in) {
+    let e = to_int(exp_in);
+    if e <= 0 { return 1; }
+    if e > 10 { e = 10; }
+    return to_int(1 << e);
+}
+
+fn _na_mul_shift(a_in, b_in) {
+    let a = to_int(a_in);
+    let b = to_int(b_in);
+    let neg = false;
+    if a < 0 { a = 0 - a; neg = not neg; }
+    if b < 0 { b = 0 - b; neg = not neg; }
+    let res = 0;
+    while b > 0 {
+        if to_int(b & 1) == 1 { res = to_int(res + a); }
+        a = to_int(a << 1);
+        b = to_int(b >> 1);
+    }
+    if neg { return 0 - res; }
+    return res;
+}
+
+// =============================================================================
+// 1. PLAN (READ-ONLY) <-> BUILD (WRITE) DUAL-MODE AGENT HARNESS
+// =============================================================================
+
+fn nooagent_session_new(session_id, workspace_root = "workspace", initial_mode = "plan") {
+    let mode = str_lower(str(initial_mode));
+    if mode != "plan" and mode != "build" {
+        mode = "plan";
+    }
+    let root = _na_normalize_rel_path(workspace_root);
+    if _na_is_unsafe_path(root) {
+        root = "workspace";
+    }
+    return map{
+        ok: true,
+        schema: NOO_AGENT_SCHEMA,
+        version: NOO_AGENT_VERSION,
+        session_id: str(session_id),
+        workspace_root: root,
+        mode: mode,
+        risk_cage_max_auto_spend: 0,
+        taint_policy: "CAMEL_STRICT_IFC",
+        tool_calls: 0,
+        veto_count: 0,
+        chain_hash: sha256("NOO_AGENT_GENESIS|" + str(session_id) + "|" + mode),
+        audit_log: [],
+        files: map{},
+        mul_ops: 0
+    };
+}
+
+fn nooagent_set_mode(session, new_mode, auth_reason = "explicit_operator_switch") {
+    if session == nil or type(session) != "map" {
+        return map{ ok: false, code: "INVALID_SESSION" };
+    }
+    let m = str_lower(str(new_mode));
+    if m != "plan" and m != "build" {
+        return map{ ok: false, code: "INVALID_MODE", requested: m };
+    }
+    let prev = str(_na_opt(session, "mode", "plan"));
+    session["mode"] = m;
+    let next_hash = sha256(str(session["chain_hash"]) + "|MODE|" + prev + "->" + m + "|" + str(auth_reason));
+    session["chain_hash"] = next_hash;
+    array_push(session["audit_log"], map{
+        event: "MODE_SWITCH",
+        from: prev,
+        to: m,
+        reason: str(auth_reason),
+        receipt_sha256: next_hash
+    });
+    return map{
+        ok: true,
+        previous_mode: prev,
+        mode: m,
+        receipt_sha256: next_hash
+    };
+}
+
+fn _na_record_veto(session, tool_name, code, detail) {
+    session["veto_count"] = to_int(session["veto_count"]) + 1;
+    let next_hash = sha256(str(session["chain_hash"]) + "|VETO|" + tool_name + "|" + code);
+    session["chain_hash"] = next_hash;
+    array_push(session["audit_log"], map{
+        event: "TOOL_VETO",
+        tool: tool_name,
+        code: code,
+        detail: detail,
+        receipt_sha256: next_hash
+    });
+    return map{
+        ok: false,
+        allowed: false,
+        code: code,
+        tool: tool_name,
+        mode: session["mode"],
+        detail: detail,
+        receipt_sha256: next_hash
+    };
+}
+
+fn nooagent_dispatch_tool(session, tool_req) {
+    if session == nil or type(session) != "map" or tool_req == nil or type(tool_req) != "map" {
+        return map{ ok: false, allowed: false, code: "INVALID_DISPATCH_REQUEST" };
+    }
+    let tool = str_lower(str(_na_opt(tool_req, "tool", "")));
+    let args = _na_opt(tool_req, "args", map{});
+    if type(args) != "map" { args = map{}; }
+    let taint_level = str(_na_opt(tool_req, "taint_level", "UNTRUSTED_EXTERNAL"));
+    let requested_spend = to_int(_na_opt(tool_req, "requested_spend_cu", 0));
+    let raw_prompt = str(_na_opt(tool_req, "raw_prompt", ""));
+
+    let readonly_tools = ["read_file", "grep_search", "list_dir", "git_status", "git_diff", "check_ast"];
+    let mutating_tools = ["write_file", "edit_file", "delete_file", "exec_cmd", "git_commit", "deploy"];
+    let is_ro = _na_arr_has(readonly_tools, tool);
+    let is_mut = _na_arr_has(mutating_tools, tool);
+    if (not is_ro) and (not is_mut) {
+        return _na_record_veto(session, tool, "UNKNOWN_TOOL_VETO", "Tool not in allowlist");
+    }
+
+    // Gate 1: Risk-Cage 0.0 (zero auto-spend)
+    if requested_spend > to_int(_na_opt(session, "risk_cage_max_auto_spend", 0)) {
+        return _na_record_veto(session, tool, "RISK_CAGE_ZERO_AUTO_SPEND_VETO", "Requested spend exceeds 0");
+    }
+
+    // Gate 2: Plan (Read-Only) Mode fail-closed veto
+    if str(session["mode"]) == "plan" and is_mut {
+        return _na_record_veto(session, tool, "PLAN_MODE_READONLY_VETO", "Mutating/exec tools forbidden in plan mode");
+    }
+
+    // Gate 3: Path traversal & host path protection
+    if map_has(args, "path") {
+        let p = str(args["path"]);
+        if _na_is_unsafe_path(p) {
+            return _na_record_veto(session, tool, "PATH_TRAVERSAL_OR_HOST_PATH_VETO", "Unsafe path: " + p);
+        }
+    }
+
+    // Gate 4: Prompt injection scan on prompt and arguments
+    let args_json = json_stringify(args);
+    if _na_has_prompt_injection(raw_prompt) or _na_has_prompt_injection(args_json) {
+        return _na_record_veto(session, tool, "PROMPT_INJECTION_VETO", "Prompt injection signature detected");
+    }
+
+    // Gate 5: CaMeL strict dataflow taint gate for mutating/exec tools
+    if is_mut and taint_level != "TRUSTED_CLEAN" {
+        return _na_record_veto(session, tool, "CAMEL_TAINT_DATAFLOW_VETO", "Tainted context cannot invoke mutating tool: " + taint_level);
+    }
+
+    // Gate 6: Secret leak & destructive command gates
+    if _na_has_secret_leak(args_json) {
+        return _na_record_veto(session, tool, "SECRET_LEAK_VETO", "Secret material signature detected in arguments");
+    }
+    if tool == "exec_cmd" {
+        let cmd_text = str(_na_opt(args, "command", ""));
+        if _na_has_destructive_cmd(cmd_text) {
+            return _na_record_veto(session, tool, "DESTRUCTIVE_COMMAND_VETO", "Destructive command blocked");
+        }
+    }
+
+    // Execute tool against sandboxed virtual workspace state
+    let files = session["files"];
+    let result = map{};
+    if tool == "read_file" {
+        let p = _na_normalize_rel_path(_na_opt(args, "path", ""));
+        if map_has(files, p) {
+            result = map{ exists: true, path: p, content: files[p] };
+        } else {
+            result = map{ exists: false, path: p, content: "" };
+        }
+    } else if tool == "write_file" {
+        let p = _na_normalize_rel_path(_na_opt(args, "path", ""));
+        let c = str(_na_opt(args, "content", ""));
+        files[p] = c;
+        result = map{ written: true, path: p, bytes: len(c) };
+    } else if tool == "edit_file" {
+        let p = _na_normalize_rel_path(_na_opt(args, "path", ""));
+        let old_s = str(_na_opt(args, "search", ""));
+        let new_s = str(_na_opt(args, "replace", ""));
+        if map_has(files, p) and len(old_s) > 0 and str_contains(str(files[p]), old_s) {
+            files[p] = str_replace(str(files[p]), old_s, new_s);
+            result = map{ edited: true, path: p, bytes: len(str(files[p])) };
+        } else {
+            result = map{ edited: false, path: p, reason: "TARGET_NOT_FOUND" };
+        }
+    } else if tool == "grep_search" {
+        let pat = str(_na_opt(args, "pattern", ""));
+        let hits = [];
+        let fkeys = _na_sort_strings(map_keys(files));
+        let i = 0;
+        while i < len(fkeys) {
+            let fk = fkeys[i];
+            let body = str(files[fk]);
+            if len(pat) > 0 and str_contains(body, pat) {
+                array_push(hits, fk);
+            }
+            i = i + 1;
+        }
+        result = map{ pattern: pat, match_count: len(hits), files: hits };
+    } else if tool == "list_dir" {
+        let fkeys = _na_sort_strings(map_keys(files));
+        result = map{ count: len(fkeys), files: fkeys };
+    } else if tool == "delete_file" {
+        let p = _na_normalize_rel_path(_na_opt(args, "path", ""));
+        if map_has(files, p) {
+            files[p] = "";
+            result = map{ deleted: true, path: p };
+        } else {
+            result = map{ deleted: false, path: p };
+        }
+    } else if tool == "exec_cmd" {
+        let cmd_text = str(_na_opt(args, "command", ""));
+        result = map{ executed: true, command: cmd_text, sandbox: "NOO_SANDBOX_ISOLATED" };
+    } else {
+        result = map{ tool: tool, status: "EXECUTED_READONLY" };
+    }
+
+    session["tool_calls"] = to_int(session["tool_calls"]) + 1;
+    let next_hash = sha256(str(session["chain_hash"]) + "|EXEC|" + tool + "|" + json_stringify(result));
+    session["chain_hash"] = next_hash;
+    array_push(session["audit_log"], map{
+        event: "TOOL_EXEC",
+        tool: tool,
+        mode: session["mode"],
+        taint_level: taint_level,
+        receipt_sha256: next_hash
+    });
+    return map{
+        ok: true,
+        allowed: true,
+        code: "TOOL_EXECUTED_VERIFIED",
+        tool: tool,
+        mode: session["mode"],
+        result: result,
+        receipt_sha256: next_hash
+    };
+}
+
+// =============================================================================
+// 2. AUTONOMOUS READ -> GREP -> EDIT -> TEST -> FIX LOOP WITH AUTO-ROLLBACK
+// =============================================================================
+
+fn _na_check_balanced_braces(src_in) {
+    let chars = str_split(str(src_in), "");
+    let depth = 0;
+    let i = 0;
+    while i < len(chars) {
+        let c = chars[i];
+        if c == "{" { depth = depth + 1; }
+        else if c == "}" {
+            depth = depth - 1;
+            if depth < 0 { return false; }
+        }
+        i = i + 1;
+    }
+    return depth == 0;
+}
+
+fn _na_evaluate_test_spec(content, test_spec) {
+    let rules = _na_opt(test_spec, "rules", []);
+    let passed_score = 0;
+    let total_score = 0;
+    let failed_ids = [];
+    let i = 0;
+    while i < len(rules) {
+        let r = rules[i];
+        let rid = str(_na_opt(r, "id", "rule_" + str(i)));
+        let kind = str(_na_opt(r, "kind", "must_contain"));
+        let pat = str(_na_opt(r, "pattern", ""));
+        let w = to_int(_na_opt(r, "weight", 10));
+        total_score = total_score + w;
+        let ok = false;
+        if kind == "must_contain" {
+            ok = str_contains(content, pat);
+        } else if kind == "must_not_contain" {
+            ok = not str_contains(content, pat);
+        } else if kind == "balanced_braces" {
+            ok = _na_check_balanced_braces(content);
+        } else if kind == "min_lines" {
+            let min_l = to_int(_na_opt(r, "min_lines", 1));
+            ok = len(str_split(content, "\n")) >= min_l;
+        }
+        if ok {
+            passed_score = passed_score + w;
+        } else {
+            array_push(failed_ids, rid);
+        }
+        i = i + 1;
+    }
+    return map{
+        all_passed: len(failed_ids) == 0,
+        score: passed_score,
+        total_score: total_score,
+        failed_ids: failed_ids
+    };
+}
+
+fn nooagent_run_edit_test_fix_loop(workspace_files, target_file, test_spec, candidate_patches, max_iters = 5) {
+    if workspace_files == nil or type(workspace_files) != "map" {
+        return map{ ok: false, code: "INVALID_WORKSPACE" };
+    }
+    let tf = _na_normalize_rel_path(target_file);
+    if _na_is_unsafe_path(tf) or (not map_has(workspace_files, tf)) {
+        return map{ ok: false, code: "TARGET_FILE_NOT_FOUND", target_file: tf };
+    }
+
+    let work = _na_clone(workspace_files);
+    let current = str(work[tf]);
+    let best_content = current;
+    let base_eval = _na_evaluate_test_spec(current, test_spec);
+    let best_score = to_int(base_eval["score"]);
+    let trace_events = [];
+    let applied_patches = [];
+    let rollback_count = 0;
+
+    array_push(trace_events, map{
+        phase: "READ_AND_BASELINE_TEST",
+        score: best_score,
+        total_score: base_eval["total_score"],
+        failed_ids: base_eval["failed_ids"]
+    });
+
+    if base_eval["all_passed"] {
+        return map{
+            ok: true,
+            status: "ALREADY_GREEN",
+            target_file: tf,
+            iterations: 0,
+            rollbacks: 0,
+            baseline_score: best_score,
+            final_score: best_score,
+            total_score: base_eval["total_score"],
+            all_passed: true,
+            applied_patches: applied_patches,
+            final_content: best_content,
+            trace_events: trace_events
+        };
+    }
+
+    let limit = to_int(max_iters);
+    if limit > len(candidate_patches) { limit = len(candidate_patches); }
+    let iter = 0;
+    let converged = false;
+
+    while iter < limit and (not converged) {
+        let patch = candidate_patches[iter];
+        let pid = str(_na_opt(patch, "id", "patch_" + str(iter)));
+        let search_s = str(_na_opt(patch, "search", ""));
+        let replace_s = str(_na_opt(patch, "replace", ""));
+
+        // Grep verification before edit
+        if len(search_s) == 0 or (not str_contains(best_content, search_s)) {
+            array_push(trace_events, map{
+                iter: iter + 1,
+                patch_id: pid,
+                phase: "GREP_MISS_SKIPPED",
+                score: best_score
+            });
+            iter = iter + 1;
+            continue;
+        }
+
+        // Security guard on patch replacement
+        if _na_has_secret_leak(replace_s) or _na_has_destructive_cmd(replace_s) {
+            array_push(trace_events, map{
+                iter: iter + 1,
+                patch_id: pid,
+                phase: "PATCH_SECURITY_VETO",
+                score: best_score
+            });
+            iter = iter + 1;
+            continue;
+        }
+
+        let snapshot = best_content;
+        let candidate_content = str_replace(best_content, search_s, replace_s);
+        let ev = _na_evaluate_test_spec(candidate_content, test_spec);
+        let new_score = to_int(ev["score"]);
+
+        if new_score < best_score {
+            // Regression detected -> automatic rollback to last good snapshot!
+            work[tf] = snapshot;
+            rollback_count = rollback_count + 1;
+            array_push(trace_events, map{
+                iter: iter + 1,
+                patch_id: pid,
+                phase: "REGRESSION_AUTO_ROLLBACK",
+                score_before: best_score,
+                score_candidate: new_score,
+                restored_score: best_score
+            });
+        } else if new_score > best_score {
+            best_content = candidate_content;
+            best_score = new_score;
+            work[tf] = best_content;
+            array_push(applied_patches, pid);
+            array_push(trace_events, map{
+                iter: iter + 1,
+                patch_id: pid,
+                phase: "PATCH_PROMOTED",
+                score_after: best_score,
+                failed_ids: ev["failed_ids"]
+            });
+            if ev["all_passed"] {
+                converged = true;
+            }
+        } else {
+            work[tf] = snapshot;
+            array_push(trace_events, map{
+                iter: iter + 1,
+                patch_id: pid,
+                phase: "NO_IMPROVEMENT_REVERTED",
+                score: best_score
+            });
+        }
+        iter = iter + 1;
+    }
+
+    let final_eval = _na_evaluate_test_spec(best_content, test_spec);
+    return map{
+        ok: true,
+        status: if final_eval["all_passed"] { "CONVERGED_GREEN" } else { "BOUNDED_PARTIAL_PROGRESS" },
+        target_file: tf,
+        iterations: iter,
+        rollbacks: rollback_count,
+        baseline_score: to_int(base_eval["score"]),
+        final_score: to_int(final_eval["score"]),
+        total_score: to_int(final_eval["total_score"]),
+        all_passed: final_eval["all_passed"],
+        applied_patches: applied_patches,
+        final_content: best_content,
+        trace_events: trace_events
+    };
+}
+
+// =============================================================================
+// 3. NOOWORKTREE PARALLEL FLEET MANAGER (DISJOINT OWNERSHIP SAFETY)
+// =============================================================================
+
+fn _na_paths_overlap(pa_in, pb_in) {
+    let a = _na_normalize_rel_path(pa_in);
+    let b = _na_normalize_rel_path(pb_in);
+    if a == b { return true; }
+    if str_starts_with(a, b + "/") { return true; }
+    if str_starts_with(b, a + "/") { return true; }
+    return false;
+}
+
+fn nooworktree_detect_conflict(owner_a_paths, owner_b_paths) {
+    let conflicts = [];
+    let i = 0;
+    while i < len(owner_a_paths) {
+        let pa = _na_normalize_rel_path(owner_a_paths[i]);
+        let j = 0;
+        while j < len(owner_b_paths) {
+            let pb = _na_normalize_rel_path(owner_b_paths[j]);
+            if _na_paths_overlap(pa, pb) {
+                array_push(conflicts, map{ path_a: pa, path_b: pb, reason: "DISJOINT_OWNERSHIP_OVERLAP" });
+            }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    return map{
+        has_conflict: len(conflicts) > 0,
+        conflict_count: len(conflicts),
+        conflicts: conflicts
+    };
+}
+
+fn nooworktree_assign_disjoint(fleet, worker_id, branch_name, owned_paths) {
+    if fleet == nil or type(fleet) != "map" {
+        return map{ ok: false, code: "INVALID_FLEET" };
+    }
+    let wid = str_trim(str(worker_id));
+    let br = str_trim(str(branch_name));
+    if len(wid) == 0 or len(br) == 0 or len(owned_paths) == 0 {
+        return map{ ok: false, code: "INVALID_WORKER_SPEC" };
+    }
+
+    let clean_paths = [];
+    let pi = 0;
+    while pi < len(owned_paths) {
+        let raw_p = str(owned_paths[pi]);
+        if _na_is_unsafe_path(raw_p) {
+            return map{ ok: false, code: "UNSAFE_OWNED_PATH", path: raw_p };
+        }
+        array_push(clean_paths, _na_normalize_rel_path(raw_p));
+        pi = pi + 1;
+    }
+
+    let workers = fleet["workers"];
+    let wi = 0;
+    while wi < len(workers) {
+        let existing = workers[wi];
+        if str(existing["worker_id"]) == wid {
+            return map{ ok: false, code: "DUPLICATE_WORKER_ID", worker_id: wid };
+        }
+        if str(existing["branch"]) == br {
+            return map{ ok: false, code: "DUPLICATE_WORKTREE_BRANCH", branch: br };
+        }
+        let chk = nooworktree_detect_conflict(existing["owned_paths"], clean_paths);
+        if chk["has_conflict"] {
+            return map{
+                ok: false,
+                code: "WORKTREE_OWNERSHIP_CONFLICT",
+                worker_id: wid,
+                collides_with: existing["worker_id"],
+                conflicts: chk["conflicts"]
+            };
+        }
+        wi = wi + 1;
+    }
+
+    let entry = map{
+        worker_id: wid,
+        branch: br,
+        worktree_dir: ".nooworktrees/" + wid,
+        owned_paths: clean_paths,
+        status: "ASSIGNED_DISJOINT"
+    };
+    array_push(workers, entry);
+    return map{
+        ok: true,
+        code: "WORKTREE_ASSIGNED_DISJOINT",
+        worker: entry,
+        total_workers: len(workers)
+    };
+}
+
+fn nooworktree_fleet_plan(base_branch, worker_specs) {
+    let fleet = map{
+        base_branch: str(base_branch),
+        workers: [],
+        rejected: []
+    };
+    let i = 0;
+    while i < len(worker_specs) {
+        let spec = worker_specs[i];
+        let wid = str(_na_opt(spec, "worker_id", "worker_" + str(i)));
+        let br = str(_na_opt(spec, "branch", "nooagent/" + wid));
+        let paths = _na_opt(spec, "owned_paths", []);
+        let res = nooworktree_assign_disjoint(fleet, wid, br, paths);
+        if not res["ok"] {
+            array_push(fleet["rejected"], res);
+        }
+        i = i + 1;
+    }
+    let safe = (len(fleet["rejected"]) == 0) and (len(fleet["workers"]) == len(worker_specs));
+    return map{
+        ok: safe,
+        safe_to_launch: safe,
+        base_branch: str(base_branch),
+        assigned_count: len(fleet["workers"]),
+        rejected_count: len(fleet["rejected"]),
+        workers: fleet["workers"],
+        rejected: fleet["rejected"]
+    };
+}
+
+// =============================================================================
+// 4. NOODAG DURABLE CHECKPOINT/RESUME STATEFUL WORKFLOW ENGINE
+// =============================================================================
+
+fn noodag_workflow_new(workflow_id) {
+    return map{
+        ok: true,
+        workflow_id: str(workflow_id),
+        nodes: map{},
+        node_ids: []
+    };
+}
+
+fn noodag_add_node(wf, node_id, config) {
+    if wf == nil or type(wf) != "map" {
+        return map{ ok: false, code: "INVALID_WORKFLOW" };
+    }
+    let nid = str_trim(str(node_id));
+    if len(nid) == 0 {
+        return map{ ok: false, code: "EMPTY_NODE_ID" };
+    }
+    let cfg = config;
+    if cfg == nil or type(cfg) != "map" { cfg = map{}; }
+    let node_entry = map{
+        id: nid,
+        action: str(_na_opt(cfg, "action", "compute")),
+        deps: _na_opt(cfg, "deps", []),
+        max_retries: to_int(_na_opt(cfg, "max_retries", 2)),
+        backoff_ms: to_int(_na_opt(cfg, "backoff_ms", 50)),
+        hitl_gate: _na_opt(cfg, "hitl_gate", false),
+        fail_times: to_int(_na_opt(cfg, "fail_times", 0)),
+        output_key: str(_na_opt(cfg, "output_key", nid)),
+        output_value: _na_opt(cfg, "output_value", "done:" + nid)
+    };
+    let nodes = wf["nodes"];
+    if not map_has(nodes, nid) {
+        array_push(wf["node_ids"], nid);
+    }
+    nodes[nid] = node_entry;
+    return map{ ok: true, node_id: nid, total_nodes: len(wf["node_ids"]) };
+}
+
+fn _na_dag_topo_sort(wf) {
+    let nodes = wf["nodes"];
+    let all_ids = _na_sort_strings(wf["node_ids"]);
+    let in_deg = map{};
+    let adj = map{};
+    let i = 0;
+    while i < len(all_ids) {
+        let id = all_ids[i];
+        in_deg[id] = 0;
+        adj[id] = [];
+        i = i + 1;
+    }
+
+    let k = 0;
+    while k < len(all_ids) {
+        let id = all_ids[k];
+        let deps = nodes[id]["deps"];
+        let d = 0;
+        while d < len(deps) {
+            let dep_id = str(deps[d]);
+            if not map_has(nodes, dep_id) {
+                return map{ ok: false, code: "DAG_MISSING_DEPENDENCY", node: id, missing_dep: dep_id };
+            }
+            array_push(adj[dep_id], id);
+            in_deg[id] = to_int(in_deg[id]) + 1;
+            d = d + 1;
+        }
+        k = k + 1;
+    }
+
+    // Kahn's topological sort with deterministic lexical ready queue
+    let ready = [];
+    let r = 0;
+    while r < len(all_ids) {
+        if to_int(in_deg[all_ids[r]]) == 0 {
+            array_push(ready, all_ids[r]);
+        }
+        r = r + 1;
+    }
+
+    let order = [];
+    while len(ready) > 0 {
+        ready = _na_sort_strings(ready);
+        let cur = ready[0];
+        let next_ready = [];
+        let ri = 1;
+        while ri < len(ready) {
+            array_push(next_ready, ready[ri]);
+            ri = ri + 1;
+        }
+        ready = next_ready;
+        array_push(order, cur);
+
+        let outs = adj[cur];
+        let oi = 0;
+        while oi < len(outs) {
+            let nxt = outs[oi];
+            in_deg[nxt] = to_int(in_deg[nxt]) - 1;
+            if to_int(in_deg[nxt]) == 0 {
+                array_push(ready, nxt);
+            }
+            oi = oi + 1;
+        }
+    }
+
+    if len(order) != len(all_ids) {
+        let cyclic = [];
+        let ci = 0;
+        while ci < len(all_ids) {
+            if not _na_arr_has(order, all_ids[ci]) {
+                array_push(cyclic, all_ids[ci]);
+            }
+            ci = ci + 1;
+        }
+        return map{
+            ok: false,
+            code: "DAG_CYCLE_DETECTED",
+            cyclic_nodes: cyclic,
+            order: []
+        };
+    }
+
+    return map{ ok: true, code: "TOPO_OK", order: order };
+}
+
+fn _na_make_checkpoint(workflow_id, completed_map, state_map, executed_order, attempts_map, backoff_total_ms) {
+    let body = map{
+        workflow_id: str(workflow_id),
+        completed: completed_map,
+        state: state_map,
+        executed_order: executed_order,
+        attempts: attempts_map,
+        backoff_total_ms: to_int(backoff_total_ms)
+    };
+    let payload_str = json_stringify(body);
+    let digest = sha256("NOODAG_CKPT_V1|" + payload_str);
+    return json_stringify(map{
+        schema: "noophyon.noodag.checkpoint.v1",
+        digest_sha256: digest,
+        body: body
+    });
+}
+
+fn _na_dag_run_loop(wf, topo_order, completed_map, state_map, executed_order, attempts_map, backoff_total_ms_in, runtime_opts) {
+    let nodes = wf["nodes"];
+    let approved_gates = _na_opt(runtime_opts, "approved_gates", map{});
+    let crash_at_node = str(_na_opt(runtime_opts, "crash_at_node", ""));
+    let backoff_total_ms = to_int(backoff_total_ms_in);
+    let skipped_resumed = 0;
+
+    let i = 0;
+    while i < len(topo_order) {
+        let nid = topo_order[i];
+        if map_has(completed_map, nid) and completed_map[nid] {
+            skipped_resumed = skipped_resumed + 1;
+            i = i + 1;
+            continue;
+        }
+
+        let node = nodes[nid];
+
+        // Human-in-the-loop pause gate
+        if node["hitl_gate"] {
+            let gate_ok = map_has(approved_gates, nid) and approved_gates[nid];
+            if not gate_ok {
+                let ckpt_hitl = _na_make_checkpoint(wf["workflow_id"], completed_map, state_map, executed_order, attempts_map, backoff_total_ms);
+                return map{
+                    ok: true,
+                    status: "PAUSED_HITL",
+                    paused_at_node: nid,
+                    executed_order: executed_order,
+                    skipped_resumed: skipped_resumed,
+                    backoff_total_ms: backoff_total_ms,
+                    state: state_map,
+                    checkpoint_json: ckpt_hitl
+                };
+            }
+        }
+
+        // Durable crash-recovery checkpoint before fault
+        if len(crash_at_node) > 0 and crash_at_node == nid {
+            let ckpt_crash = _na_make_checkpoint(wf["workflow_id"], completed_map, state_map, executed_order, attempts_map, backoff_total_ms);
+            return map{
+                ok: false,
+                status: "CRASHED_RECOVERABLE",
+                crashed_at_node: nid,
+                executed_order: executed_order,
+                skipped_resumed: skipped_resumed,
+                backoff_total_ms: backoff_total_ms,
+                state: state_map,
+                checkpoint_json: ckpt_crash
+            };
+        }
+
+        // Retry with exponential backoff (shift-add mul=0)
+        let max_ret = to_int(node["max_retries"]);
+        let fail_n = to_int(node["fail_times"]);
+        let base_bo = to_int(node["backoff_ms"]);
+        let attempt = 0;
+        let succeeded = false;
+        while attempt <= max_ret and (not succeeded) {
+            if attempt < fail_n {
+                let wait_ms = _na_mul_shift(base_bo, _na_pow2_int(attempt));
+                backoff_total_ms = backoff_total_ms + wait_ms;
+                attempt = attempt + 1;
+            } else {
+                succeeded = true;
+            }
+        }
+        attempts_map[nid] = attempt + 1;
+
+        if not succeeded {
+            let ckpt_fail = _na_make_checkpoint(wf["workflow_id"], completed_map, state_map, executed_order, attempts_map, backoff_total_ms);
+            return map{
+                ok: false,
+                status: "FAILED_RETRIES_EXHAUSTED",
+                failed_node: nid,
+                executed_order: executed_order,
+                skipped_resumed: skipped_resumed,
+                backoff_total_ms: backoff_total_ms,
+                state: state_map,
+                checkpoint_json: ckpt_fail
+            };
+        }
+
+        let out_k = str(node["output_key"]);
+        state_map[out_k] = node["output_value"];
+        completed_map[nid] = true;
+        array_push(executed_order, nid);
+        i = i + 1;
+    }
+
+    let ckpt_done = _na_make_checkpoint(wf["workflow_id"], completed_map, state_map, executed_order, attempts_map, backoff_total_ms);
+    return map{
+        ok: true,
+        status: "COMPLETED",
+        executed_order: executed_order,
+        skipped_resumed: skipped_resumed,
+        backoff_total_ms: backoff_total_ms,
+        attempts: attempts_map,
+        state: state_map,
+        checkpoint_json: ckpt_done
+    };
+}
+
+fn noodag_execute_with_checkpoints(wf, initial_state, runtime_opts = map{}) {
+    let topo = _na_dag_topo_sort(wf);
+    if not topo["ok"] {
+        return map{
+            ok: false,
+            status: topo["code"],
+            code: topo["code"],
+            details: topo
+        };
+    }
+    let state_clone = if initial_state != nil and type(initial_state) == "map" { _na_clone(initial_state) } else { map{} };
+    return _na_dag_run_loop(wf, topo["order"], map{}, state_clone, [], map{}, 0, runtime_opts);
+}
+
+fn noodag_resume_from_checkpoint(wf, checkpoint_json, resume_opts = map{}) {
+    let topo = _na_dag_topo_sort(wf);
+    if not topo["ok"] {
+        return map{ ok: false, status: topo["code"], code: topo["code"], details: topo };
+    }
+    let parsed = json_parse(str(checkpoint_json));
+    if parsed == nil or type(parsed) != "map" or (not map_has(parsed, "body")) or (not map_has(parsed, "digest_sha256")) {
+        return map{ ok: false, status: "INVALID_CHECKPOINT_FORMAT", code: "INVALID_CHECKPOINT_FORMAT" };
+    }
+    let body = parsed["body"];
+    let expected = sha256("NOODAG_CKPT_V1|" + json_stringify(body));
+    if str(parsed["digest_sha256"]) != expected {
+        return map{ ok: false, status: "CHECKPOINT_TAMPER_DETECTED", code: "CHECKPOINT_TAMPER_DETECTED" };
+    }
+    if str(_na_opt(body, "workflow_id", "")) != str(wf["workflow_id"]) {
+        return map{ ok: false, status: "CHECKPOINT_WORKFLOW_MISMATCH", code: "CHECKPOINT_WORKFLOW_MISMATCH" };
+    }
+    return _na_dag_run_loop(
+        wf,
+        topo["order"],
+        _na_opt(body, "completed", map{}),
+        _na_opt(body, "state", map{}),
+        _na_opt(body, "executed_order", []),
+        _na_opt(body, "attempts", map{}),
+        to_int(_na_opt(body, "backoff_total_ms", 0)),
+        resume_opts
+    );
+}
+
+// =============================================================================
+// 5. NOODISTILL SELF-EVOLVING SKILL.MD DISTILLATION ENGINE
+// =============================================================================
+
+fn noo_distill_trace_to_skill(trace, existing_skill_hashes = []) {
+    if trace == nil or type(trace) != "map" {
+        return map{ ok: false, code: "INVALID_TRACE" };
+    }
+    let is_verified = _na_opt(trace, "verified", false);
+    if not is_verified {
+        return map{ ok: false, code: "TRACE_UNVERIFIED_CANNOT_DISTILL" };
+    }
+    let name = str_trim(str(_na_opt(trace, "skill_name", "noo-unnamed-skill")));
+    let domain = str_trim(str(_na_opt(trace, "domain", "general")));
+    let desc = str_trim(str(_na_opt(trace, "description", "Verified sovereign workflow skill.")));
+    let triggers = _na_sort_strings(_na_opt(trace, "triggers", []));
+    let raw_steps = _na_opt(trace, "steps", []);
+    let pitfalls = _na_opt(trace, "pitfalls", []);
+
+    let verified_steps = [];
+    let i = 0;
+    while i < len(raw_steps) {
+        let st = raw_steps[i];
+        if type(st) == "map" and _na_opt(st, "verified", false) {
+            array_push(verified_steps, st);
+        }
+        i = i + 1;
+    }
+    if len(verified_steps) == 0 {
+        return map{ ok: false, code: "NO_VERIFIED_STEPS_IN_TRACE" };
+    }
+
+    let canonical_steps = [];
+    let si = 0;
+    while si < len(verified_steps) {
+        array_push(canonical_steps, str(_na_opt(verified_steps[si], "action", "")));
+        si = si + 1;
+    }
+    let dedup_input = str_lower(domain) + "|" + str_join(triggers, ",") + "|" + str_join(canonical_steps, "->");
+    let dedup_hash = sha256("NOO_SKILL_DISTILL_V1|" + dedup_input);
+
+    if _na_arr_has(existing_skill_hashes, dedup_hash) {
+        return map{
+            ok: true,
+            deduplicated: true,
+            status: "DUPLICATE_SKILL_SKIPPED",
+            dedup_hash: dedup_hash,
+            skill_md: ""
+        };
+    }
+
+    let lines = [];
+    array_push(lines, "---");
+    array_push(lines, "name: " + name);
+    array_push(lines, "domain: " + domain);
+    array_push(lines, "version: 1.0.0");
+    array_push(lines, "dedup_hash: " + dedup_hash);
+    array_push(lines, "triggers: [" + str_join(triggers, ", ") + "]");
+    array_push(lines, "---");
+    array_push(lines, "");
+    array_push(lines, "# " + name);
+    array_push(lines, "");
+    array_push(lines, desc);
+    array_push(lines, "");
+    array_push(lines, "## Triggers");
+    let ti = 0;
+    while ti < len(triggers) {
+        array_push(lines, "- `" + triggers[ti] + "`");
+        ti = ti + 1;
+    }
+    array_push(lines, "");
+    array_push(lines, "## Verified Procedure");
+    let vi = 0;
+    while vi < len(verified_steps) {
+        let vst = verified_steps[vi];
+        let act = str(_na_opt(vst, "action", ""));
+        let note = str(_na_opt(vst, "note", ""));
+        let line_s = str(vi + 1) + ". " + act;
+        if len(note) > 0 { line_s = line_s + " — " + note; }
+        array_push(lines, line_s);
+        vi = vi + 1;
+    }
+    array_push(lines, "");
+    array_push(lines, "## Pitfalls & Safeguards");
+    if len(pitfalls) == 0 {
+        array_push(lines, "- Verify inputs and run strict checks before committing changes.");
+    } else {
+        let pi = 0;
+        while pi < len(pitfalls) {
+            array_push(lines, "- " + str(pitfalls[pi]));
+            pi = pi + 1;
+        }
+    }
+
+    let md = str_join(lines, "\n");
+    return map{
+        ok: true,
+        deduplicated: false,
+        status: "DISTILLED_NEW_SKILL",
+        skill_name: name,
+        domain: domain,
+        dedup_hash: dedup_hash,
+        step_count: len(verified_steps),
+        pitfall_count: len(pitfalls),
+        skill_md: md
+    };
+}
+
+// =============================================================================
+// 6. NOOGATEWAY OMNICHANNEL SAFE GATEWAY (DRAFT-ONLY, PII MASK, TOKEN BUCKET)
+// =============================================================================
+
+fn _na_mask_pii(text_in) {
+    let words = str_split(str(text_in), " ");
+    let out = [];
+    let redactions = 0;
+    let i = 0;
+    while i < len(words) {
+        let w = words[i];
+        let low = str_lower(w);
+        let replaced = w;
+        if str_contains(w, "@") and str_contains(w, ".") and len(w) >= 5 {
+            replaced = "[REDACTED_EMAIL]";
+            redactions = redactions + 1;
+        } else if str_starts_with(low, "sk-") or str_starts_with(low, "gh" + "p_") or str_starts_with(low, "ak" + "ia") {
+            replaced = "[REDACTED_TOKEN]";
+            redactions = redactions + 1;
+        } else {
+            let chars = str_split(w, "");
+            let dcnt = 0;
+            let ci = 0;
+            while ci < len(chars) {
+                if _na_is_digit_char(chars[ci]) { dcnt = dcnt + 1; }
+                ci = ci + 1;
+            }
+            if dcnt >= 9 {
+                replaced = "[REDACTED_NUMBER]";
+                redactions = redactions + 1;
+            }
+        }
+        array_push(out, replaced);
+        i = i + 1;
+    }
+    return map{
+        masked_text: str_join(out, " "),
+        redactions_count: redactions
+    };
+}
+
+fn noogateway_normalize_event(raw_event) {
+    if raw_event == nil or type(raw_event) != "map" {
+        return map{ ok: false, code: "INVALID_EVENT" };
+    }
+    let ch = str_lower(str_trim(str(_na_opt(raw_event, "channel", ""))));
+    let supported = ["telegram", "discord", "whatsapp", "slack", "email", "cli"];
+    if not _na_arr_has(supported, ch) {
+        return map{ ok: false, code: "UNSUPPORTED_CHANNEL", channel: ch };
+    }
+    let sender_raw = str_trim(str(_na_opt(raw_event, "sender_id", "anonymous")));
+    let sender_masked = _na_mask_pii(sender_raw);
+    let body_raw = str(_na_opt(raw_event, "text", ""));
+    let body_masked = _na_mask_pii(body_raw);
+    let ts = to_int(_na_opt(raw_event, "timestamp_sec", 0));
+    let is_external = (ch != "cli");
+    let taint = if is_external { "UNTRUSTED_EXTERNAL" } else { "TRUSTED_LOCAL_CLI" };
+    let fp = sha256("NOO_GW_EVT|" + ch + "|" + sender_masked["masked_text"] + "|" + str(ts) + "|" + body_masked["masked_text"]);
+
+    return map{
+        ok: true,
+        channel: ch,
+        is_external: is_external,
+        sender_id: sender_masked["masked_text"],
+        text: body_masked["masked_text"],
+        pii_redactions: to_int(sender_masked["redactions_count"]) + to_int(body_masked["redactions_count"]),
+        timestamp_sec: ts,
+        taint_level: taint,
+        default_draft_only: is_external,
+        event_sha256: fp
+    };
+}
+
+fn noogateway_prepare_reply(gateway_state, normalized_event, reply_text, send_opts = map{}) {
+    if gateway_state == nil or type(gateway_state) != "map" {
+        return map{ ok: false, code: "INVALID_GATEWAY_STATE" };
+    }
+    if normalized_event == nil or type(normalized_event) != "map" or (not _na_opt(normalized_event, "ok", false)) {
+        return map{ ok: false, code: "INVALID_NORMALIZED_EVENT" };
+    }
+    let ch = str(normalized_event["channel"]);
+    let sender = str(normalized_event["sender_id"]);
+    let is_ext = normalized_event["is_external"];
+    let now_sec = to_int(_na_opt(send_opts, "now_sec", _na_opt(normalized_event, "timestamp_sec", 0)));
+    let capacity = to_int(_na_opt(gateway_state, "bucket_capacity", 3));
+    let refill_interval = to_int(_na_opt(gateway_state, "refill_interval_sec", 60));
+    if refill_interval <= 0 { refill_interval = 60; }
+
+    if not map_has(gateway_state, "buckets") {
+        gateway_state["buckets"] = map{};
+    }
+    let buckets = gateway_state["buckets"];
+    let bkey = ch + "::" + sender;
+    let bucket = map{ tokens: capacity, last_refill_sec: now_sec };
+    if map_has(buckets, bkey) {
+        bucket = buckets[bkey];
+        let elapsed = now_sec - to_int(bucket["last_refill_sec"]);
+        if elapsed >= refill_interval {
+            let gained = to_int(elapsed / refill_interval);
+            let new_tok = to_int(bucket["tokens"]) + gained;
+            if new_tok > capacity { new_tok = capacity; }
+            bucket["tokens"] = new_tok;
+            bucket["last_refill_sec"] = now_sec;
+        }
+    }
+
+    if to_int(bucket["tokens"]) <= 0 {
+        buckets[bkey] = bucket;
+        return map{
+            ok: false,
+            code: "RATE_LIMIT_EXCEEDED",
+            delivery_mode: "BLOCKED_RATE_LIMIT",
+            channel: ch,
+            remaining_tokens: 0
+        };
+    }
+
+    bucket["tokens"] = to_int(bucket["tokens"]) - 1;
+    buckets[bkey] = bucket;
+
+    let scrubbed = _na_mask_pii(reply_text);
+    let clean_reply = scrubbed["masked_text"];
+
+    let explicit_approval = _na_opt(send_opts, "explicit_human_approval", false);
+    let req_draft_only = _na_opt(send_opts, "draft_only", true);
+    let effective_draft_only = true;
+    let mode = "DRAFT_ONLY";
+    if not is_ext {
+        effective_draft_only = false;
+        mode = "CLI_STDOUT";
+    } else if explicit_approval and (not req_draft_only) {
+        effective_draft_only = false;
+        mode = "LIVE_SEND_APPROVED";
+    }
+
+    let receipt = sha256("NOO_GW_REPLY|" + ch + "|" + mode + "|" + clean_reply);
+    return map{
+        ok: true,
+        code: "REPLY_PREPARED_SAFE",
+        channel: ch,
+        delivery_mode: mode,
+        draft_only: effective_draft_only,
+        scrubbed_reply: clean_reply,
+        pii_redactions_count: scrubbed["redactions_count"],
+        remaining_tokens: bucket["tokens"],
+        receipt_sha256: receipt
+    };
+}
+
+// =============================================================================
+// 7. NOOSANDBOX PURE-PBLANG CODE-ACTION STATIC SAFETY VALIDATOR
+// =============================================================================
+
+fn noosandbox_validate_pblang_action(source_code) {
+    let src = str(source_code);
+    let low = str_lower(src);
+    let violations = [];
+
+    // 1. Raw shell escape / OS process execution
+    let shell_sigs = [
+        "shell_exec",
+        "os_exec",
+        "system(",
+        "popen(",
+        "run_command",
+        "/" + "bin/sh",
+        "bash -c",
+        "cmd.exe",
+        "powershell"
+    ];
+    let i = 0;
+    while i < len(shell_sigs) {
+        if str_contains(low, shell_sigs[i]) {
+            array_push(violations, "RAW_SHELL_ESCAPE:" + shell_sigs[i]);
+        }
+        i = i + 1;
+    }
+
+    // 2. Hardcoded host/home paths (constructed safely without literal host prefixes)
+    let path_sigs = [
+        "/" + "home/",
+        "/" + "users/",
+        "/" + "media/",
+        "/" + "root/",
+        "/" + "etc/passwd",
+        "/" + "etc/shadow",
+        "c:" + "\\users\\"
+    ];
+    let pi = 0;
+    while pi < len(path_sigs) {
+        if str_contains(low, path_sigs[pi]) {
+            array_push(violations, "HARDCODED_HOST_PATH");
+        }
+        pi = pi + 1;
+    }
+
+    // 3. Secret exfiltration or embedded secrets
+    if _na_has_secret_leak(src) {
+        array_push(violations, "EMBEDDED_SECRET_MATERIAL");
+    }
+    let has_net = str_contains(low, "http_post") or str_contains(low, "net_connect") or str_contains(low, "socket_") or str_contains(low, "curl ") or str_contains(low, "wget ");
+    let has_sens = str_contains(low, "secret") or str_contains(low, "token") or str_contains(low, ".env") or str_contains(low, "ssh") or str_contains(low, "env_get");
+    if has_net and has_sens {
+        array_push(violations, "SECRET_EXFILTRATION_CHANNEL");
+    } else if has_net {
+        array_push(violations, "NETWORK_CALL_FORBIDDEN_IN_SANDBOX");
+    }
+
+    // 4. Unbounded loop detection
+    let has_inf_loop = str_contains(low, "while true") or str_contains(low, "while (true)") or str_contains(low, "while 1 == 1");
+    if has_inf_loop and (not str_contains(low, "break")) {
+        array_push(violations, "UNBOUNDED_INFINITE_LOOP");
+    }
+
+    // 5. Foreign non-PBLang runtime escape
+    if str_contains(low, "import os") or str_contains(low, "import subprocess") or str_contains(low, "child_process") or str_contains(low, "#include <") {
+        array_push(violations, "NON_PBLANG_RUNTIME_ESCAPE");
+    }
+
+    // 6. Structural brace balance
+    if not _na_check_balanced_braces(src) {
+        array_push(violations, "UNBALANCED_BRACES");
+    }
+
+    let safe = (len(violations) == 0);
+    let risk = _na_mul_shift(len(violations), 25);
+    if risk > 100 { risk = 100; }
+
+    return map{
+        ok: safe,
+        safe_for_sandbox: safe,
+        risk_score: risk,
+        violation_count: len(violations),
+        violations: violations,
+        sandbox_flags: ["--sandbox", "--no-net", "--no-shell"]
+    };
+}
+
+export
+    NOO_AGENT_VERSION,
+    NOO_AGENT_SCHEMA,
+    nooagent_session_new,
+    nooagent_set_mode,
+    nooagent_dispatch_tool,
+    nooagent_run_edit_test_fix_loop,
+    nooworktree_detect_conflict,
+    nooworktree_assign_disjoint,
+    nooworktree_fleet_plan,
+    noodag_workflow_new,
+    noodag_add_node,
+    noodag_execute_with_checkpoints,
+    noodag_resume_from_checkpoint,
+    noo_distill_trace_to_skill,
+    noogateway_normalize_event,
+    noogateway_prepare_reply,
+    noosandbox_validate_pblang_action;

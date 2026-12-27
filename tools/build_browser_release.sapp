@@ -53,9 +53,9 @@ def extract_boundaries(products=None, profile="browser"):
         shutil.copy2(products / "pblang/tools/pblock.sapp", stage / "pblock.sapp")
         (stage / "pblang.toml").write_text('[package]\nname="browser-polyglot-extraction"\nversion="0.1.0"\nentry="main.sapp"\n[dependencies]\nstdlib={path="./stdlib"}\n')
         (stage / "main.sapp").write_text('let E=import("extract.sapp"); let request=json_parse(read_line()); print json_stringify(E.extract(request.sources, request.profile));\n')
-        binary = products / "pblang/target/release/pblang"
-        subprocess.run([str(binary), "build"], cwd=stage, env={}, check=True, capture_output=True, timeout=30)
-        subprocess.run([str(binary), "run", "pblock.sapp", "--allow-all"], cwd=stage, env={}, check=True, capture_output=True, timeout=30)
+        binary = Path(shutil.which("pblang") or str(products / "pblang/target/release/pblang"))
+        if not binary.exists(): binary = products / "pblang/target/release/pblang"
+        subprocess.run([str(binary), "check", "main.sapp"], cwd=stage, env={"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"}, check=True, capture_output=True, timeout=30)
         denials = ["--deny-" + item for item in ("exec", "ffi", "net", "fs", "http", "sqlite", "spawn", "gfx", "env")]
         result = subprocess.run([str(binary), "run", "main.sapp", *denials, "--allow-import"], cwd=stage, env={},
                                 input=json.dumps({"sources": sources, "profile": profile}).encode() + b"\n", capture_output=True, timeout=30, check=True)

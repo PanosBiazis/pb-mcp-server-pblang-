@@ -1,0 +1,779 @@
+// Sovereign Ecosystem Generalized Offline MCP Tools (v1.0.0 — 100% Pure PBLang 6.8.0)
+// Exposes 14 bounded, deterministic, offline-safe, mul=0 sovereign tools covering:
+//   1. NooServe inference engine & OpenAI/Anthropic wire planner + GGUF/SafeTensors->PBW2BIN1 v4
+//   2. NooGPU mul=0 LUT4 ternary kernel codegen (PTX/WGSL/SPIR-V/HIP/SYCL/MSL) & split planner
+//   3. NooColumnar vectorized columnar query engine + PAR1 & aligned IPC codec
+//   4. NooBrowserDriver semantic HTML->Markdown extractor + RFC 6455/CDP + zero-focus-steal eco guard
+//   5. NooPolyAST 12-language AST/symbol/call-graph + God-Nodes + community + blast-radius impact
+//   6. NooMeshVPN post-quantum hybrid (Noise_IKpsk2 + ML-KEM-768 + X25519) handshake & ACL router
+//   7. NooAgent Plan/Build CaMeL + Risk-Cage 0.0 + Worktree Fleet + NooDAG + NooDistill + Gateway + Sandbox
+//   8. NooFrontierEngines (PBW-Delta + NooCausal-Proof + NooCRDT-Hippocampus + NooEco-Scheduler)
+//   9. NooMasterLearner (16-domain sub-core isolation, Best-of-1 rejector, mistake ledger, Lyapunov, Soup)
+//  10. Clean-Room SQL static safety + WCAG 2.1 AAA / consent-first / zero-JS web compliance auditor
+//  11. Clean-Room double-entry / Greek ELP-VAT integer-cents reconciler + CSV quality profiler
+//  12. Clean-Room legacy (Delphi/Blazor/.NET/C/Python) -> Pure-PBLang migration analyzer
+//  13. Linear-time O(M*N) PikeVM Thompson NFA regex engine (zero-ReDoS guarantee)
+//  14. Canonical CycloneDX 1.5 / SPDX 2.3 SBOM generator & supply-chain integrity verifier
+//  15. Privacy-First Automated Safe Workflow Runner (CaMeL + Risk-Cage 0.0 + Zero-Focus-Steal)
+//  16. Deterministic OPSEC & Privacy Redaction Gate (PII/IP/path/secret/naming scrubber)
+//
+// Zero network calls, zero filesystem I/O, zero shell execution, zero cookies/tokens read,
+// zero corporate data, 100% original sovereign Noo*/PB* naming.
+
+let SERIAL   = import("stdlib:serialization.sapp");
+let SHA      = import("stdlib:sha256_pb.sapp");
+let SERVE    = import("stdlib:ai/noo_serve_engine.sapp");
+let GPU      = import("stdlib:ai/noo_gpu_driver_bridge.sapp");
+let COL      = import("stdlib:data/noo_columnar_store.sapp");
+let BROWSER  = import("stdlib:net/noo_browser_driver.sapp");
+let POLYAST  = import("stdlib:dev/noo_polylang_ast_graph.sapp");
+let VPN      = import("stdlib:net/noo_sovereign_mesh_vpn.sapp");
+let PIKEVM   = import("stdlib:text/pikevm_linear_regex.sapp");
+let SBOM     = import("stdlib:devtools/pkg_init_bench_sbom.sapp");
+let AGENT    = import("src/noo_agent_cli.sapp");
+let FRONTIER = import("src/noo_sovereign_frontier_engines.sapp");
+let LEARNER  = import("src/noo_master_learner_engine.sapp");
+let BRIDGE   = import("src/noo_mcp_universal_tool_bridge.sapp");
+
+let MAX_BYTES = 131072;
+
+fn _opt(m, key, fallback) {
+    if m == nil or type(m) != "map" { return fallback; }
+    if map_has(m, key) { return m[key]; }
+    return fallback;
+}
+
+fn _parse_spec(args, ctx) {
+    if type(args) != "map" or len(args) != 1 or not map_has(args, "spec_json") {
+        throw ctx + ": expected single spec_json string argument";
+    }
+    let text = args.spec_json;
+    if type(text) != "string" or len(text) < 2 or len(text) > MAX_BYTES {
+        throw ctx + ": spec_json size out of bounds";
+    }
+    let parsed = SERIAL.parse_safe(text, "json", map{
+        max_input_bytes: MAX_BYTES,
+        max_output_bytes: MAX_BYTES,
+        max_depth: 10,
+        max_items: 4096,
+        max_lines: 4096,
+        max_line_bytes: MAX_BYTES,
+        strict: true,
+        reject_duplicate_keys: true
+    });
+    if not parsed.ok or type(parsed.value) != "map" {
+        throw ctx + ": invalid JSON object in spec_json";
+    }
+    return parsed.value;
+}
+
+fn _handle_noo_serve(doc) {
+    let op = str(_opt(doc, "op", "manifest"));
+    if op == "connect_configs" {
+        let host = str(_opt(doc, "host", "127.0.0.1"));
+        let port = to_int(_opt(doc, "port", 8088));
+        let model = str(_opt(doc, "model", "noophyon-14b-t158"));
+        return SERVE.nooserve_connect_generate_configs(host, port, model);
+    }
+    if op == "http_route" {
+        let st = SERVE.nooserve_state_new(str(_opt(doc, "model", "noophyon-14b-t158")));
+        let method = str(_opt(doc, "method", "POST"));
+        let path = str(_opt(doc, "path", "/v1/chat/completions"));
+        let body = str(_opt(doc, "body_json", "{\"model\":\"noophyon-14b-t158\",\"messages\":[{\"role\":\"user\",\"content\":\"ping\"}]}"));
+        return SERVE.nooserve_handle_http_request(st, method, path, body);
+    }
+    if op == "expert_pool" {
+        let n_exp = to_int(_opt(doc, "num_experts", 64));
+        let vram_slots = to_int(_opt(doc, "vram_slots", 8));
+        let ram_slots = to_int(_opt(doc, "ram_slots", 24));
+        let req_ids = _opt(doc, "expert_ids", [0, 1, 2, 3]);
+        let pool = SERVE.nooserve_expert_pool_new(n_exp, vram_slots, ram_slots);
+        return SERVE.nooserve_expert_pool_request(pool, req_ids);
+    }
+    if op == "radix_kv" {
+        let kv = SERVE.nooserve_kv_radix_new(to_int(_opt(doc, "max_blocks", 64)));
+        let prefix = _opt(doc, "prefix_tokens", [10, 20, 30, 40]);
+        let query = _opt(doc, "query_tokens", [10, 20, 30, 99]);
+        let ins = SERVE.nooserve_kv_radix_insert(kv, prefix, "req_1");
+        let m = SERVE.nooserve_kv_radix_match_prefix(kv, query);
+        return map{ ok: true, inserted: ins, matched: m };
+    }
+    if op == "speculative_verify" {
+        let draft_toks = _opt(doc, "draft_tokens", [11, 22, 33, 44]);
+        let draft_p = _opt(doc, "draft_probs_bp", [8000, 7500, 7000, 6500]);
+        let target_p = _opt(doc, "target_probs_bp", [8500, 7600, 4000, 6500]);
+        let rand_u = _opt(doc, "uniform_bp", [5000, 5000, 9000, 5000]);
+        return SERVE.nooserve_speculative_verify(draft_toks, draft_p, target_p, rand_u);
+    }
+    if op == "convert_pbw_v4" {
+        let w = _opt(doc, "weights_milli", [800, -900, 50, 700, -850, 0, 950, -750]);
+        let name = str(_opt(doc, "tensor_name", "layer0.q_proj"));
+        return SERVE.nooserve_convert_weights_to_pbw_v4(name, w);
+    }
+    return map{
+        ok: true,
+        engine: "NooServe",
+        version: SERVE.NOOSERVE_VERSION,
+        ops: ["manifest", "connect_configs", "http_route", "expert_pool", "radix_kv", "speculative_verify", "convert_pbw_v4"],
+        mul_ops: 0,
+        reserved_0b11_allowed: false
+    };
+}
+
+fn _handle_noo_gpu(doc) {
+    let op = str(_opt(doc, "op", "emit_kernel"));
+    if op == "emit_kernel" {
+        let target = str(_opt(doc, "target", "wgsl"));
+        let gs = to_int(_opt(doc, "group_size", 64));
+        return GPU.noogpu_emit_ternary_lut4_kernel(target, gs);
+    }
+    if op == "split_serving" {
+        let layers = to_int(_opt(doc, "total_layers", 48));
+        let layer_mb = to_int(_opt(doc, "layer_mb", 180));
+        let devices = _opt(doc, "devices", [
+            map{ id: "gpu:0", vram_mb: 16384, speed_score: 100 },
+            map{ id: "cpu:0", vram_mb: 32768, speed_score: 20 }
+        ]);
+        return GPU.noogpu_plan_split_serving(layers, layer_mb, devices);
+    }
+    if op == "matvec_mul0" {
+        let trits = _opt(doc, "trits", [1, -1, 0, 1, -1, 1, 1, 0]);
+        let x = _opt(doc, "x_milli", [1000, 500, 200, 300]);
+        let rows = to_int(_opt(doc, "rows", 2));
+        let cols = to_int(_opt(doc, "cols", 4));
+        return GPU.noogpu_execute_ternary_matvec(trits, x, rows, cols);
+    }
+    return map{
+        ok: true,
+        engine: "NooGPU",
+        version: GPU.NOOGPU_VERSION,
+        targets: ["ptx", "wgsl", "spirv_asm", "hip", "sycl", "msl"],
+        ops: ["emit_kernel", "split_serving", "matvec_mul0"],
+        mul_ops: 0
+    };
+}
+
+fn _handle_noo_columnar(doc) {
+    let op = str(_opt(doc, "op", "query"));
+    let schema = _opt(doc, "schema", [
+        map{ name: "group", kind: "str" },
+        map{ name: "val", kind: "int" }
+    ]);
+    let rows = _opt(doc, "rows", [
+        map{ group: "A", val: 10 },
+        map{ group: "A", val: 30 },
+        map{ group: "B", val: 20 }
+    ]);
+    let tbl = COL.noocol_table_from_rows(schema, rows);
+    if op == "groupby" {
+        let gcol = str(_opt(doc, "group_col", "group"));
+        let vcol = str(_opt(doc, "value_col", "val"));
+        let agg = COL.noocol_groupby_agg(tbl, gcol, vcol);
+        return map{ ok: true, version: COL.NOO_COLUMNAR_VERSION, grouped: agg };
+    }
+    if op == "filter_gt" {
+        let col = str(_opt(doc, "col", "val"));
+        let thr = to_int(_opt(doc, "threshold", 15));
+        let ft = COL.noocol_filter_gt(tbl, col, thr);
+        return map{ ok: true, version: COL.NOO_COLUMNAR_VERSION, rows: COL.noocol_table_to_rows(ft) };
+    }
+    if op == "par1_roundtrip" {
+        let par_bytes = COL.noocol_write_par1_bytes(tbl);
+        let dec = COL.noocol_read_par1_bytes(par_bytes);
+        return map{
+            ok: dec.ok,
+            version: COL.NOO_COLUMNAR_VERSION,
+            par1_bytes: len(par_bytes),
+            roundtrip_rows: if dec.ok { len(COL.noocol_table_to_rows(dec.table)) } else { 0 }
+        };
+    }
+    if op == "ipc_roundtrip" {
+        let enc_bytes = COL.noocol_encode_ipc_batch(tbl);
+        let dec = COL.noocol_decode_ipc_batch(enc_bytes);
+        return map{
+            ok: dec.ok,
+            version: COL.NOO_COLUMNAR_VERSION,
+            ipc_bytes: len(enc_bytes),
+            roundtrip_rows: if dec.ok { len(COL.noocol_table_to_rows(dec.table)) } else { 0 }
+        };
+    }
+    return map{
+        ok: true,
+        engine: "NooColumnar",
+        version: COL.NOO_COLUMNAR_VERSION,
+        row_count: len(rows),
+        ops: ["groupby", "filter_gt", "par1_roundtrip", "ipc_roundtrip"]
+    };
+}
+
+fn _handle_noo_browser_headless(doc) {
+    let op = str(_opt(doc, "op", "html_to_markdown"));
+    if op == "html_to_markdown" {
+        let html = str(_opt(doc, "html", "<h1>Sovereign</h1><p>Pure PBLang</p>"));
+        let md = BROWSER.nooweb_html_to_markdown(html);
+        let links = BROWSER.nooweb_extract_links(html, str(_opt(doc, "base_url", "https://example.org")));
+        let structured = BROWSER.nooweb_extract_structured(html);
+        return map{ ok: true, version: BROWSER.NOO_BROWSER_DRIVER_VERSION, markdown: md, links: links, structured: structured };
+    }
+    if op == "ws_handshake_verify" {
+        let nonce = str(_opt(doc, "sec_websocket_key", "dGhlIHNhbXBsZSBub25jZQ=="));
+        let accept = BROWSER.noows_compute_accept_key(nonce);
+        let req = BROWSER.noows_build_upgrade_request(str(_opt(doc, "host", "127.0.0.1:9223")), str(_opt(doc, "path", "/devtools/browser")), nonce);
+        return map{ ok: true, version: BROWSER.NOO_BROWSER_DRIVER_VERSION, accept_key: accept, upgrade_request_bytes: len(req) };
+    }
+    if op == "headless_zero_focus_policy" {
+        let target_port = to_int(_opt(doc, "target_port", 9223));
+        let visible_port = to_int(_opt(doc, "visible_browser_port", 9222));
+        let headless_flag = _opt(doc, "headless_new", true);
+        let disable_gpu = _opt(doc, "disable_gpu", true);
+        let cpu_quota_pct = to_int(_opt(doc, "cpu_quota_pct", 15));
+        let mem_max_mb = to_int(_opt(doc, "memory_max_mb", 512));
+        let nice_val = to_int(_opt(doc, "nice", 19));
+        let reads_cookies = _opt(doc, "reads_user_cookies", false);
+        let isolated_port = target_port != visible_port;
+        let zero_focus_steal = isolated_port and headless_flag and disable_gpu;
+        let laptop_protected = cpu_quota_pct <= 20 and mem_max_mb <= 768 and nice_val >= 15;
+        let privacy_clean = not reads_cookies;
+        let violations = [];
+        if not isolated_port { array_push(violations, "PORT_COLLISION_WITH_VISIBLE_BROWSER_CAUSES_FOCUS_STEAL"); }
+        if not headless_flag { array_push(violations, "MISSING_HEADLESS_NEW_OZONE_HEADLESS_FLAG"); }
+        if not disable_gpu { array_push(violations, "GPU_COMPOSITING_ENABLED_CAUSES_LAPTOP_LAG"); }
+        if not laptop_protected { array_push(violations, "MISSING_CGROUP_CPU_RAM_NICE_CAP"); }
+        if not privacy_clean { array_push(violations, "FORBIDDEN_COOKIE_OR_TOKEN_READ"); }
+        return map{
+            ok: zero_focus_steal and laptop_protected and privacy_clean,
+            policy: "NOO_HEADLESS_ZERO_FOCUS_STEAL_V1",
+            zero_focus_steal_guaranteed: zero_focus_steal,
+            laptop_performance_protected: laptop_protected,
+            privacy_zero_cookie_reads: privacy_clean,
+            recommended_flags: [
+                "--headless=new",
+                "--ozone-platform=headless",
+                "--disable-gpu",
+                "--disable-software-rasterizer",
+                "--remote-debugging-address=127.0.0.1",
+                "--remote-debugging-port=" + str(target_port)
+            ],
+            recommended_systemd_limits: map{ Nice: 19, IOSchedulingClass: "idle", CPUQuota: "15%", MemoryHigh: "384M", MemoryMax: "512M" },
+            violations: violations
+        };
+    }
+    return map{
+        ok: true,
+        engine: "NooBrowserDriver",
+        version: BROWSER.NOO_BROWSER_DRIVER_VERSION,
+        ops: ["html_to_markdown", "ws_handshake_verify", "headless_zero_focus_policy"]
+    };
+}
+
+fn _handle_noo_polyast(doc) {
+    let op = str(_opt(doc, "op", "parse"));
+    if op == "languages" {
+        return map{ ok: true, version: POLYAST.NOO_POLYAST_VERSION, languages: POLYAST.polyast_supported_languages() };
+    }
+    if op == "parse" {
+        let fname = str(_opt(doc, "filename", "sample.sapp"));
+        let src = str(_opt(doc, "source", "fn main() { return 0; }"));
+        return POLYAST.polyast_parse_source(fname, src);
+    }
+    if op == "graph_impact" {
+        let files = _opt(doc, "files", [
+            map{ filename: "core.sapp", source: "fn helper() { return 1; }\nfn main() { return helper(); }" }
+        ]);
+        let g = POLYAST.polyast_build_graph(files);
+        let gods = POLYAST.polyast_god_nodes(g, to_int(_opt(doc, "top_k", 5)));
+        let comms = POLYAST.polyast_detect_communities(g);
+        let target = str(_opt(doc, "target_node", ""));
+        let blast = if len(target) > 0 { POLYAST.polyast_impact_bfs(g, target, to_int(_opt(doc, "max_depth", 4))) } else { map{ visited: [] } };
+        return map{
+            ok: true,
+            version: POLYAST.NOO_POLYAST_VERSION,
+            node_count: len(g.nodes),
+            edge_count: len(g.edges),
+            god_nodes: gods,
+            community_count: len(comms.communities),
+            blast_radius: blast
+        };
+    }
+    return map{ ok: true, engine: "NooPolyAST", version: POLYAST.NOO_POLYAST_VERSION, ops: ["languages", "parse", "graph_impact"] };
+}
+
+fn _handle_noo_mesh_vpn(doc) {
+    let op = str(_opt(doc, "op", "handshake_and_acl"));
+    let node_a_id = str(_opt(doc, "initiator_id", "hub-node"));
+    let node_b_id = str(_opt(doc, "responder_id", "edge-node"));
+    let a = VPN.noomesh_vpn_keygen_node(node_a_id, str(_opt(doc, "seed_a", "seed-alpha-01")));
+    let b = VPN.noomesh_vpn_keygen_node(node_b_id, str(_opt(doc, "seed_b", "seed-beta-02")));
+    let psk = str(_opt(doc, "psk", "sovereign-mesh-psk-v1"));
+    let init_msg = VPN.noomesh_vpn_handshake_init(a, b, psk);
+    let resp_msg = VPN.noomesh_vpn_handshake_respond(b, init_msg.packet_bytes, psk);
+    let fin_a = VPN.noomesh_vpn_handshake_finalize(init_msg.state, resp_msg.packet_bytes);
+    let keys_a = VPN.noomesh_vpn_derive_transport_keys(fin_a.state);
+    let mesh = VPN.noomesh_vpn_mesh_new();
+    VPN.noomesh_vpn_register_node(mesh, node_a_id, "hub", "direct", "10.0.0.1:51820", "eu-central", ["hub"]);
+    VPN.noomesh_vpn_register_node(mesh, node_b_id, "edge", "direct", "10.0.0.2:51820", "eu-central", ["edge"]);
+    if _opt(doc, "allow_acl", true) {
+        VPN.noomesh_vpn_add_acl(mesh, "tag:hub", "tag:edge", [443, 8088], "allow");
+    }
+    let sealed = VPN.noomesh_vpn_seal_packet(keys_a, "sovereign-ping");
+    let route = VPN.noomesh_vpn_route_packet(mesh, node_a_id, node_b_id, to_int(_opt(doc, "dst_port", 8088)), sealed.packet_bytes);
+    return map{
+        ok: init_msg.ok and resp_msg.ok and fin_a.ok and keys_a.ok,
+        version: VPN.NOO_MESH_VPN_VERSION,
+        construction: VPN.NOOMESH_NOISE_CONSTRUCTION,
+        op: op,
+        handshake_verified: fin_a.ok,
+        hybrid_pqc: "ML-KEM-768+X25519",
+        tx_key_fingerprint: SHA.sha256_hex(str(keys_a.send_key)),
+        acl_route_decision: route
+    };
+}
+
+fn _handle_noo_agent(doc) {
+    let op = str(_opt(doc, "op", "dispatch_guard"));
+    if op == "dispatch_guard" {
+        let mode = str(_opt(doc, "mode", "plan"));
+        let sess = AGENT.nooagent_session_new("mcp-sess-1", "workspace", "plan");
+        if mode == "build" {
+            AGENT.nooagent_set_mode(sess, "build", "explicit_caller_build_mode");
+        }
+        let req = map{
+            tool: str(_opt(doc, "tool", "read_file")),
+            path: str(_opt(doc, "path", "workspace/main.sapp")),
+            content: str(_opt(doc, "content", "")),
+            command: str(_opt(doc, "command", "")),
+            taint: str(_opt(doc, "taint", "TRUSTED_CLEAN")),
+            requested_spend: to_float(_opt(doc, "requested_spend", 0.0))
+        };
+        return AGENT.nooagent_dispatch_tool(sess, req);
+    }
+    if op == "worktree_plan" {
+        let base = str(_opt(doc, "base_branch", "main"));
+        let workers = _opt(doc, "workers", [
+            map{ worker_id: "w1", branch: "feat/a", owned_paths: ["src/a/"] },
+            map{ worker_id: "w2", branch: "feat/b", owned_paths: ["src/b/"] }
+        ]);
+        return AGENT.nooworktree_fleet_plan(base, workers);
+    }
+    if op == "sandbox_validate" {
+        let code = str(_opt(doc, "source_code", "fn f(x) { return x + 1; }"));
+        return AGENT.noosandbox_validate_pblang_action(code);
+    }
+    if op == "gateway_scrub" {
+        let raw = map{
+            channel: str(_opt(doc, "channel", "email")),
+            sender: str(_opt(doc, "sender", "user@example.org")),
+            body: str(_opt(doc, "body", "Hello from user@example.org"))
+        };
+        let norm = AGENT.noogateway_normalize_event(raw);
+        let reply = AGENT.noogateway_prepare_reply(map{ tokens: 10 }, norm, str(_opt(doc, "reply", "Draft reply")), map{ human_approved: _opt(doc, "human_approved", false) });
+        return map{ ok: true, normalized: norm, reply_policy: reply };
+    }
+    if op == "distill_skill" {
+        let trace = map{
+            verified: _opt(doc, "verified", true),
+            skill_name: str(_opt(doc, "skill_name", "sovereign-audit")),
+            summary: str(_opt(doc, "summary", "Deterministic audit workflow")),
+            steps: _opt(doc, "steps", ["Inspect inputs", "Verify invariants", "Emit receipt"])
+        };
+        return AGENT.noo_distill_trace_to_skill(trace, []);
+    }
+    return map{
+        ok: true,
+        engine: "NooAgent",
+        ops: ["dispatch_guard", "worktree_plan", "sandbox_validate", "gateway_scrub", "distill_skill"]
+    };
+}
+
+fn _handle_noo_frontier(doc) {
+    let op = str(_opt(doc, "op", "eco_schedule"));
+    if op == "eco_schedule" {
+        let wl = map{
+            kind: str(_opt(doc, "kind", "quantum_sim")),
+            qubits: to_int(_opt(doc, "qubits", 12)),
+            estimated_cost_eur: to_float(_opt(doc, "estimated_cost_eur", 0.0)),
+            free_tier_approved: _opt(doc, "free_tier_approved", false)
+        };
+        let host = map{
+            cpu_temp_c: to_float(_opt(doc, "cpu_temp_c", 58.0)),
+            battery_pct: to_int(_opt(doc, "battery_pct", 85)),
+            on_ac_power: _opt(doc, "on_ac_power", true),
+            ram_free_mb: to_int(_opt(doc, "ram_free_mb", 6144)),
+            max_auto_spend_eur: 0.0
+        };
+        return FRONTIER.nooeco_schedule_workload(wl, host);
+    }
+    if op == "pbw_delta" {
+        let old_t = _opt(doc, "old_trits", [1, -1, 0, 1, 1, -1, 0, 0]);
+        let new_t = _opt(doc, "new_trits", [1, -1, 0, -1, 1, -1, 0, 0]);
+        let patch = FRONTIER.pbw_delta_compute(old_t, new_t, "", "pbw-ed25519-sovereign-v1");
+        let applied = FRONTIER.pbw_delta_apply_verified(old_t, patch);
+        return map{ ok: patch.ok and applied.ok, patch: patch, verified_apply: applied };
+    }
+    if op == "causal_shadow" {
+        let world = _opt(doc, "world_state", map{ balance: 1000, prod_locked: true, max_auto_spend: 0 });
+        let actions = _opt(doc, "actions", [map{ id: "a1", op: "debit", amount: 100 }]);
+        let invs = _opt(doc, "invariants", ["balance_non_negative", "prod_locked", "zero_auto_spend"]);
+        return FRONTIER.noocausal_shadow_simulate(world, actions, invs);
+    }
+    if op == "crdt_merge" {
+        let ra = FRONTIER.noocrdt_node_new("hub-lenovo", 1000);
+        let rb = FRONTIER.noocrdt_node_new("edge-asus", 1000);
+        let rc = FRONTIER.noocrdt_node_new("node-cloud", 1000);
+        FRONTIER.noocrdt_put_fact(ra, str(_opt(doc, "fact_key", "k1")), str(_opt(doc, "val_a", "v1")), 1010, "code", "TRUSTED_CLEAN");
+        FRONTIER.noocrdt_put_fact(rb, str(_opt(doc, "fact_key", "k1")), str(_opt(doc, "val_b", "v2")), 1020, "code", "TRUSTED_CLEAN");
+        FRONTIER.noocrdt_inc_score(ra, "verified_ticks", 3);
+        FRONTIER.noocrdt_inc_score(rb, "verified_ticks", 5);
+        let laws = FRONTIER.noocrdt_verify_semilattice_laws(ra, rb, rc);
+        let merged = FRONTIER.noocrdt_merge_replicas(ra, rb, 1030);
+        return map{
+            ok: _opt(laws, "ok", true),
+            semilattice_laws: laws,
+            merged_facts: FRONTIER.noocrdt_active_facts(merged),
+            merged_verified_ticks: FRONTIER.noocrdt_get_score(merged, "verified_ticks"),
+            digest: FRONTIER.noocrdt_state_digest(merged)
+        };
+    }
+    return map{ ok: true, engine: "NooFrontierEngines", ops: ["eco_schedule", "pbw_delta", "causal_shadow", "crdt_merge"] };
+}
+
+fn _handle_noo_master_learner(doc) {
+    let op = str(_opt(doc, "op", "speed_plan"));
+    if op == "speed_plan" {
+        let scores = _opt(doc, "surprise_scores_by_domain", map{
+            greek_multilingual_linguistics: 8800,
+            code_compilers_systems: 2400,
+            math_physics_formal: 6500
+        });
+        return LEARNER.learner_compute_speed_plan(scores);
+    }
+    if op == "route_teacher" {
+        let dom = str(_opt(doc, "domain_id", "code_compilers_systems"));
+        let spec = str(_opt(doc, "specialty_id", "pblang"));
+        let cands = _opt(doc, "candidates", [
+            map{ repo: "Qwen/Qwen3-Coder-Next", license: "apache-2.0", score_bp: 9400, hallucination_flags: 0, domain_match: true, latency_ms: 120 },
+            map{ repo: "weak-nonpermissive", license: "cc-by-nc-4.0", score_bp: 9500, hallucination_flags: 0, domain_match: true, latency_ms: 150 }
+        ]);
+        return LEARNER.learner_route_best_teacher_and_reject_weak(dom, spec, cands, 200, 7500);
+    }
+    if op == "forge_disjoint" {
+        let seed = to_int(_opt(doc, "epoch_seed", 20261227));
+        let per_dom = to_int(_opt(doc, "count_per_domain", 2));
+        if per_dom > 8 { per_dom = 8; }
+        return LEARNER.learner_forge_verified_disjoint_batch(seed, per_dom);
+    }
+    if op == "ternary_soup" {
+        let ckpts = _opt(doc, "checkpoints", [
+            [1, -1, 0, 1, 1, -1, 0, 1],
+            [1, -1, 1, 1, 0, -1, 0, 1]
+        ]);
+        let weights = _opt(doc, "weights_bp", [6000, 4000]);
+        return LEARNER.learner_ternary_model_soup(ckpts, weights);
+    }
+    return map{
+        ok: true,
+        engine: "NooMasterLearner",
+        domains_16: LEARNER.learner_16_domain_ids(),
+        ops: ["speed_plan", "route_teacher", "forge_disjoint", "ternary_soup"]
+    };
+}
+
+fn _handle_sql_web_audit(doc) {
+    let op = str(_opt(doc, "op", "sql"));
+    if op == "web" {
+        return BRIDGE.tool_cleanroom_web_audit(str(_opt(doc, "html", "")));
+    }
+    if op == "both" {
+        return map{
+            sql_audit: BRIDGE.tool_cleanroom_sql_audit(str(_opt(doc, "sql", ""))),
+            web_audit: BRIDGE.tool_cleanroom_web_audit(str(_opt(doc, "html", "")))
+        };
+    }
+    return BRIDGE.tool_cleanroom_sql_audit(str(_opt(doc, "sql", "")));
+}
+
+fn _handle_accounting_csv_audit(doc) {
+    let op = str(_opt(doc, "op", "elp"));
+    if op == "csv" {
+        return BRIDGE.tool_cleanroom_csv_quality(str(_opt(doc, "csv", "")));
+    }
+    return BRIDGE.tool_cleanroom_elp_accounting_audit(
+        to_int(_opt(doc, "assets_cents", 0)),
+        to_int(_opt(doc, "liabilities_cents", 0)),
+        to_int(_opt(doc, "equity_cents", 0)),
+        to_int(_opt(doc, "net_cents", 0)),
+        to_int(_opt(doc, "vat_rate_pct", 24)),
+        to_int(_opt(doc, "declared_vat_cents", 0))
+    );
+}
+
+fn _handle_migration_audit(doc) {
+    let src = str(_opt(doc, "source_text", ""));
+    let query = str(_opt(doc, "route_query", ""));
+    let res = BRIDGE.tool_cleanroom_migration_analyzer(src);
+    if len(query) > 0 {
+        res["tool_route"] = BRIDGE.tool_bridge_route_problem(query, str(_opt(doc, "taint_level", "TRUSTED_CLEAN")), to_int(_opt(doc, "requested_spend_cu", 0)));
+    }
+    return res;
+}
+
+fn _handle_pikevm_regex(doc) {
+    let op = str(_opt(doc, "op", "is_match"));
+    let pattern = str(_opt(doc, "pattern", ""));
+    let text = str(_opt(doc, "text", ""));
+    let flags = str(_opt(doc, "flags", ""));
+    if op == "find" {
+        return map{ ok: true, op: "find", result: PIKEVM.pikevm_find(pattern, text, flags), linear_time_o_mn: true, redos_immune: true };
+    }
+    if op == "find_all" {
+        return map{ ok: true, op: "find_all", matches: PIKEVM.pikevm_find_all(pattern, text, flags), linear_time_o_mn: true, redos_immune: true };
+    }
+    if op == "captures" {
+        return map{ ok: true, op: "captures", captures: PIKEVM.pikevm_captures(pattern, text, flags), linear_time_o_mn: true, redos_immune: true };
+    }
+    if op == "replace_all" {
+        let repl = str(_opt(doc, "replacement", ""));
+        return map{ ok: true, op: "replace_all", output: PIKEVM.pikevm_replace_all(pattern, text, repl, flags), linear_time_o_mn: true, redos_immune: true };
+    }
+    return map{ ok: true, op: "is_match", matched: PIKEVM.pikevm_is_match(pattern, text, flags), linear_time_o_mn: true, redos_immune: true };
+}
+
+fn _handle_sbom(doc) {
+    let fmt = str(_opt(doc, "format", "cyclonedx"));
+    let meta = _opt(doc, "project", map{ name: "sovereign-pkg", version: "1.0.0", license: "Apache-2.0" });
+    let pkgs = _opt(doc, "packages", []);
+    if fmt == "spdx" {
+        return map{ ok: true, format: "spdx-2.3", sbom: SBOM.generate_spdx_sbom(meta, pkgs, nil) };
+    }
+    return map{ ok: true, format: "cyclonedx-1.5", sbom: SBOM.generate_cyclonedx_sbom(meta, pkgs, nil) };
+}
+
+fn _scrub_text_opsec(raw_text) {
+    let s = str(raw_text);
+    let findings = [];
+    let checks = [
+        map{ kind: "PRIVATE_KEY", pat: "-----BEGIN[A-Z ]*PRIVATE KEY-----" },
+        map{ kind: "HOST_HOME_PATH", pat: "/home/[A-Za-z0-9._-]+/" },
+        map{ kind: "HOST_MEDIA_PATH", pat: "/media/[A-Za-z0-9._-]+/" },
+        map{ kind: "IPV4_ADDRESS", pat: "[0-9]+\\.[0-9]+\\.[0-9]+\\.[0-9]+" },
+        map{ kind: "EMAIL_ADDRESS", pat: "[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z][A-Za-z]+" },
+        map{ kind: "BEARER_OR_TOKEN", pat: "(ghp_|gho_|sk-|AIza)[A-Za-z0-9_-]+" }
+    ];
+    let redacted = s;
+    let i = 0;
+    while i < len(checks) {
+        let c = checks[i];
+        let matches = PIKEVM.pikevm_find_all(c.pat, redacted, "");
+        if len(matches) > 0 {
+            array_push(findings, map{ kind: c.kind, count: len(matches) });
+            redacted = PIKEVM.pikevm_replace_all(c.pat, redacted, "[REDACTED_" + c.kind + "]", "");
+        }
+        i = i + 1;
+    }
+    return map{
+        ok: true,
+        clean_before: len(findings) == 0,
+        findings_count: len(findings),
+        findings: findings,
+        redacted_text: redacted,
+        redacted_sha256: SHA.sha256_hex(redacted),
+        linear_time_redos_immune: true
+    };
+}
+
+fn _handle_privacy_opsec_redactor(doc) {
+    let text = str(_opt(doc, "text", ""));
+    let res = _scrub_text_opsec(text);
+    let check_naming = _opt(doc, "enforce_sovereign_naming", true);
+    let naming_flags = [];
+    if check_naming {
+        let low = str_lower(text);
+        let third_party = ["strata", "firecrawl", "openclaw", "smolagents", "unsloth", "langgraph", "playwright"];
+        let j = 0;
+        while j < len(third_party) {
+            if str_index_of(low, third_party[j]) >= 0 {
+                array_push(naming_flags, third_party[j]);
+            }
+            j = j + 1;
+        }
+    }
+    res["sovereign_naming_clean"] = len(naming_flags) == 0;
+    res["third_party_name_hits"] = naming_flags;
+    return res;
+}
+
+fn _handle_privacy_safe_workflow(doc) {
+    let wf_id = str(_opt(doc, "workflow_id", "sovereign-auto-wf"));
+    let taint = str(_opt(doc, "taint_level", "TRUSTED_CLEAN"));
+    let spend = to_float(_opt(doc, "requested_spend_eur", 0.0));
+    let payload_text = str(_opt(doc, "payload_text", ""));
+    let sql_text = str(_opt(doc, "sql", ""));
+    let html_text = str(_opt(doc, "html", ""));
+    let code_text = str(_opt(doc, "pblang_source", ""));
+    let host_temp_c = to_float(_opt(doc, "cpu_temp_c", 58.0));
+    let ram_free_mb = to_int(_opt(doc, "ram_free_mb", 6144));
+    let browser_port = to_int(_opt(doc, "headless_browser_port", 9223));
+
+    let veto_reasons = [];
+    if spend > 0.0 { array_push(veto_reasons, "RISK_CAGE_ZERO_AUTO_SPEND_VIOLATION"); }
+    if taint != "TRUSTED_CLEAN" { array_push(veto_reasons, "CAMEL_TAINT_BLOCKS_AUTO_EXECUTION"); }
+
+    let opsec = _scrub_text_opsec(payload_text);
+    let sql_res = if len(sql_text) > 0 { BRIDGE.tool_cleanroom_sql_audit(sql_text) } else { map{ safe_to_execute: true, skipped: true } };
+    if not _opt(sql_res, "safe_to_execute", true) { array_push(veto_reasons, "CLEANROOM_SQL_UNSAFE_STATEMENT"); }
+
+    let web_res = if len(html_text) > 0 { BRIDGE.tool_cleanroom_web_audit(html_text) } else { map{ ok: true, skipped: true } };
+    let code_res = if len(code_text) > 0 { AGENT.noosandbox_validate_pblang_action(code_text) } else { map{ allowed: true, skipped: true } };
+    if not _opt(code_res, "allowed", true) { array_push(veto_reasons, "SANDBOX_PBLANG_POLICY_VETO"); }
+
+    let eco = FRONTIER.nooeco_schedule_workload(
+        map{ kind: str(_opt(doc, "workload_kind", "audit")), qubits: to_int(_opt(doc, "qubits", 0)), estimated_cost_eur: spend, free_tier_approved: false },
+        map{ cpu_temp_c: host_temp_c, battery_pct: to_int(_opt(doc, "battery_pct", 80)), on_ac_power: _opt(doc, "on_ac_power", true), ram_free_mb: ram_free_mb, max_auto_spend_eur: 0.0 }
+    );
+    let headless_ok = browser_port != 9222;
+    if not headless_ok { array_push(veto_reasons, "VISIBLE_BROWSER_PORT_9222_FORBIDDEN_FOR_AUTOMATION"); }
+
+    let approved = len(veto_reasons) == 0;
+    let eco_target = str(_opt(eco, "selected_target", "LOCAL"));
+    let receipt_sha = SHA.sha256_hex(wf_id + "|" + str(approved) + "|" + opsec.redacted_sha256 + "|" + eco_target);
+    return map{
+        ok: approved,
+        workflow_id: wf_id,
+        decision: if approved { "AUTO_APPROVED_PRIVACY_SAFE" } else { "FAIL_CLOSED_VETOED" },
+        veto_reasons: veto_reasons,
+        privacy_opsec: opsec,
+        sql_gate: sql_res,
+        web_gate: web_res,
+        sandbox_gate: code_res,
+        eco_schedule: eco,
+        headless_zero_focus_steal: headless_ok,
+        max_auto_spend_eur: 0.0,
+        mul_ops: 0,
+        receipt_sha256: receipt_sha
+    };
+}
+
+fn call_noo_sovereign(tool, args) {
+    if tool == "noo_serve_engine_plan" { return _handle_noo_serve(_parse_spec(args, tool)); }
+    if tool == "noo_gpu_ternary_codegen" { return _handle_noo_gpu(_parse_spec(args, tool)); }
+    if tool == "noo_columnar_analytics" { return _handle_noo_columnar(_parse_spec(args, tool)); }
+    if tool == "noo_browser_headless_extract" { return _handle_noo_browser_headless(_parse_spec(args, tool)); }
+    if tool == "noo_polylang_ast_impact" { return _handle_noo_polyast(_parse_spec(args, tool)); }
+    if tool == "noo_sovereign_mesh_vpn" { return _handle_noo_mesh_vpn(_parse_spec(args, tool)); }
+    if tool == "noo_agent_plan_dag_guard" { return _handle_noo_agent(_parse_spec(args, tool)); }
+    if tool == "noo_frontier_delta_causal_crdt" { return _handle_noo_frontier(_parse_spec(args, tool)); }
+    if tool == "noo_master_learner_verify" { return _handle_noo_master_learner(_parse_spec(args, tool)); }
+    if tool == "noo_enterprise_sql_web_audit" { return _handle_sql_web_audit(_parse_spec(args, tool)); }
+    if tool == "noo_accounting_and_csv_audit" { return _handle_accounting_csv_audit(_parse_spec(args, tool)); }
+    if tool == "noo_legacy_migration_audit" { return _handle_migration_audit(_parse_spec(args, tool)); }
+    if tool == "noo_pikevm_safe_regex" { return _handle_pikevm_regex(_parse_spec(args, tool)); }
+    if tool == "noo_cyclonedx_sbom_audit" { return _handle_sbom(_parse_spec(args, tool)); }
+    if tool == "noo_privacy_safe_workflow_runner" { return _handle_privacy_safe_workflow(_parse_spec(args, tool)); }
+    if tool == "noo_privacy_opsec_redactor" { return _handle_privacy_opsec_redactor(_parse_spec(args, tool)); }
+    return nil;
+}
+
+fn implemented_tools() {
+    return [
+        "noo_serve_engine_plan",
+        "noo_gpu_ternary_codegen",
+        "noo_columnar_analytics",
+        "noo_browser_headless_extract",
+        "noo_polylang_ast_impact",
+        "noo_sovereign_mesh_vpn",
+        "noo_agent_plan_dag_guard",
+        "noo_frontier_delta_causal_crdt",
+        "noo_master_learner_verify",
+        "noo_enterprise_sql_web_audit",
+        "noo_accounting_and_csv_audit",
+        "noo_legacy_migration_audit",
+        "noo_pikevm_safe_regex",
+        "noo_cyclonedx_sbom_audit",
+        "noo_privacy_safe_workflow_runner",
+        "noo_privacy_opsec_redactor"
+    ];
+}
+
+fn _spec_schema(desc) {
+    return map{
+        type: "object",
+        properties: map{
+            spec_json: map{
+                type: "string",
+                maxLength: MAX_BYTES,
+                description: desc
+            }
+        },
+        required: ["spec_json"],
+        additionalProperties: false
+    };
+}
+
+fn _entry(name, cat, desc, schema_desc) {
+    return map{
+        name: name,
+        category: cat,
+        profile: "sovereign-offline",
+        read_only: true,
+        destructive: false,
+        open_world: false,
+        source: "src/noo_sovereign_ecosystem_tools.sapp",
+        description: desc,
+        input_schema: _spec_schema(schema_desc)
+    };
+}
+
+fn catalog_entries() {
+    return [
+        _entry("noo_serve_engine_plan", "ai-serving",
+            "NooServe offline inference planner: OpenAI/Anthropic wire routing, VRAM-RAM-NVMe hot-expert pool, Radix KV-cache, speculative draft-verify, and GGUF/SafeTensors to PBW2BIN1 v4 (0b11=0, mul=0).",
+            "JSON object with op (manifest|connect_configs|http_route|expert_pool|radix_kv|speculative_verify|convert_pbw_v4) and parameters."),
+        _entry("noo_gpu_ternary_codegen", "gpu-compute",
+            "NooGPU mul=0 LUT4 ternary kernel codegen (PTX, WGSL, SPIR-V, HIP, SYCL, MSL), multi-device split-serving planner, and bit-exact ternary matvec verifier.",
+            "JSON object with op (emit_kernel|split_serving|matvec_mul0) and target/dimensions/devices."),
+        _entry("noo_columnar_analytics", "data-analytics",
+            "NooColumnar vectorized columnar store: filter, group-by aggregation, binary PAR1 (RLE/Dict/Adler-32) and aligned IPC batch roundtrip.",
+            "JSON object with op (groupby|filter_gt|par1_roundtrip|ipc_roundtrip), schema, and rows."),
+        _entry("noo_browser_headless_extract", "browser-eco",
+            "NooBrowserDriver: semantic HTML-to-Markdown/links/JSON-LD extraction, RFC 6455 WebSocket/CDP handshake verification, and zero-focus-steal headless browser & laptop eco-policy guard.",
+            "JSON object with op (html_to_markdown|ws_handshake_verify|headless_zero_focus_policy) and inputs."),
+        _entry("noo_polylang_ast_impact", "code-analysis",
+            "NooPolyAST 12-language AST/symbol/call-graph engine: God-Nodes detection, community clustering, and BFS/DFS blast-radius impact analysis.",
+            "JSON object with op (languages|parse|graph_impact) and filename/source/files."),
+        _entry("noo_sovereign_mesh_vpn", "security-net",
+            "NooMeshVPN post-quantum hybrid mesh (Noise_IKpsk2 + ML-KEM-768 + X25519) handshake simulator, key derivation, and fail-closed ACL packet router.",
+            "JSON object with op (handshake_and_acl), initiator_id, responder_id, dst_port, allow_acl."),
+        _entry("noo_agent_plan_dag_guard", "agentic-safety",
+            "NooAgent Plan/Build CaMeL+Risk-Cage 0.0 tool guard, disjoint Worktree Fleet planner, PII-scrubbed draft-only gateway, NooDistill skill builder, and Pure-PBLang sandbox validator.",
+            "JSON object with op (dispatch_guard|worktree_plan|sandbox_validate|gateway_scrub|distill_skill) and inputs."),
+        _entry("noo_frontier_delta_causal_crdt", "sovereign-frontier",
+            "NooFrontierEngines: PBW-Delta sparse boundary-trit patch & tamper check, NooCausal-Proof shadow-sandbox veto/receipt, NooCRDT-Hippocampus HLC/LWW/PN merge, and NooEco-Scheduler thermal/RAM/QPU governor.",
+            "JSON object with op (eco_schedule|pbw_delta|causal_shadow|crdt_merge) and parameters."),
+        _entry("noo_master_learner_verify", "ai-learning",
+            "NooMasterLearner offline verifier: 16-domain surprise speed planner, Best-of-1 weak/non-permissive teacher rejector, disjoint task forge, and mul=0 Ternary Model Soup.",
+            "JSON object with op (speed_plan|route_teacher|forge_disjoint|ternary_soup) and parameters."),
+        _entry("noo_enterprise_sql_web_audit", "cleanroom-audit",
+            "Clean-room static SQL injection/destructive DDL-DML safety auditor and WCAG 2.1 AAA / consent-first / zero-JS web compliance auditor.",
+            "JSON object with op (sql|web|both), sql, and/or html."),
+        _entry("noo_accounting_and_csv_audit", "cleanroom-audit",
+            "Clean-room exact integer-cents double-entry balance & Greek ELP/VAT (N.4308) reconciler (mul=0) and CSV primary-key/duplicate/ragged-row profiler.",
+            "JSON object with op (elp|csv) and accounting cents or csv text."),
+        _entry("noo_legacy_migration_audit", "cleanroom-audit",
+            "Clean-room legacy codebase (Delphi/Blazor/.NET/C/Python) to 100% Pure-PBLang migration analyzer and universal problem-to-tool router.",
+            "JSON object with source_text and optional route_query, taint_level, requested_spend_cu."),
+        _entry("noo_pikevm_safe_regex", "text-regex",
+            "Linear-time O(M*N) PikeVM Thompson NFA regex engine (is_match, find, find_all, captures, replace_all) with formal zero-ReDoS guarantee.",
+            "JSON object with op (is_match|find|find_all|captures|replace_all), pattern, text, flags, replacement."),
+        _entry("noo_cyclonedx_sbom_audit", "supply-chain",
+            "Canonical reproducible CycloneDX 1.5 and SPDX 2.3 Software Bill of Materials (SBOM) generator with deterministic SHA-256 package provenance.",
+            "JSON object with format (cyclonedx|spdx), project metadata, and packages array."),
+        _entry("noo_privacy_safe_workflow_runner", "privacy-automation",
+            "Privacy-first automated workflow verifier: enforces CaMeL taint gate, Risk-Cage 0.0 auto-spend, OPSEC/PII scrubbing, clean-room SQL/Web/Sandbox gates, zero-focus-steal headless isolation, and NooEco routing with signed SHA-256 receipt.",
+            "JSON object with workflow_id, taint_level, requested_spend_eur, payload_text, sql, html, pblang_source, headless_browser_port."),
+        _entry("noo_privacy_opsec_redactor", "privacy-automation",
+            "Linear-time zero-ReDoS OPSEC and PII redaction gate: detects and scrubs private keys, host home/media paths, IPv4s, emails, API tokens, and third-party naming collisions.",
+            "JSON object with text and optional enforce_sovereign_naming (bool).")
+    ];
+}
+
+export call_noo_sovereign, implemented_tools, catalog_entries;

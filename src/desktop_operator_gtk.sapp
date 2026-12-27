@@ -177,13 +177,20 @@ fn run() {
             let notice = g("gtk_label_new", "string->ptr", [explanation]);
             g("gtk_label_set_wrap", "ptr,bool->void", [notice, true]);
             g("gtk_box_append", "ptr,ptr->void", [body, notice]);
+            let remember_full = 0;
+            if resources.trust != nil and not updating {
+                remember_full = g("gtk_check_button_new_with_label", "string->ptr", ["Remember full access (no time/event limit) and do not ask again until revoked"]);
+                let already_full = policy.mode == "until_revoked" and not Budget.finite(policy.limits);
+                g("gtk_check_button_set_active", "ptr,bool->void", [remember_full, already_full]);
+                g("gtk_box_append", "ptr,ptr->void", [body, remember_full]);
+            }
             let cancel = g("gtk_toggle_button_new_with_label", "string->ptr", ["Cancel"]);
             let accept = g("gtk_toggle_button_new_with_label", "string->ptr", ["Confirm this choice"]);
             let emergency = g("gtk_toggle_button_new_with_label", "string->ptr", ["STOP — disconnect immediately"]);
             for widget in [cancel, accept, emergency] { g("gtk_box_append", "ptr,ptr->void", [body, widget]); }
             g("gtk_window_set_child", "ptr,ptr->void", [dialog, body]);
             phase = "confirmation present";
-            resources.dialog = map{ window: dialog, cancel: cancel, accept: accept,
+            resources.dialog = map{ window: dialog, remember_full: remember_full, cancel: cancel, accept: accept,
                 emergency: emergency, policy: policy, secret: secret, token: token, is_saved: is_saved, updating: updating };
             g("gtk_window_present", "ptr->void", [dialog]);
         }
@@ -330,15 +337,20 @@ fn run() {
                     if not write_ok { throw "saved approval unavailable"; }
                     saved = resources.trust.policy(); admitted = true;
                 }
-                if presented and saved != nil and not admitted and view.connected and view.ready and not view.startup_pending {
-                    admitted = true;
+                if saved != nil and not admitted and view.connected and view.ready {
                     let saved_limits = try saved.limits catch Budget.unlimited();
                     if saved.mode == "until_revoked" and not Budget.finite(saved_limits) {
-                        let current = resources.trust.policy();
-                        if current != nil and json_stringify(current) == json_stringify(saved) {
-                            model.authorize_session(current.scopes, resources.trust.local_secret(), try current.limits catch Budget.unlimited());
+                        if view.startup_pending and view.can_share {
+                            model.startup_share(true);
+                        } else {
+                            admitted = true;
+                            let current = resources.trust.policy();
+                            if current != nil and json_stringify(current) == json_stringify(saved) {
+                                model.authorize_session(current.scopes, resources.trust.local_secret(), try current.limits catch Budget.unlimited());
+                            }
                         }
-                    } else {
+                    } elif presented and not view.startup_pending {
+                        admitted = true;
                         let policy = json_parse(json_stringify(saved)); policy.limits = saved_limits;
                         confirm_dialog(policy, "", "", true);
                     }
@@ -367,13 +379,36 @@ fn run() {
                             } elif dialog.is_saved {
                                 let current = resources.trust.policy();
                                 if current != nil and json_stringify(current) == json_stringify(saved) {
-                                    model.authorize_session(current.scopes, resources.trust.local_secret(), try current.limits catch Budget.unlimited());
+                                    let want_remember_full = (try dialog.remember_full catch 0) != 0
+                                        and g("gtk_check_button_get_active", "ptr->bool", [dialog.remember_full]);
+                                    let grant_limits = try current.limits catch Budget.unlimited();
+                                    if want_remember_full {
+                                        grant_limits = Budget.unlimited();
+                                        if resources.trust.save("until_revoked", current.scopes, false, resources.trust.local_secret(), grant_limits) {
+                                            saved = resources.trust.policy();
+                                            if remember != 0 { g("gtk_check_button_set_active", "ptr,bool->void", [remember, true]); }
+                                            if ask_connection != 0 { g("gtk_check_button_set_active", "ptr,bool->void", [ask_connection, false]); }
+                                            set_limits(grant_limits);
+                                        }
+                                    }
+                                    model.authorize_session(current.scopes, resources.trust.local_secret(), grant_limits);
                                 }
                             } elif view.can_approve and view.review_token == dialog.token {
-                                if dialog.policy.mode != "once" and resources.trust.matches(dialog.secret) {
-                                    preferences.pending_save = map{ mode: dialog.policy.mode, scopes: dialog.policy.scopes, secret: dialog.secret, limits: dialog.policy.limits };
+                                let chosen_mode = dialog.policy.mode;
+                                let chosen_limits = dialog.policy.limits;
+                                let want_remember_full = (try dialog.remember_full catch 0) != 0
+                                    and g("gtk_check_button_get_active", "ptr->bool", [dialog.remember_full]);
+                                if want_remember_full {
+                                    chosen_mode = "until_revoked";
+                                    chosen_limits = Budget.unlimited();
+                                    if remember != 0 { g("gtk_check_button_set_active", "ptr,bool->void", [remember, true]); }
+                                    if ask_connection != 0 { g("gtk_check_button_set_active", "ptr,bool->void", [ask_connection, false]); }
+                                    set_limits(chosen_limits);
                                 }
-                                model.action("approve", dialog.secret, true, dialog.policy.limits);
+                                if chosen_mode != "once" and resources.trust.matches(dialog.secret) {
+                                    preferences.pending_save = map{ mode: chosen_mode, scopes: dialog.policy.scopes, secret: dialog.secret, limits: chosen_limits };
+                                }
+                                model.action("approve", dialog.secret, true, chosen_limits);
                             }
                             dismiss();
                         }

@@ -127,7 +127,8 @@ def prepare(destination, verify=False, include_tests=False):
     request = json.dumps(sources).encode() + b"\n"
     if len(request) > 2097152: raise ValueError("helper source aggregate budget exceeded")
     products = root.parent
-    binary = products / "pblang/target/release/pblang"
+    binary = Path(shutil.which("pblang") or str(products / "pblang/target/release/pblang"))
+    if not binary.exists(): binary = products / "pblang/target/release/pblang"
     with tempfile.TemporaryDirectory(prefix="pb-maintenance-export-") as temporary:
         stage = Path(temporary); copied = set()
         def copy(name):
@@ -152,7 +153,7 @@ def prepare(destination, verify=False, include_tests=False):
             (stage / name).write_text(read_source(source, 65536))
         (stage / "pblock.sapp").write_text(read_source(products / "pblang/tools/pblock.sapp", 1048576))
         (stage / "pblang.toml").write_text('[package]\nname="pb-mcp-maintenance-export"\nversion="0.1.0"\nentry="main.sapp"\n[dependencies]\nstdlib={path="./stdlib"}\n')
-        for args in (["build"], ["run", "pblock.sapp", "--allow-all"]):
+        for args in (["pkg", "lock"], ["run", "pblock.sapp", "--allow-all"]):
             subprocess.run([str(binary), *args], cwd=stage, env={}, capture_output=True, check=True, timeout=40)
         flags = ["--allow-import"] + ["--deny-" + name for name in
             ("exec", "ffi", "fs", "env", "net", "http", "sqlite", "spawn", "gfx")]
