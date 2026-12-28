@@ -48,6 +48,7 @@ let MESH2 = import("stdlib:ai/noo_organism_mesh_v2.sapp");
 let FORGE = import("stdlib:ai/noo_auto_curriculum_forge.sapp");
 let GTERN = import("stdlib:ai/noo_group_ternary_codec.sapp");
 let REFLEX = import("stdlib:ai/noo_reflex_patch.sapp");
+let KLGATE = import("stdlib:ai/noo_kl_distill_anchor_gate.sapp");
 
 let MAX_BYTES = 131072;
 
@@ -978,6 +979,15 @@ fn _handle_reflex_self_revise(doc) {
     return REFLEX.reflex_self_revise(draft, mode, opts);
 }
 
+fn _handle_kl_distill_anchor_gate(doc) {
+    let op = str_lower(str(_opt(doc, "op", "evaluate")));
+    if op == "composite_energy" {
+        let e = KLGATE.kl_composite_energy_milli(to_int(_opt(doc, "kl_milli", 4000)), to_int(_opt(doc, "ce_milli", 10000)));
+        return map{ ok: true, composite_energy_milli: e, kl_weight_bps: 7000, ce_weight_bps: 3000, mul_ops: 0 };
+    }
+    return KLGATE.kl_anchor_gate_evaluate(doc);
+}
+
 fn call_noo_sovereign(tool, args) {
     if tool == "noo_serve_engine_plan" { return _handle_noo_serve(_parse_spec(args, tool)); }
     if tool == "noo_gpu_ternary_codegen" { return _handle_noo_gpu(_parse_spec(args, tool)); }
@@ -1010,6 +1020,7 @@ fn call_noo_sovereign(tool, args) {
     if tool == "noo_auto_curriculum_forge" { return _handle_auto_curriculum_forge(_parse_spec(args, tool)); }
     if tool == "noo_group_ternary_codec" { return _handle_group_ternary_codec(_parse_spec(args, tool)); }
     if tool == "noo_reflex_self_revise" { return _handle_reflex_self_revise(_parse_spec(args, tool)); }
+    if tool == "noo_kl_distill_anchor_gate" { return _handle_kl_distill_anchor_gate(_parse_spec(args, tool)); }
     return nil;
 }
 
@@ -1045,7 +1056,8 @@ fn implemented_tools() {
         "noo_organism_mesh_v2_orchestrate",
         "noo_auto_curriculum_forge",
         "noo_group_ternary_codec",
-        "noo_reflex_self_revise"
+        "noo_reflex_self_revise",
+        "noo_kl_distill_anchor_gate"
     ];
 }
 
@@ -1172,7 +1184,10 @@ fn catalog_entries() {
             "JSON object with op (roundtrip_demo|unpack_pbw5), group_size, weights_milli, x_milli, or pbw5_bytes."),
         _entry("noo_reflex_self_revise", "ai-verification",
             "NooReflexPatch v1.0.0 self-inspecting response revision engine (both Code and General/Multilingual answers): audits own draft and performs KEEP_AS_IS, surgical line/span patching (SURGICAL_PATCH), or clean FULL_REWRITE under a Lyapunov non-regression gate with SHA-256 receipts and mistake inoculation rules (mul=0).",
-            "JSON object with op (revise|inspect), draft, mode (code|general), enforce_mul0, task_hint, max_passes.")
+            "JSON object with op (revise|inspect), draft, mode (code|general), enforce_mul0, task_hint, max_passes."),
+        _entry("noo_kl_distill_anchor_gate", "ai-training",
+            "NooKLDistillAnchorGate v1.0.0 hard dual-condition distillation promotion gate: enforces >=256 unique disjoint traces (Jaccard < 0.45), composite 0.7*KL + 0.3*CE Lyapunov energy descent, hard anchor non-regression (DeltaAnchors >= 0), and zero single-domain collapse with SHA-256 receipt (mul=0).",
+            "JSON object with op (evaluate|composite_energy), unique_traces, max_jaccard_bps, kl/ce milli values, anchor_before/after, domains_before/after.")
     ];
 }
 
