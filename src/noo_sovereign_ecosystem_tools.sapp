@@ -51,6 +51,9 @@ let REFLEX = import("stdlib:ai/noo_reflex_patch.sapp");
 let KLGATE = import("stdlib:ai/noo_kl_distill_anchor_gate.sapp");
 let ANNEAL = import("stdlib:ai/noo_anneal_distill_planner.sapp");
 let ALS = import("stdlib:ai/noo_ternary_als_quantizer.sapp");
+let AWQF = import("stdlib:ai/noo_awq_fold_quantizer.sapp");
+let SFORGE = import("stdlib:ai/noo_scale_corpus_forge.sapp");
+let CLOOP = import("stdlib:ai/noo_sovereign_coder_loop.sapp");
 
 let MAX_BYTES = 131072;
 
@@ -1002,6 +1005,22 @@ fn _handle_ternary_als_quantizer(doc) {
     return ALS.als_quantize_compare(doc);
 }
 
+fn _handle_awq_fold_quantizer(doc) {
+    return AWQF.awq_fold_quantize_plan(doc);
+}
+
+fn _handle_scale_corpus_forge(doc) {
+    let op = str_lower(str(_opt(doc, "op", "shard")));
+    if op == "moe_plan" {
+        return SFORGE.plan_gen2_moe_pbw5_scale(doc);
+    }
+    return SFORGE.forge_corpus_shard(doc);
+}
+
+fn _handle_sovereign_coder_loop(doc) {
+    return CLOOP.run_sovereign_coder_loop(doc);
+}
+
 fn call_noo_sovereign(tool, args) {
     if tool == "noo_serve_engine_plan" { return _handle_noo_serve(_parse_spec(args, tool)); }
     if tool == "noo_gpu_ternary_codegen" { return _handle_noo_gpu(_parse_spec(args, tool)); }
@@ -1037,6 +1056,9 @@ fn call_noo_sovereign(tool, args) {
     if tool == "noo_kl_distill_anchor_gate" { return _handle_kl_distill_anchor_gate(_parse_spec(args, tool)); }
     if tool == "noo_anneal_distill_planner" { return _handle_anneal_distill_planner(_parse_spec(args, tool)); }
     if tool == "noo_ternary_als_quantizer" { return _handle_ternary_als_quantizer(_parse_spec(args, tool)); }
+    if tool == "noo_awq_fold_quantizer" { return _handle_awq_fold_quantizer(_parse_spec(args, tool)); }
+    if tool == "noo_scale_corpus_forge" { return _handle_scale_corpus_forge(_parse_spec(args, tool)); }
+    if tool == "noo_sovereign_coder_loop" { return _handle_sovereign_coder_loop(_parse_spec(args, tool)); }
     return nil;
 }
 
@@ -1075,7 +1097,10 @@ fn implemented_tools() {
         "noo_reflex_self_revise",
         "noo_kl_distill_anchor_gate",
         "noo_anneal_distill_planner",
-        "noo_ternary_als_quantizer"
+        "noo_ternary_als_quantizer",
+        "noo_awq_fold_quantizer",
+        "noo_scale_corpus_forge",
+        "noo_sovereign_coder_loop"
     ];
 }
 
@@ -1211,7 +1236,16 @@ fn catalog_entries() {
             "JSON object with op (plan|certify), vram_gb, student_params_b, teacher_vocab, student_vocab, unique_traces, epochs, or finish-line receipt fields."),
         _entry("noo_ternary_als_quantizer", "ai-compression",
             "NooTernaryALSQuantizer v1.0.0 4-iteration Alternating Least-Squares (TWN-ALS) Group-64/128 1.58-bit ternary quantizer with head-to-head AbsMean MSE proof, fail-closed PBW5 packing (-20% RAM, 0 traps), and exact mul=0 signed-distance dot verification.",
-            "JSON object with weights_milli (array), group_size, als_iters, and optional x_milli (array).")
+            "JSON object with weights_milli (array), group_size, als_iters, and optional x_milli (array)."),
+        _entry("noo_awq_fold_quantizer", "ai-compression",
+            "NooAWQFoldQuantizer v1.0.0 activation-aware per-channel RMS folding (AWQ-Fold, 0 extra runtime FLOPs) + 4-iteration TWN-ALS Group-64/128 1.58-bit quantizer with alpha grid-search minimizing true activation-weighted output SSE and fail-closed PBW5 packing (mul=0).",
+            "JSON object with weights_milli (array), act_rms_milli (array), group_size, als_iters, scale_min_milli, scale_max_milli."),
+        _entry("noo_scale_corpus_forge", "ai-training",
+            "NooScaleCorpusForge v1.0.0 deterministic 20,000-100,000+ verified disjoint 6-domain RLVR/KL trace shard forge with streaming Merkle SHA-256 provenance and Gen-2 30B-35B MoE PBW5 sparse deployment planner (mul=0).",
+            "JSON object with op (shard|moe_plan), seed, start_idx, count (1..100000), or target_traces, total_params_b, active_params_b, device_ram_mb."),
+        _entry("noo_sovereign_coder_loop", "agentic-coding",
+            "NooSovereignCoderLoop v1.0.0 unified NooServe 1.58-bit + NooAgent CaMeL/Risk-Cage 0.0 + Krites-TTC + NooReflexPatch autonomous Read->Diagnose->Patch->Verify self-repair coding loop with workspace path jail and Lyapunov gate (mul=0).",
+            "JSON object with task, path, source, mode (build|plan), taint, requested_spend_cents, enforce_mul0, max_iters.")
     ];
 }
 
