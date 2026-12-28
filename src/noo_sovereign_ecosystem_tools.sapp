@@ -46,6 +46,7 @@ let HIPPO4D = import("stdlib:ai/noo_hippocampus_4d_engine.sapp");
 let KRITES2 = import("stdlib:ai/noo_krites_detective_v2.sapp");
 let MESH2 = import("stdlib:ai/noo_organism_mesh_v2.sapp");
 let FORGE = import("stdlib:ai/noo_auto_curriculum_forge.sapp");
+let GTERN = import("stdlib:ai/noo_group_ternary_codec.sapp");
 
 let MAX_BYTES = 131072;
 
@@ -929,6 +930,34 @@ fn _handle_auto_curriculum_forge(doc) {
     );
 }
 
+fn _handle_group_ternary_codec(doc) {
+    let op = str_lower(str(_opt(doc, "op", "roundtrip_demo")));
+    let gs = to_int(_opt(doc, "group_size", 128));
+    let w = _opt(doc, "weights_milli", [1200, -1100, 200, 1150, -980, 120, -110, 15, 110, -95]);
+    if op == "unpack_pbw5" {
+        return GTERN.gtern_unpack_pbw5(_opt(doc, "pbw5_bytes", [12]), to_int(_opt(doc, "n_trits", 5)));
+    }
+    let q = GTERN.gtern_quantize_groups(w, gs);
+    let p5 = GTERN.gtern_pack_pbw5(q.trits);
+    let u5 = GTERN.gtern_unpack_pbw5(p5.pbw5_bytes, len(w));
+    let x = _opt(doc, "x_milli", [100, 100, 100, 100, 100, 100, 100, 100, 100, 100]);
+    let dot = GTERN.gtern_dot_mul0(q.trits, q.gammas_milli, gs, x);
+    return map{
+        ok: q.ok and p5.ok and u5.ok and dot.ok,
+        schema: GTERN.NOO_GTERN_SCHEMA,
+        version: GTERN.NOO_GTERN_VERSION,
+        group_size: q.group_size,
+        group_count: q.group_count,
+        sparsity_bps: q.sparsity_bps,
+        pbw5_len: p5.pbw5_len,
+        pbw2_len: p5.pbw2_len,
+        ram_saved_bps: p5.ram_saved_bps,
+        trap_bytes: 0,
+        dot_milli: dot.dot_milli,
+        mul_ops: 0
+    };
+}
+
 fn call_noo_sovereign(tool, args) {
     if tool == "noo_serve_engine_plan" { return _handle_noo_serve(_parse_spec(args, tool)); }
     if tool == "noo_gpu_ternary_codegen" { return _handle_noo_gpu(_parse_spec(args, tool)); }
@@ -959,6 +988,7 @@ fn call_noo_sovereign(tool, args) {
     if tool == "noo_krites_detective_v2_audit" { return _handle_krites_detective_v2(_parse_spec(args, tool)); }
     if tool == "noo_organism_mesh_v2_orchestrate" { return _handle_organism_mesh_v2(_parse_spec(args, tool)); }
     if tool == "noo_auto_curriculum_forge" { return _handle_auto_curriculum_forge(_parse_spec(args, tool)); }
+    if tool == "noo_group_ternary_codec" { return _handle_group_ternary_codec(_parse_spec(args, tool)); }
     return nil;
 }
 
@@ -992,7 +1022,8 @@ fn implemented_tools() {
         "noo_hippocampus_4d_memory",
         "noo_krites_detective_v2_audit",
         "noo_organism_mesh_v2_orchestrate",
-        "noo_auto_curriculum_forge"
+        "noo_auto_curriculum_forge",
+        "noo_group_ternary_codec"
     ];
 }
 
@@ -1113,7 +1144,10 @@ fn catalog_entries() {
             "JSON object with op (cycle|amygdala|strategos|plastes), payload, domain, complexity_bps, artifact_kind."),
         _entry("noo_auto_curriculum_forge", "ai-training",
             "NooAutoCurriculumForge v1.0.0 live disjoint multi-domain RLVR task generator (Arithmetic, Greek myDATA VAT, PBW5 Code, SQL Security, SI Physics, Quantum Bell, CaMeL) with Jaccard zero-leakage gate, adaptive difficulty (L1..L10), and 3x weak-domain mistake inoculation (mul=0).",
-            "JSON object with op (generate|verify), seed, difficulty, weak_domains, heldout_prompts.")
+            "JSON object with op (generate|verify), seed, difficulty, weak_domains, heldout_prompts."),
+        _entry("noo_group_ternary_codec", "ai-compression",
+            "NooGroupTernaryCodec v1.0.0 Group-128 symmetric 1.58-bit ternary quantizer with Boundary-Only STE (eps=0.12, 0 interior flips), fail-closed PBW5 (5 trits/byte, -20% RAM, traps 243..255), and exact mul=0 signed-distance dot product.",
+            "JSON object with op (roundtrip_demo|unpack_pbw5), group_size, weights_milli, x_milli, or pbw5_bytes.")
     ];
 }
 
