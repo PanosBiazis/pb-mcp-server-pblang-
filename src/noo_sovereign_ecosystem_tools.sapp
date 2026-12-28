@@ -42,6 +42,8 @@ let CDP_RUN = import("src/cdp_colab_runner.sapp");
 let GPU_CG = import("stdlib:native/codegen_ptx_spirv_gpu.sapp");
 let PBW5 = import("stdlib:ai/noo_pbw5_bitplane_codec.sapp");
 let VAULT = import("stdlib:ai/noo_subcore_pbw5_vault.sapp");
+let HIPPO4D = import("stdlib:ai/noo_hippocampus_4d_engine.sapp");
+let KRITES2 = import("stdlib:ai/noo_krites_detective_v2.sapp");
 
 let MAX_BYTES = 131072;
 
@@ -855,6 +857,49 @@ fn _handle_subcore_pbw5_vault(doc) {
     );
 }
 
+fn _handle_hippocampus_4d_memory(doc) {
+    let op = str_lower(str(_opt(doc, "op", "roundtrip_demo")));
+    if op == "compress" {
+        return HIPPO4D.hippo4d_compress_text(str(_opt(doc, "text", "")));
+    }
+    if op == "security_gate" {
+        return HIPPO4D.hippo4d_security_gate(str(_opt(doc, "text", "")), str(_opt(doc, "source_trust", "verified_internal")));
+    }
+    let st = HIPPO4D.hippo4d_new(to_int(_opt(doc, "max_capacity", 16)));
+    let w1 = HIPPO4D.hippo4d_write(st, map{
+        text: str(_opt(doc, "anchor_text", "sovereign noophyon anchor pbw5bin1 mul=0 verified")),
+        domain: str(_opt(doc, "domain", "architecture")),
+        x_domain: 1, y_cluster: 1, z_layer: 2,
+        surprise_bps: 9200, is_anchor: true
+    });
+    let w2 = HIPPO4D.hippo4d_write(st, map{
+        text: str(_opt(doc, "text", "pblang subcore multimodal checkpoint verified")),
+        domain: str(_opt(doc, "domain", "architecture")),
+        x_domain: 1, y_cluster: 2, z_layer: 2,
+        surprise_bps: to_int(_opt(doc, "surprise_bps", 8600)),
+        is_anchor: false,
+        causal_parent_id: if w1.stored { w1.id } else { "" },
+        source_trust: str(_opt(doc, "source_trust", "verified_internal"))
+    });
+    let rec = HIPPO4D.hippo4d_recall(st, map{
+        query_text: str(_opt(doc, "query_text", "subcore checkpoint")),
+        domain: str(_opt(doc, "domain", "architecture")),
+        x_domain: 1, y_cluster: 2, z_layer: 2,
+        top_k: 1, include_causal_hops: true
+    });
+    return map{
+        ok: true,
+        write_anchor: w1,
+        write_trace: w2,
+        recall: rec,
+        mul_ops: 0
+    };
+}
+
+fn _handle_krites_detective_v2(doc) {
+    return KRITES2.krites_v2_audit(doc);
+}
+
 fn call_noo_sovereign(tool, args) {
     if tool == "noo_serve_engine_plan" { return _handle_noo_serve(_parse_spec(args, tool)); }
     if tool == "noo_gpu_ternary_codegen" { return _handle_noo_gpu(_parse_spec(args, tool)); }
@@ -881,6 +926,8 @@ fn call_noo_sovereign(tool, args) {
     if tool == "noo_cdp_colab_orchestrator_plan" { return _handle_cdp_colab_plan(_parse_spec(args, tool)); }
     if tool == "noo_pbw5_universal_turbo_engine" { return _handle_pbw5_turbo(_parse_spec(args, tool)); }
     if tool == "noo_subcore_pbw5_vault_route" { return _handle_subcore_pbw5_vault(_parse_spec(args, tool)); }
+    if tool == "noo_hippocampus_4d_memory" { return _handle_hippocampus_4d_memory(_parse_spec(args, tool)); }
+    if tool == "noo_krites_detective_v2_audit" { return _handle_krites_detective_v2(_parse_spec(args, tool)); }
     return nil;
 }
 
@@ -910,7 +957,9 @@ fn implemented_tools() {
         "noo_ptx_spirv_gpu_emitter",
         "noo_cdp_colab_orchestrator_plan",
         "noo_pbw5_universal_turbo_engine",
-        "noo_subcore_pbw5_vault_route"
+        "noo_subcore_pbw5_vault_route",
+        "noo_hippocampus_4d_memory",
+        "noo_krites_detective_v2_audit"
     ];
 }
 
@@ -1018,8 +1067,14 @@ fn catalog_entries() {
             "PBW5 v2.0 1.60-bit (5 trits/byte, -20% RAM/VRAM) + Adaptive-Tau (50-65% sparsity, 0 anchor loss) + L1 243-LUT5 (972B) + Bitplane Zero-Skip + PBW5BIN1+RLE container + Eco-Relaxed Zero-Stress Cross-Platform Auto-Tuner (mul=0).",
             "JSON object with op (adaptive_tau|rle_pack_unpack|verify_all|universal_eco_profile) and parameters."),
         _entry("noo_subcore_pbw5_vault_route", "ai-orchestration",
-            "NooSubCoreVault v1.0.0 PBW5 (-20% RAM, 0 traps) Multi-Core & Sub-Core Sparse Router across NooCore 14B/30B-MoE, NooVita_CodeMath, NooVita_SecLingua, and NooAisthesis_5M with cross-device Eco-Relaxed profiling (mul=0).",
-            "JSON object with op (route|catalog), task_domain, device_profile, ram_budget_mb, require_camel_guard.")
+            "NooSubCoreVault v1.1.0 PBW5 (-20% RAM, 0 traps) Multi-Core & Sub-Core Sparse Router across 7 GPU-distilled cores/sub-cores (NooCore 14B/30B-MoE, NooVita_CodeMath, NooVita_SecLingua, NooAisthesis_5M/v2_Emb8B, NooVita_Gemma4_Polyglot) with Eco-Relaxed profiling (mul=0).",
+            "JSON object with op (route|catalog), task_domain, device_profile, ram_budget_mb, require_camel_guard."),
+        _entry("noo_hippocampus_4d_memory", "ai-memory",
+            "NooHippocampus4D v2.0.0 bidirectional (Read<->Write) 4D spatiotemporal memory with lossless compression, Titans/MIRAS surprise-gating, 100% anchor locking, multi-hop causal recall, and CaMeL/OPSEC quarantine (mul=0).",
+            "JSON object with op (roundtrip_demo|compress|security_gate), text, query_text, domain, source_trust."),
+        _entry("noo_krites_detective_v2_audit", "ai-verification",
+            "NooKritesDetective v2.0.0 non-oracle verifier: Greek/English/multilingual script purity & mojibake guard, contradiction & 4-gram loop veto, SI dimensional sanity, code OPSEC/delimiter check, and calibrated Guess-Verify-Learn verdicts (mul=0).",
+            "JSON object with text, target_lang (el|en|el_en), is_code, confidence_bps.")
     ];
 }
 
