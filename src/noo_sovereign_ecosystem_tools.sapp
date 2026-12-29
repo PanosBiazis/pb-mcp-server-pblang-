@@ -63,6 +63,7 @@ let RADIO = import("stdlib:hardware/sovereign_radio_sat_sensor_fabric.sapp");
 let OWN = import("stdlib:compiler/sovereign_ownership_defer_verifier.sapp");
 let SIM = import("stdlib:compiler/sovereign_strict_int_mem_asm.sapp");
 let LNK = import("stdlib:native/sovereign_unified_native_linker.sapp");
+let UPIPE = import("stdlib:compiler/sovereign_unified_pipeline.sapp");
 
 let MAX_BYTES = 131072;
 
@@ -1180,6 +1181,13 @@ fn _handle_pblang_unified_native_linker(doc) {
     return LNK.link_build_all_8_targets(to_int(_opt(doc, "exit_code", 42)));
 }
 
+fn _handle_pblang_unified_pipeline(doc) {
+    let op = str_lower(str(_opt(doc, "op", "run")));
+    if op == "scan" { return UPIPE.scan_source_profile(str(_opt(doc, "source", ""))); }
+    if op == "dedup_audit" { return UPIPE.audit_codebase_duplication(_opt(doc, "files", map{})); }
+    return UPIPE.run_unified_pipeline(doc);
+}
+
 fn _handle_radio_wifi_bt_cell(doc) {
     let op = str_lower(str(_opt(doc, "op", "wifi")));
     if op == "bluetooth" or op == "bt" { return RADIO.bluetooth_security_and_pairing_guard(doc); }
@@ -1273,6 +1281,7 @@ fn call_noo_sovereign(tool, args) {
     if tool == "pblang_ownership_defer_verify" { return _handle_pblang_ownership_defer(_parse_spec(args, tool)); }
     if tool == "pblang_strict_int_mem_asm_verify" { return _handle_pblang_strict_int_mem_asm(_parse_spec(args, tool)); }
     if tool == "pblang_unified_native_linker_build" { return _handle_pblang_unified_native_linker(_parse_spec(args, tool)); }
+    if tool == "pblang_unified_pipeline_run" { return _handle_pblang_unified_pipeline(_parse_spec(args, tool)); }
     return nil;
 }
 
@@ -1342,7 +1351,8 @@ fn implemented_tools() {
         "noo_sovereign_broadcast_radio_tv",
         "pblang_ownership_defer_verify",
         "pblang_strict_int_mem_asm_verify",
-        "pblang_unified_native_linker_build"
+        "pblang_unified_native_linker_build",
+        "pblang_unified_pipeline_run"
     ];
 }
 
@@ -1571,7 +1581,10 @@ fn catalog_entries() {
             "JSON object with op (strict_int|mem_modes|asm|all), source, and/or arch (x86_64|arm64|mips32), allow_ring0 (bool), declared_clobbers, instructions array."),
         _entry("pblang_unified_native_linker_build", "native-compiler",
             "100% Pure-PBLang Zero-Dependency Bounded HIR->LIR->DCE Optimizer, Linear-Scan Register Allocator & Strict-W^X 8-Target Native Executable Linker (Linux/FreeBSD ELF64, Windows PE32+, macOS Mach-O 64 x x86_64/AArch64; complements stage4_ssa_native_opt, aot_full_bundler & aot_unboxed_native with 0 external toolchain).",
-            "JSON object with op (optimize|regalloc|link|all_8_targets), entry, functions, arch, max_regs, intervals, os (linux|freebsd|windows|macos), exit_code, and optional include_bytes (bool).")
+            "JSON object with op (optimize|regalloc|link|all_8_targets), entry, functions, arch, max_regs, intervals, os (linux|freebsd|windows|macos), exit_code, and optional include_bytes (bool)."),
+        _entry("pblang_unified_pipeline_run", "compiler-safety",
+            "100% Pure-PBLang Unified Smart Compiler, Verification & Deduplication Pipeline: single-pass O(N) feature/pragma scanner, SHA-256 cache short-circuit (0 redundant passes), 5 profiles (fast|standard|strict|safety-max|baremetal) orchestrating ownership/defer + strict-int + @nogc/@arena/@gc + formal contracts/BCE + checked 3-ISA asm + 8-target strict-W^X link, plus multi-file codebase duplication & hygiene auditor.",
+            "JSON object with op (run|scan|dedup_audit), source, profile (fast|standard|strict|safety-max|baremetal), optional prev_cache_key, verify_* overrides, asm_arch/asm_instructions, link_target, or files map (for dedup_audit).")
     ];
 }
 
