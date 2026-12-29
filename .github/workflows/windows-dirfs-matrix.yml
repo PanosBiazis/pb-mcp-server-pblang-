@@ -1,0 +1,76 @@
+name: Windows x86_64 NtCreateFile DirFS Matrix
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-dirfs-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows-dirfs-live:
+    name: Windows 2025 x86_64 NtCreateFile DirFS & Full Suite
+    runs-on: windows-2025
+    timeout-minutes: 15
+    steps:
+      - name: Enforce LF checkouts for deterministic SHA-256 contracts
+        shell: bash
+        run: git config --global core.autocrlf false
+
+      - name: Checkout pb-mcp-server
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          path: pb-mcp-server
+          persist-credentials: false
+
+      - name: Checkout PBLang stdlib & canonical Windows DirFS test
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          repository: PanosBiazis/pblang
+          path: pblang
+          persist-credentials: false
+
+      - name: Download PBLang v6.8.0 Windows x86_64 Runtime
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mkdir -p pblang/target/release
+          curl -fsSL -o pblang/target/release/pblang.exe \
+            "https://github.com/PanosBiazis/pblang/releases/download/v6.8.0/pblang-6.8.0-windows-x86_64.exe"
+          ./pblang/target/release/pblang.exe --version
+
+      - name: Execute Live Windows x86_64 NtCreateFile DirFS Matrix
+        shell: pwsh
+        working-directory: pb-mcp-server
+        run: |
+          $env:PBLANG_ROOT = (Resolve-Path "..\pblang").Path
+          $env:PBLANG_BIN  = (Resolve-Path "..\pblang\target\release\pblang.exe").Path
+          & $env:PBLANG_BIN run tools/run_windows_dirfs_matrix.sapp --allow-all
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Get-Content release\PB-MCP-windows-dirfs-matrix.json
+
+      - name: Run pb-mcp-server Cross-OS & Dashboard Suites on Windows x86_64
+        shell: pwsh
+        working-directory: pb-mcp-server
+        run: |
+          $bin = (Resolve-Path "..\pblang\target\release\pblang.exe").Path
+          & $bin run tests/pb_mcp_v075_emulated_multios_and_microvm_test.sapp --allow-all
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $bin run tests/semantics/pb_mcp_windows_dirfs_evidence_contract_test.sapp --allow-all
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Upload Live Windows x86_64 DirFS Evidence Artifact
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: windows-dirfs-evidence-${{ github.sha }}
+          path: pb-mcp-server/release/PB-MCP-windows-dirfs-matrix.json
+          if-no-files-found: warn
+          retention-days: 30

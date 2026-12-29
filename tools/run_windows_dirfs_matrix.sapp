@@ -44,9 +44,14 @@ let runtime_bytes = try fs_read_bytes(str(runtime)) catch nil;
 if type(runtime_bytes) != "array" or len(runtime_bytes) < 1 or len(runtime_bytes) > 268435456 {
     throw "PBLang runtime binary exceeds the identity bound or cannot be read";
 }
-let runtime_sha256 = sha256(runtime_bytes);
+let runtime_sha256 = try sha256(runtime_bytes) catch sha256(base64_encode_bytes(runtime_bytes));
 let result = proc_spawn_wait(str(runtime), ["run", test_path, "--allow-all"]);
 let passed = result.exit_code == 0 and str_contains(result.stdout, "windows_dirfs_live_pass");
+if not passed {
+    print "WINDOWS_DIRFS_LIVE_DIAG exit=" + str(result.exit_code)
+        + " stdout=" + str(try result.stdout catch "")
+        + " stderr=" + str(try result.stderr catch "");
+}
 let checks = map{
     binary_roundtrip: passed, bounded_exact_read: passed, bounded_prefix_read: passed,
     bounded_range_read: passed,
