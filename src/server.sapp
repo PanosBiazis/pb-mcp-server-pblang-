@@ -94,6 +94,13 @@ fn _html(status, html_body, request_id) {
     };
 }
 
+fn _sse(body_text, request_id) {
+    let h = _headers(request_id);
+    h["Content-Type"] = "text/event-stream; charset=utf-8";
+    h["Cache-Control"] = "no-cache";
+    return map{ status: 200, body: body_text, headers: h };
+}
+
 fn _empty(status, request_id) {
     return map{
         status: status,
@@ -286,13 +293,51 @@ fn _dispatch_authorized(req, request_id, principal, tools_read, tools_execute,
         return _json(403, map{ ok: false,
             error: "organization role lacks tools.read permission" }, request_id);
     }
-    if path == "/mcp" { return _mcp(req, request_id, principal, tools_execute,
-        credential_store, organization_scope); }
+    if path == "/mcp" {
+        if method == "GET" {
+            let acc = str_lower(str(try req.headers.accept catch (try req.headers.Accept catch "")));
+            if str_contains(acc, "text/event-stream") {
+                let st = catalog.status();
+                let ev = "event: endpoint\ndata: /mcp\n\nevent: status\ndata: " + JSON.stringify(map{ ok: true, name: st.name, catalog_tool_count: st.catalog_tool_count, native_pblang_handler_count: st.native_pblang_handler_count, sse: true }) + "\n\n";
+                return _sse(ev, request_id);
+            }
+        }
+        return _mcp(req, request_id, principal, tools_execute,
+        credential_store, organization_scope);
+    }
+    if path == "/events" {
+        if method != "GET" { return _json(405, map{ ok: false, error: "GET required" }, request_id); }
+        let st = catalog.status();
+        let ev = "event: endpoint\ndata: /mcp\n\nevent: status\ndata: " + JSON.stringify(map{ ok: true, name: st.name, catalog_tool_count: st.catalog_tool_count, native_pblang_handler_count: st.native_pblang_handler_count, resources: true, prompts: true, sse: true }) + "\n\n";
+        return _sse(ev, request_id);
+    }
     if path == "/" {
         return _json(200, map{
             name: "pb-mcp-server-pblang",
-            endpoints: ["/mcp", "/health", "/tools", "/tools/search?q=...", "/call", "/ui", "/dashboard"],
+            endpoints: ["/mcp", "/events", "/health", "/selftest", "/openapi.json", "/tools", "/tools/search?q=...", "/call", "/ui", "/ui/tool?name=...", "/dashboard"],
             status: catalog.status(),
+        }, request_id);
+    }
+    if path == "/selftest" {
+        if method != "GET" { return _json(405, map{ ok: false, error: "GET required" }, request_id); }
+        return _json(200, router.call("server_selftest", map{}), request_id);
+    }
+    if path == "/openapi.json" {
+        if method != "GET" { return _json(405, map{ ok: false, error: "GET required" }, request_id); }
+        return _json(200, map{
+            openapi: "3.1.0",
+            info: map{ title: "PB-MCP-Server (Pure PBLang)", version: "0.75.0" },
+            paths: map{
+                "/mcp": map{ post: map{ summary: "MCP JSON-RPC 2.0 (tools, resources, prompts)" }, get: map{ summary: "MCP Streamable SSE endpoint" } },
+                "/events": map{ get: map{ summary: "Server-Sent Events live status stream" } },
+                "/health": map{ get: map{ summary: "Server health & boundary status" } },
+                "/selftest": map{ get: map{ summary: "Run live built-in self-test suite" } },
+                "/tools": map{ get: map{ summary: "List all catalog tools" } },
+                "/tools/search": map{ get: map{ summary: "Search catalog tools by query" } },
+                "/call": map{ post: map{ summary: "Invoke a named tool with strict schema validation" } },
+                "/ui": map{ get: map{ summary: "Cross-OS 10-language Zero-JS WCAG AAA Web Dashboard" } },
+                "/ui/tool": map{ get: map{ summary: "Zero-JS Interactive Tool Schema Inspector" } }
+            }
         }, request_id);
     }
     if path == "/ui" or path == "/dashboard" {
@@ -300,8 +345,18 @@ fn _dispatch_authorized(req, request_id, principal, tools_read, tools_execute,
         let q_s = try req.query.q catch "";
         let c_s = try req.query.cat catch "";
         let l_s = try req.query.lang catch "el";
-        let html_doc = WEB_DASH.render_dashboard_html(catalog.status(), catalog.tool_catalog(), map{ q: q_s, cat: c_s, lang: l_s });
+        let hc_s = try req.query.hc catch "0";
+        let html_doc = WEB_DASH.render_dashboard_html(catalog.status(), catalog.tool_catalog(), map{ q: q_s, cat: c_s, lang: l_s, hc: hc_s });
         return _html(200, html_doc, request_id);
+    }
+    if path == "/ui/tool" {
+        if method != "GET" { return _json(405, map{ ok: false, error: "GET required" }, request_id); }
+        let tname = str_trim(str(try req.query.name catch ""));
+        let l_s = try req.query.lang catch "el";
+        let hc_s = try req.query.hc catch "0";
+        let found_t = catalog.find_tool(tname);
+        if found_t == nil { return _json(404, map{ ok: false, error: "Tool not found: " + tname }, request_id); }
+        return _html(200, WEB_DASH.render_tool_detail_html(found_t, map{ lang: l_s, hc: hc_s }), request_id);
     }
     if path == "/health" {
         return _json(200, map{ ok: true, status: catalog.status() }, request_id);

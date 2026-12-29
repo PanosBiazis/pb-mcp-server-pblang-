@@ -234,6 +234,76 @@ fn _tools_call(params, principal = nil, identity_store = nil, organization_scope
     } };
 }
 
+fn _resources_catalog() {
+    return [
+        map{ uri: "pb-mcp://status", name: "Server Live Status", description: "Live catalog counts, routing coverage, functional completion, and cross-OS security boundaries.", mimeType: "application/json" },
+        map{ uri: "pb-mcp://catalog/summary", name: "Catalog Category Summary", description: "Live counts across all tool categories in pb-mcp-server.", mimeType: "application/json" },
+        map{ uri: "pb-mcp://capabilities/matrix", name: "MCP & Cross-OS Capabilities Matrix", description: "Supported MCP JSON-RPC 2.0 versions, transports (stdio, HTTP, SSE), resources, prompts, and OS support.", mimeType: "application/json" },
+        map{ uri: "pb-mcp://security/boundaries", name: "Security & Filesystem Boundaries", description: "Fail-closed capability gates, network profile, and cross-OS filesystem handle verification state.", mimeType: "application/json" },
+        map{ uri: "pb-mcp://dashboard/ui", name: "Cross-OS Zero-JS Web Dashboard Info", description: "Multilingual (10 languages incl. RTL) WCAG AAA Zero-JS web dashboard endpoints (/ui, /ui/tool, /selftest, /openapi.json).", mimeType: "application/json" }
+    ];
+}
+
+fn _resources_read(params) {
+    let uri = try params.uri catch nil;
+    if type(uri) != "string" or len(uri) == 0 or len(uri) > 256 {
+        return map{ ok: false, code: -32602, error: "resources/read requires a non-empty string params.uri" };
+    }
+    let st = catalog.status();
+    let payload: any = nil;
+    if uri == "pb-mcp://status" {
+        payload = map{ name: st.name, catalog_tool_count: st.catalog_tool_count, native_pblang_handler_count: st.native_pblang_handler_count, functional_completion_percent: st.functional_completion_percent, catalog_routing_coverage_percent: st.catalog_routing_coverage_percent, production_ready: st.production_ready };
+    } elif uri == "pb-mcp://catalog/summary" {
+        payload = map{ catalog_tool_count: st.catalog_tool_count, categories: st.category_counts };
+    } elif uri == "pb-mcp://capabilities/matrix" {
+        payload = map{ mcp_protocol: st.mcp_protocol, supported_versions: SUPPORTED_PROTOCOL_VERSIONS, languages: ["el", "en", "de", "fr", "es", "it", "pt", "zh", "ja", "ar"] };
+    } elif uri == "pb-mcp://security/boundaries" {
+        payload = map{ network_profile: st.network_profile, public_profile: st.public_profile, filesystem_boundary: st.filesystem_boundary };
+    } elif uri == "pb-mcp://dashboard/ui" {
+        payload = map{ endpoints: ["/ui", "/dashboard", "/ui/tool?name=...", "/selftest", "/openapi.json", "/events"], zero_js: true, wcag: "AAA", languages_count: 10 };
+    } else {
+        return map{ ok: false, code: -32002, error: "Resource not found: " + uri };
+    }
+    return map{ ok: true, value: map{ contents: [map{ uri: uri, mimeType: "application/json", text: JSON.stringify(payload) }] } };
+}
+
+fn _prompts_catalog() {
+    return [
+        map{ name: "pblang_safety_audit", description: "Audit a Pure-PBLang (.sapp) module with Ownership/Defer, Strict-Int, @nogc/@arena & Zero-SPOF Leaf checks.", arguments: [map{ name: "path", description: "Target .sapp path", required: true }, map{ name: "profile", description: "fast|standard|strict|safety-max|baremetal", required: false }] },
+        map{ name: "ui_vision_grade_check", description: "Audit an HTML/UI screen for Zero-JS, WCAG 2.1 AAA contrast, responsive ergonomics, privacy PII & Grade A+.", arguments: [map{ name: "app_name", description: "Application name", required: true }] },
+        map{ name: "cross_os_release_checklist", description: "Verify universal cross-OS binaries (64/32/16/8-bit, WASM, SHA-256, CycloneDX SBOM) before release.", arguments: [map{ name: "version", description: "SemVer tag e.g. v1.0.0", required: true }] },
+        map{ name: "security_opsec_review", description: "Scan repository working tree and artifacts for secrets, host paths, PII, and fail-closed security gaps.", arguments: [map{ name: "scope", description: "Repository or directory scope", required: false }] },
+        map{ name: "zero_spof_architecture_plan", description: "Design immutable A/B + Golden-LTS slots, circuit breakers, and decoupled leaf modules.", arguments: [map{ name: "system", description: "System or fleet name", required: true }] }
+    ];
+}
+
+fn _prompts_get(params) {
+    let pname = try params.name catch nil;
+    if type(pname) != "string" or len(pname) == 0 or len(pname) > 128 {
+        return map{ ok: false, code: -32602, error: "prompts/get requires a non-empty string params.name" };
+    }
+    let pargs = try params.arguments catch map{};
+    if type(pargs) != "map" {
+        return map{ ok: false, code: -32602, error: "prompts/get params.arguments must be an object" };
+    }
+    let all = _prompts_catalog();
+    let found: any = nil;
+    let i = 0;
+    while i < len(all) {
+        if all[i].name == pname { found = all[i]; break; }
+        i = i + 1;
+    }
+    if found == nil {
+        return map{ ok: false, code: -32602, error: "Unknown prompt: " + pname };
+    }
+    let target = str(try pargs.path catch (try pargs.app_name catch (try pargs.version catch (try pargs.system catch (try pargs.scope catch "workspace")))));
+    let text_msg = "Execute sovereign workflow '" + pname + "' on target '" + target + "' using verified Pure-PBLang tools and report concrete evidence with zero unverified claims.";
+    return map{ ok: true, value: map{
+        description: found.description,
+        messages: [map{ role: "user", content: map{ type: "text", text: text_msg } }]
+    } };
+}
+
 fn _initialize(params) {
     let requested = try params.protocolVersion catch nil;
     if type(requested) != "string" or requested == "" {
@@ -242,13 +312,17 @@ fn _initialize(params) {
     let selected = if _contains(SUPPORTED_PROTOCOL_VERSIONS, requested) { requested } else { SUPPORTED_PROTOCOL_VERSIONS[0] };
     return map{ ok: true, value: map{
         protocolVersion: selected,
-        capabilities: map{ tools: map{ listChanged: false } },
+        capabilities: map{
+            tools: map{ listChanged: false },
+            resources: map{ subscribe: false, listChanged: false },
+            prompts: map{ listChanged: false }
+        },
         serverInfo: map{
             name: "pb-mcp-server-pblang",
             title: "PB MCP Server",
-            version: "0.6.0"
+            version: "0.75.0"
         },
-        instructions: "Project-scoped PBLang tools. Inspect annotations and tool results; external or privileged effects may remain explicitly blocked or plan-only."
+        instructions: "Project-scoped PBLang tools (1,032+ live MCP tools), read-only sovereign resources, prompts, and Cross-OS Zero-JS Web Dashboard (/ui)."
     } };
 }
 
@@ -301,6 +375,22 @@ fn handle_as(message, principal = nil, identity_store = nil, organization_scope 
             return map{ kind: "response", value: _error(id, called.code, called.error) };
         }
         return map{ kind: "response", value: _result(id, called.value) };
+    }
+    if method == "resources/list" {
+        return map{ kind: "response", value: _result(id, map{ resources: _resources_catalog() }) };
+    }
+    if method == "resources/read" {
+        let rr = _resources_read(params);
+        if rr.ok { return map{ kind: "response", value: _result(id, rr.value) }; }
+        return map{ kind: "response", value: _error(id, rr.code, rr.error) };
+    }
+    if method == "prompts/list" {
+        return map{ kind: "response", value: _result(id, map{ prompts: _prompts_catalog() }) };
+    }
+    if method == "prompts/get" {
+        let pr = _prompts_get(params);
+        if pr.ok { return map{ kind: "response", value: _result(id, pr.value) }; }
+        return map{ kind: "response", value: _error(id, pr.code, pr.error) };
     }
     return map{ kind: "response", value: _error(id, -32601, "Method not found: " + method) };
 }
