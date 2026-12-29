@@ -6,23 +6,23 @@
 
 **Sovereign, Zero-Dependency Model Context Protocol (`MCP 2025-06-18`) Server written 100% in Pure [`PBLang`](https://github.com/PanosBiazis/pblang) (`.sapp`)**
 
-[![Version](https://img.shields.io/badge/version-v0.75.0%20(1.0.0--RC)-0A84FF?style=for-the-badge)](RELEASES.md)
-[![Live MCP Tools](https://img.shields.io/badge/MCP%20Tools-1%2C032%20Live%20(%201%2C184%20Handlers)-10B981?style=for-the-badge)](#v0750-100-release-candidate)
-[![MCP Protocol](https://img.shields.io/badge/MCP-2025--06--18%20Tools%20%7C%20Resources%20%7C%20Prompts%20%7C%20SSE-6366F1?style=for-the-badge)](#v0750-100-release-candidate)
-[![Web UI](https://img.shields.io/badge/Web%20Dashboard-Zero--JS%20%7C%2010%20Languages%20%7C%20Grade%20A%2B-F59E0B?style=for-the-badge)](#v0750-100-release-candidate)
+[![Version](https://img.shields.io/badge/version-v1.0.0%20Public%20Edition-0A84FF?style=for-the-badge)](CHANGELOG.md)
+[![Live MCP Tools](https://img.shields.io/badge/MCP%20Tools-1%2C033%20Live%20(%201%2C185%20Handlers)-10B981?style=for-the-badge)](#v100-public-edition)
+[![MCP Protocol](https://img.shields.io/badge/MCP-2025--06--18%20Tools%20%7C%20Resources%20%7C%20Prompts%20%7C%20SSE-6366F1?style=for-the-badge)](#v100-public-edition)
+[![Web UI](https://img.shields.io/badge/Web%20Dashboard-Zero--JS%20%7C%2010%20Languages%20%7C%20Grade%20A%2B-F59E0B?style=for-the-badge)](#v100-public-edition)
 [![Security](https://img.shields.io/badge/Security-Fail--Closed%20%7C%20Strict%20CSP%20%7C%20Zero%20Telemetry-00C7B7?style=for-the-badge)](SECURITY.md)
 
 <!-- repository-navigation:start -->
-[Documentation](docs) · [Examples](examples) · [Tests](tests) · [Security](SECURITY.md) · [Release Guide](RELEASES.md) · [Releases](https://github.com/PanosBiazis/pb-mcp-server-pblang-/releases)
+[Documentation](docs) · [Examples](examples) · [Tests](tests) · [Changelog](CHANGELOG.md) · [Security](SECURITY.md) · [Release Guide](RELEASES.md) · [Releases](https://github.com/PanosBiazis/pb-mcp-server-pblang-/releases)
 <!-- repository-navigation:end -->
 
 </div>
 
 ---
 
-## `v0.75.0` (1.0.0 Release Candidate) — `1,032` Live MCP Tools · `1,184` Handlers · Full MCP `2025-06-18` (`Tools + Resources + Prompts + SSE`) · `10`-Language Zero-JS Web Dashboard (`/ui`, Grade `A+`)
+## `v1.0.0` Public Edition — `1,033` Live MCP Tools · `1,185` Handlers · Full MCP `2025-06-18` (`Tools + Resources + Prompts + SSE`) · `10`-Language Zero-JS Web Dashboard (`/ui`, Grade `A+`) · Isolated KVM VM & 8-Target Multi-OS Emulator Verified
 
-### Quick Start (Any OS: Linux, Windows, macOS, ARM64, BSD)
+### Quick Start (Any OS: Linux, Windows, macOS, ARM64, FreeBSD)
 ```bash
 # Check live tool surface & health
 pblang run main.sapp -- status
@@ -33,7 +33,7 @@ pblang run main.sapp -- stdio
 # Start HTTP + SSE + 10-Language Zero-JS Web Dashboard (http://127.0.0.1:8090/ui)
 pblang run main.sapp -- serve 8090
 
-# Run sealed offline stdio server (274 zero-network sovereign tools)
+# Run sealed offline stdio server (275 zero-network sovereign tools)
 pblang run tools/offline_stdio.sapp
 ```
 
@@ -41,12 +41,14 @@ pblang run tools/offline_stdio.sapp
 
 | Capability | Status | Live Measured Proof |
 | :--- | :---: | :--- |
-| **MCP `tools/list` & `tools/call`** | ✅ **100%** | **`1,032` live MCP tools** (`11` pages, `0` duplicates), **`1,184` native handlers**, **`996` catalog entries**, `0` blocked/missing |
+| **MCP `tools/list` & `tools/call`** | ✅ **100%** | **`1,033` live MCP tools** (`11` pages, `0` duplicates), **`1,185` native handlers**, **`997` catalog entries**, `0` blocked/missing |
 | **MCP `resources`, `prompts` & `SSE`** | ✅ **100%** | `5` read-only sovereign resources (`pb-mcp://*`), `5` structured prompts, `GET /events` & `GET /mcp` SSE, `GET /openapi.json`, `GET /selftest` |
-| **Offline Sealed Stdio Subset** | ✅ **100%** | **`274` zero-network tools** (`75/75 PASS`): Unified Compiler Pipeline (`5` profiles + SHA-256 cache), Affine Ownership/Defer, Strict-Int/`@nogc`/`@arena`/Checked 3-ISA Asm, 8-Target Strict-`W^X` Linker, UI Vision `v6.0`, Global `0mW-TX` Radio/TV |
+| **Offline Sealed Stdio Subset** | ✅ **100%** | **`275` zero-network tools** (`76/76 PASS`): Unified Compiler Pipeline (`5` profiles + SHA-256 cache), Affine Ownership/Defer, Strict-Int/`@nogc`/`@arena`/Checked 3-ISA Asm, 8-Target Strict-`W^X` Linker, UI Vision `v6.0`, Global `0mW-TX` Radio/TV, Stratum 44 Rank-128 Greek Bridge |
 | **Cross-OS & Cross-Device Visual UI** | ✅ **Grade A+** | **`10` languages** (`EL, EN, DE, FR, ES, IT, PT, ZH, JA, AR` with `dir="rtl"`), Obsidian Dark + Auto Light + AAA+ High-Contrast, inline SVG category chart, `/ui/tool` schema inspector, `0` `<script>` tags, responsive on Desktop/Mobile/Tablet/Router + `8` responsive SVG charts (`src/chart_tools.sapp`) |
-| **Security & Privacy** | ✅ **Verified** | Fail-closed capability gates, anti-SSRF, strict CSP, `0` telemetry, `0` hardcoded secrets/host paths |
-| **Cross-OS Filesystem Handle Gate** | ⚠️ **Honest Gate** | Linux & macOS handle backends ready; Windows `NtCreateFile` bridge implemented (`windows_physical_verification_pending: true` pending physical Windows host run before `v1.0.0-stable`) |
+| **Standalone Clean-Clone KVM VM Verification** | ✅ **100%** | Verified live inside an isolated hardware-virtualized **KVM Linux 6.14 VM** (`114/114 PASS`, zero sibling-repo dependencies via bundled `src/cleanroom/*` fallback) |
+| **Multi-OS 8-Target Emulator & Micro-VM Prism** | ✅ **100%** | All `8` OS×ISA strict-`W^X` binaries (`Linux`, `FreeBSD`, `Windows PE32+`, `macOS Mach-O 64` × `x86_64`/`AArch64`) executed via Pure-`PBLang` CPU emulator + `4` Micro-VM Prism guests (`6/6 PASS`) |
+| **Security & Privacy** | ✅ **Verified** | Fail-closed capability gates, anti-SSRF, strict CSP, `0` telemetry, `0` hardcoded secrets/host paths across all `1,393+` tracked files |
+| **Cross-OS Filesystem Handle Gate** | ⚠️ **Honest Gate** | Linux & macOS handle backends ready; Windows `NtCreateFile` bridge implemented and verified fail-closed (`windows_physical_verification_pending: true` remains active until `tools/run_windows_dirfs_matrix.sapp` is executed on a physical Windows x86_64 host) |
 
 ## `v0.6.0` — Sovereign `PBLang v5.1.0` Pillars: Embedded ACID/SQL/BM25/Parquet `PBDB`, `PDF/A-3b` + AADE `myDATA` + `PAdES`, Linear-Time `PikeVM` Regex, Live Vulkan `SPIR-V 1.5` & OpenCL GPU Compute, and `CycloneDX 1.5` / `SPDX 2.3` SBOMs (`PBLang v5.1.0` & `PB Cleanroom v0.3.0`)
 
