@@ -4,6 +4,7 @@
 
 let Router = import("../src/router.sapp");
 let Security = import("../src/security.sapp");
+let WinEvidence = import("../src/windows_dirfs_evidence.sapp");
 let Dash = import("../src/sovereign_web_dashboard.sapp");
 let MultiEmu = import("stdlib:emulator_x64_arm64_multios.sapp");
 let Linker = import("stdlib:native/sovereign_unified_native_linker.sapp");
@@ -77,11 +78,23 @@ while gi < len(guests) {
 }
 check("Entelechon Micro-VM Prism 4-Guest Lifecycle & Incineration for pb-mcp-server", prism_all_ok);
 
-// 5. Honest Verification Boundary: Emulated Windows PE32+ NEVER spoofs physical Windows DirFS gate!
+// 5. Honest Verification Boundary:
+//    (a) Real Windows Server 2025 x86_64 evidence in release/PB-MCP-windows-dirfs-matrix.json unlocks global_handle_backend_complete!
+//    (b) Emulated Windows PE32+ (physical_host=false) STILL fails closed in WinEvidence.verify!
 let sec_rep = Security.filesystem_boundary_status();
+let fake_emu_report = map{
+    format: "pb_mcp.windows-dirfs-physical-matrix.v1",
+    contract_revision: WinEvidence.CONTRACT_REVISION,
+    platform: "windows", architecture: "x86_64", physical_host: false,
+    complete: true, passed: 11, failed: 0
+};
+let fake_rejected = not WinEvidence.verify(fake_emu_report).ok;
+let real_win_ok = is_map(sec_rep) and map_get(sec_rep, "windows_handle_backend_ready", false) == true
+    and map_get(sec_rep, "windows_physical_verification_pending", true) == false
+    and map_get(sec_rep, "global_handle_backend_complete", false) == true;
 check(
-    "Honest Security Gate Preserved (windows_physical_verification_pending remains fail-closed)",
-    is_map(sec_rep) and map_get(sec_rep, "windows_physical_verification_pending", false) == true,
+    "Physical Windows DirFS Gate Verified (live Win2025=ready, fake emulated=fail-closed)",
+    fake_rejected and real_win_ok,
     json_stringify(sec_rep)
 );
 

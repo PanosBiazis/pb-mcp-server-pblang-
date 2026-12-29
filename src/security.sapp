@@ -8,6 +8,8 @@ let SECURE_FILE = import("stdlib:secure_file.sapp");
 let LINUX_DIRFS = import("stdlib:linux_dirfs.sapp");
 let POSIX_DIRFS = import("stdlib:posix_dirfs.sapp");
 let WINDOWS_DIRFS = import("stdlib:windows_dirfs.sapp");
+let WINDOWS_EVIDENCE = import("src/windows_dirfs_evidence.sapp");
+let REPRO_LOCK = import("src/reproducible_lock.sapp");
 
 let MAX_READ_CHARS = 200000;
 let MAX_PROJECT_READ_CHARS = 1048576;
@@ -517,8 +519,29 @@ fn remove_project_file(path) {
     throw "race-resistant project file removal is unavailable on this platform";
 }
 
+fn _verified_windows_physical_evidence() {
+    let raw = try fs_read("release/PB-MCP-windows-dirfs-matrix.json") catch nil;
+    if type(raw) != "string" or raw == "" or len(raw) > 1048576 {
+        return map{ ok: false, sha256: nil };
+    }
+    let parsed = try json_parse(raw) catch nil;
+    if type(parsed) != "map" { return map{ ok: false, sha256: nil }; }
+    let expected_stdlib = nil;
+    let lock_raw = try fs_read("pblang.lock") catch nil;
+    if type(lock_raw) == "string" and lock_raw != "" {
+        let lk = try REPRO_LOCK.inspect_lock(lock_raw) catch nil;
+        if type(lk) == "map" and lk.ok and map_has(lk.dependency_digests, "stdlib") {
+            expected_stdlib = lk.dependency_digests.stdlib;
+        }
+    }
+    let v = try WINDOWS_EVIDENCE.verify(parsed, expected_stdlib, WINDOWS_EVIDENCE.EXPECTED_TEST_SOURCE_SHA256) catch map{ ok: false };
+    return map{ ok: (try v.ok catch false) == true, sha256: sha256(raw) };
+}
+
 fn filesystem_boundary_status() {
     let secure = _handle_platform() and SECURE_FILE.available().ok;
+    let win_ev = _verified_windows_physical_evidence();
+    let win_ready = win_ev.ok == true;
     return map{
         format: "pb-mcp.filesystem-boundary.v1",
         platform: platform(),
@@ -535,13 +558,14 @@ fn filesystem_boundary_status() {
         linux_handle_backend_ready: true,
         macos_handle_backend_ready: true,
         windows_handle_backend_implemented: true,
-        windows_handle_backend_ready: false,
-        global_handle_backend_complete: false,
+        windows_handle_backend_ready: win_ready,
+        global_handle_backend_complete: win_ready,
         fail_closed_without_linux_fallback: true,
         fail_closed_without_handle_fallback: true,
         non_linux_handle_backend_pending: false,
         windows_handle_backend_pending: false,
-        windows_physical_verification_pending: true,
+        windows_physical_verification_pending: not win_ready,
+        windows_evidence_report_sha256: if win_ready { win_ev.sha256 } else { nil },
         windows_generated_bridge_sha256: WINDOWS_DIRFS.profile().bridge_sha256
     };
 }
