@@ -21,7 +21,7 @@ let init = PROTO.handle(map{ jsonrpc: "2.0", id: 1, method: "initialize", params
 check(init.result.serverInfo.version == "0.52.0", "01_offline_server_version_0_52_0");
 
 let lst = PROTO.handle(map{ jsonrpc: "2.0", id: 2, method: "tools/list", params: map{} });
-check(len(lst.result.tools) == 258, "02_offline_catalog_exposes_all_258_tools");
+check(len(lst.result.tools) == 260, "02_offline_catalog_exposes_all_260_tools");
 
 fn call_tool(name, spec_str) {
     return PROTO.handle(map{ jsonrpc: "2.0", id: 9, method: "tools/call", params: map{ name: name, arguments: map{ spec_json: spec_str } } });
@@ -219,6 +219,15 @@ check((not r_fix_ok.result.isError) and r_fix_ok.result.structuredContent.sovere
 let r_arch = call_tool("noo_sovereign_architecture_audit", "{\"architectures\":[{\"arch\":\"x86_64\",\"pure_pblang_compiler_aot\":true,\"zero_libc_static_seed_elf\":true,\"immutable_ab_golden_slots\":true,\"zero_python_c_runtime_glue\":false,\"ring0_baremetal_kernel_ready\":true,\"zero_closed_hw_blobs\":false,\"zero_cloud_telemetry\":true,\"ui_qa_v3_verified\":true},{\"arch\":\"arm64\",\"pure_pblang_compiler_aot\":true,\"zero_libc_static_seed_elf\":false,\"immutable_ab_golden_slots\":false,\"zero_python_c_runtime_glue\":true,\"ring0_baremetal_kernel_ready\":false,\"zero_closed_hw_blobs\":false,\"zero_cloud_telemetry\":true,\"ui_qa_v3_verified\":true}]}");
 check((not r_arch.result.isError) and r_arch.result.structuredContent.ok and r_arch.result.structuredContent.architectures_audited == 2 and len(r_arch.result.structuredContent.critical_spof_or_glue_gaps) >= 3, "59_sovereign_architecture_spof_scanner_v3_detects_real_multi_arch_gaps_ok");
 
-println("PB_MCP_V062_SOVEREIGN_SUITE_PASSED=" + str(passed) + "/" + str(passed + failed));
-if failed > 0 { throw "PB_MCP_V062_SOVEREIGN_SUITE_FAILED"; }
-println("PB_MCP_V062_SOVEREIGN_SUITE_100PCT_PASS");
+// v0.63.0 UI Vision & Interactive Control v4.0 (60..61)
+let r_tz_ok = call_tool("noo_ui_touch_scope_zorder_auditor", "{\"modal_or_app_open\":true,\"forgive_slop_px\":10,\"min_touch_px\":48,\"hitboxes\":[{\"id\":\"bar\",\"kind\":\"barrier\",\"z_layer\":1,\"x\":0,\"y\":0,\"w\":720,\"h\":1600},{\"id\":\"b1\",\"kind\":\"button\",\"z_layer\":1,\"x\":20,\"y\":20,\"w\":110,\"h\":56},{\"id\":\"b2\",\"kind\":\"button\",\"z_layer\":1,\"x\":200,\"y\":20,\"w\":110,\"h\":56}]}");
+let r_tz_bad = call_tool("noo_ui_touch_scope_zorder_auditor", "{\"modal_or_app_open\":true,\"forgive_slop_px\":18,\"min_touch_px\":48,\"hitboxes\":[{\"id\":\"b1\",\"kind\":\"button\",\"z_layer\":0,\"x\":20,\"y\":20,\"w\":32,\"h\":32},{\"id\":\"b2\",\"kind\":\"button\",\"z_layer\":0,\"x\":56,\"y\":20,\"w\":32,\"h\":32}]}");
+check((not r_tz_ok.result.isError) and r_tz_ok.result.structuredContent.verdict == "CRISP_ZERO_BLEED_TOUCH" and r_tz_bad.result.structuredContent.verdict == "TOUCH_SCOPE_DEFECTS_FOUND" and len(r_tz_bad.result.structuredContent.bleed_through_risks) == 2 and len(r_tz_bad.result.structuredContent.slop_collisions) == 1, "60_ui_touch_scope_zorder_auditor_v4_catches_bleed_and_slop_ok");
+
+let r_ic_ok = call_tool("noo_ui_semantic_intent_controller", "{\"goal_intent\":\"open settings\",\"explicit_destructive_approval\":false,\"elements\":[{\"id\":\"btn_set\",\"role\":\"button\",\"text\":\"Settings\",\"x\":40,\"y\":60,\"w\":120,\"h\":52},{\"id\":\"btn_del\",\"role\":\"button\",\"text\":\"Factory Reset\",\"x\":40,\"y\":140,\"w\":140,\"h\":52}]}");
+let r_ic_blk = call_tool("noo_ui_semantic_intent_controller", "{\"goal_intent\":\"factory reset\",\"explicit_destructive_approval\":false,\"elements\":[{\"id\":\"btn_del\",\"role\":\"button\",\"text\":\"Factory Reset\",\"x\":40,\"y\":140,\"w\":140,\"h\":52}]}");
+check((not r_ic_ok.result.isError) and r_ic_ok.result.structuredContent.plan_safe_to_execute and len(r_ic_ok.result.structuredContent.action_plan) == 1 and (not r_ic_blk.result.structuredContent.plan_safe_to_execute) and len(r_ic_blk.result.structuredContent.blocked_actions) == 1, "61_ui_semantic_intent_controller_v4_safe_plan_and_destructive_gate_ok");
+
+println("PB_MCP_V063_SOVEREIGN_SUITE_PASSED=" + str(passed) + "/" + str(passed + failed));
+if failed > 0 { throw "PB_MCP_V063_SOVEREIGN_SUITE_FAILED"; }
+println("PB_MCP_V063_SOVEREIGN_SUITE_100PCT_PASS");
