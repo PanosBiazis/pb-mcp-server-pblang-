@@ -60,6 +60,9 @@ let KEEPER = import("stdlib:ai/noo_lyapunov_checkpoint_keeper.sapp");
 let UIQA = import("stdlib:ui/sovereign_ui_vision_temporal_qa.sapp");
 let ZSPOF = import("stdlib:core/sovereign_zero_spof_resilience.sapp");
 let RADIO = import("stdlib:hardware/sovereign_radio_sat_sensor_fabric.sapp");
+let OWN = import("stdlib:compiler/sovereign_ownership_defer_verifier.sapp");
+let SIM = import("stdlib:compiler/sovereign_strict_int_mem_asm.sapp");
+let LNK = import("stdlib:native/sovereign_unified_native_linker.sapp");
 
 let MAX_BYTES = 131072;
 
@@ -1129,6 +1132,54 @@ fn _handle_broadcast_radio_tv(doc) {
     return RADIO.broadcast_radio_tv_world_engine(doc);
 }
 
+fn _handle_pblang_ownership_defer(doc) {
+    return OWN.verify_ownership_and_defer(doc);
+}
+
+fn _handle_pblang_strict_int_mem_asm(doc) {
+    let op = str_lower(str(_opt(doc, "op", "all")));
+    if op == "strict_int" { return SIM.verify_strict_integers(doc); }
+    if op == "mem_modes" { return SIM.verify_function_memory_modes(doc); }
+    if op == "asm" { return SIM.asm_verify_and_encode(doc); }
+    let r_int = SIM.verify_strict_integers(doc);
+    let r_mem = SIM.verify_function_memory_modes(doc);
+    let r_asm = if map_has(doc, "instructions") { SIM.asm_verify_and_encode(doc) } else { map{ ok: true, skipped: true } };
+    return map{
+        ok: r_int.ok and r_mem.ok and r_asm.ok,
+        version: SIM.STRICT_INT_MEM_ASM_VERSION,
+        strict_integers: r_int,
+        memory_modes: r_mem,
+        checked_asm: r_asm
+    };
+}
+
+fn _handle_pblang_unified_native_linker(doc) {
+    let op = str_lower(str(_opt(doc, "op", "all_8_targets")));
+    if op == "optimize" { return LNK.hir_to_lir_optimize(doc); }
+    if op == "regalloc" { return LNK.linear_scan_allocate(doc); }
+    if op == "link" {
+        let res = LNK.link_emit_executable(doc);
+        if not res.ok { return res; }
+        let want_bytes = _opt(doc, "include_bytes", false) == true;
+        let out = map{
+            ok: res.ok,
+            version: res.version,
+            target: res.target,
+            format: res.format,
+            strict_wx_zero_rwx: res.strict_wx_zero_rwx,
+            zero_external_toolchain: res.zero_external_toolchain,
+            binary_bytes_len: res.binary_bytes_len,
+            isa_verified: res.isa_verified,
+            pruned_unreachable_privates: res.pruned_unreachable_privates,
+            constant_folded_ops: res.constant_folded_ops,
+            audit_receipt_sha256: res.audit_receipt_sha256
+        };
+        if want_bytes { out.binary_bytes = res.binary_bytes; }
+        return out;
+    }
+    return LNK.link_build_all_8_targets(to_int(_opt(doc, "exit_code", 42)));
+}
+
 fn _handle_radio_wifi_bt_cell(doc) {
     let op = str_lower(str(_opt(doc, "op", "wifi")));
     if op == "bluetooth" or op == "bt" { return RADIO.bluetooth_security_and_pairing_guard(doc); }
@@ -1219,6 +1270,9 @@ fn call_noo_sovereign(tool, args) {
     if tool == "noo_ui_spatial_topology_map" { return _handle_ui_spatial_topology_map(_parse_spec(args, tool)); }
     if tool == "noo_ui_visual_memory_cache" { return _handle_ui_visual_memory_cache(_parse_spec(args, tool)); }
     if tool == "noo_sovereign_broadcast_radio_tv" { return _handle_broadcast_radio_tv(_parse_spec(args, tool)); }
+    if tool == "pblang_ownership_defer_verify" { return _handle_pblang_ownership_defer(_parse_spec(args, tool)); }
+    if tool == "pblang_strict_int_mem_asm_verify" { return _handle_pblang_strict_int_mem_asm(_parse_spec(args, tool)); }
+    if tool == "pblang_unified_native_linker_build" { return _handle_pblang_unified_native_linker(_parse_spec(args, tool)); }
     return nil;
 }
 
@@ -1285,7 +1339,10 @@ fn implemented_tools() {
         "noo_ui_semantic_macro_compiler",
         "noo_ui_spatial_topology_map",
         "noo_ui_visual_memory_cache",
-        "noo_sovereign_broadcast_radio_tv"
+        "noo_sovereign_broadcast_radio_tv",
+        "pblang_ownership_defer_verify",
+        "pblang_strict_int_mem_asm_verify",
+        "pblang_unified_native_linker_build"
     ];
 }
 
@@ -1505,7 +1562,16 @@ fn catalog_entries() {
             "JSON object with surface_id, prev_fingerprint_sha256, elements, optional prev_elements, ram_mb_history, and latency_ms_history."),
         _entry("noo_sovereign_broadcast_radio_tv", "hardware-radios",
             "100% Pure-PBLang Global Sovereign Radio (FM/AM/SW/DAB+/Internet) & Live TV (DVB-T2/ATSC/ISDB-T/Internet) Engine: receive-only 0mW-TX OTA tuners (/dev/fm, USB SDR/Si473x, USB DVB-T2 compatible with Zero-RF Shield) + multi-transport worldwide streaming (Ethernet/USB-RNDIS/Wi-Fi/Cellular/BT-PAN/Sat) + Anti-SSRF/Zero-Tracker/Zero-DRM M3U/HLS parser & curated world FTA catalog (mul=0).",
-            "JSON object with op (tune|catalog|parse_m3u), mode, region_band, freq_khz, zero_rf_shield, available_transports, hw flags, stream_url, or m3u_text.")
+            "JSON object with op (tune|catalog|parse_m3u), mode, region_band, freq_khz, zero_rf_shield, available_transports, hw flags, stream_url, or m3u_text."),
+        _entry("pblang_ownership_defer_verify", "compiler-safety",
+            "100% Pure-PBLang Opt-In Compile-Time Affine Ownership, Exclusive/Shared Borrow-Checker, Deterministic 0-GC LIFO Destructor Planner & Strict defer Escape Verifier (//@ownership, move, &x, &mut x, release_borrow; 100% backwards-compatible passthrough for existing .sapp).",
+            "JSON object with source (PBLang code string) and optional strict_mode (bool)."),
+        _entry("pblang_strict_int_mem_asm_verify", "compiler-safety",
+            "100% Pure-PBLang Opt-In Strict Integer Safety (//@strict_int: zero implicit signed/unsigned mix, zero implicit narrowing, shift-width & div0 guards), Per-Function Memory Modes (//@nogc, //@arena, //@gc call-graph isolation) & Checked Multi-ISA Inline Assembler (x86_64/ARM64/MIPS32 with Ring-0 gate and ABI callee-saved clobber guard, 0 external assembler).",
+            "JSON object with op (strict_int|mem_modes|asm|all), source, and/or arch (x86_64|arm64|mips32), allow_ring0 (bool), declared_clobbers, instructions array."),
+        _entry("pblang_unified_native_linker_build", "native-compiler",
+            "100% Pure-PBLang Zero-Dependency Bounded HIR->LIR->DCE Optimizer, Linear-Scan Register Allocator & Strict-W^X 8-Target Native Executable Linker (Linux/FreeBSD ELF64, Windows PE32+, macOS Mach-O 64 x x86_64/AArch64; complements stage4_ssa_native_opt, aot_full_bundler & aot_unboxed_native with 0 external toolchain).",
+            "JSON object with op (optimize|regalloc|link|all_8_targets), entry, functions, arch, max_regs, intervals, os (linux|freebsd|windows|macos), exit_code, and optional include_bytes (bool).")
     ];
 }
 

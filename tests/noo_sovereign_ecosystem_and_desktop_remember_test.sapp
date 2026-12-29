@@ -21,7 +21,7 @@ let init = PROTO.handle(map{ jsonrpc: "2.0", id: 1, method: "initialize", params
 check(init.result.serverInfo.version == "0.52.0", "01_offline_server_version_0_52_0");
 
 let lst = PROTO.handle(map{ jsonrpc: "2.0", id: 2, method: "tools/list", params: map{} });
-check(len(lst.result.tools) == 270, "02_offline_catalog_exposes_all_270_tools");
+check(len(lst.result.tools) == 273, "02_offline_catalog_exposes_all_273_tools");
 
 fn call_tool(name, spec_str) {
     return PROTO.handle(map{ jsonrpc: "2.0", id: 9, method: "tools/call", params: map{ name: name, arguments: map{ spec_json: spec_str } } });
@@ -268,6 +268,19 @@ let r_br_tv = call_tool("noo_sovereign_broadcast_radio_tv", "{\"op\":\"tune\",\"
 let r_br_m3u = call_tool("noo_sovereign_broadcast_radio_tv", "{\"op\":\"parse_m3u\",\"require_tls\":true,\"m3u_text\":\"#EXTM3U\\n#EXTINF:-1,ERT1\\nhttps://ertflix.ert.gr/live/ert1.m3u8\\n#EXTINF:-1,Bad\\nhttp://127.0.0.1/secret\\n\"}");
 check((not r_br_fm.result.isError) and r_br_fm.result.structuredContent.tune_ready and r_br_fm.result.structuredContent.tx_power_mw == 0 and r_br_tv.result.structuredContent.selected_internet_transport == "wifi" and r_br_m3u.result.structuredContent.accepted_count == 1 and r_br_m3u.result.structuredContent.blocked_count == 1, "71_sovereign_broadcast_radio_tv_fm_world_tv_antissrf_ok");
 
-println("PB_MCP_V066_SOVEREIGN_SUITE_PASSED=" + str(passed) + "/" + str(passed + failed));
-if failed > 0 { throw "PB_MCP_V066_SOVEREIGN_SUITE_FAILED"; }
-println("PB_MCP_V066_SOVEREIGN_SUITE_100PCT_PASS");
+// v0.67.0 Compiler Safety & Zero-Dep 8-Target Native Linker (72..74)
+let r_own_ok = call_tool("pblang_ownership_defer_verify", "{\"source\":\"//@ownership\\nfn f() {\\n  let h: File = open_f();\\n  defer close_f(&h);\\n  let b: Buffer = alloc_b();\\n  let d = move(b);\\n}\\n\"}");
+let r_own_bad = call_tool("pblang_ownership_defer_verify", "{\"source\":\"//@ownership\\nfn g() {\\n  let a: Buffer = alloc_b();\\n  let b = move(a);\\n  let c = a;\\n}\\n\"}");
+check((not r_own_ok.result.isError) and r_own_ok.result.structuredContent.ok and r_own_ok.result.structuredContent.zero_gc_destructor_verified and (not r_own_bad.result.structuredContent.ok) and r_own_bad.result.structuredContent.errors_count >= 1, "72_pblang_ownership_defer_verify_0gc_and_uam_caught_ok");
+
+let r_sim_ok = call_tool("pblang_strict_int_mem_asm_verify", "{\"op\":\"all\",\"source\":\"//@strict_int\\n//@nogc\\nfn k(a: i32, b: i32) {\\n  let s: i64 = a + b;\\n  let n: i32 = s as i32;\\n}\\n\",\"arch\":\"x86_64\",\"instructions\":[\"mov eax 42\",\"ret\"]}");
+let r_sim_bad = call_tool("pblang_strict_int_mem_asm_verify", "{\"op\":\"asm\",\"arch\":\"x86_64\",\"allow_ring0\":false,\"instructions\":[\"hlt\",\"mov rbx 1\"]}");
+check((not r_sim_ok.result.isError) and r_sim_ok.result.structuredContent.ok and r_sim_ok.result.structuredContent.checked_asm.machine_bytes_len == 6 and (not r_sim_bad.result.structuredContent.ok) and r_sim_bad.result.structuredContent.errors_count >= 2, "73_pblang_strict_int_mem_asm_verify_nogc_and_ring0_abi_guard_ok");
+
+let r_lnk8 = call_tool("pblang_unified_native_linker_build", "{\"op\":\"all_8_targets\",\"exit_code\":42}");
+let r_lnkx = call_tool("pblang_unified_native_linker_build", "{\"op\":\"link\",\"os\":\"linux\",\"arch\":\"x86_64\",\"exit_code\":42}");
+check((not r_lnk8.result.isError) and r_lnk8.result.structuredContent.ok and r_lnk8.result.structuredContent.targets_built == 8 and r_lnk8.result.structuredContent.zero_external_toolchain and r_lnkx.result.structuredContent.ok and r_lnkx.result.structuredContent.isa_verified and r_lnkx.result.structuredContent.strict_wx_zero_rwx, "74_pblang_unified_native_linker_build_8_targets_strict_wx_ok");
+
+println("PB_MCP_V067_SOVEREIGN_SUITE_PASSED=" + str(passed) + "/" + str(passed + failed));
+if failed > 0 { throw "PB_MCP_V067_SOVEREIGN_SUITE_FAILED"; }
+println("PB_MCP_V067_SOVEREIGN_SUITE_100PCT_PASS");
