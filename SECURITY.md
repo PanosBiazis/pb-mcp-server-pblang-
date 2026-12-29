@@ -9,7 +9,7 @@
 
 ## Reporting a Vulnerability
 
-Please report suspected security or privacy vulnerabilities privately via [GitHub Security Advisories](https://github.com/PanosBiazis/pb-mcp-server-pblang-/security/advisories/new) rather than opening a public issue.
+Please report suspected security or privacy vulnerabilities privately via [GitHub Security Advisories](https://github.com/PanosBiazis/pbmcp/security/advisories/new) rather than opening a public issue.
 
 When submitting a report, please include:
 - A clear description of the issue and affected `.sapp` module(s) or command(s)

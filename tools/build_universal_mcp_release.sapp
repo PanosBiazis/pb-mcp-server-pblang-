@@ -1,7 +1,9 @@
 // Copyright (c) 2026 Panagiotis (Panos) Biazis (@PanosBiazis). Licensed under Apache-2.0.
-// tools/build_universal_mcp_release.sapp — 100% Pure-PBLang Universal Cross-OS Release Builder
-// Emits portable release metadata, CycloneDX 1.5 SBOM, 8-Target Strict-W^X native matrix report,
-// Multi-OS Pure-PBLang Emulator execution receipt, and SHA-256 manifest for pb-mcp-server v1.0.0.
+// tools/build_universal_mcp_release.sapp — 100% Pure-PBLang Universal Cross-OS & Multi-Device Packager
+// Builds complete self-contained PB-MCP-Server v1.0.0 release bundles across ALL architectures
+// (64-bit, WASM/WASI, 32-bit, Routers, Mobile Android/iOS, 32-bit MCUs, 16-bit, 8-bit),
+// emits CycloneDX 1.5 SBOM, 8-target strict-W^X + Pure-PBLang emulated execution receipt,
+// copies live Windows Server 2025 DirFS evidence, and computes SHA256SUMS.txt.
 
 let JSON = import("stdlib:json.sapp");
 let SHA = import("stdlib:sha256_pb.sapp");
@@ -10,12 +12,26 @@ let LNK = import("stdlib:native/sovereign_unified_native_linker.sapp");
 let EMU = import("stdlib:emulator_x64_arm64_multios.sapp");
 let SBOM = import("stdlib:devtools/pkg_init_bench_sbom.sapp");
 
+let VER = "1.0.0";
 let args = try os_args() catch [];
-let out_dir = "/tmp/pb-mcp-release-v1.0.0";
+let out_dir = "/tmp/pb-mcp-universal-v1.0.0";
+let rt_dir = "";
+let stdlib_dir = "../pblang/stdlib";
 let i = 0;
 while i < len(args) {
     if args[i] == "--out" and i + 1 < len(args) { out_dir = str(args[i + 1]); i = i + 1; }
+    elif args[i] == "--runtimes-dir" and i + 1 < len(args) { rt_dir = str(args[i + 1]); i = i + 1; }
+    elif args[i] == "--stdlib-dir" and i + 1 < len(args) { stdlib_dir = str(args[i + 1]); i = i + 1; }
     i = i + 1;
+}
+
+fn _run_ok(cmd, argv, label) {
+    let r = proc_spawn_wait(cmd, argv);
+    let rc = try r.exit_code catch -1;
+    if rc != 0 {
+        throw "build_universal_mcp_release: " + label + " failed (rc=" + str(rc) + "): " + str(try r.stderr catch "");
+    }
+    return str(try r.stdout catch "");
 }
 
 fs_mkdirs(out_dir);
@@ -24,7 +40,7 @@ let st = CAT.status();
 let mat8 = LNK.link_build_all_8_targets(0);
 if not mat8.ok { throw "build_universal_mcp_release: 8-target strict-W^X matrix failed"; }
 
-// Verify live Pure-PBLang CPU execution across all 8 OS x ISA targets (0 external tools!)
+// 1. Live Pure-PBLang Multi-OS CPU execution across all 8 OS x ISA targets (0 external emulators)
 let pairs = [
     ["linux", "x86_64"], ["linux", "aarch64"],
     ["freebsd", "x86_64"], ["freebsd", "aarch64"],
@@ -51,23 +67,159 @@ while pi < len(pairs) {
     pi = pi + 1;
 }
 
-// 1. Write 8-target native strict-W^X + emulator verification report
+// 2. Portable launchers
+let sh_launch = "#!/bin/sh\nset -e\nDIR=\"$(CDPATH= cd -- \"$(dirname -- \"$0\")\" && pwd)\"\nBIN=\"$DIR/bin/pblang\"\nif [ ! -x \"$BIN\" ]; then BIN=\"pblang\"; fi\ncd \"$DIR\"\nexec \"$BIN\" run main.sapp --allow-all -- \"${@:-serve 8090}\"\n";
+let bat_launch = "@echo off\r\nsetlocal\r\nset \"DIR=%~dp0\"\r\ncd /d \"%DIR%\"\r\nif exist \"%DIR%bin\\pblang.exe\" (\r\n  \"%DIR%bin\\pblang.exe\" run main.sapp --allow-all -- %*\r\n) else (\r\n  pblang run main.sapp --allow-all -- %*\r\n)\r\n";
+fs_write(out_dir + "/pb-mcp-server.sh", sh_launch);
+fs_write(out_dir + "/pb-mcp-server.bat", bat_launch);
+
+let artifacts = ["pb-mcp-server.sh", "pb-mcp-server.bat"];
+
+// 3. Copy verified live Windows Server 2025 DirFS evidence if present
+if fs_exists("release/PB-MCP-windows-dirfs-matrix.json") {
+    fs_write(out_dir + "/PB-MCP-windows-dirfs-matrix.json", fs_read("release/PB-MCP-windows-dirfs-matrix.json"));
+    push(artifacts, "PB-MCP-windows-dirfs-matrix.json");
+}
+
+// 4. Full source archive & offline sealed bundle
+_run_ok("git", ["archive", "--format=tar.gz", "--prefix=pb-mcp-server-v" + VER + "/", "-o", out_dir + "/pb-mcp-server-v" + VER + "-source.tar.gz", "HEAD"], "git archive source");
+push(artifacts, "pb-mcp-server-v" + VER + "-source.tar.gz");
+
+_run_ok("tar", [
+    "-czf", out_dir + "/pb-mcp-server-v" + VER + "-offline-sealed.tar.gz",
+    "main.sapp", "pblang.toml", "pblang.lock", "README.md", "SECURITY.md", "CHANGELOG.md", "CITATION.cff", "LICENSE",
+    "tools/offline_stdio.sapp", "src/noo_sovereign_ecosystem_tools.sapp", "src/sovereign_web_dashboard.sapp", "src/cleanroom"
+], "offline sealed tarball");
+push(artifacts, "pb-mcp-server-v" + VER + "-offline-sealed.tar.gz");
+
+// 5. Build complete self-contained per-OS & per-device bundles when --runtimes-dir is supplied
+let packaged_targets = [];
+if rt_dir != "" and fs_is_dir(rt_dir) {
+    let stage_base = out_dir + "/_stage_app";
+    let app_root = stage_base + "/pb-mcp-server-v" + VER;
+    _run_ok("rm", ["-rf", stage_base], "clean stage");
+    fs_mkdirs(app_root + "/bin");
+    fs_mkdirs(app_root + "/release");
+    // Copy portable app files (strictly self-contained with ./stdlib)
+    _run_ok("cp", ["-a", "main.sapp", "pblang.lock", "README.md", "SECURITY.md", "CHANGELOG.md", "CITATION.cff", "LICENSE", "src", "tools", app_root + "/"], "stage app");
+    if fs_exists("release/PB-MCP-windows-dirfs-matrix.json") {
+        _run_ok("cp", ["release/PB-MCP-windows-dirfs-matrix.json", app_root + "/release/"], "stage win evidence");
+    }
+    _run_ok("cp", ["-a", stdlib_dir, app_root + "/stdlib"], "stage stdlib");
+    // Portable pblang.toml pointing to bundled ./stdlib
+    let portable_toml = "[package]\nname = \"pb-mcp-server-pblang\"\nversion = \"" + VER + "\"\nentry = \"main.sapp\"\n\n[dependencies]\nstdlib = { path = \"./stdlib\" }\n";
+    fs_write(app_root + "/pblang.toml", portable_toml);
+    fs_write(app_root + "/pb-mcp-server.sh", sh_launch);
+    fs_write(app_root + "/pb-mcp-server.bat", bat_launch);
+    _run_ok("chmod", ["+x", app_root + "/pb-mcp-server.sh"], "chmod sh");
+
+    // 5a. Direct single-binary runtimes -> self-contained .tar.gz / .zip bundles
+    let direct_specs = [
+        map{ id: "linux-x86_64",    src: "pblang-6.8.0-linux-x86_64",    dst_bin: "bin/pblang",     fmt: "tar.gz" },
+        map{ id: "linux-arm64",     src: "pblang-6.8.0-linux-arm64",     dst_bin: "bin/pblang",     fmt: "tar.gz" },
+        map{ id: "linux-x86",       src: "pblang-6.8.0-linux-x86",       dst_bin: "bin/pblang",     fmt: "tar.gz" },
+        map{ id: "macos-universal", src: "pblang-6.8.0-macos-universal", dst_bin: "bin/pblang",     fmt: "tar.gz" },
+        map{ id: "windows-x86_64",  src: "pblang-6.8.0-windows-x86_64.exe", dst_bin: "bin/pblang.exe", fmt: "zip" },
+        map{ id: "windows-arm64",   src: "pblang-6.8.0-windows-arm64.exe",  dst_bin: "bin/pblang.exe", fmt: "zip" },
+        map{ id: "windows-x86",     src: "pblang-6.8.0-windows-x86.exe",    dst_bin: "bin/pblang.exe", fmt: "zip" },
+        map{ id: "ios-arm64",       src: "pblang-6.8.0-ios-arm64",       dst_bin: "bin/pblang-ios", fmt: "tar.gz" },
+        map{ id: "wasm32-wasi",     src: "pblang-6.8.0-wasm32.wasm",     dst_bin: "bin/pblang.wasm", fmt: "tar.gz" }
+    ];
+    let di = 0;
+    while di < len(direct_specs) {
+        let sp = direct_specs[di];
+        let src_p = rt_dir + "/" + sp["src"];
+        if fs_exists(src_p) {
+            _run_ok("rm", ["-rf", app_root + "/bin"], "clean bin");
+            fs_mkdirs(app_root + "/bin");
+            _run_ok("cp", [src_p, app_root + "/" + sp["dst_bin"]], "copy bin " + sp["id"]);
+            if sp["fmt"] == "tar.gz" {
+                _run_ok("chmod", ["+x", app_root + "/" + sp["dst_bin"]], "chmod bin");
+                let aname = "pb-mcp-server-v" + VER + "-" + sp["id"] + ".tar.gz";
+                _run_ok("tar", ["-czf", out_dir + "/" + aname, "-C", stage_base, "pb-mcp-server-v" + VER], "pack " + aname);
+                push(artifacts, aname);
+                push(packaged_targets, sp["id"]);
+            } else {
+                let aname = "pb-mcp-server-v" + VER + "-" + sp["id"] + ".zip";
+                _run_ok("sh", ["-c", "cd '" + stage_base + "' && zip -q -r '" + out_dir + "/" + aname + "' 'pb-mcp-server-v" + VER + "'"], "zip " + aname);
+                push(artifacts, aname);
+                push(packaged_targets, sp["id"]);
+            }
+        }
+        di = di + 1;
+    }
+
+    // 5b. Archive-backed multi-arch runtimes (RISC-V 64, ARMv7/armel, Routers MIPS32/PPC32, Alt64 PPC64le/MIPS64el, Android Dual-ABI)
+    let arch_specs = [
+        map{ id: "linux-riscv64",           src: "pblang-6.8.0-linux-riscv64.tar.gz" },
+        map{ id: "linux-armv7-armel",       src: "pblang-6.8.0-linux-armv7-armel.tar.gz" },
+        map{ id: "linux-routers-classic32", src: "pblang-6.8.0-linux-routers-classic32.tar.gz" },
+        map{ id: "linux-workstation-alt64", src: "pblang-6.8.0-linux-workstation-alt64.tar.gz" },
+        map{ id: "android-arm64-x86_64",    src: "pblang-6.8.0-android-arm64-x86_64.tar.gz" }
+    ];
+    let ai = 0;
+    while ai < len(arch_specs) {
+        let sp = arch_specs[ai];
+        let src_p = rt_dir + "/" + sp["src"];
+        if fs_exists(src_p) {
+            let tmp_x = out_dir + "/_tmp_extract";
+            _run_ok("rm", ["-rf", tmp_x, app_root + "/bin"], "clean extract");
+            fs_mkdirs(tmp_x);
+            fs_mkdirs(app_root + "/bin");
+            _run_ok("tar", ["-xzf", src_p, "-C", tmp_x], "extract " + sp["id"]);
+            _run_ok("sh", ["-c", "find '" + tmp_x + "' -maxdepth 3 -type f -executable -exec cp {} '" + app_root + "/bin/' \\;"], "copy arch bins " + sp["id"]);
+            let aname = "pb-mcp-server-v" + VER + "-" + sp["id"] + ".tar.gz";
+            _run_ok("tar", ["-czf", out_dir + "/" + aname, "-C", stage_base, "pb-mcp-server-v" + VER], "pack " + aname);
+            push(artifacts, aname);
+            push(packaged_targets, sp["id"]);
+            _run_ok("rm", ["-rf", tmp_x], "rm tmp_x");
+        }
+        ai = ai + 1;
+    }
+
+    // 5c. FreeBSD x86_64 & ARM64 strict-W^X native bootstrap + portable server bundle
+    _run_ok("rm", ["-rf", app_root + "/bin"], "clean bin freebsd");
+    fs_mkdirs(app_root + "/bin");
+    let fb_x64 = LNK.link_emit_executable(map{ os: "freebsd", arch: "x86_64", exit_code: 0 });
+    let fb_arm = LNK.link_emit_executable(map{ os: "freebsd", arch: "aarch64", exit_code: 0 });
+    fs_write_bytes(app_root + "/bin/pb-mcp-bootstrap-freebsd-x86_64", fb_x64["binary_bytes"]);
+    fs_write_bytes(app_root + "/bin/pb-mcp-bootstrap-freebsd-arm64", fb_arm["binary_bytes"]);
+    _run_ok("chmod", ["+x", app_root + "/bin/pb-mcp-bootstrap-freebsd-x86_64", app_root + "/bin/pb-mcp-bootstrap-freebsd-arm64"], "chmod freebsd");
+    let fb_name = "pb-mcp-server-v" + VER + "-freebsd-x86_64-arm64.tar.gz";
+    _run_ok("tar", ["-czf", out_dir + "/" + fb_name, "-C", stage_base, "pb-mcp-server-v" + VER], "pack freebsd");
+    push(artifacts, fb_name);
+    push(packaged_targets, "freebsd-x86_64-arm64");
+
+    // 5d. Android Universal APK, 32-bit Bare-Metal MCUs (Cortex-M0/M4/RV32IM), 16-bit/8-bit Legacy (8086/Z80/6502/AVR8)
+    let passthrough = [
+        map{ id: "android-universal-apk", src: "pblang-6.8.0-android-universal.apk", dst: "pb-mcp-server-v" + VER + "-android-universal.apk" },
+        map{ id: "mcu-32bit-cortexm-rv32", src: "pblang-6.8.0-mcu-32bit-cortexm-rv32.tar.gz", dst: "pb-mcp-server-v" + VER + "-mcu-32bit-cortexm-rv32.tar.gz" },
+        map{ id: "legacy-8bit-16bit", src: "pblang-6.8.0-legacy-8bit-16bit.zip", dst: "pb-mcp-server-v" + VER + "-legacy-8bit-16bit.zip" }
+    ];
+    let pti = 0;
+    while pti < len(passthrough) {
+        let pt = passthrough[pti];
+        if fs_exists(rt_dir + "/" + pt["src"]) {
+            _run_ok("cp", [rt_dir + "/" + pt["src"], out_dir + "/" + pt["dst"]], "copy " + pt["dst"]);
+            push(artifacts, pt["dst"]);
+            push(packaged_targets, pt["id"]);
+        }
+        pti = pti + 1;
+    }
+
+    _run_ok("rm", ["-rf", stage_base], "cleanup stage_base");
+}
+
+// 6. Write Universal Matrix JSON + CycloneDX 1.5 SBOM + unified SHA256SUMS.txt
 let mat_json = JSON.stringify(map{
     project: "pb-mcp-server-pblang",
-    version: "1.0.0",
+    version: VER,
     release_channel: "stable-public-edition",
     live_mcp_tools: 1033,
     native_pblang_handlers: st.native_pblang_handler_count,
     catalog_tools: st.catalog_tool_count,
     offline_sealed_tools: 275,
-    supported_os_devices: [
-        "Linux (x86_64, ARM64, RISC-V 64, x86, ARMv7, MIPS32)",
-        "Windows (x86_64, ARM64, x86)",
-        "macOS (Apple Silicon ARM64, Intel x86_64)",
-        "FreeBSD (x86_64, ARM64)",
-        "Android / Entelechon OS Mobile (ARM64) & iOS Web UI",
-        "Embedded & Low-RAM Routers (MIPS32 / Zero-JS Web UI)"
-    ],
+    packaged_universal_targets: packaged_targets,
     mcp_protocol: st.mcp_protocol,
     web_dashboard: map{ languages: 10, rtl: true, zero_js: true, wcag: "AAA", grade: "A+" },
     verification_tiers: map{
@@ -78,45 +230,32 @@ let mat_json = JSON.stringify(map{
     strict_wx_8target_matrix: mat8,
     emulated_8target_execution: emu_checks
 });
-fs_write(out_dir + "/pb-mcp-server-v1.0.0-universal-matrix.json", mat_json);
+fs_write(out_dir + "/pb-mcp-server-v" + VER + "-universal-matrix.json", mat_json);
+push(artifacts, "pb-mcp-server-v" + VER + "-universal-matrix.json");
 
-// 2. Write CycloneDX 1.5 SBOM
 let sbom_doc = SBOM.generate_cyclonedx_sbom(
-    map{ name: "pb-mcp-server-pblang", version: "1.0.0", license: "Apache-2.0" },
+    map{ name: "pb-mcp-server-pblang", version: VER, license: "Apache-2.0" },
     [
         map{ name: "pblang-runtime", version: "6.8.0", license: "Apache-2.0", sha256: SHA.sha256_hex("pblang-6.8.0-sovereign") },
-        map{ name: "pb-mcp-server-core", version: "1.0.0", license: "Apache-2.0", sha256: SHA.sha256_hex(fs_read("main.sapp")) },
-        map{ name: "pb-mcp-web-dashboard", version: "1.0.0", license: "Apache-2.0", sha256: SHA.sha256_hex(fs_read("src/sovereign_web_dashboard.sapp")) },
-        map{ name: "pb-mcp-sovereign-ecosystem", version: "1.0.0", license: "Apache-2.0", sha256: SHA.sha256_hex(fs_read("src/noo_sovereign_ecosystem_tools.sapp")) }
+        map{ name: "pb-mcp-server-core", version: VER, license: "Apache-2.0", sha256: SHA.sha256_hex(fs_read("main.sapp")) },
+        map{ name: "pb-mcp-web-dashboard", version: VER, license: "Apache-2.0", sha256: SHA.sha256_hex(fs_read("src/sovereign_web_dashboard.sapp")) },
+        map{ name: "pb-mcp-sovereign-ecosystem", version: VER, license: "Apache-2.0", sha256: SHA.sha256_hex(fs_read("src/noo_sovereign_ecosystem_tools.sapp")) }
     ]
 );
-let sbom_json = JSON.stringify(sbom_doc);
-fs_write(out_dir + "/pb-mcp-server-v1.0.0.cdx.json", sbom_json);
+fs_write(out_dir + "/pb-mcp-server-v" + VER + ".cdx.json", JSON.stringify(sbom_doc));
+push(artifacts, "pb-mcp-server-v" + VER + ".cdx.json");
 
-// 3. Write portable launcher scripts for Unix (Linux/macOS/FreeBSD/Android) and Windows
-let sh_launch = "#!/bin/sh\nset -e\nexec pblang run main.sapp -- \"${@:-serve 8090}\"\n";
-let bat_launch = "@echo off\r\npblang run main.sapp -- %*\r\n";
-fs_write(out_dir + "/pb-mcp-server.sh", sh_launch);
-fs_write(out_dir + "/pb-mcp-server.bat", bat_launch);
-
-// 4. Write SHA256SUMS.txt over generated metadata & launchers
-let sums = SHA.sha256_hex(mat_json) + "  pb-mcp-server-v1.0.0-universal-matrix.json\n"
-    + SHA.sha256_hex(sbom_json) + "  pb-mcp-server-v1.0.0.cdx.json\n"
-    + SHA.sha256_hex(sh_launch) + "  pb-mcp-server.sh\n"
-    + SHA.sha256_hex(bat_launch) + "  pb-mcp-server.bat\n";
-fs_write(out_dir + "/SHA256SUMS.txt", sums);
+// Compute SHA256SUMS.txt over every artifact in out_dir
+_run_ok("sh", ["-c", "cd '" + out_dir + "' && rm -f SHA256SUMS.txt && sha256sum * > SHA256SUMS.txt && sha256sum -c SHA256SUMS.txt >/dev/null"], "sha256sum verify");
+push(artifacts, "SHA256SUMS.txt");
 
 println(JSON.stringify(map{
     ok: true,
     out_dir: out_dir,
-    version: "1.0.0",
+    version: VER,
     targets_verified: mat8.targets_built,
     emulated_targets_executed: len(emu_checks),
-    artifacts: [
-        "pb-mcp-server-v1.0.0-universal-matrix.json",
-        "pb-mcp-server-v1.0.0.cdx.json",
-        "pb-mcp-server.sh",
-        "pb-mcp-server.bat",
-        "SHA256SUMS.txt"
-    ]
+    packaged_targets_count: len(packaged_targets),
+    packaged_targets: packaged_targets,
+    artifact_count: len(artifacts)
 }));

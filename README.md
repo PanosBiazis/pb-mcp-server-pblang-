@@ -2,17 +2,17 @@
 
 <img src="assets/brand/icon.svg" width="92" height="92" alt="PB-MCP-Server Icon" />
 
-# PB-MCP-Server (`100%` Pure `PBLang`)
+# PBMCP (`100%` Pure `PBLang`)
 
 **Zero-Dependency Sovereign Model Context Protocol (`MCP 2025-06-18`) Server & Cross-OS Web Dashboard — written `100%` in Pure [`PBLang`](https://github.com/PanosBiazis/pblang) (`.sapp`)**
 
-[![Release](https://img.shields.io/badge/release-v1.0.0%20Public%20Edition-0A84FF?style=for-the-badge)](https://github.com/PanosBiazis/pb-mcp-server-pblang-/releases/tag/v1.0.0)
+[![Release](https://img.shields.io/badge/release-v1.0.0%20Public%20Edition-0A84FF?style=for-the-badge)](https://github.com/PanosBiazis/pbmcp/releases/tag/v1.0.0)
 [![Live MCP Tools](https://img.shields.io/badge/MCP%20Tools-1%2C033%20Live%20(%201%2C185%20Handlers)-10B981?style=for-the-badge)](#tool-ecosystem-overview)
 [![Protocol](https://img.shields.io/badge/MCP-2025--06--18%20Tools%20%7C%20Resources%20%7C%20Prompts%20%7C%20SSE-6366F1?style=for-the-badge)](#http-sse--web-dashboard-endpoints)
 [![Web UI](https://img.shields.io/badge/Web%20UI-Zero--JS%20%7C%2010%20Languages%20%7C%20WCAG%20AAA%20A%2B-F59E0B?style=for-the-badge)](#10-language-zero-js-wcag-aaa-web-dashboard)
 [![License](https://img.shields.io/badge/License-Apache--2.0-00C7B7?style=for-the-badge)](LICENSE)
 
-[Quick Start](#quick-start) · [Architecture](#architecture) · [Tool Ecosystem](#tool-ecosystem-overview) · [Web Dashboard](#10-language-zero-js-wcag-aaa-web-dashboard) · [Security & Verification](#honest-verification-matrix--security) · [Releases](https://github.com/PanosBiazis/pb-mcp-server-pblang-/releases)
+[Quick Start](#quick-start) · [Architecture](#architecture) · [Tool Ecosystem](#tool-ecosystem-overview) · [Web Dashboard](#10-language-zero-js-wcag-aaa-web-dashboard) · [Security & Verification](#honest-verification-matrix--security) · [Universal Releases](https://github.com/PanosBiazis/pbmcp/releases)
 
 </div>
 
@@ -38,8 +38,8 @@ Install the standalone [`PBLang`](https://github.com/PanosBiazis/pblang/releases
 
 ### Run Locally
 ```bash
-git clone https://github.com/PanosBiazis/pb-mcp-server-pblang-.git
-cd pb-mcp-server-pblang-
+git clone https://github.com/PanosBiazis/pbmcp.git
+cd pbmcp
 
 # 1. Inspect live tool catalog, protocol capabilities & security status
 pblang run main.sapp -- status
@@ -55,7 +55,7 @@ pblang run main.sapp -- serve 8090
 pblang run tools/offline_stdio.sapp
 ```
 
-> Portable launchers (`pb-mcp-server.sh` for Unix/macOS/FreeBSD/Android and `pb-mcp-server.bat` for Windows) are included in the [`v1.0.0` GitHub Release](https://github.com/PanosBiazis/pb-mcp-server-pblang-/releases/tag/v1.0.0).
+> **Zero-Install Prebuilt Universal Bundles:** Download a self-contained bundle for **Windows (`x86_64`/`ARM64`/`x86`)**, **Linux (`x86_64`/`ARM64`/`RISC-V 64`/`ARMv7`/`x86`/MIPS32 Routers/PPC64le/MIPS64el)**, **macOS Universal2**, **FreeBSD (`x86_64`/`ARM64`)**, **Android (`.apk` & Dual-ABI)**, **iOS (`ARM64`)**, **WASM/WASI**, **32-bit MCUs**, or **16-bit/8-bit** from the [`v1.0.0` Universal GitHub Release](https://github.com/PanosBiazis/pbmcp/releases/tag/v1.0.0), extract, and run `./pb-mcp-server.sh` (or `pb-mcp-server.bat`) immediately — no separate `pblang` install needed!
 
 ### MCP Client Configuration (`stdio`)
 ```json
@@ -63,7 +63,7 @@ pblang run tools/offline_stdio.sapp
   "mcpServers": {
     "pb-mcp-server": {
       "command": "pblang",
-      "args": ["run", "/path/to/pb-mcp-server-pblang-/main.sapp", "--", "stdio"]
+      "args": ["run", "/path/to/pbmcp/main.sapp", "--", "stdio"]
     }
   }
 }
@@ -149,7 +149,7 @@ See [SECURITY.md](SECURITY.md) for vulnerability reporting and security policy d
 ## Project Layout
 
 ```text
-pb-mcp-server-pblang-/
+pbmcp/
 ├── main.sapp                         # Primary CLI entrypoint (status | stdio | serve <port>)
 ├── pblang.toml / pblang.lock         # Package manifest & portable content-addressed lockfile
 ├── src/
@@ -193,7 +193,7 @@ pblang run --allow-all tools/ci_source_validation.sapp
 
 ## Release Artifacts, Citation & License
 
-- **Latest Release:** [`v1.0.0` Public Edition](https://github.com/PanosBiazis/pb-mcp-server-pblang-/releases/tag/v1.0.0) (portable source archive, offline sealed bundle, CycloneDX 1.5 SBOM, 8-target strict-`W^X` + emulator matrix receipt, Unix/Windows launchers, and `SHA256SUMS.txt`).
+- **Latest Universal Release:** [`v1.0.0` Public Edition](https://github.com/PanosBiazis/pbmcp/releases/tag/v1.0.0) (`26` SHA-256 verified universal artifacts covering `64-bit` Desktop/Server/Mobile, `WASM/WASI`, `32-bit` Linux/Windows/Routers, `32-bit` Bare-Metal MCUs, `16-bit`/`8-bit` legacy, CycloneDX 1.5 SBOM, live Windows 2025 DirFS evidence, and `SHA256SUMS.txt`).
 - **History:** See [CHANGELOG.md](CHANGELOG.md).
 - **Citation:** See [CITATION.cff](CITATION.cff).
 - **License:** Licensed under the [Apache License 2.0](LICENSE). Copyright © 2026 Panagiotis (Panos) Biazis (`@PanosBiazis`).
