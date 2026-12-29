@@ -156,8 +156,8 @@ This project uses named source snapshots so a checkout can be reproduced and com
 
 ## Source snapshot · 2026-10-11
 
-- **Application source base:** [`5fb70bffba2233bf2c9470b7038e97555062520f`](https://github.com/PanosBiazis/pb-mcp-server-pblang-/commit/5fb70bffba2233bf2c9470b7038e97555062520f). The snapshot adds repository navigation and this guide; it does not change application behavior.
-- **Snapshot tag:** [`snapshot-2026-10-11`](https://github.com/PanosBiazis/pb-mcp-server-pblang-/releases/tag/snapshot-2026-10-11). The GitHub release resolves to the exact documentation commit on `main`.
+- **Application source base:** [`5fb70bffba2233bf2c9470b7038e97555062520f`](https://github.com/PanosBiazis/pbmcp/commit/5fb70bffba2233bf2c9470b7038e97555062520f). The snapshot adds repository navigation and this guide; it does not change application behavior.
+- **Snapshot tag:** [`snapshot-2026-10-11`](https://github.com/PanosBiazis/pbmcp/releases/tag/snapshot-2026-10-11). The GitHub release resolves to the exact documentation commit on `main`.
 - **Distribution:** prerelease source snapshot. GitHub provides source archives; no installable binaries or platform packages were built or attached for this snapshot.
 
 ### Start here

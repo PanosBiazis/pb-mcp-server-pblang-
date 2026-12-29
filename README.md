@@ -6,13 +6,14 @@
 
 **Zero-Dependency Sovereign Model Context Protocol (`MCP 2025-06-18`) Server & Cross-OS Web Dashboard — written `100%` in Pure [`PBLang`](https://github.com/PanosBiazis/pblang) (`.sapp`)**
 
-[![Release](https://img.shields.io/badge/release-v1.0.0%20Public%20Edition-0A84FF?style=for-the-badge)](https://github.com/PanosBiazis/pbmcp/releases/tag/v1.0.0)
+[![Release](https://img.shields.io/badge/release-v1.0.0%20Universal%20Edition-0A84FF?style=for-the-badge)](https://github.com/PanosBiazis/pbmcp/releases/tag/v1.0.0)
 [![Live MCP Tools](https://img.shields.io/badge/MCP%20Tools-1%2C033%20Live%20(%201%2C185%20Handlers)-10B981?style=for-the-badge)](#tool-ecosystem-overview)
 [![Protocol](https://img.shields.io/badge/MCP-2025--06--18%20Tools%20%7C%20Resources%20%7C%20Prompts%20%7C%20SSE-6366F1?style=for-the-badge)](#http-sse--web-dashboard-endpoints)
 [![Web UI](https://img.shields.io/badge/Web%20UI-Zero--JS%20%7C%2010%20Languages%20%7C%20WCAG%20AAA%20A%2B-F59E0B?style=for-the-badge)](#10-language-zero-js-wcag-aaa-web-dashboard)
+[![Windows DirFS](https://img.shields.io/badge/Windows%202025%20DirFS-11%2F11%20PASS-16A34A?style=for-the-badge)](#honest-verification-matrix--security)
 [![License](https://img.shields.io/badge/License-Apache--2.0-00C7B7?style=for-the-badge)](LICENSE)
 
-[Quick Start](#quick-start) · [Architecture](#architecture) · [Tool Ecosystem](#tool-ecosystem-overview) · [Web Dashboard](#10-language-zero-js-wcag-aaa-web-dashboard) · [Security & Verification](#honest-verification-matrix--security) · [Universal Releases](https://github.com/PanosBiazis/pbmcp/releases)
+[Quick Start](#quick-start) · [Universal Downloads](#universal-multi-os--multi-device-downloads-v100) · [Architecture](#architecture) · [Tool Ecosystem](#tool-ecosystem-overview) · [Web Dashboard](#10-language-zero-js-wcag-aaa-web-dashboard) · [Security & Verification](#honest-verification-matrix--security) · [Releases](https://github.com/PanosBiazis/pbmcp/releases)
 
 </div>
 
@@ -61,13 +62,29 @@ pblang run tools/offline_stdio.sapp
 ```json
 {
   "mcpServers": {
-    "pb-mcp-server": {
+    "pbmcp": {
       "command": "pblang",
       "args": ["run", "/path/to/pbmcp/main.sapp", "--", "stdio"]
     }
   }
 }
 ```
+
+---
+
+## Universal Multi-OS & Multi-Device Downloads (`v1.0.0`)
+
+Every prebuilt bundle in [`v1.0.0`](https://github.com/PanosBiazis/pbmcp/releases/tag/v1.0.0) (`26` SHA-256 verified artifacts) is **self-contained** — extract and run `./pb-mcp-server.sh` (Unix) or `pb-mcp-server.bat` (Windows) with **zero external prerequisites**:
+
+| Tier | Platforms / Devices | Release Bundle(s) |
+| :--- | :--- | :--- |
+| **64-bit Desktop & Server** | Linux (`x86_64`, `ARM64`, `RISC-V 64`, `PPC64le`/`MIPS64el`), Windows (`x86_64`, `ARM64`), macOS Universal2 (`ARM64`+`x86_64`), FreeBSD (`x86_64`+`ARM64`) | `pb-mcp-server-v1.0.0-{linux-x86_64,linux-arm64,linux-riscv64,linux-workstation-alt64,macos-universal,freebsd-x86_64-arm64}.tar.gz`, `pb-mcp-server-v1.0.0-{windows-x86_64,windows-arm64}.zip` |
+| **Mobile** | Android Universal Dual-ABI (`.apk` & `ARM64`/`x86_64`), iOS (`ARM64`) | `pb-mcp-server-v1.0.0-android-universal.apk`, `pb-mcp-server-v1.0.0-android-arm64-x86_64.tar.gz`, `pb-mcp-server-v1.0.0-ios-arm64.tar.gz` |
+| **WebAssembly** | `WASM32` / `WASI` | `pb-mcp-server-v1.0.0-wasm32-wasi.tar.gz` |
+| **32-bit Desktop, Embedded & Routers** | Windows `x86`, Linux `x86`, `ARMv7hf`/`armel`, `MIPS32`/`PowerPC32` Routers | `pb-mcp-server-v1.0.0-windows-x86.zip`, `pb-mcp-server-v1.0.0-{linux-x86,linux-armv7-armel,linux-routers-classic32}.tar.gz` |
+| **32-bit Bare-Metal MCUs** | ARM Cortex-M0/M4 & RISC-V `RV32IM` | `pb-mcp-server-v1.0.0-mcu-32bit-cortexm-rv32.tar.gz` |
+| **16-bit & 8-bit Legacy** | 8086 DOS `.COM`, CP/M Z80 `.COM`, C64 6502 `.PRG`, Arduino AVR8 `.HEX` | `pb-mcp-server-v1.0.0-legacy-8bit-16bit.zip` |
+| **Source, Offline & Supply Chain** | Full Source, 275-Tool Offline Sealed, CycloneDX 1.5 SBOM, Live Windows-2025 DirFS Evidence, Matrix JSON & Checksums | `pb-mcp-server-v1.0.0-source.tar.gz`, `pb-mcp-server-v1.0.0-offline-sealed.tar.gz`, `pb-mcp-server-v1.0.0.cdx.json`, `PB-MCP-windows-dirfs-matrix.json`, `pb-mcp-server-v1.0.0-universal-matrix.json`, `SHA256SUMS.txt` |
 
 ---
 
