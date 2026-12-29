@@ -21,7 +21,7 @@ let init = PROTO.handle(map{ jsonrpc: "2.0", id: 1, method: "initialize", params
 check(init.result.serverInfo.version == "0.52.0", "01_offline_server_version_0_52_0");
 
 let lst = PROTO.handle(map{ jsonrpc: "2.0", id: 2, method: "tools/list", params: map{} });
-check(len(lst.result.tools) == 260, "02_offline_catalog_exposes_all_260_tools");
+check(len(lst.result.tools) == 263, "02_offline_catalog_exposes_all_263_tools");
 
 fn call_tool(name, spec_str) {
     return PROTO.handle(map{ jsonrpc: "2.0", id: 9, method: "tools/call", params: map{ name: name, arguments: map{ spec_json: spec_str } } });
@@ -228,6 +228,20 @@ let r_ic_ok = call_tool("noo_ui_semantic_intent_controller", "{\"goal_intent\":\
 let r_ic_blk = call_tool("noo_ui_semantic_intent_controller", "{\"goal_intent\":\"factory reset\",\"explicit_destructive_approval\":false,\"elements\":[{\"id\":\"btn_del\",\"role\":\"button\",\"text\":\"Factory Reset\",\"x\":40,\"y\":140,\"w\":140,\"h\":52}]}");
 check((not r_ic_ok.result.isError) and r_ic_ok.result.structuredContent.plan_safe_to_execute and len(r_ic_ok.result.structuredContent.action_plan) == 1 and (not r_ic_blk.result.structuredContent.plan_safe_to_execute) and len(r_ic_blk.result.structuredContent.blocked_actions) == 1, "61_ui_semantic_intent_controller_v4_safe_plan_and_destructive_gate_ok");
 
-println("PB_MCP_V063_SOVEREIGN_SUITE_PASSED=" + str(passed) + "/" + str(passed + failed));
-if failed > 0 { throw "PB_MCP_V063_SOVEREIGN_SUITE_FAILED"; }
-println("PB_MCP_V063_SOVEREIGN_SUITE_100PCT_PASS");
+// v0.64.0 Sovereign Wi-Fi, Bluetooth, Cellular, Satellite-NTN, GNSS, NFC & Universal Sensor Hub (62..64)
+let r_wifi_ok = call_tool("noo_sovereign_radio_wifi_bt_cell", "{\"op\":\"wifi\",\"ssid\":\"HomeNet\",\"security\":\"WPA3_SAE\",\"pmf_80211w\":true,\"mac_randomization\":true,\"reg_domain\":\"GR\",\"channel\":36}");
+let r_cell_bad = call_tool("noo_sovereign_radio_wifi_bt_cell", "{\"op\":\"cellular\",\"rat\":\"2G_GSM\",\"ciphering_active\":false,\"at_command\":\"AT+CSQ\\r\\nAT+EGMR=1,7\"}");
+let r_bt_bad = call_tool("noo_sovereign_radio_wifi_bt_cell", "{\"op\":\"bluetooth\",\"pairing_mode\":\"JUST_WORKS\",\"enc_key_bytes\":7,\"device_class\":\"hid_keyboard\",\"explicit_hid_pairing_approved\":false}");
+check((not r_wifi_ok.result.isError) and r_wifi_ok.result.structuredContent.connect_allowed and (not r_cell_bad.result.structuredContent.safe_link) and r_cell_bad.result.structuredContent.imsi_catcher_risk_0_100 == 100 and (not r_bt_bad.result.structuredContent.pair_allowed), "62_sovereign_radio_wifi_bt_cell_wpa3_anti_stingray_anti_badbt_ok");
+
+let r_sat = call_tool("noo_sovereign_sat_gnss_nfc", "{\"op\":\"satellite\",\"hardware_mode\":\"external_sbd_uart\",\"elevation_deg\":42,\"status_code\":\"SOS_RESCUE\",\"battery_pct\":78}");
+let r_gnss = call_tool("noo_sovereign_sat_gnss_nfc", "{\"op\":\"gnss\",\"nmea_sentence\":\"$GPGGA,123519,4807.038,N,01131.000,E,1,08,0.9,545.4,M,46.9,M,,*47\",\"location_privacy_tier\":\"CITY_1KM\",\"cur_lat_microdeg\":38012345,\"cur_lon_microdeg\":23687654}");
+let r_nfc_blk = call_tool("noo_sovereign_sat_gnss_nfc", "{\"op\":\"nfc\",\"hardware_present\":true,\"screen_unlocked\":false,\"apdu_rtt_ms\":40,\"ndef_payload\":\"javascript:alert(1)\"}");
+check((not r_sat.result.isError) and r_sat.result.structuredContent.link_ready and r_sat.result.structuredContent.within_140b_sbd_budget and r_gnss.result.structuredContent.nmea_checksum_valid and r_gnss.result.structuredContent.published_lat_microdeg == 38010000 and (not r_nfc_blk.result.structuredContent.action_allowed) and len(r_nfc_blk.result.structuredContent.veto_reasons) == 3, "63_sovereign_sat_gnss_nfc_140b_sos_nmea_fuzzer_anti_skim_ok");
+
+let r_sens = call_tool("noo_sovereign_sensor_peripheral_hub", "{\"caller_trust\":\"WEB_CONTENT\",\"sensors\":[{\"id\":\"cam0\",\"kind\":\"camera\",\"hardware_present\":true,\"explicit_user_opt_in\":false},{\"id\":\"acc0\",\"kind\":\"accel\",\"hardware_present\":true,\"requested_hz\":120},{\"id\":\"thm0\",\"kind\":\"thermal\",\"hardware_present\":true,\"sample_value\":92}]}");
+check((not r_sens.result.isError) and r_sens.result.structuredContent.blocked_requests == 1 and r_sens.result.structuredContent.sensor_decisions[1].effective_hz == 10 and len(r_sens.result.structuredContent.hardware_anomalies) == 1, "64_sovereign_sensor_peripheral_hub_optin_antifingerprint_thermal_ok");
+
+println("PB_MCP_V064_SOVEREIGN_SUITE_PASSED=" + str(passed) + "/" + str(passed + failed));
+if failed > 0 { throw "PB_MCP_V064_SOVEREIGN_SUITE_FAILED"; }
+println("PB_MCP_V064_SOVEREIGN_SUITE_100PCT_PASS");
