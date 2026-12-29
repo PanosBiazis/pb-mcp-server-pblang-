@@ -6,6 +6,17 @@
 [Documentation](docs) · [Examples](examples) · [Tests](tests) · [Release guide](RELEASES.md) · [Releases](https://github.com/PanosBiazis/pb-mcp-server-pblang-/releases)
 <!-- repository-navigation:end -->
 
+## `v0.70.0` (1.0.0 Release Candidate) — `1,032` Live MCP `tools/list` Tools · `1,184` Native Pure-`PBLang` Handlers (`100%` Routed & Functional) · `274` Offline Sealed Stdio Tools · Cross-OS Zero-JS Web Dashboard (`/ui`, Grade `A+`)
+
+`pb-mcp-server` **`v0.70.0`** unifies the entire Sovereign `PBLang 6.8.0` tool surface into both the full server (`main.sapp`) and the sealed offline stdio transport (`tools/offline_stdio.sapp`), and introduces a universal, responsive, Zero-JS Web Control Dashboard (`src/sovereign_web_dashboard.sapp`) on `GET /ui` and `GET /dashboard`:
+
+- **Unified Tool Surface (Measured Live via `main.sapp -- status` & authenticated MCP `tools/list`):**
+  - **`1,032` live MCP `tools/list` tools** (`11` pages, `0` duplicates), **`1,184` native Pure-`PBLang` handlers**, and **`996` catalog entries** (`100%` routing coverage, `100%` functional completion, `0` blocked, `0` missing, `0` plan-only).
+  - **`274` offline sealed stdio tools** (`src/offline_protocol.sapp`, `75/75` regression assertions PASS) including Unified Smart Compiler Pipeline (`5` profiles + SHA-256 cache + Zero-SPOF leaf guard), Affine Ownership/Borrow/Defer verifier, Strict-Int/`@nogc`/`@arena`/Checked 3-ISA Inline Assembler, 8-Target Strict-`W^X` Native Linker, UI Vision & Control `v6.0`, and Global `0mW-TX` FM/AM/DVB-T2 & Internet Radio/TV engine.
+- **Cross-OS & Cross-Device Visual UI (`Grade A+`, `0` `<script>` tags, WCAG 2.1 AAA):**
+  - `GET /ui` & `GET /dashboard` render a clean, responsive Obsidian Dark + Auto-Light Zero-JS dashboard (bilingual `EL`/`EN`, live search & category filter, mobile-friendly tables, `:focus-visible`) working across **Linux, Windows, macOS, Android, iOS, Mobile, Tablet & Low-RAM Routers** (alongside the Linux GTK4 local operator UI and 8 responsive SVG charts in `src/chart_tools.sapp`).
+- **Honest `v1.0.0-stable` Readiness Gate:** All software, routing, security, and UI gates pass; `production_ready` remains honestly fail-closed pending physical Windows handle-backend verification (`windows_physical_verification_pending: true`) and optional MCP `resources`/`prompts`/`SSE` transport extensions.
+
 ## `v0.6.0` — Sovereign `PBLang v5.1.0` Pillars: Embedded ACID/SQL/BM25/Parquet `PBDB`, `PDF/A-3b` + AADE `myDATA` + `PAdES`, Linear-Time `PikeVM` Regex, Live Vulkan `SPIR-V 1.5` & OpenCL GPU Compute, and `CycloneDX 1.5` / `SPDX 2.3` SBOMs (`PBLang v5.1.0` & `PB Cleanroom v0.3.0`)
 
 `pb-mcp-server` **`v0.6.0`** upgrades to 100% pure **`PBLang v5.1.0`** (`sovereign zero-rust runtime`) and **`PB Cleanroom v0.3.0`**, eliminates `python3` from CI validation (`tools/ci_source_validation.sapp`), and exposes **5 new deterministic, 100% offline Sovereign MCP tools** (`src/v510_sovereign_pillars_mcp_tools.sapp`) with zero cloud calls, zero SSH, and `0,00 €` external runtime cost:

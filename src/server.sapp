@@ -10,6 +10,7 @@ let IDENTITY = import("src/identity_tools.sapp");
 let WORKER_AUTH = import("src/http_worker_auth.sapp");
 let TOOL_IDENTITY = import("src/tool_identity.sapp");
 let HTTP_EXECUTOR = import("src/http_executor.sapp");
+let WEB_DASH = import("src/sovereign_web_dashboard.sapp");
 // The character cap admits one maximum 2 MiB gzip result encoded as Base64;
 // the independent byte cap bounds non-ASCII JSON to the Rust gateway's 10 MiB.
 let MAX_REQUEST_BODY_CHARS = 3000000;
@@ -79,6 +80,17 @@ fn _json(status, value, request_id) {
         status: status,
         json: value,
         headers: _headers(request_id)
+    };
+}
+
+fn _html(status, html_body, request_id) {
+    let h = _headers(request_id);
+    h["Content-Type"] = "text/html; charset=utf-8";
+    h["Content-Security-Policy"] = "default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'";
+    return map{
+        status: status,
+        body: html_body,
+        headers: h
     };
 }
 
@@ -279,9 +291,17 @@ fn _dispatch_authorized(req, request_id, principal, tools_read, tools_execute,
     if path == "/" {
         return _json(200, map{
             name: "pb-mcp-server-pblang",
-            endpoints: ["/mcp", "/health", "/tools", "/tools/search?q=...", "/call"],
+            endpoints: ["/mcp", "/health", "/tools", "/tools/search?q=...", "/call", "/ui", "/dashboard"],
             status: catalog.status(),
         }, request_id);
+    }
+    if path == "/ui" or path == "/dashboard" {
+        if method != "GET" { return _json(405, map{ ok: false, error: "GET required" }, request_id); }
+        let q_s = try req.query.q catch "";
+        let c_s = try req.query.cat catch "";
+        let l_s = try req.query.lang catch "el";
+        let html_doc = WEB_DASH.render_dashboard_html(catalog.status(), catalog.tool_catalog(), map{ q: q_s, cat: c_s, lang: l_s });
+        return _html(200, html_doc, request_id);
     }
     if path == "/health" {
         return _json(200, map{ ok: true, status: catalog.status() }, request_id);
