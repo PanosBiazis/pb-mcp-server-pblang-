@@ -21,7 +21,7 @@ let init = PROTO.handle(map{ jsonrpc: "2.0", id: 1, method: "initialize", params
 check(init.result.serverInfo.version == "0.52.0", "01_offline_server_version_0_52_0");
 
 let lst = PROTO.handle(map{ jsonrpc: "2.0", id: 2, method: "tools/list", params: map{} });
-check(len(lst.result.tools) == 266, "02_offline_catalog_exposes_all_266_tools");
+check(len(lst.result.tools) == 270, "02_offline_catalog_exposes_all_270_tools");
 
 fn call_tool(name, spec_str) {
     return PROTO.handle(map{ jsonrpc: "2.0", id: 9, method: "tools/call", params: map{ name: name, arguments: map{ spec_json: spec_str } } });
@@ -252,6 +252,22 @@ check((not r_flt.result.isError) and r_flt.result.structuredContent.targets_proc
 let r_roi = call_tool("noo_ui_roi_zoom_inspector", "{\"frame_width\":4,\"frame_height\":4,\"zoom_factor\":2,\"pad_px\":0,\"emit_png\":true,\"prev_rgb\":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],\"rgb\":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,255,255,255,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]}");
 check((not r_roi.result.isError) and r_roi.result.structuredContent.auto_detected_from_diff and r_roi.result.structuredContent.changed_pixels == 1 and r_roi.result.structuredContent.roi_bbox.x == 1 and r_roi.result.structuredContent.roi_bbox.y == 1 and r_roi.result.structuredContent.area_savings_pct >= 90 and r_roi.result.structuredContent.roi_png.generated, "67_ui_roi_zoom_inspector_v5_auto_crop_and_zoom_png_ok");
 
-println("PB_MCP_V065_SOVEREIGN_SUITE_PASSED=" + str(passed) + "/" + str(passed + failed));
-if failed > 0 { throw "PB_MCP_V065_SOVEREIGN_SUITE_FAILED"; }
-println("PB_MCP_V065_SOVEREIGN_SUITE_100PCT_PASS");
+// v0.66.0 UI Vision v6.0 (Macro Compiler, Spatial Topology Map, Visual Memory Cache) + Global FM/AM/DVB-T2/Internet Radio & TV (68..71)
+let r_mac = call_tool("noo_ui_semantic_macro_compiler", "{\"macro_name\":\"sync_mobile_laptop\",\"goal_steps\":[{\"target_surface\":\"alcatel_3x\",\"goal_intent\":\"open radio\",\"rollback_intent\":\"back\",\"elements\":[{\"id\":\"b_rad\",\"role\":\"button\",\"x\":20,\"y\":20,\"w\":120,\"h\":56,\"text\":\"Open Radio\"}]},{\"target_surface\":\"asus_laptop\",\"goal_intent\":\"open pbmedia\",\"rollback_intent\":\"close\",\"elements\":[{\"id\":\"b_med\",\"role\":\"button\",\"x\":40,\"y\":40,\"w\":140,\"h\":48,\"text\":\"Open PBMedia\"}]}]}");
+check((not r_mac.result.isError) and r_mac.result.structuredContent.atomic_ready and r_mac.result.structuredContent.compiled_steps_count == 2 and r_mac.result.structuredContent.turns_saved_vs_step_by_step == 1, "68_ui_semantic_macro_compiler_v6_atomic_reversible_ok");
+
+let r_map = call_tool("noo_ui_spatial_topology_map", "{\"surface_id\":\"mobile\",\"viewport_w\":720,\"viewport_h\":1600,\"grid_cols\":24,\"grid_rows\":12,\"elements\":[{\"id\":\"hdr\",\"role\":\"header\",\"x\":0,\"y\":0,\"w\":720,\"h\":108},{\"id\":\"nav\",\"role\":\"nav\",\"x\":40,\"y\":1480,\"w\":640,\"h\":82}]}");
+check((not r_map.result.isError) and len(r_map.result.structuredContent.ascii_spatial_map) == 12 and r_map.result.structuredContent.spatial_collisions_marked_bang == 0 and r_map.result.structuredContent.estimated_map_tokens <= 120, "69_ui_spatial_topology_map_v6_compact_grid_ok");
+
+let r_mem1 = call_tool("noo_ui_visual_memory_cache", "{\"surface_id\":\"router\",\"elements\":[{\"id\":\"st\",\"role\":\"heading\",\"x\":10,\"y\":10,\"w\":200,\"h\":36,\"text\":\"OK\"}],\"ram_mb_history\":[10,20,30,45]}");
+let r_mem2 = call_tool("noo_ui_visual_memory_cache", "{\"surface_id\":\"router\",\"prev_fingerprint_sha256\":\"" + r_mem1.result.structuredContent.cur_fingerprint_sha256 + "\",\"elements\":[{\"id\":\"st\",\"role\":\"heading\",\"x\":10,\"y\":10,\"w\":200,\"h\":36,\"text\":\"OK\"}]}");
+check((not r_mem1.result.isError) and len(r_mem1.result.structuredContent.predictive_trend_alerts) == 1 and r_mem2.result.structuredContent.cache_hit and r_mem2.result.structuredContent.tokens_spent_this_check == 8, "70_ui_visual_memory_cache_v6_zero_reread_and_leak_predict_ok");
+
+let r_br_fm = call_tool("noo_sovereign_broadcast_radio_tv", "{\"op\":\"tune\",\"mode\":\"FM\",\"region_band\":\"EU_GR\",\"freq_khz\":93600,\"zero_rf_shield\":true,\"hw_fm_chip_present\":true,\"hw_35mm_antenna_plugged\":true}");
+let r_br_tv = call_tool("noo_sovereign_broadcast_radio_tv", "{\"op\":\"tune\",\"mode\":\"INTERNET_TV\",\"zero_rf_shield\":false,\"available_transports\":[\"wifi\",\"cellular_5g\"],\"stream_url\":\"https://nhkwlive-ojp.akamaized.net/hls/live/2003459/nhkwlive-ojp-en/index.m3u8\"}");
+let r_br_m3u = call_tool("noo_sovereign_broadcast_radio_tv", "{\"op\":\"parse_m3u\",\"require_tls\":true,\"m3u_text\":\"#EXTM3U\\n#EXTINF:-1,ERT1\\nhttps://ertflix.ert.gr/live/ert1.m3u8\\n#EXTINF:-1,Bad\\nhttp://127.0.0.1/secret\\n\"}");
+check((not r_br_fm.result.isError) and r_br_fm.result.structuredContent.tune_ready and r_br_fm.result.structuredContent.tx_power_mw == 0 and r_br_tv.result.structuredContent.selected_internet_transport == "wifi" and r_br_m3u.result.structuredContent.accepted_count == 1 and r_br_m3u.result.structuredContent.blocked_count == 1, "71_sovereign_broadcast_radio_tv_fm_world_tv_antissrf_ok");
+
+println("PB_MCP_V066_SOVEREIGN_SUITE_PASSED=" + str(passed) + "/" + str(passed + failed));
+if failed > 0 { throw "PB_MCP_V066_SOVEREIGN_SUITE_FAILED"; }
+println("PB_MCP_V066_SOVEREIGN_SUITE_100PCT_PASS");
