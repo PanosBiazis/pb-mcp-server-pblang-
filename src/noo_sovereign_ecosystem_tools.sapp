@@ -55,6 +55,7 @@ let AWQF = import("stdlib:ai/noo_awq_fold_quantizer.sapp");
 let SFORGE = import("stdlib:ai/noo_scale_corpus_forge.sapp");
 let CLOOP = import("stdlib:ai/noo_sovereign_coder_loop.sapp");
 let SBRIDGE = import("stdlib:ai/noo_serve_coder_bridge.sapp");
+let CURATOR = import("stdlib:ai/noo_open_dataset_curator.sapp");
 
 let MAX_BYTES = 131072;
 
@@ -1030,6 +1031,17 @@ fn _handle_serve_coder_bridge(doc) {
     return SBRIDGE.serve_bridge_execute_turn(doc);
 }
 
+fn _handle_open_dataset_curator(doc) {
+    let op = str_lower(str(_opt(doc, "op", "plan")));
+    if op == "license" {
+        return CURATOR.curator_check_license(_opt(doc, "license", ""), _opt(doc, "gated", true));
+    }
+    if op == "diversity" {
+        return CURATOR.curator_audit_diversity(_opt(doc, "prompts", []), to_int(_opt(doc, "min_unique_prefix_bps", 7500)));
+    }
+    return CURATOR.curator_plan_stratum42_mix(doc);
+}
+
 fn call_noo_sovereign(tool, args) {
     if tool == "noo_serve_engine_plan" { return _handle_noo_serve(_parse_spec(args, tool)); }
     if tool == "noo_gpu_ternary_codegen" { return _handle_noo_gpu(_parse_spec(args, tool)); }
@@ -1069,6 +1081,7 @@ fn call_noo_sovereign(tool, args) {
     if tool == "noo_scale_corpus_forge" { return _handle_scale_corpus_forge(_parse_spec(args, tool)); }
     if tool == "noo_sovereign_coder_loop" { return _handle_sovereign_coder_loop(_parse_spec(args, tool)); }
     if tool == "noo_serve_coder_bridge" { return _handle_serve_coder_bridge(_parse_spec(args, tool)); }
+    if tool == "noo_open_dataset_curator" { return _handle_open_dataset_curator(_parse_spec(args, tool)); }
     return nil;
 }
 
@@ -1111,7 +1124,8 @@ fn implemented_tools() {
         "noo_awq_fold_quantizer",
         "noo_scale_corpus_forge",
         "noo_sovereign_coder_loop",
-        "noo_serve_coder_bridge"
+        "noo_serve_coder_bridge",
+        "noo_open_dataset_curator"
     ];
 }
 
@@ -1259,7 +1273,10 @@ fn catalog_entries() {
             "JSON object with task, path, source, mode (build|plan), taint, requested_spend_cents, enforce_mul0, max_iters."),
         _entry("noo_serve_coder_bridge", "agentic-coding",
             "NooServeCoderBridge v1.0.0 direct local NooServe (1.58-bit PBW5 14B / Gen-2 35B-A3B MoE) OpenAI tool-call wire into NooSovereignCoderLoop (CaMeL + Risk-Cage 0.0 + Krites-TTC + NooReflexPatch, 0 cloud calls, mul=0).",
-            "JSON object with op (execute_turn|select_model), session_id, ram_budget_mb, prefer_moe, mode, taint, tool_calls.")
+            "JSON object with op (execute_turn|select_model), session_id, ram_budget_mb, prefer_moe, mode, taint, tool_calls."),
+        _entry("noo_open_dataset_curator", "ai-training",
+            "NooOpenDatasetCurator v1.0.0 fail-closed EU-safe permissive HF dataset license gate (MIT/Apache-2.0/CC-BY-SA, blocks NC/gated), prefix-diversity template-collapse detector, and 10k+ multi-domain + full Gen-2 35B MoE PBW5 planner (mul=0).",
+            "JSON object with op (plan|license|diversity), target_traces, sources, license, gated, or prompts.")
     ];
 }
 
